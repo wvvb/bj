@@ -123,3 +123,70 @@ test "print scalars, numbers, append, and dump_string" {
         assert out.view_of() == b"13911860366432393"
         out.clear()
 
+        // dump appends to the caller buffer.
+        out.push_bytes(b"pre")
+        dump(h, bj.value.num(1.0), c, mut out)?
+        assert out.view_of() == b"pre1"
+
+        let s = dump_string(h, bj.value.Val.True, c)?
+        assert s == "true"
+    }
+}
+
+test "print pretty, indent, tab, sort, ascii, and duplicates" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+
+        let v = pr_parse_one(mut h, b"{\"a\":[1]}")
+        let out = std.bytes.Bytes.new()
+        dump(h, v, PrintOptions.new(), mut out)?
+        assert out.to_str()? == "{\n  \"a\": [\n    1\n  ]\n}"
+        out.clear()
+        dump(h, v, PrintOptions.compact(), mut out)?
+        assert out.to_str()? == "{\"a\":[1]}"
+        out.clear()
+        dump(h, v, PrintOptions.from_indent(0), mut out)?
+        assert out.to_str()? == "{\n\"a\": [\n1\n]\n}"
+        out.clear()
+        dump(h, v, PrintOptions.from_indent(1), mut out)?
+        assert out.to_str()? == "{\n \"a\": [\n  1\n ]\n}"
+        out.clear()
+        dump(h, v, PrintOptions.from_indent(3), mut out)?
+        assert out.to_str()? == "{\n   \"a\": [\n      1\n   ]\n}"
+        out.clear()
+        dump(h, v, PrintOptions.tabbed(), mut out)?
+        assert out.to_str()? == "{\n\t\"a\": [\n\t\t1\n\t]\n}"
+        out.clear()
+        dump(h, v, PrintOptions.from_indent(-1), mut out)?
+        assert out.to_str()? == "{\n\t\"a\": [\n\t\t1\n\t]\n}"
+
+        // Empty containers stay inline in pretty mode.
+        let empty = pr_parse_one(mut h, b"[{},[]]")
+        out.clear()
+        dump(h, empty, PrintOptions.new(), mut out)?
+        assert out.to_str()? == "[\n  {},\n  []\n]"
+
+        // Duplicate keys keep first position, last value; -S sorts keys.
+        let dup = pr_parse_one(mut h, b"{\"b\":1,\"a\":2,\"b\":3}")
+        out.clear()
+        dump(h, dup, PrintOptions.compact(), mut out)?
+        assert out.to_str()? == "{\"b\":3,\"a\":2}"
+        let sorted_opts = PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: false }
+        out.clear()
+        dump(h, dup, sorted_opts, mut out)?
+        assert out.to_str()? == "{\"a\":2,\"b\":3}"
+        let sorted_pretty = PrintOptions { pretty: true, indent: 2, tab: false, sort_keys: true, ascii_only: false }
+        out.clear()
+        dump(h, dup, sorted_pretty, mut out)?
+        assert out.to_str()? == "{\n  \"a\": 2,\n  \"b\": 3\n}"
+
+        // UTF-8 byte order for -S and ASCII escaping for keys/values.
+        let uni = pr_parse_one(mut h, b"{\"\xc3\xa9\":1,\"z\":2,\"a\":3}")
+        out.clear()
+        dump(h, uni, sorted_opts, mut out)?
+        assert out.view_of() == b"{\"a\":3,\"z\":2,\"\xC3\xA9\":1}"
+        let ascii_sorted = PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: true }
+        out.clear()
+        dump(h, uni, ascii_sorted, mut out)?
+        assert out.view_of() == b"{\"a\":3,\"z\":2,\"\\u00e9\":1}"
+
