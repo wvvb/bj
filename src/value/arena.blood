@@ -1739,3 +1739,81 @@ pub fn object_new(mut h: Heap) -> Val {
     Val.Obj(node)
 }
 
+pub fn object_len(h: Heap, v: Val) -> Option<u64> {
+    match v {
+        .Obj(idx) => match object_node_at(h, idx) {
+            .Some(n) => .Some(n.len),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+pub fn object_get_bytes(h: Heap, obj: Val, key: [u8]) -> Option<Val> {
+    let node = match obj {
+        .Obj(idx) => object_node_at(h, idx) ?? return .None,
+        _ => return .None,
+    }
+    if node.len == 0 {
+        return .None
+    }
+    if node.index_len == 0 {
+        let i: u64 = 0
+        while i < node.len {
+            let e = object_entry_rel(h, node, i)
+            if string_eq_bytes(h, e.key, key) {
+                return .Some(e.value)
+            }
+            i += 1
+        }
+        return .None
+    }
+    let hash = hash_bytes(h, key)
+    let rel = object_lookup_rel(h, node, key, hash) ?? return .None
+    let e = object_entry_rel(h, node, rel)
+    .Some(e.value)
+}
+
+pub fn object_get(h: Heap, obj: Val, key: Val) -> Option<Val> {
+    let kb = match string_bytes(h, key) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    object_get_bytes(h, obj, kb)
+}
+
+priv fn object_flat_copy_set(
+    mut h: Heap,
+    node: ObjectNode,
+    has_rel: bool,
+    rel: u64,
+    key: Val,
+    value: Val,
+    hash: u64,
+) -> Val {
+    let new_off = h.obj_entries.len()
+    let i: u64 = 0
+    while i < node.len {
+        let e = entry_at(h, node.entry_off + i)
+        if has_rel && i == rel {
+            h.obj_entries.push(Entry { key: e.key, value, hash: e.hash })
+        } else {
+            h.obj_entries.push(e)
+        }
+        i += 1
+    }
+    let new_len = if has_rel { node.len } else { node.len + 1 }
+    if !has_rel {
+        h.obj_entries.push(Entry { key, value, hash })
+    }
+    if new_len > HASH_THRESHOLD && node.index_len == 0 {
+        hash_flat_entries(mut h, new_off, new_len)
+    }
+    let (index_off, index_len) = build_object_index(mut h, new_off, new_len)
+    let new_node = h.obj_nodes.len()
+    h.obj_nodes.push(ObjectNode {
+        entry_off: new_off, len: new_len, index_off, index_len, chunked: false, dir_off: 0,
+    })
+    Val.Obj(new_node)
+}
+
