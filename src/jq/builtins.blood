@@ -1205,3 +1205,68 @@ struct CallScan {
     arities: Vec<i32>,
 }
 
+priv fn push_block_insts(
+    mut stack: Vec<u64>,
+    arena: bj.jq.ir.IrArena,
+    b: bj.jq.ir.Block,
+) {
+    let cur = b.first
+    while cur != bj.jq.ir.NONE {
+        stack.push(cur)
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+}
+
+/// Walks every instruction reachable from `program` (including nested
+/// subfunctions/argument lists) and records unbound `CALL_JQ` references.
+/// A call is "supported" when it can be bound without the jq-coded prelude:
+/// native `function_list` entries and the five bytecoded builtins.
+priv fn scan_unbound_calls(arena: bj.jq.ir.IrArena, program: bj.jq.ir.Block) -> CallScan {
+    let scan = CallScan {
+        all_supported: true,
+        needs_builtins: false,
+        names: Vec.new<str>(),
+        arities: Vec.new<i32>(),
+    }
+    let stack = Vec.new<u64>()
+    push_block_insts(mut stack, arena, program)
+    while stack.len() > 0 {
+        let id = stack.pop() ?? 0
+        let op = bj.jq.ir.inst_op(arena, id)
+        if op == .CallJq && bj.jq.ir.inst_bound_by(arena, id) == bj.jq.ir.NONE {
+            let sym = bj.jq.ir.inst_symbol(arena, id)
+            let nactuals = bj.jq.ir.inst_nactuals(arena, id)
+            if sym == "builtins" && nactuals == 0 {
+                scan.needs_builtins = true
+            }
+            let supported = nactuals >= 0 &&
+                (bytecoded_supports(sym, nactuals) || native_supports(sym, nactuals))
+            if !supported {
+                scan.all_supported = false
+            }
+            if !key_needed(scan.names, scan.arities, sym, nactuals) {
+                scan.names.push(sym)
+                scan.arities.push(nactuals)
+            }
+        }
+        let sub = bj.jq.ir.inst_subfn(arena, id)
+        if sub.first != bj.jq.ir.NONE {
+            push_block_insts(mut stack, arena, sub)
+        }
+        let arg = bj.jq.ir.inst_arglist(arena, id)
+        if arg.first != bj.jq.ir.NONE {
+            push_block_insts(mut stack, arena, arg)
+        }
+    }
+    scan
+}
+
+/// Result of `builtins_bind_outcome`: the bound program plus the `<builtin>`
+/// locfile actually parsed (None when lazy prelude binding skipped it).
+pub struct BuiltinsBind {
+    pub program: bj.jq.ir.Block
+    pub locfile: Option<bj.jq.locfile.LocFile>
+    pub prelude_loaded: bool
+    pub builtins_list_built: bool
+}
+
