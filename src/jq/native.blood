@@ -57,3 +57,74 @@ pub fn IoState.none() -> IoState {
     }
 }
 
+/// Per-call context supplied by the VM.
+@derive(Copy)
+pub struct NativeCtx {
+    /// True when `subexp_nest == 0` and the VM's `path` is an array.
+    pub path_active: bool,
+    /// Current `value_at_path` (for `getpath` identity tracking).
+    pub value_at_path: bj.value.Val,
+    pub input_available: bool,
+}
+
+/// Environment update produced by `getpath` (jq `_jq_path_append`).
+@derive(Copy)
+pub enum PathUpdate {
+    None,
+    Extend { path: bj.value.Val, value: bj.value.Val },
+}
+
+@derive(Copy)
+pub enum NativeResult {
+    Value(bj.value.Val),
+    Empty,
+    Error(bj.value.Val),
+    Halt { code: bj.value.Val, has_code: bool, msg: bj.value.Val, has_msg: bool },
+}
+
+pub struct NativeOutcome {
+    pub result: NativeResult,
+    pub path_update: PathUpdate,
+}
+
+priv fn out_value(v: bj.value.Val) -> NativeOutcome {
+    NativeOutcome { result: .Value(v), path_update: .None }
+}
+
+priv fn out_error_str(mut h: bj.value.Heap, msg: str) -> NativeOutcome {
+    let s = bj.value.string_from_str(mut h, msg)
+    NativeOutcome { result: .Error(s), path_update: .None }
+}
+
+priv fn type_error_out(
+    mut h: bj.value.Heap,
+    bad: bj.value.Val,
+    msg: str,
+) -> NativeOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let kind = bj.value.type_name(bad)
+    let d = bj.jq.ops.dump_trunc(h, bad, 30)
+    let s = "${kind} (${d}) ${msg}"
+    out_error_str(mut h, s)
+}
+
+priv fn type_error2_out(
+    mut h: bj.value.Heap,
+    bad1: bj.value.Val,
+    bad2: bj.value.Val,
+    msg: str,
+) -> NativeOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let k1 = bj.value.type_name(bad1)
+    let k2 = bj.value.type_name(bad2)
+    let d1 = bj.jq.ops.dump_trunc(h, bad1, 30)
+    let d2 = bj.jq.ops.dump_trunc(h, bad2, 30)
+    let s = "${k1} (${d1}) and ${k2} (${d2}) ${msg}"
+    out_error_str(mut h, s)
+}
+
+priv fn binop_out(mut h: bj.value.Heap, r: Result<bj.value.Val, str>) -> NativeOutcome {
+    match r {
+        .Ok(v) => out_value(v),
+        .Err(msg) => out_error_str(mut h, msg),
+    }
+}
+
