@@ -697,3 +697,66 @@ priv fn parse_token(mut p: Parser, mut h: bj.value.Heap, ch: u8) -> Option<Parse
             return .Some(parse_error(p, "Object keys must be strings", false))
         }
         let fi = p.frames.len() - 1
+        p.frames[fi].has_key = true
+        p.frames[fi].key = p.next_val
+        p.key_entries += 1
+        p.have_next = false
+        return .None
+    }
+    if ch == '}' {
+        if p.frames.len() == 0 && p.key_entries == 0 {
+            return .Some(parse_error(p, "Unmatched '}'", false))
+        }
+        let fi = p.frames.len() - 1
+        let f = p.frames[fi]
+        if p.have_next {
+            if f.kind != FrameKind.Object || !f.has_key {
+                return .Some(parse_error(p, "Objects must consist of key:value pairs", false))
+            }
+            if !attach_object_value(mut p, h, f.key, p.next_val) {
+                return .Some(parse_error(p, "Objects must consist of key:value pairs", false))
+            }
+            p.frames[fi].has_key = false
+            p.frames[fi].key = bj.value.Val.Null
+            if p.key_entries > 0 {
+                p.key_entries -= 1
+            }
+            p.have_next = false
+            let b = p.obj_builders.try_pop() ?? bj.value.ObjectBuilder.new()
+            let obj = bj.value.object_finish_reuse(mut h, mut b)
+            if bj.value.ObjectBuilder.poolable(b) && p.obj_pool.len() < OBJ_POOL_MAX {
+                p.obj_pool.push(b)
+            }
+            p.frames.truncate(fi)
+            p.next_val = obj
+            p.have_next = true
+            return .None
+        }
+        // No value pending: must be a keyless object, and it must be empty.
+        if f.kind != FrameKind.Object || f.has_key {
+            return .Some(parse_error(p, "Unmatched '}'", false))
+        }
+        let idx = p.obj_builders.len() - 1
+        if bj.value.ObjectBuilder.len(p.obj_builders[idx]) != 0 {
+            return .Some(parse_error(p, "Expected another key-value pair", false))
+        }
+        let b = p.obj_builders.try_pop() ?? bj.value.ObjectBuilder.new()
+        let obj = bj.value.object_finish_reuse(mut h, mut b)
+        if bj.value.ObjectBuilder.poolable(b) && p.obj_pool.len() < OBJ_POOL_MAX {
+            p.obj_pool.push(b)
+        }
+        p.frames.truncate(fi)
+        p.next_val = obj
+        p.have_next = true
+        return .None
+    }
+    if ch == '{' {
+        if p.frames.len() + p.key_entries >= MAX_PARSING_DEPTH {
+            return .Some(parse_error(p, "Exceeds depth limit for parsing", false))
+        }
+        if p.have_next {
+            return .Some(parse_error(p, "Expected separator between values", false))
+        }
+        let b = p.obj_pool.try_pop() ?? bj.value.ObjectBuilder.new()
+        p.obj_builders.push(b)
+        p.frames.push(Frame { kind: .Object, has_key: false, key: bj.value.Val.Null })
