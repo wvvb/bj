@@ -124,3 +124,65 @@ test "operators and punctuation tokenization and locations" {
     }
 }
 
+test "numeric literal regex and validation" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert lt_sig(b"0 01 1. .5 1e2 1E+2 1e-2 1.e2 1e9999999 9007199254740993") ==
+            "LITERAL(0) LITERAL(01) LITERAL(1.) LITERAL(.5) LITERAL(1e2) LITERAL(1E+2) LITERAL(1e-2) LITERAL(1.e2) LITERAL(1e9999999) LITERAL(9007199254740993) end of file"
+        assert lt_sig(b". 1e 0x 1.2.3") ==
+            "'.' LITERAL(1) IDENT(e) LITERAL(0) IDENT(x) LITERAL(1.2) LITERAL(.3) end of file"
+        assert lt_sig(b"1e+ 1e--2 +1 -1") ==
+            "LITERAL(1) IDENT(e) '+' LITERAL(1) IDENT(e) '-' '-' LITERAL(2) '+' LITERAL(1) '-' LITERAL(1) end of file"
+        assert lt_sig(b"1e9999999999 1e-9999999999") ==
+            "LITERAL(1e9999999999) LITERAL(1e-9999999999) end of file"
+        let toks = lt_tokens(b"01 .5 1.")
+        for t in toks {
+            if t.kind == .Literal {
+                assert t.error.is_none()
+            }
+        }
+    }
+}
+
+test "comments, line continuations, CRLF and EOF locations" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let toks = lt_tokens(b"1 # comment\n2")
+        assert toks.len() == 3
+        assert toks[0].kind == .Literal && toks[0].text == "1" && toks[0].loc.start == 0 && toks[0].loc.end == 1
+        assert toks[1].kind == .Literal && toks[1].text == "2" && toks[1].loc.start == 12 && toks[1].loc.end == 13
+        assert toks[2].kind == .Eof && toks[2].loc.start == 12 && toks[2].loc.end == 13
+
+        // Backslash-newline keeps the comment going; the next real newline
+        // ends it.
+        let c1 = lt_tokens(b"# c \\\n2\n3")
+        assert c1.len() == 2
+        assert c1[0].kind == .Literal && c1[0].text == "3" && c1[0].loc.start == 8 && c1[0].loc.end == 9
+        assert c1[1].kind == .Eof && c1[1].loc.start == 8 && c1[1].loc.end == 9
+
+        // Backslash-CRLF continuation.
+        let c2 = lt_tokens(b"# x \\\r\n1\n2")
+        assert c2.len() == 2
+        assert c2[0].kind == .Literal && c2[0].text == "2" && c2[0].loc.start == 9 && c2[0].loc.end == 10
+
+        // Comment to EOF updates the last location to the last comment byte.
+        let c3 = lt_tokens(b"# hi")
+        assert c3.len() == 1
+        assert c3[0].kind == .Eof && c3[0].loc.start == 3 && c3[0].loc.end == 4
+
+        let lf = bj.jq.locfile.LocFile.new("<top-level>", b"if\n")
+        let if_toks = lt_tokens(b"if\n")
+        assert if_toks.len() == 2
+        assert if_toks[0].kind == .If && if_toks[0].loc.start == 0 && if_toks[0].loc.end == 2
+        assert if_toks[1].kind == .Eof && if_toks[1].loc.start == 2 && if_toks[1].loc.end == 3
+        assert bj.jq.locfile.locate_error(lf, if_toks[1].loc, "syntax error, unexpected end of file") ==
+            "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 3:\n    if\n      ^"
+
+        let pipe = lt_tokens(b".foo |")
+        assert pipe[pipe.len() - 1].kind == .Eof
+        assert pipe[pipe.len() - 1].loc.start == 5 && pipe[pipe.len() - 1].loc.end == 6
+
+        // Comments inside an interpolation resume the inclusive state.
+        let ci = lt_tokens(b"\"a\\(#c\n1)b\"")
+        assert lt_sig(b"\"a\\(#c\n1)b\"") ==
+            "QQSTRING_START QQSTRING_TEXT(a) QQSTRING_INTERP_START LITERAL(1) QQSTRING_INTERP_END QQSTRING_TEXT(b) QQSTRING_END end of file"
+        assert ci.len() == 8
+
