@@ -274,3 +274,72 @@ priv const LITERAL_F64_CORPUS: str = """
 {block(lit_f64_records)}
 """
 
+priv const LITERAL_NEG_ABS_CORPUS: str = """
+{block3(neg_abs_records)}
+"""
+
+priv const CMP_TOKENS: str = """
+{chr(10).join(cmp_tokens)}
+"""
+
+priv const CMP_PAIRS: str = """
+{block3(cmp_records)}
+"""
+
+priv const MIXED_CMP_PAIRS: str = """
+{block3(mixed_records)}
+"""
+
+priv fn parse_hex_u64(s: str) -> u64 {{
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {{
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {{
+            (b - '0').to_u64()
+        }} else if b >= 'a' && b <= 'f' {{
+            (b - 'a' + 10).to_u64()
+        }} else {{
+            0
+        }}
+        v = v * 16 + d
+        i += 1
+    }}
+    v
+}}
+
+priv fn formatted_native(x: f64) -> str fails {{ std.Malformed }} {{
+    let out = std.bytes.Bytes.new()
+    format_native(x, mut out)
+    out.to_str()?
+}}
+
+priv fn formatted_dec(h: Heap, v: Val) -> str needs {{ bj.ffi.decnumber.DecNumber }} fails {{ ValueError, std.Malformed }} {{
+    let out = std.bytes.Bytes.new()
+    format_number(h, v, mut out)?
+    out.to_str()?
+}}
+
+priv fn sign_str(o: Ordering) -> str {{
+    match o {{
+        .Less => "-1",
+        .Equal => "0",
+        .Greater => "1",
+    }}
+}}
+
+test "native f64 formatting differential corpus ({len(f64_records)} cases from reference)" {{
+    let lines = F64_CORPUS.split("\\n")
+    let count: u64 = 0
+    for line in lines {{
+        if line.len() > 0 {{
+            let parts = line.split(" ")
+            let bits = parse_hex_u64(parts[0])
+            let got = formatted_native(std.f64.from_bits(bits))?
+            assert got == parts[1]
+            count += 1
+        }}
+    }}
+    assert count == {len(f64_records)}u64
+}}
+
