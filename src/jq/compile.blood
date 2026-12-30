@@ -306,3 +306,77 @@ priv fn expand_block(
                 let binder = bj.jq.ir.inst_bound_by(arena, cur)
                 let bop = if binder == bj.jq.ir.NONE {
                     op
+                } else {
+                    bj.jq.ir.inst_op(arena, binder)
+                }
+                if bop == .ClosureCreate || bop == .ClosureParam {
+                    let callargs = bj.jq.ir.gen_noop()
+                    let arg_work = bj.jq.ir.inst_arglist(arena, cur)
+                    let actual: i32 = 0
+                    let arg_running = true
+                    while arg_running {
+                        let iid = bj.jq.ir.block_take(mut arena, mut arg_work)
+                        if iid == bj.jq.ir.NONE {
+                            arg_running = false
+                        } else {
+                            let iop = bj.jq.ir.inst_op(arena, iid)
+                            let ib = bj.jq.ir.inst_block(iid)
+                            if iop == .ClosureRef {
+                                bj.jq.ir.block_append(mut arena, mut callargs, ib)
+                            } else if iop == .ClosureCreate {
+                                bj.jq.ir.block_append(mut arena, mut prelude, ib)
+                                let refb = bj.jq.ir.gen_op_bound(mut arena, .ClosureRef, ib)
+                                bj.jq.ir.block_append(mut arena, mut callargs, refb)
+                            } else {
+                                bj.jq.ir.block_append(mut arena, mut callargs, ib)
+                            }
+                            actual += 1
+                        }
+                    }
+                    bj.jq.ir.set_inst_intval(mut arena, cur, actual)
+                    bj.jq.ir.set_inst_arglist(mut arena, cur, callargs)
+                } else if bop == .ClosureCreateC {
+                    frames[fi].phase = 1
+                    frames[fi].call = cur
+                    frames[fi].arglist = bj.jq.ir.inst_arglist(arena, cur)
+                    bj.jq.ir.set_inst_arglist(mut arena, cur, bj.jq.ir.gen_noop())
+                    frames[fi].prelude = bj.jq.ir.gen_noop()
+                    frames[fi].actual_args = 0
+                    continue
+                }
+            }
+            let out = frames[fi].out
+            if prelude.first != bj.jq.ir.NONE {
+                bj.jq.ir.block_append(mut arena, mut out, prelude)
+            }
+            bj.jq.ir.block_append(mut arena, mut out, bj.jq.ir.inst_block(cur))
+            frames[fi].out = out
+        } else {
+            // (phase == 1) Process the next CLOSURE_CREATE argument of a
+            // pending CALL_BUILTIN, or finish the call when none remain.
+            let arglist = frames[fi].arglist
+            let next_arg = bj.jq.ir.block_take(mut arena, mut arglist)
+            frames[fi].arglist = arglist
+            if next_arg != bj.jq.ir.NONE {
+                let body = bj.jq.ir.inst_subfn(arena, next_arg)
+                bj.jq.ir.set_inst_subfn(mut arena, next_arg, bj.jq.ir.gen_noop())
+                frames.push(new_expand_frame(body))
+                continue
+            }
+            let call = frames[fi].call
+            bj.jq.ir.set_inst_op(mut arena, call, .CallBuiltin)
+            let actual = frames[fi].actual_args + 1
+            bj.jq.ir.set_inst_intval(mut arena, call, actual)
+            let out = frames[fi].out
+            let prelude = frames[fi].prelude
+            if prelude.first != bj.jq.ir.NONE {
+                bj.jq.ir.block_append(mut arena, mut out, prelude)
+            }
+            bj.jq.ir.block_append(mut arena, mut out, bj.jq.ir.inst_block(call))
+            frames[fi].out = out
+            frames[fi].phase = 0
+        }
+    }
+    (result_block, result_errs)
+}
+
