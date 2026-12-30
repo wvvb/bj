@@ -1338,3 +1338,64 @@ pub fn builtins_bind_outcome(
         }
     }
 
+    let lf = bj.jq.locfile.LocFile.from_str("<builtin>", BUILTIN_JQ)
+    let parsed = bj.jq.parse.parse_into(mut arena, mut consts, mut errors, lf, true, 1)
+    let with_bytecoded = bind_bytecoded_builtins(
+        mut arena,
+        mut consts,
+        parsed,
+        true,
+        true,
+        true,
+        true,
+        true,
+    )
+
+    let names = Vec.new<str>()
+    let nargs = Vec.new<i32>()
+    let i: u64 = 0
+    while i < native_count() {
+        match native_from_index(i) {
+            .Some(id) => {
+                names.push(native_name(id))
+                nargs.push(native_nargs(id))
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let with_c = bj.jq.bind.gen_cbinding(mut arena, names.view_of(), nargs.view_of(), with_bytecoded)
+    let with_list = if scan.needs_builtins {
+        gen_builtin_list(mut arena, mut consts, with_c)
+    } else {
+        with_c
+    }
+    let bound = bj.jq.bind.block_bind_referenced(
+        mut arena,
+        with_list,
+        program,
+        bj.jq.ir.OP_IS_CALL_PSEUDO,
+    )
+    BuiltinsBind {
+        program: bound,
+        locfile: .Some(lf),
+        prelude_loaded: true,
+        builtins_list_built: scan.needs_builtins,
+    }
+}
+
+/// jq `builtins_bind`: parses the embedded prelude into the caller's arena /
+/// constant pool / error collector as `<builtin>` (locfile id 1) when
+/// needed, binds the bytecoded builtins, the C function table, and the
+/// synthesized `builtins` function, then binds all referenced builtins into
+/// `program` with `OP_IS_CALL_PSEUDO`. Returns the bound program block.
+///
+pub fn builtins_bind(
+    mut arena: bj.jq.ir.IrArena,
+    mut consts: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    program: bj.jq.ir.Block,
+) -> bj.jq.ir.Block needs { bj.ffi.decnumber.DecNumber } {
+    let out = builtins_bind_outcome(mut arena, mut consts, mut errors, program)
+    out.program
+}
