@@ -1163,3 +1163,66 @@ test "input stdin large streams across read buffer boundaries" {
     }
 }
 
+test "input real files crossing 256 KiB source reads" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bj-input")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = std.r#test.TempDir.join(td, "big_raw.txt")?
+        let data = std.bytes.Bytes.with_capacity(600002)
+        it_fill_repeat(mut data, 'a', 300000)
+        data.push_byte('\n')
+        it_fill_repeat(mut data, 'b', 300000)
+        data.push_byte('\n')
+        std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move data))?
+        let h = bj.value.Heap.new()
+        let s = InputState.new(it_raw_config(), [p])
+        match s.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 300000
+                        assert bs[0] == 'a'
+                        assert bs[299999] == 'a'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        match s.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 300000
+                        assert bs[0] == 'b'
+                        assert bs[299999] == 'b'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s.current_line() == Option.Some(2)
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s.close()
+    }
+}
+
+test "input source buffer compaction retains unread suffix and capacity" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let s = InputState.new(it_json_config(), [])
+        s.src_buf.clear()
+        let cap0 = s.src_buf.cap()
+        assert cap0 >= 262144
+        s.src_buf.push_bytes(b"0123456789")
+        s.src_pos = 4
+        src_compact(mut s)
+        assert s.src_pos == 0
+        assert s.src_buf.view_of() == b"456789"
+        assert s.src_buf.cap() == cap0
+        s.close()
+    }
+}
