@@ -119,3 +119,86 @@ for h in bits_list:
         raise SystemExit(f"bad expected token for {h:x}: {exp!r}")
     f64_records.append((f"{h:x}", exp))
 
+# ---------------- literal parse/format + to-f64 corpus ----------------
+literal_tokens = [
+    # canonical small/large integers, bounds, leading zeros/+ forms
+    "0", "-0", "1", "-1", "9", "10", "100", "1000000000",
+    "9999999999999999", "10000000000000000", "99999999999999999",
+    "100000000000000000", "9007199254740992", "9007199254740993",
+    "13911860366432393", "9223372036854775807", "-9223372036854775808",
+    "18446744073709551615", "-18446744073709551615",
+    "123456789012345678901234567890", "-123456789012345678901234567890",
+    "+1", "0001", "-0001", "00.1", "+0.50", ".5", "1.", "0.",
+    # canonical decimals and zero/format boundaries
+    "0.0", "-0.0", "0.00", "-0.00", "0.000000", "-0.000000",
+    "0.0000000", "-0.0000000", "1.0", "1.00", "1.000", "1.50", "1.500",
+    "1.2300", "100.00", "10.00", "100e-2", "1e+0", "0.0001e4",
+    "0.1", "0.2", "0.30000000000000004", "1.1",
+    "0.000001", "0.0000001", "0.0000012300", "-0.0000012300",
+    "12345678901234567.8", "1.2345678901234567", "1.23456789012345678",
+    "0.00000000000000000001",
+    "1.2345678901234567890123456789", "-0.12345678901234567890123456789",
+    "12345678901234567890.12345678901234567890",
+    # exponents, decimal64/binary64 boundaries, huge exponents
+    "1e0", "1e+0", "1E+0", "1e15", "1e16", "1e-4", "1e-5", "1e-7",
+    "1e-19", "1e-20", "5e-21", "1e308", "1e1000", "-1e1000", "1e-1000",
+    "1E+1000", "-1E+1000", "9E999999999", "9999999999E999999990",
+    "1E-999999999", "0.000000001E-999999990", "1e999999999",
+    "1e-999999999", "1e1000000000", "1e-10000000000", "5E500000000",
+    "5E-5000000000", "10000E500000000", "10000E-5000000000",
+    "0e-1000", "0e+0", "-0e0", "1.0e+2", "12.3400e-02",
+    "1.7976931348623157e308", "2.2250738585072014e-308", "5e-324",
+    "2.4703282292062327e-324", "2.4703282292062328e-324",
+    # specials accepted by decNumberFromString
+    "NaN", "-NaN", "sNaN", "-sNaN", "Infinity", "+Infinity", "-Infinity",
+    "inf", "-inf", "INF",
+    # malformed literals that must stay InvalidNumber
+    "NaN1", "NaN10", "NaN100", "NaN0", "1e", "1e+", "1e--2", "0x10",
+    "1_0", "1..2", "1.2.3", "--1", "+", "-", ".", "e10",
+]
+# de-duplicate, preserve order
+seen = set()
+lit = []
+for t in literal_tokens:
+    if t not in seen:
+        seen.add(t); lit.append(t)
+lit_json = json.dumps(lit, separators=(",", ":")).encode()
+lit_out = run_ref(["-rn", "--argjson", "xs", lit_json.decode(),
+                   '$xs[] | try tonumber catch "INVALID" | tostring'])
+lit_expected = lit_out.splitlines()
+if len(lit_expected) != len(lit):
+    raise SystemExit(f"expected {len(lit)} literal outputs, got {len(lit_expected)}")
+
+f64_lit_out = run_ref(["-rn", "--argjson", "xs", lit_json.decode(),
+                       '$xs[] | try (tonumber + 0) catch "SKIP" | tostring'])
+f64_lit_expected = f64_lit_out.splitlines()
+if len(f64_lit_expected) != len(lit):
+    raise SystemExit(f"expected {len(lit)} literal-to-f64 outputs, got {len(f64_lit_expected)}")
+
+def is_neg_zero_literal(tok):
+    if not tok.startswith("-"):
+        return False
+    body = tok[1:]
+    low = body.lower()
+    if not body or "inf" in low or "nan" in low:
+        return False
+    mant = body.replace("E", "e").split("e")[0]
+    if not mant or any(c not in "0123456789." for c in mant):
+        return False
+    return any(c == "0" for c in mant) and all(c in "0." for c in mant)
+
+lit_records = []
+lit_f64_records = []
+for tok, exp, fexp in zip(lit, lit_expected, f64_lit_expected):
+    if any(c.isspace() for c in tok) or any(c.isspace() for c in exp):
+        raise SystemExit(f"whitespace in record: {tok!r} {exp!r}")
+    lit_records.append((tok, exp))
+    if exp != "INVALID":
+        # jq's `+ 0` turns negative zero into positive zero; the raw native
+        # conversion of a negative-zero literal is -0.0 (formats as -0).
+        if is_neg_zero_literal(tok):
+            fexp = special_expected["nzero"]
+        if any(c.isspace() for c in fexp):
+            raise SystemExit(f"whitespace in f64 expected: {fexp!r}")
+        lit_f64_records.append((tok, fexp))
+
