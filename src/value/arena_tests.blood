@@ -692,3 +692,70 @@ test "kind, type_name and truthiness" {
     assert is_truthy(object_new(mut h))
 }
 
+test "large object builder index deletion and updates" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let h = Heap.new()
+    let b = ObjectBuilder.new()
+    let keys = Vec.with_capacity<Val>(40)
+    let i: u64 = 0
+    while i < 40 {
+        let s = "key"
+        std.text.push_u64(mut s, i)
+        let k = string_from_str(mut h, s)
+        keys.push(k)
+        object_builder_set(mut b, h, k, num(i.to_f64()))?
+        i += 1
+    }
+    let k10 = string_from_bytes(mut h, b"key10")
+    let k20 = string_from_bytes(mut h, b"key20")
+    object_builder_set(mut b, h, k20, num(2000.0))?
+    assert vt_token(h, object_builder_get(b, h, k20)? ?? null())? == "2000"
+    assert object_builder_delete(mut b, h, k10)?
+    assert object_builder_get(b, h, k10)?.is_none()
+    assert ObjectBuilder.len(b) == 39
+    object_builder_set(mut b, h, k10, num(1000.0))?
+    assert ObjectBuilder.len(b) == 40
+    let o = object_finish(mut h, b)
+    assert (object_len(h, o) ?? 0u64) == 40u64
+    i = 0
+    while i < 40 {
+        let got = object_get(h, o, keys[i]) ?? null()
+        let default_tok = vt_token(h, num(i.to_f64()))?
+        let expected = if i == 10 {
+            "1000"
+        } else if i == 20 {
+            "2000"
+        } else {
+            default_tok
+        }
+        assert vt_token(h, got)? == expected
+        i += 1
+    }
+    assert vt_token(h, object_get(h, o, k10) ?? null())? == "1000"
+    assert vt_string(h, object_key_at(h, o, 39) ?? null()) == "key10"
+    assert vt_token(h, object_get(h, o, k20) ?? null())? == "2000"
+    }
+}
+
+test "string_cmp and ObjectBuilder.clear" {
+    let h = Heap.new()
+    let a = string_from_str(mut h, "a")
+    let b = string_from_str(mut h, "b")
+    assert string_cmp(h, a, b)? == .Less
+    assert string_cmp(h, b, a)? == .Greater
+    assert string_cmp(h, a, a)? == .Equal
+    let bad = try string_cmp(h, a, num(1.0))
+    assert match bad { .Err(e) => e == ValueError.NotString, .Ok(_) => false }
+
+    let ob = ObjectBuilder.new()
+    let k = string_from_str(mut h, "k")
+    object_builder_set(mut ob, h, k, num(1.0))?
+    ObjectBuilder.clear(mut ob)
+    assert ObjectBuilder.len(ob) == 0
+    let o_empty = object_finish(mut h, ob)
+    assert (object_len(h, o_empty) ?? 0u64) == 0u64
+    object_builder_set(mut ob, h, k, num(2.0))?
+    let o_one = object_finish(mut h, ob)
+    assert (object_len(h, o_one) ?? 0u64) == 1u64
+}
+
