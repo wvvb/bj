@@ -165,3 +165,76 @@ pub fn append_result(
             match bj.value.string_bytes(h, v) {
                 .Some(bytes) => {
                     if cfg.raw_output0 && has_nul(bytes) {
+                        return .Err(OutputError.NulInRawOutput0)
+                    }
+                    out.push_bytes(bytes)
+                }
+                .None => {}
+            }
+        }
+    } else {
+        match v {
+            .Null | .False => {
+                falsy = true
+            }
+            _ => {}
+        }
+        if cfg.seq {
+            out.push_byte(0x1e)
+        }
+        dump_quiet(h, v, cfg.print, cfg.color, cfg.palette, mut out)
+    }
+    if !no_lf {
+        out.push_byte('\n')
+    }
+    if cfg.raw_output0 {
+        out.push_byte(0)
+    }
+    .Ok(falsy)
+}
+
+/// Mirrors `debug_cb`: compact colored/sorted/ascii JSON array
+/// `["DEBUG:", input]` plus newline (jq clears only `JV_PRINT_PRETTY`).
+pub fn append_debug(
+    mut out: std.bytes.Bytes,
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    print_opts_for_stderr: bj.json.PrintOptions,
+    color: bool,
+    palette: bj.json.ColorPalette,
+) needs { bj.ffi.decnumber.DecNumber } {
+    let opts = bj.json.PrintOptions {
+        pretty: false,
+        indent: print_opts_for_stderr.indent,
+        tab: print_opts_for_stderr.tab,
+        sort_keys: print_opts_for_stderr.sort_keys,
+        ascii_only: print_opts_for_stderr.ascii_only,
+    }
+    if color {
+        push_sgr(palette.array_code, mut out)
+    }
+    out.push_byte('[')
+    if color {
+        push_reset(mut out)
+        push_sgr(palette.string_code, mut out)
+    }
+    out.push_bytes(b"\"DEBUG:\"")
+    if color {
+        push_reset(mut out)
+        push_sgr(palette.array_code, mut out)
+    }
+    out.push_byte(',')
+    if color {
+        push_reset(mut out)
+    }
+    dump_quiet(h, v, opts, color, palette, mut out)
+    if color {
+        push_sgr(palette.array_code, mut out)
+    }
+    out.push_byte(']')
+    if color {
+        push_reset(mut out)
+    }
+    out.push_byte('\n')
+}
+
