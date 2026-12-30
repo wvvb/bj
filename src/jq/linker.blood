@@ -892,3 +892,67 @@ pub fn load_program(
                 },
             }
             let dep_id = bj.jq.ir.new_inst(mut arena, .Deps)
+            bj.jq.ir.set_inst_constant(mut arena, dep_id, meta_slot)
+            start_program = bj.jq.ir.block_join(mut arena, bj.jq.ir.inst_block(dep_id), start_program)
+        }
+        .None => {}
+    }
+    let (final_program, _nerrs) = link_block(
+        mut arena,
+        mut pool,
+        mut errors,
+        mut module_locfiles,
+        start_program,
+        opts,
+    )
+    LinkedProgram {
+        arena,
+        consts: pool,
+        program: final_program,
+        errors,
+        main_locfile: main_lf,
+        module_locfiles,
+    }
+}
+
+pub fn load_program_str(
+    source: str,
+    fname: str,
+    opts: LinkOptions,
+) -> LinkedProgram needs { bj.ffi.decnumber.DecNumber, std.sys.Env, std.sys.Fs } {
+    let bytes = std.bytes.of_str(source)
+    load_program(bytes.view_of(), fname, opts)
+}
+
+// ---------------------------------------------------------------------------
+// modulemeta
+// ---------------------------------------------------------------------------
+
+pub enum ModuleMetaResult {
+    Value(bj.value.Val)
+    Error(str)
+    Null
+}
+
+pub fn load_module_meta(
+    mut h: bj.value.Heap,
+    mod_relpath: str,
+    search_list: [str],
+    jq_origin: Option<str>,
+) -> ModuleMetaResult needs { bj.ffi.decnumber.DecNumber, std.sys.Fs, std.sys.Env } {
+    match validate_relpath(mod_relpath) {
+        .Err(msg) => return .Error(msg),
+        .Ok(_) => {}
+    }
+    let search = Vec.new<str>()
+    let si: u64 = 0
+    while si < search_list.len() {
+        search.push(search_list[si].clone())
+        si += 1
+    }
+    let lib_path = match find_lib(mod_relpath, search, ".jq", jq_origin, .None) {
+        .Ok(p) => p,
+        .Err(msg) => return .Error(msg),
+    }
+    let raw = match read_raw_bytes(lib_path) {
+        .Ok(b) => b,
