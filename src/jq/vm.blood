@@ -2244,3 +2244,67 @@ pub fn Vm.next(
                         let input = stack_pop(mut vm)
                         let nclosures = code_at(vm.cache, base, flen, pc).to_u64()
                         pc += 1
+                        let retaddr_calc = pc + 2 + nclosures * 2
+                        let sp_retdata = vm.data_top
+                        let callee_level = code_at(vm.cache, base, flen, pc).to_u32()
+                        let callee_raw = code_at(vm.cache, base, flen, pc + 1).to_u32()
+                        let callee = make_closure(mut vm, callee_level, callee_raw)
+                        let arg_pc = pc + 2
+                        let new_retaddr = retaddr_calc
+                        let new_retdata: u64 = sp_retdata.to_u64()
+                        if is_tail {
+                            let cf = vm.curr_frame
+                            if cf != NONE32 && cf.to_u64() < vm.frames.len() {
+                                let cf_slot = vm.frames[cf.to_u64()]
+                                if cf_slot.func != NONE32 {
+                                    new_retaddr = cf_slot.retaddr.to_u64()
+                                    new_retdata = cf_slot.retdata.to_u64()
+                                }
+                            }
+                            frame_pop(mut vm)
+                        }
+                        let pushed = frame_push(mut vm, callee, op_func, arg_pc, nclosures, new_retdata, new_retaddr)
+                        if !pushed {
+                            set_error_msg(mut vm, mut heap, "Stack overflow")
+                            Flow.Backtrack
+                        } else {
+                            pc = 0
+                            stack_push(mut vm, input)
+                            op_func = callee.func.to_u64()
+                            base = if op_func < vm.cache.func_base.len() {
+                                vm.cache.func_base[op_func]
+                            } else {
+                                0
+                            }
+                            flen = if op_func < vm.cache.func_len.len() {
+                                vm.cache.func_len[op_func].to_u64()
+                            } else {
+                                0
+                            }
+                            Flow.Continue
+                        }
+                    }
+                    OP_RET => {
+                        let value = stack_pop(mut vm)
+                        let cf = vm.curr_frame
+                        let has_frame = cf != NONE32 && cf.to_u64() < vm.frames.len()
+                        let retaddr: u32 = if has_frame { vm.frames[cf.to_u64()].retaddr } else { NONE32 }
+                        let has_func = has_frame && vm.frames[cf.to_u64()].func != NONE32
+                        if has_func {
+                            if retaddr != NONE32 {
+                                pc = retaddr.to_u64()
+                                frame_pop(mut vm)
+                                stack_push(mut vm, value)
+                                op_func = current_func(vm)
+                                base = if op_func < vm.cache.func_base.len() {
+                                    vm.cache.func_base[op_func]
+                                } else {
+                                    0
+                                }
+                                flen = if op_func < vm.cache.func_len.len() {
+                                    vm.cache.func_len[op_func].to_u64()
+                                } else {
+                                    0
+                                }
+                                Flow.Continue
+                            } else {
