@@ -1205,3 +1205,67 @@ test "object_delete_keys batch preserve order and identity" {
         let k7 = string_from_str(mut h, "d7")
         let km = string_from_str(mut h, "missing")
 
+        let bad = try object_delete_keys(mut h, o, [num(1.0)])
+        assert match bad { .Err(e) => e == ValueError.NotString, .Ok(_) => false }
+        let bad2 = try object_delete_keys(mut h, num(1.0), [k3])
+        assert match bad2 { .Err(e) => e == ValueError.NotObject, .Ok(_) => false }
+
+        let miss = object_delete_keys(mut h, o, [km])?
+        assert identical(h, o, miss)
+        let o2 = object_delete_keys(mut h, o, [k3, k3, km, k7])?
+        assert (object_len(h, o2) ?? 0u64) == 18u64
+        assert (object_len(h, o) ?? 0u64) == 20u64
+        assert object_get(h, o2, k3).is_none()
+        assert object_get(h, o2, k7).is_none()
+        assert vt_token(h, object_get(h, o, k3) ?? null())? == "3"
+        assert vt_token(h, object_get(h, o, k7) ?? null())? == "7"
+        assert vt_string(h, object_key_at(h, o2, 2) ?? null()) == "d2"
+        assert vt_string(h, object_key_at(h, o2, 3) ?? null()) == "d4"
+        assert vt_string(h, object_key_at(h, o2, 6) ?? null()) == "d8"
+        assert vt_string(h, object_key_at(h, o2, 17) ?? null()) == "d19"
+
+        let uns = object_keys_unsorted(h, o2) ?? Vec.new<Val>()
+        let all_gone = object_delete_keys(mut h, o2, uns.view_of())?
+        assert (object_len(h, all_gone) ?? 1u64) == 0u64
+        assert (object_len(h, o2) ?? 0u64) == 18u64
+
+        let o_c = object_set(mut h, o, string_from_str(mut h, "d0"), num(0.0))?
+        assert !identical(h, o, o_c)
+        let cdel = object_delete_keys(mut h, o_c, [k5, k1, km, k5])?
+        assert (object_len(h, cdel) ?? 0u64) == 18u64
+        assert (object_len(h, o_c) ?? 0u64) == 20u64
+        assert object_get(h, cdel, k1).is_none()
+        assert object_get(h, cdel, k5).is_none()
+        assert vt_token(h, object_get(h, o_c, k1) ?? null())? == "1"
+        assert vt_token(h, object_get(h, o_c, k5) ?? null())? == "5"
+        assert vt_string(h, object_key_at(h, cdel, 0) ?? null()) == "d0"
+        assert vt_string(h, object_key_at(h, cdel, 1) ?? null()) == "d2"
+        let k19 = string_from_str(mut h, "d19")
+        assert vt_token(h, object_get(h, cdel, k19) ?? null())? == "19"
+        let cmiss = object_delete_keys(mut h, o_c, [km])?
+        assert identical(h, o_c, cmiss)
+    }
+}
+
+test "chunked object equality ordering containment and clone" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let pair = vt_build_object(mut h, 18, "e")?
+        let flat = pair.0
+        let k0 = string_from_str(mut h, "e0")
+        let chunked = object_set(mut h, flat, k0, num(0.0))?
+        assert (object_len(h, chunked) ?? 0u64) == 18u64
+        assert equal(h, flat, chunked)?
+        assert cmp(h, flat, chunked)? == .Equal
+        assert contains(h, flat, chunked)?
+        assert contains(h, chunked, flat)?
+
+        let s_flat = object_keys_sorted(h, flat) ?? Vec.new<Val>()
+        let s_ch = object_keys_sorted(h, chunked) ?? Vec.new<Val>()
+        assert s_flat.len() == s_ch.len()
+        let i: u64 = 0
+        while i < s_flat.len() {
+            assert vt_string(h, s_flat[i]) == vt_string(h, s_ch[i])
+            i += 1
+        }
+
