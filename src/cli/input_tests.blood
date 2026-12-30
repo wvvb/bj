@@ -960,3 +960,62 @@ test "input raw lines and slurp across 4091 and 256 KiB boundaries" {
         assert s4.current_line() == Option.Some(1)
         s4.close()
 
+        // -Rs sanitizes each logical chunk separately: an incomplete
+        // sequence split/completed by backtrack stays per chunk.
+        let rb1 = std.bytes.Bytes.with_capacity(4105)
+        it_fill_repeat(mut rb1, 'a', 4090)
+        rb1.push_byte(0xE2)
+        rb1.push_byte('\n')
+        rb1.push_byte(0xAC)
+        it_fill_repeat(mut rb1, 'b', 10)
+        it_write_bytes("/rs_boundary1", rb1.view_of())?
+        let s5 = InputState.new(rscfg, ["/rs_boundary1"])
+        match s5.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4107
+                        assert bs[4090] == 0xEF
+                        assert bs[4092] == 0xBD
+                        assert bs[4093] == '\n'
+                        assert bs[4094] == 0xEF
+                        assert bs[4096] == 0xBD
+                        assert bs[4097] == 'b'
+                        assert bs[4106] == 'b'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s5.current_line() == Option.Some(0)
+        s5.close()
+
+        let rb2 = std.bytes.Bytes.with_capacity(4106)
+        it_fill_repeat(mut rb2, 'a', 4090)
+        rb2.push_byte(0xE2)
+        rb2.push_byte(0x82)
+        rb2.push_byte('\n')
+        rb2.push_byte(0xAC)
+        it_fill_repeat(mut rb2, 'b', 10)
+        it_write_bytes("/rs_boundary2", rb2.view_of())?
+        let s6 = InputState.new(rscfg, ["/rs_boundary2"])
+        match s6.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4107
+                        assert bs[4090] == 0xEF
+                        assert bs[4092] == 0xBD
+                        assert bs[4093] == '\n'
+                        assert bs[4094] == 0xEF
+                        assert bs[4096] == 0xBD
+                        assert bs[4097] == 'b'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        s6.close()
+
