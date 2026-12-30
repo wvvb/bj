@@ -61,3 +61,65 @@ pub fn BinOp.symbol(op: BinOp) -> str {
     }
 }
 
+/// Program constant pool. All `Val`s stored here refer to `heap`; the pool is
+/// independent of the per-document `bj.value.Heap` used at runtime.
+pub struct ConstPool {
+    /// Heap owning every constant value in this pool.
+    pub heap: bj.value.Heap,
+    consts: Vec<bj.value.Val>,
+}
+
+pub fn ConstPool.new() -> ConstPool {
+    ConstPool { heap: bj.value.Heap.new(), consts: Vec.new<bj.value.Val>() }
+}
+
+pub fn ConstPool.len(p: ConstPool) -> u64 {
+    p.consts.len()
+}
+
+/// Interns an existing value from `p.heap` into a new slot (no interning
+/// dedup; jq keeps constants attached to instructions and does not dedup).
+pub fn ConstPool.add(mut p: ConstPool, v: bj.value.Val) -> u64 {
+    p.consts.push(v)
+    p.consts.len() - 1
+}
+
+/// Value at slot `id`, or None when out of range.
+pub fn ConstPool.const_val(p: ConstPool, id: u64) -> Option<bj.value.Val> {
+    p.consts.get_cloned(id)
+}
+
+/// Value kind at slot `id`, or None when out of range.
+pub fn ConstPool.const_kind(p: ConstPool, id: u64) -> Option<bj.value.Kind> {
+    match p.const_val(id) {
+        .Some(v) => .Some(bj.value.kind(v)),
+        .None => .None,
+    }
+}
+
+/// Compact JSON dump of a constant, or None when the slot is invalid.
+pub fn ConstPool.dump_compact(p: ConstPool, id: u64) -> Option<str> needs { bj.ffi.decnumber.DecNumber } {
+    match p.const_val(id) {
+        .Some(v) => .Some(dump_compact(p.heap, v)),
+        .None => .None,
+    }
+}
+
+pub fn ConstPool.add_null(mut p: ConstPool) -> u64 {
+    p.add(bj.value.Val.Null)
+}
+
+pub fn ConstPool.add_bool(mut p: ConstPool, b: bool) -> u64 {
+    p.add(bj.value.bool_val(b))
+}
+
+pub fn ConstPool.add_number(mut p: ConstPool, x: f64) -> u64 {
+    p.add(bj.value.num(x))
+}
+
+/// Sanitized UTF-8 string constant (jq `jv_string_sized`).
+pub fn ConstPool.add_string(mut p: ConstPool, bytes: [u8]) -> u64 {
+    let v = bj.value.string_from_bytes(mut p.heap, bytes)
+    p.add(v)
+}
+
