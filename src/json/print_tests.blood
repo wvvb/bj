@@ -309,3 +309,66 @@ test "color palette defaults and parse_jq_colors" {
     let r_trail3 = parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8:"))
     assert r_trail3.ok && r_trail3.palette.field_code == "8"
 
+    // Everything past the 8th slot is not validated.
+    let r_junk8 = parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8bad"))
+    assert r_junk8.ok && r_junk8.palette.field_code == "8"
+    let r_junk8b = parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8:bad"))
+    assert r_junk8b.ok && r_junk8b.palette.field_code == "8"
+    let r_bad8empty = parse_jq_colors(Option.Some("1:2:3:4:5:6:7:bad"))
+    assert r_bad8empty.ok && r_bad8empty.palette.object_code == "7"
+    assert r_bad8empty.palette.field_code == "1;34"
+
+    let r_semi = parse_jq_colors(Option.Some(";;"))
+    assert r_semi.ok && r_semi.palette.null_code == ";;"
+
+    let r_tc = parse_jq_colors(
+        Option.Some("38;2;255;173;173:0;31:0;32:0;33:0;34:1;35:1;36:1;37"),
+    )
+    assert r_tc.ok && r_tc.palette.null_code == "38;2;255;173;173"
+    assert r_tc.palette.false_code == "0;31" && r_tc.palette.field_code == "1;37"
+
+    let r_slash = parse_jq_colors(Option.Some("/"))
+    assert !r_slash.ok && pr_palette_is_default(r_slash.palette)
+    let r_bracket = parse_jq_colors(Option.Some("[30"))
+    assert !r_bracket.ok && pr_palette_is_default(r_bracket.palette)
+    let r_m = parse_jq_colors(Option.Some("30m"))
+    assert !r_m.ok && pr_palette_is_default(r_m.palette)
+    let r_midbad = parse_jq_colors(Option.Some("30:31m:32"))
+    assert !r_midbad.ok && pr_palette_is_default(r_midbad.palette)
+    let r_star = parse_jq_colors(Option.Some("30:*:31"))
+    assert !r_star.ok && pr_palette_is_default(r_star.palette)
+    let r_word = parse_jq_colors(Option.Some("invalid"))
+    assert !r_word.ok && pr_palette_is_default(r_word.palette)
+}
+
+test "color dump default palette, custom palette, pretty, sort, ascii" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let out = std.bytes.Bytes.new()
+        let def = default_palette()
+
+        let complex = pr_parse_one(mut h, b"[{\"a\":true,\"b\":false},\"abc\",123,null]")
+        dump_colored(h, complex, PrintOptions.compact(), true, def, mut out)?
+        assert out.view_of() == b"\x1b[1;39m[\x1b[0m\x1b[1;39m{\x1b[0m\x1b[1;34m\"a\"\x1b[0m\x1b[1;39m:\x1b[0m\x1b[0;39mtrue\x1b[0m\x1b[1;39m,\x1b[0m\x1b[1;34m\"b\"\x1b[0m\x1b[1;39m:\x1b[0m\x1b[0;39mfalse\x1b[0m\x1b[1;39m}\x1b[0m\x1b[1;39m,\x1b[0m\x1b[0;32m\"abc\"\x1b[0m\x1b[1;39m,\x1b[0m\x1b[0;39m123\x1b[0m\x1b[1;39m,\x1b[0m\x1b[0;90mnull\x1b[0m\x1b[1;39m]\x1b[0m"
+
+        // color=false is identical to dump().
+        out.clear()
+        dump_colored(h, complex, PrintOptions.compact(), false, def, mut out)?
+        assert out.view_of() == b"[{\"a\":true,\"b\":false},\"abc\",123,null]"
+
+        // Empty containers get one colored span.
+        let custom = parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8")).palette
+        let empty_arr = pr_parse_one(mut h, b"[]")
+        let empty_obj = pr_parse_one(mut h, b"{}")
+        out.clear()
+        dump_colored(h, empty_arr, PrintOptions.compact(), true, custom, mut out)?
+        assert out.view_of() == b"\x1b[6m[]\x1b[0m"
+        out.clear()
+        dump_colored(h, empty_obj, PrintOptions.compact(), true, custom, mut out)?
+        assert out.view_of() == b"\x1b[7m{}\x1b[0m"
+
+        // Every slot maps to jq's kind order (array=6, object=7, field=8).
+        out.clear()
+        dump_colored(h, complex, PrintOptions.compact(), true, custom, mut out)?
+        assert out.view_of() == b"\x1b[6m[\x1b[0m\x1b[7m{\x1b[0m\x1b[8m\"a\"\x1b[0m\x1b[7m:\x1b[0m\x1b[3mtrue\x1b[0m\x1b[7m,\x1b[0m\x1b[8m\"b\"\x1b[0m\x1b[7m:\x1b[0m\x1b[2mfalse\x1b[0m\x1b[7m}\x1b[0m\x1b[6m,\x1b[0m\x1b[5m\"abc\"\x1b[0m\x1b[6m,\x1b[0m\x1b[4m123\x1b[0m\x1b[6m,\x1b[0m\x1b[1mnull\x1b[0m\x1b[6m]\x1b[0m"
+
