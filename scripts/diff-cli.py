@@ -506,3 +506,84 @@ def render_byte_diff(label: str, a: bytes, b: bytes, indent: str = "  ") -> str:
             lines.append(detail_indent + f"... ({len(diff) - max_lines} diff lines truncated)")
         return "\n".join(lines)
 
+    lines.append(f"{detail_indent}ours (hex/ascii window around diff):")
+    for piece in format_hex_window(a, offset).splitlines():
+        lines.append(detail_indent + "  " + piece)
+    lines.append(f"{detail_indent}ref (hex/ascii window around diff):")
+    for piece in format_hex_window(b, offset).splitlines():
+        lines.append(detail_indent + "  " + piece)
+    return "\n".join(lines)
+
+
+def render_tree_diff(
+    ours: dict[str, tuple[Any, ...]], ref: dict[str, tuple[Any, ...]]
+) -> str:
+    lines: list[str] = []
+    for rel in sorted(set(ours) | set(ref)):
+        if rel not in ref:
+            entry = ours[rel]
+            desc = entry[0]
+            if entry[0] == "file" and entry[2][0] == "bytes":
+                desc += f", {len(entry[2][1])} bytes"
+            lines.append(f"  file tree: extra in ours: {rel} ({desc})")
+        elif rel not in ours:
+            entry = ref[rel]
+            desc = entry[0]
+            if entry[0] == "file" and entry[2][0] == "bytes":
+                desc += f", {len(entry[2][1])} bytes"
+            lines.append(f"  file tree: missing in ours: {rel} ({desc})")
+        elif ours[rel] != ref[rel]:
+            o = ours[rel]
+            r = ref[rel]
+            if o[0] != r[0]:
+                lines.append(f"  file tree: type changed: {rel} (ours={o[0]}, ref={r[0]})")
+            elif o[0] == "file":
+                o_mode, o_content = o[1], o[2]
+                r_mode, r_content = r[1], r[2]
+                if o_content != r_content:
+                    if o_content[0] == "bytes" and r_content[0] == "bytes":
+                        block = render_byte_diff(
+                            f"file {rel}", o_content[1], r_content[1], indent=""
+                        )
+                        lines.extend("  " + line for line in block.splitlines())
+                    else:
+                        lines.append(
+                            f"  file tree: content changed: {rel} "
+                            f"(ours={o_content[0]}, ref={r_content[0]})"
+                        )
+                if o_mode != r_mode:
+                    lines.append(
+                        f"  file tree: mode changed: {rel} "
+                        f"(ours={o_mode:#o}, ref={r_mode:#o})"
+                    )
+            else:
+                lines.append(f"  file tree: changed: {rel} (ours={o}, ref={r})")
+    return "\n".join(lines)
+
+
+def build_env(case: Case, shared_home: Path) -> dict[str, str]:
+    env = {
+        "PATH": BASELINE_PATH,
+        "HOME": str(shared_home),
+        "LC_ALL": "C",
+        "TZ": "UTC",
+    }
+    for key, value in case.env.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return env
+
+
+def run_case(case: Case, args: argparse.Namespace, base_tmp: Path, index: int) -> tuple[bool, list[str]]:
+    timeout_ms = case.timeout_ms if case.timeout_ms is not None else args.timeout_ms
+    safe_cat = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in case.category)
+    safe_name = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in case.name)
+    case_dir = base_tmp / f"{index:03d}-{safe_cat}-{safe_name}"
+    home = case_dir / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    stdin_path = case_dir / "stdin.bin"
+    stdin_path.write_bytes(case.stdin)
+    env = build_env(case, home)
+
