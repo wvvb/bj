@@ -565,3 +565,71 @@ test "containment semantics across kinds" {
         let n2 = string_from_bytes(mut h, b"\x00b")
         assert contains(h, n1, n2)?
 
+        let ab = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab, num(1.0))
+        ArrayBuilder.push(mut ab, num(2.0))
+        ArrayBuilder.push(mut ab, num(3.0))
+        let arr = array_finish(mut h, ab)
+        let sb = ArrayBuilder.new()
+        ArrayBuilder.push(mut sb, num(3.0))
+        ArrayBuilder.push(mut sb, num(1.0))
+        let sub = array_finish(mut h, sb)
+        assert contains(h, arr, sub)?
+        let sb2 = ArrayBuilder.new()
+        ArrayBuilder.push(mut sb2, num(1.0))
+        ArrayBuilder.push(mut sb2, num(4.0))
+        let sub2 = array_finish(mut h, sb2)
+        assert !contains(h, arr, sub2)?
+        let empty_arr = array_new(mut h)
+        assert contains(h, arr, empty_arr)?
+        assert !contains(h, empty_arr, sub)?
+
+        // nested array/object containment
+        let ob1 = ObjectBuilder.new()
+        let ka = string_from_str(mut h, "a")
+        let kb = string_from_str(mut h, "b")
+        object_builder_set(mut ob1, h, ka, num(1.0))?
+        object_builder_set(mut ob1, h, kb, num(2.0))?
+        let obj_full = object_finish(mut h, ob1)
+        let ob2 = ObjectBuilder.new()
+        let ka2 = string_from_str(mut h, "a")
+        object_builder_set(mut ob2, h, ka2, num(1.0))?
+        let obj_sub = object_finish(mut h, ob2)
+        assert contains(h, obj_full, obj_sub)?
+        assert !contains(h, obj_sub, obj_full)?
+        let ob3 = ObjectBuilder.new()
+        let kc = string_from_str(mut h, "c")
+        object_builder_set(mut ob3, h, kc, num(1.0))?
+        let obj_miss = object_finish(mut h, ob3)
+        assert !contains(h, obj_full, obj_miss)?
+        let empty_obj = object_new(mut h)
+        assert contains(h, obj_full, empty_obj)?
+        assert !contains(h, empty_obj, obj_full)?
+        assert !contains(h, obj_full, arr)?
+
+        let outer = ArrayBuilder.new()
+        ArrayBuilder.push(mut outer, obj_full)
+        let outer_arr = array_finish(mut h, outer)
+        let want_outer = ArrayBuilder.new()
+        ArrayBuilder.push(mut want_outer, obj_sub)
+        let want_arr = array_finish(mut h, want_outer)
+        assert contains(h, outer_arr, want_arr)?
+    }
+}
+
+test "comparison and containment depth limits match jq" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let a = vt_nest(mut h, 10000)
+        let b = vt_nest(mut h, 10000)
+        assert cmp(h, a, b)? == .Equal
+        assert contains(h, a, b)?
+        let c = vt_nest(mut h, 10001)
+        let d = vt_nest(mut h, 10001)
+        let rcmp = try cmp(h, c, d)
+        assert match rcmp { .Err(e) => e == ValueError.ComparisonTooDeep, .Ok(_) => false }
+        let rcont = try contains(h, c, d)
+        assert match rcont { .Err(e) => e == ValueError.ContainmentTooDeep, .Ok(_) => false }
+    }
+}
+
