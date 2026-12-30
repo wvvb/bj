@@ -501,3 +501,82 @@ pub fn jv_setpath(
 // Deletion
 // ---------------------------------------------------------------------------
 
+/// Port of `jv_dels`: `keys` is a sorted array of deletion keys. Null and
+/// empty keys are no-ops; arrays honor negative indexes (truncated toward
+/// zero via `(int)double`), non-negative indexes, NaN (ignored), and slice
+/// objects; objects require string keys and apply all deletions in one
+/// `object_delete_keys` batch while preserving relative key order.
+pub fn jv_dels(
+    mut h: bj.value.Heap,
+    t: bj.value.Val,
+    keys: [bj.value.Val],
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let tk = bj.value.kind(t)
+    if tk == .Null || keys.len() == 0 {
+        return .Ok(t)
+    }
+    if tk == .Array {
+        let neg = Vec.new<f64>()
+        let nonneg = Vec.new<f64>()
+        let starts = Vec.new<i64>()
+        let ends = Vec.new<i64>()
+        let ki: u64 = 0
+        while ki < keys.len() {
+            let key = keys[ki]
+            let kk = bj.value.kind(key)
+            if kk == .Number {
+                if !bj.value.num_is_nan(h, key) {
+                    let x = num_value(h, key)
+                    if x < 0.0 {
+                        neg.push(x)
+                    } else {
+                        nonneg.push(x)
+                    }
+                }
+            } else if kk == .Object {
+                match parse_slice(mut h, t, key) {
+                    .Ok(s) => {
+                        starts.push(s.start)
+                        ends.push(s.end)
+                    }
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                let kname = bj.value.type_name(key)
+                return .Err("Cannot delete ${kname} element of array")
+            }
+            ki += 1
+        }
+        let len = bj.value.array_len(h, t) ?? 0
+        let len_i = len.to_i64()
+        let ob = bj.value.ArrayBuilder.new()
+        let neg_idx: u64 = 0
+        let nonneg_idx: u64 = 0
+        let i: i64 = 0
+        while i < len_i {
+            let del = false
+            let neg_running = true
+            while neg_running && neg_idx < neg.len() {
+                let x = neg.get_cloned(neg_idx) ?? 0.0
+                let delidx = len_i + clamp_i32(x)
+                if i == delidx {
+                    del = true
+                }
+                if i < delidx {
+                    neg_running = false
+                } else {
+                    neg_idx += 1
+                }
+            }
+            let nonneg_running = true
+            while nonneg_running && nonneg_idx < nonneg.len() {
+                let x = nonneg.get_cloned(nonneg_idx) ?? 0.0
+                let delidx = clamp_i32(x)
+                if i == delidx {
+                    del = true
+                }
+                if i < delidx {
+                    nonneg_running = false
+                } else {
+                    nonneg_idx += 1
+                }
