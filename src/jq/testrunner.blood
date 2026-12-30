@@ -433,3 +433,65 @@ pub fn run_tests_text(
                     if idx >= line_count {
                         exp_loop = false
                     } else {
+                        let exp_line = lines.get_cloned(idx) ?? ""
+                        idx += 1
+                        lineno += 1
+                        if is_skipline(exp_line) {
+                            exp_loop = false
+                        } else {
+                            let exp_opt = rt_parse_line(mut heap, exp_line)
+                            match exp_opt {
+                                .None => {
+                                    stdout.push(
+                                        "*** Expected result is invalid on line ${lineno}: ${exp_line}\n",
+                                    )
+                                    invalid += 1
+                                    goto_fail = true
+                                    exp_loop = false
+                                }
+                                .Some(expected) => {
+                                    let next_res = vm.next(mut heap, mut io)
+                                    let tr = vm.take_trace()
+                                    if tr.len() > 0 {
+                                        stdout.push(tr)
+                                    }
+                                    match next_res {
+                                        .Value(actual) => {
+                                            let eq = match (try bj.value.equal(heap, expected, actual)) {
+                                                .Ok(b) => b,
+                                                .Err(_) => true,
+                                            }
+                                            if !eq {
+                                                let ed = bj.jq.ops.dump_compact(heap, expected)
+                                                let ad = bj.jq.ops.dump_compact(heap, actual)
+                                                stdout.push(
+                                                    "*** Expected ${ed}, but got ${ad} for test at line number ${lineno}: ${prog}\n",
+                                                )
+                                                pass = false
+                                            }
+                                            let edump = bj.jq.ops.dump_compact(heap, expected)
+                                            let reparsed = rt_parse_line(mut heap, edump)
+                                            let re_eq = match reparsed {
+                                                .Some(rv) => match (try bj.value.equal(heap, expected, rv)) {
+                                                    .Ok(b) => b,
+                                                    .Err(_) => true,
+                                                },
+                                                .None => false,
+                                            }
+                                            if !re_eq {
+                                                let rd = match reparsed {
+                                                    .Some(rv) => bj.jq.ops.dump_compact(heap, rv),
+                                                    .None => "<invalid>",
+                                                }
+                                                stdout.push(
+                                                    "*** Expected result should be equal after reparsing, but got ${rd} for test at line ${lineno}: ${exp_line}\n",
+                                                )
+                                                pass = false
+                                            }
+                                        }
+                                        _ => {
+                                            stdout.push(
+                                                "*** Insufficient results for test at line number ${lineno}: ${prog}\n",
+                                            )
+                                            pass = false
+                                            exp_loop = false
