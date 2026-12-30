@@ -633,3 +633,62 @@ test "comparison and containment depth limits match jq" {
     }
 }
 
+test "heap reset clears arenas and retains reuse" {
+    let h = Heap.new()
+    let s = string_from_str(mut h, "before")
+    let a = array_new(mut h)
+    let o = object_new(mut h)
+    assert (string_len(h, s) ?? 0u64) == 6u64
+    assert (array_len(h, a) ?? 0u64) == 0u64
+    assert (object_len(h, o) ?? 0u64) == 0u64
+    Heap.reset(mut h)
+    let s2 = string_from_str(mut h, "after")
+    let a2 = array_new(mut h)
+    let o2 = object_new(mut h)
+    assert vt_string(h, s2) == "after"
+    assert (string_len(h, s2) ?? 0u64) == 5u64
+    assert (array_len(h, a2) ?? 0u64) == 0u64
+    assert (object_len(h, o2) ?? 0u64) == 0u64
+    // Handles restart at zero from the cleared arenas; old values are gone.
+    assert match s2 { .Str(i) => i == 0, _ => false }
+    assert match a2 { .Arr(i) => i == 0, _ => false }
+    assert match o2 { .Obj(i) => i == 0, _ => false }
+    provide { bj.ffi.decnumber.DecNumber } {
+        let l = vt_lit(mut h, b"1e1000")?
+        assert vt_token(h, l)? == "1E+1000"
+    }
+    Heap.reset(mut h)
+    provide { bj.ffi.decnumber.DecNumber } {
+        let l = vt_lit(mut h, b"2.5")?
+        assert vt_token(h, l)? == "2.5"
+    }
+}
+
+test "kind, type_name and truthiness" {
+    let h = Heap.new()
+    assert kind(null()) == Kind.Null
+    assert kind(bool_val(false)) == Kind.Boolean
+    assert kind(bool_val(true)) == Kind.Boolean
+    assert kind(num(0.0)) == Kind.Number
+    assert kind(string_from_str(mut h, "")) == Kind.String
+    assert kind(array_new(mut h)) == Kind.Array
+    assert kind(object_new(mut h)) == Kind.Object
+
+    assert type_name(null()) == "null"
+    assert type_name(bool_val(false)) == "boolean"
+    assert type_name(bool_val(true)) == "boolean"
+    assert type_name(num(0.0)) == "number"
+    assert type_name(string_from_str(mut h, "x")) == "string"
+    assert type_name(array_new(mut h)) == "array"
+    assert type_name(object_new(mut h)) == "object"
+
+    assert !is_truthy(null())
+    assert !is_truthy(bool_val(false))
+    assert is_truthy(bool_val(true))
+    assert is_truthy(num(0.0))
+    assert is_truthy(num(std.f64.NAN))
+    assert is_truthy(string_from_str(mut h, ""))
+    assert is_truthy(array_new(mut h))
+    assert is_truthy(object_new(mut h))
+}
+
