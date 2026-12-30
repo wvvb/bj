@@ -507,3 +507,52 @@ test "pinned chunked object level-2 directory new group append is copy-on-write"
     assert Heap.byte_len(h) == base_len
 }
 
+test "shrink hysteresis decisions match the default thresholds" {
+    let pol = default_shrink_policy()
+    // Immediate: cap > 64 MiB and live < 4 MiB.
+    let imm = shrink_decision(64u64 * 1024u64 * 1024u64 + 1u64, 4u64 * 1024u64 * 1024u64 - 1u64, 5u32, pol)
+    assert imm.0
+    assert imm.1 == 0u32
+    // At 4 MiB live it is not immediate; it falls to the gradual branch.
+    let not_imm = shrink_decision(64u64 * 1024u64 * 1024u64 + 1u64, 4u64 * 1024u64 * 1024u64, 5u32, pol)
+    assert !not_imm.0
+    assert not_imm.1 == 6u32
+    // Immediate cap must be strictly greater than 64 MiB; 64 MiB with small
+    // doc goes through the gradual branch and resets the streak at limit.
+    let at_cap = shrink_decision(64u64 * 1024u64 * 1024u64, 0u64, 7u32, pol)
+    assert at_cap.0
+    assert at_cap.1 == 0u32
+    // Gradual: cap > 16 MiB, live < cap/4; 7th consecutive step is not yet 8.
+    let g7 = shrink_decision(20u64 * 1024u64 * 1024u64, 1u64, 6u32, pol)
+    assert !g7.0
+    assert g7.1 == 7u32
+    let g8 = shrink_decision(20u64 * 1024u64 * 1024u64, 1u64, 7u32, pol)
+    assert g8.0
+    assert g8.1 == 0u32
+    // live >= cap/4 resets the streak; cap <= 16 MiB resets it too.
+    let big_doc = shrink_decision(20u64 * 1024u64 * 1024u64, 5u64 * 1024u64 * 1024u64, 4u32, pol)
+    assert !big_doc.0
+    assert big_doc.1 == 0u32
+    let small_cap = shrink_decision(16u64 * 1024u64 * 1024u64, 0u64, 4u32, pol)
+    assert !small_cap.0
+    assert small_cap.1 == 0u32
+}
+
+test "heap reset_to immediate shrink preserves pinned and kept values" {
+    let h = Heap.new()
+    let s0 = string_from_str(mut h, "prefix")
+    let a0 = array_from_slice(mut h, [num(1.0), num(2.0)])
+    let k0 = string_from_str(mut h, "p")
+    let o0 = object_set(mut h, object_new(mut h), k0, num(9.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+    let pol = ShrinkPolicy {
+        immediate_cap: 8192,
+        immediate_doc: 2048,
+        gradual_cap: 4096,
+        streak_limit: 3,
+        min_container_bytes: 512,
+        min_capacity: 128,
+    }
+    assert base_len < pol.immediate_doc
+
