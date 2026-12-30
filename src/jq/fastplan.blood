@@ -251,3 +251,71 @@ priv fn func_parent(p: bj.jq.bytecode.Program, fid: u64) -> Option<i64> {
     }
 }
 
+priv fn getlevel_func(p: bj.jq.bytecode.Program, func_id: u64, level: u64) -> Option<u64> {
+    let cur = func_id
+    let remaining = level
+    let steps: u64 = 0
+    while remaining > 0 && steps <= p.funcs.len() {
+        match p.funcs.get_view(cur) {
+            .Some(f) => {
+                if f.parent < 0 {
+                    return .Some(cur)
+                }
+                cur = f.parent.to_u64()
+            }
+            .None => return .None,
+        }
+        remaining -= 1
+        steps += 1
+    }
+    if cur >= p.funcs.len() {
+        return .None
+    }
+    .Some(cur)
+}
+
+@derive(Copy, Eq)
+priv enum CTarget {
+    Func(u64),
+    Param { owner: u64, idx: u64 },
+}
+
+priv fn resolve_target(
+    p: bj.jq.bytecode.Program,
+    cur_func: u64,
+    level: u16,
+    raw: u16,
+) -> Option<CTarget> {
+    let lf = match getlevel_func(p, cur_func, level.to_u64()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if (raw & 0x1000) != 0 {
+        let idx = (raw & 0xEFFF).to_u64()
+        match p.funcs.get_view(lf) {
+            .Some(f) => {
+                if idx >= f.subfunctions.len() {
+                    return .None
+                }
+                let child = f.subfunctions.get_cloned(idx) ?? return .None
+                if child >= p.funcs.len() {
+                    return .None
+                }
+                .Some(.Func(child))
+            }
+            .None => .None,
+        }
+    } else {
+        let idx = raw.to_u64()
+        match p.funcs.get_view(lf) {
+            .Some(f) => {
+                if idx >= f.params.len() {
+                    return .None
+                }
+                .Some(.Param { owner: lf, idx })
+            }
+            .None => .None,
+        }
+    }
+}
+
