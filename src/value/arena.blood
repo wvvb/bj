@@ -2496,3 +2496,86 @@ priv enum EqWork {
     ObjectItems(Val, Val, u64, u64),
 }
 
+/// jq structural equality (`jv_equal`). Returns false for NaN comparisons.
+/// Fails with `EqualityTooDeep` past jq's 10000 depth limit.
+pub fn equal(h: Heap, a: Val, b: Val) -> bool needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    let ra = rank(a)
+    let rb = rank(b)
+    if ra != rb {
+        return false
+    }
+    if ra < 4 {
+        return true
+    }
+    if ra == 4 {
+        let same_handle = match (a, b) {
+            (.Dec(dx), .Dec(dy)) => dx == dy,
+            _ => false,
+        }
+        if same_handle {
+            return true
+        }
+        return num_cmp(h, a, b)? == .Equal
+    }
+    if ra == 5 {
+        let same_handle = match (a, b) {
+            (.Str(sx), .Str(sy)) => sx == sy,
+            _ => false,
+        }
+        if same_handle {
+            return true
+        }
+        return string_eq_bytes(h, a, str_bytes_or_empty(h, b))
+    }
+    let stack = Vec.new<EqWork>()
+    stack.push(EqWork.Pair(a, b, 0))
+    while stack.try_pop() is .Some(w) {
+        match w {
+            .Pair(x, y, depth) => {
+                if depth > MAX_DEPTH {
+                    fail ValueError.EqualityTooDeep
+                }
+                if rank(x) != rank(y) {
+                    return false
+                }
+                let r = rank(x)
+                if r == 4 {
+                    // Number: identical literal handle short-circuits jq's
+                    // allocated-pointer check; otherwise numeric equality.
+                    let same_handle = match (x, y) {
+                        (.Dec(dx), .Dec(dy)) => dx == dy,
+                        _ => false,
+                    }
+                    if !same_handle {
+                        let ord = num_cmp(h, x, y)?
+                        if ord != .Equal {
+                            return false
+                        }
+                    }
+                } else if r == 5 {
+                    let same_handle = match (x, y) {
+                        (.Str(sx), .Str(sy)) => sx == sy,
+                        _ => false,
+                    }
+                    if !same_handle {
+                        let eq = string_eq_bytes(h, x, str_bytes_or_empty(h, y))
+                        if !eq {
+                            return false
+                        }
+                    }
+                } else if r == 6 {
+                    // jq's allocated-pointer shortcut for arrays compares
+                    // kind, size (length) and backing pointer, ignoring offset.
+                    let nx = array_node_of(h, x)
+                    let ny = array_node_of(h, y)
+                    let same_shortcut = nx.backing == ny.backing && nx.len == ny.len
+                    if !same_shortcut {
+                        if nx.len != ny.len {
+                            return false
+                        }
+                        if nx.len > 0 {
+                            stack.push(EqWork.ArrayItems(x, y, 0, depth + 1))
+                        }
+                    }
+                } else if r == 7 {
+                    let same_handle = match (x, y) {
