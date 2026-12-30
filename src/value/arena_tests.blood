@@ -76,3 +76,50 @@ test "strings sanitize, preserve NUL, and borrow bytes" {
     assert string_len(h, num(1.0)).is_none()
 }
 
+test "bytes_cmp and hash_bytes utilities" {
+    assert bytes_cmp(b"a", b"aa") == .Less
+    assert bytes_cmp(b"aa", b"a") == .Greater
+    assert bytes_cmp(b"a", b"a") == .Equal
+    assert bytes_cmp(b"z", b"\xC3\xA9") == .Less
+    assert bytes_cmp(b"b", b"a") == .Greater
+    let h = Heap.new()
+    assert hash_bytes(h, b"abc") == hash_bytes(h, b"abc")
+    let h2 = Heap.with_hash_keys(11, 22)
+    assert hash_bytes(h2, b"abc") == hash_bytes(h2, b"abc")
+}
+
+test "array builder, push, set, and slice semantics" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let h = Heap.new()
+    let empty = array_new(mut h)
+    assert (array_len(h, empty) ?? 99u64) == 0u64
+    assert array_get(h, empty, 0).is_none()
+
+    let b = ArrayBuilder.new()
+    ArrayBuilder.push(mut b, num(1.0))
+    ArrayBuilder.push(mut b, num(2.0))
+    ArrayBuilder.push(mut b, num(3.0))
+    assert ArrayBuilder.len(b) == 3
+    let a = array_finish(mut h, b)
+    assert (array_len(h, a) ?? 0u64) == 3u64
+    assert (vt_token(h, array_get(h, a, 0) ?? null())?) == "1"
+    assert (vt_token(h, array_get(h, a, 2) ?? null())?) == "3"
+
+    let a4 = array_push(mut h, a, num(4.0))?
+    assert (array_len(h, a) ?? 0u64) == 3u64
+    assert (array_len(h, a4) ?? 0u64) == 4u64
+    assert (vt_token(h, array_get(h, a4, 3) ?? null())?) == "4"
+
+    let a_set = array_set(mut h, a, 1, num(9.0))?
+    assert (array_len(h, a_set) ?? 0u64) == 3u64
+    assert (vt_token(h, array_get(h, a_set, 0) ?? null())?) == "1"
+    assert (vt_token(h, array_get(h, a_set, 1) ?? null())?) == "9"
+    let a_gap = array_set(mut h, a, 5, num(7.0))?
+    assert (array_len(h, a_gap) ?? 0u64) == 6u64
+    let gap4 = array_get(h, a_gap, 4) ?? num(0.0)
+    assert match gap4 { .Null => true, _ => false }
+    assert (vt_token(h, array_get(h, a_gap, 5) ?? null())?) == "7"
+    let a_neg = array_set(mut h, a, -1, num(8.0))?
+    assert (vt_token(h, array_get(h, a_neg, 2) ?? null())?) == "8"
+    assert (vt_token(h, array_get(h, a_neg, 0) ?? null())?) == "1"
+
