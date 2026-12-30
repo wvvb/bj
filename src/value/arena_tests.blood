@@ -1524,3 +1524,72 @@ test "ObjectBuilder promotes to indexed at 17 entries with tombstones" {
     }
 }
 
+test "builder-finished small object hashless mutations and promotion" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let pair = vt_build_object(mut h, 16, "h")?
+        let flat = pair.0
+        let keys = pair.1
+        let i: u64 = 0
+        while i < 16 {
+            assert vt_token(h, object_get(h, flat, keys[i]) ?? null())? == vt_token(h, num(i.to_f64()))?
+            assert object_get_bytes(h, flat, (string_bytes(h, keys[i]) ?? b"")).is_some()
+            i += 1
+        }
+
+        // Batch delete on the small hashless object: entries have hash=0 but
+        // key-byte membership still works; order and identity are preserved.
+        let kmiss = string_from_str(mut h, "missing")
+        assert identical(h, flat, object_delete_keys(mut h, flat, [kmiss])?)
+        let deleted = object_delete_keys(mut h, flat, [keys[1], keys[5], keys[5], kmiss])?
+        assert (object_len(h, deleted) ?? 0u64) == 14u64
+        assert (object_len(h, flat) ?? 0u64) == 16u64
+        assert object_get(h, deleted, keys[1]).is_none()
+        assert object_get(h, deleted, keys[5]).is_none()
+        assert vt_token(h, object_get(h, flat, keys[5]) ?? null())? == "5"
+        assert vt_string(h, object_key_at(h, deleted, 0) ?? null()) == "h0"
+        assert vt_string(h, object_key_at(h, deleted, 1) ?? null()) == "h2"
+        assert vt_string(h, object_key_at(h, deleted, 13) ?? null()) == "h15"
+
+        // Small hashless delete, update, and append keep flat/indexless semantics.
+        let del = object_delete(mut h, flat, keys[2])?
+        assert (object_len(h, del) ?? 0u64) == 15u64
+        assert object_get(h, del, keys[2]).is_none()
+        assert vt_token(h, object_get(h, flat, keys[2]) ?? null())? == "2"
+        let upd = object_set(mut h, deleted, keys[0], num(1000.0))?
+        assert (object_len(h, upd) ?? 0u64) == 14u64
+        assert vt_token(h, object_get(h, upd, keys[0]) ?? null())? == "1000"
+        assert vt_token(h, object_get(h, deleted, keys[0]) ?? null())? == "0"
+        let appk = string_from_str(mut h, "h_new")
+        let app = object_set(mut h, deleted, appk, num(99.0))?
+        assert (object_len(h, app) ?? 0u64) == 15u64
+        assert vt_token(h, object_get(h, app, appk) ?? null())? == "99"
+        assert object_get(h, deleted, appk).is_none()
+        assert vt_string(h, object_key_at(h, app, 14) ?? null()) == "h_new"
+
+        // Parsed/builder-finished 16-key flat object hashes are computed when
+        // object_set promotes on update or append.
+        let upd16 = object_set(mut h, flat, keys[8], num(888.0))?
+        assert (object_len(h, upd16) ?? 0u64) == 16u64
+        assert vt_token(h, object_get(h, upd16, keys[8]) ?? null())? == "888"
+        assert vt_token(h, object_get(h, flat, keys[8]) ?? null())? == "8"
+        i = 0
+        while i < 16 {
+            let got = object_get(h, upd16, keys[i]) ?? null()
+            let default_tok = vt_token(h, num(i.to_f64()))?
+            let expected = if i == 8 { "888" } else { default_tok }
+            assert vt_token(h, got)? == expected
+            assert vt_string(h, object_key_at(h, upd16, i) ?? null()) == vt_string(h, keys[i])
+            i += 1
+        }
+        let app16 = object_set(mut h, flat, appk, num(77.0))?
+        assert (object_len(h, app16) ?? 0u64) == 17u64
+        assert (object_len(h, flat) ?? 0u64) == 16u64
+        assert vt_token(h, object_get(h, app16, appk) ?? null())? == "77"
+        assert vt_token(h, object_get(h, app16, keys[15]) ?? null())? == "15"
+        assert vt_token(h, object_get(h, app16, keys[0]) ?? null())? == "0"
+        assert object_get(h, flat, appk).is_none()
+        assert vt_string(h, object_key_at(h, app16, 16) ?? null()) == "h_new"
+    }
+}
+
