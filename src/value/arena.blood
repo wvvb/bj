@@ -1285,3 +1285,66 @@ priv fn object_node_at(h: Heap, idx: u64) -> Option<ObjectNode> {
     }
 }
 
+priv fn object_node_of(h: Heap, v: Val) -> ObjectNode {
+    match v {
+        .Obj(idx) => object_node_at(h, idx) ?? ObjectNode {
+            entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false, dir_off: 0,
+        },
+        _ => ObjectNode { entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false, dir_off: 0 },
+    }
+}
+
+priv fn entry_at(h: Heap, idx: u64) -> Entry {
+    match h.obj_entries.get_view(idx) {
+        .Some(e) => Entry { key: e.key, value: e.value, hash: e.hash },
+        .None => Entry { key: Val.Null, value: Val.Null, hash: 0 },
+    }
+}
+
+priv fn index_at(h: Heap, idx: u64) -> u64 {
+    h.obj_index.get_cloned(idx) ?? INDEX_EMPTY
+}
+
+priv fn obj_alloc_chunk(mut h: Heap) -> u64 {
+    let id = h.obj_chunks.len() / CHUNK_SIZE
+    let i: u64 = 0
+    while i < CHUNK_SIZE {
+        h.obj_chunks.push(Entry { key: Val.Null, value: Val.Null, hash: 0 })
+        i += 1
+    }
+    id
+}
+
+priv fn obj_alloc_dir(mut h: Heap) -> u64 {
+    let off = h.obj_dirs.len()
+    let i: u64 = 0
+    while i < DIR_FANOUT {
+        h.obj_dirs.push(DIR_EMPTY)
+        i += 1
+    }
+    off
+}
+
+priv fn obj_copy_dir(mut h: Heap, src_off: u64) -> u64 {
+    let dst = obj_alloc_dir(mut h)
+    if src_off != DIR_EMPTY {
+        let i: u64 = 0
+        while i < DIR_FANOUT {
+            let v = h.obj_dirs.get_cloned(src_off + i) ?? DIR_EMPTY
+            h.obj_dirs[dst + i] = v
+            i += 1
+        }
+    }
+    dst
+}
+
+priv fn obj_chunk_entry(h: Heap, cid: u64, slot: u64) -> Entry {
+    if cid == DIR_EMPTY {
+        return Entry { key: Val.Null, value: Val.Null, hash: 0 }
+    }
+    match h.obj_chunks.get_view(cid * CHUNK_SIZE + slot) {
+        .Some(e) => Entry { key: e.key, value: e.value, hash: e.hash },
+        .None => Entry { key: Val.Null, value: Val.Null, hash: 0 },
+    }
+}
+
