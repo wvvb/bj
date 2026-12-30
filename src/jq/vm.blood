@@ -1025,3 +1025,67 @@ priv fn path_extend(mut vm: Vm, heap: bj.value.Heap, p: bj.value.Val, value: bj.
     vm.value_at_path = value
 }
 
+@inline(always)
+priv fn is_number_val(v: bj.value.Val) -> bool {
+    match v {
+        .Num(_) | .Dec(_) => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn is_truthy_val(v: bj.value.Val) -> bool {
+    match v {
+        .Null | .False => false,
+        _ => true,
+    }
+}
+
+@inline(always)
+priv fn num_to_f64(h: bj.value.Heap, v: bj.value.Val) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    match v {
+        .Num(x) => x,
+        .Dec(_) => match bj.value.fast_num_f64(h, v) {
+            .Some(x) => x,
+            .None => num_to_f64_slow(h, v),
+        },
+        _ => 0.0,
+    }
+}
+
+@cold
+priv fn num_to_f64_slow(h: bj.value.Heap, v: bj.value.Val) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.value.num_to_f64(h, v)) {
+        .Ok(x) => x,
+        .Err(_) => 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generator helpers
+// ---------------------------------------------------------------------------
+
+/// Shared EACH/EACH_OPT iteration step (fresh run or backtrack resume).
+@overflow(wrap)
+priv fn each_step(
+    mut vm: Vm,
+    mut heap: bj.value.Heap,
+    container: bj.value.Val,
+    prev_idx: i64,
+    fresh: bool,
+    opt: bool,
+    raising: bool,
+    op_index: u64,
+) -> Flow needs { bj.ffi.decnumber.DecNumber } {
+    let keep_going = false
+    let is_last = false
+    let key = bj.value.Val.Null
+    let value = bj.value.Val.Null
+    let next_idx: i64 = 0
+    match container {
+        .Arr(_) => {
+            let idx = if fresh { 0 } else { prev_idx + 1 }
+            let len = (bj.value.array_len(heap, container) ?? 0).to_i64()
+            keep_going = idx < len
+            is_last = idx == len - 1
+            next_idx = idx
