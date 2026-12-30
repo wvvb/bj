@@ -886,3 +886,67 @@ priv fn validate_add_wrapper(p: bj.jq.bytecode.Program, fid: u64) -> Option<u64>
     }
     if code_at(p, helper, 3) != OP_STOREV || code_at(p, helper, 4) != 0 {
         return .None
+    }
+    let rvar = code_at(p, helper, 5).to_u64()
+    if code_at(p, helper, 6) != OP_FORK {
+        return .None
+    }
+    let exit_pc = 6 + 2 + code_at(p, helper, 7).to_u64()
+    if exit_pc != 32 {
+        return .None
+    }
+    if code_at(p, helper, 8) != OP_DUPN || code_at(p, helper, 9) != OP_CALL_JQ {
+        return .None
+    }
+    if code_at(p, helper, 10) != 0 {
+        return .None
+    }
+    match resolve_target(p, helper, code_at(p, helper, 11), code_at(p, helper, 12)) {
+        .Some(.Param { owner, idx }) => {
+            if owner != helper || idx != 0 {
+                return .None
+            }
+        }
+        _ => return .None,
+    }
+    if code_at(p, helper, 13) != OP_STOREV || code_at(p, helper, 14) != 0 {
+        return .None
+    }
+    let xvar = code_at(p, helper, 15).to_u64()
+    if xvar == rvar {
+        return .None
+    }
+    if code_at(p, helper, 16) != OP_LOADVN || code_at(p, helper, 17) != 0 || code_at(p, helper, 18).to_u64() != rvar {
+        return .None
+    }
+    if code_at(p, helper, 19) != OP_SUBEXP_BEGIN {
+        return .None
+    }
+    if code_at(p, helper, 20) != OP_LOADV || code_at(p, helper, 21) != 0 || code_at(p, helper, 22).to_u64() != xvar {
+        return .None
+    }
+    if code_at(p, helper, 23) != OP_SUBEXP_END || code_at(p, helper, 24) != OP_DUP || code_at(p, helper, 25) != OP_CALL_BUILTIN {
+        return .None
+    }
+    let info = match call_builtin_info(p, helper, 25) {
+        .Some((nargs, id)) => (nargs, id),
+        .None => return .None,
+    }
+    if info.0 != 3 || info.1 != .Plus {
+        return .None
+    }
+    if code_at(p, helper, 28) != OP_STOREV || code_at(p, helper, 29) != 0 || code_at(p, helper, 30).to_u64() != rvar {
+        return .None
+    }
+    if code_at(p, helper, 31) != OP_BACKTRACK {
+        return .None
+    }
+    if code_at(p, helper, 32) != OP_LOADVN || code_at(p, helper, 33) != 0 || code_at(p, helper, 34).to_u64() != rvar {
+        return .None
+    }
+    if code_at(p, helper, 35) != OP_RET {
+        return .None
+    }
+    .Some(init_slot)
+}
+
