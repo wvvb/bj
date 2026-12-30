@@ -919,3 +919,57 @@ pub fn format_native(x: f64, mut out: std.bytes.Bytes) {
     format_shortest_bytes(s, mut out)
 }
 
+/// Renders the compact shortest-decimal text from
+/// `std.text.push_f64_shortest_compact` with jq's layout rule. Takes the
+/// string as a borrowed byte slice so the single pass avoids repeated
+/// `s.byte(i)` bounds-checked scans.
+priv fn format_shortest_bytes(bytes: [u8], mut out: std.bytes.Bytes) {
+    let slen = bytes.len()
+    let i: u64 = 0
+    let neg = false
+    if slen > 0 && bytes[0] == '-' {
+        neg = true
+        i = 1
+    }
+    let digits: [u8; 24] = [0; 24]
+    let seen_dot = false
+    let before_dec: i64 = 0
+    let digit_pos: u64 = 0
+    let first_nz: i64 = -1
+    let sig_len: u64 = 0
+    let epos = slen
+    let m = i
+    while m < slen {
+        let b = bytes[m]
+        if b == 'e' || b == 'E' {
+            epos = m
+            break
+        }
+        if b == '.' {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            if !seen_dot {
+                before_dec += 1
+            }
+            if first_nz < 0 && b != '0' {
+                first_nz = digit_pos.to_i64()
+            }
+            if first_nz >= 0 {
+                if sig_len < 24 {
+                    digits[sig_len] = b
+                }
+                sig_len += 1
+            }
+            digit_pos += 1
+        }
+        m += 1
+    }
+    let exp: i64 = 0
+    if epos < slen {
+        let j = epos + 1
+        let eneg = false
+        if j < slen && bytes[j] == '-' {
+            eneg = true
+            j += 1
+        } else if j < slen && bytes[j] == '+' {
+            j += 1
