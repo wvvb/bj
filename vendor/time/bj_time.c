@@ -83,6 +83,7 @@ static void bj_restore_tz(char *saved, int had) {
   tzset();
 }
 
+/* Caller must hold bj_time_lock (the fallback mutates TZ). */
 static time_t bj_timegm(struct tm *tm) {
 #ifdef BJ_TIME_HAVE_TIMEGM
   return timegm(tm);
