@@ -587,3 +587,75 @@ def run_case(case: Case, args: argparse.Namespace, base_tmp: Path, index: int) -
     stdin_path.write_bytes(case.stdin)
     env = build_env(case, home)
 
+    run_dirs: dict[str, Path] = {}
+    for label in ("ours", "ref"):
+        cwd = case_dir / label / "cwd"
+        cwd.mkdir(parents=True, exist_ok=True)
+        materialize_files(cwd, case.files)
+        run_dirs[label] = cwd
+
+    ours = execute(
+        args.ours_path,
+        case.args,
+        run_dirs["ours"],
+        env,
+        stdin_path,
+        case_dir / "ours" / "stdout.bin",
+        case_dir / "ours" / "stderr.bin",
+        timeout_ms,
+    )
+    ref = execute(
+        args.ref_path,
+        case.args,
+        run_dirs["ref"],
+        env,
+        stdin_path,
+        case_dir / "ref" / "stdout.bin",
+        case_dir / "ref" / "stderr.bin",
+        timeout_ms,
+    )
+
+    mismatches: list[str] = []
+    if ours.launch_error or ref.launch_error:
+        if ours.launch_error:
+            mismatches.append(f"  ours launch failed: {ours.launch_error}")
+        if ref.launch_error:
+            mismatches.append(f"  ref launch failed: {ref.launch_error}")
+    if ours.timed_out or ref.timed_out:
+        if ours.timed_out:
+            mismatches.append(f"  TIMEOUT ours after {timeout_ms} ms")
+        if ref.timed_out:
+            mismatches.append(f"  TIMEOUT ref after {timeout_ms} ms")
+    if not ours.launch_error and not ref.launch_error and not ours.timed_out and not ref.timed_out:
+        if ours.returncode != ref.returncode:
+            mismatches.append(
+                f"  exit status differs: ours={ours.status_text}, ref={ref.status_text}"
+            )
+    if not ours.launch_error and not ref.launch_error:
+        if case.check_only:
+            if bool(ours.stdout) != bool(ref.stdout):
+                mismatches.append(
+                    "  stdout emptiness differs (check-only): "
+                    f"ours={len(ours.stdout)} bytes, ref={len(ref.stdout)} bytes"
+                )
+        elif ours.stdout != ref.stdout:
+            mismatches.append(render_byte_diff("stdout", ours.stdout, ref.stdout))
+        if ours.stderr != ref.stderr:
+            mismatches.append(render_byte_diff("stderr", ours.stderr, ref.stderr))
+    ours_tree = snapshot_tree(run_dirs["ours"])
+    ref_tree = snapshot_tree(run_dirs["ref"])
+    if ours_tree != ref_tree:
+        mismatches.append(render_tree_diff(ours_tree, ref_tree))
+
+    if mismatches:
+        header = (
+            f"FAIL {case.test_id} "
+            f"(ours exit={ours.status_text}, ref exit={ref.status_text})"
+        )
+        if case.check_only:
+            header += " [check-only]"
+        if case.description:
+            header += f" - {case.description}"
+        return False, [header, *mismatches]
+    return True, []
+
