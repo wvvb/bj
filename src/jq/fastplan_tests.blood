@@ -103,3 +103,44 @@ priv fn fpt_fast_collect(
     }
 }
 
+priv fn fpt_plan_tag(src: str) -> str needs { bj.ffi.decnumber.DecNumber, std.sys.Env, std.sys.Fs } {
+    let c = fpt_compile(src)
+    if !c.is_ok() {
+        return "COMPILE_ERR"
+    }
+    let p = recognize(c.program)
+    match p.kind {
+        .None => "none",
+        .Single { .. } => "single",
+        .EachStream { .. } => "each",
+        .MapCollect { .. } => "map",
+        .CountWhere { .. } => "count",
+        .ReduceEach { .. } => "reduce",
+        .KeyedArrayOp { .. } => "keyed",
+    }
+}
+
+priv fn fpt_check_same(src: str, inputs: [str]) needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cf = fpt_compile(src)
+    if !cf.is_ok() {
+        assert false
+        return
+    }
+    let plan = recognize(cf.program)
+    if plan.is_none() {
+        assert false
+        return
+    }
+    let heap = bj.value.Heap.new()
+    let io = bj.jq.native.IoState.none()
+    let vm = bj.jq.vm.Vm.new(move cf.program.clone())
+    for inp in inputs {
+        bj.value.Heap.reset(mut heap)
+        let input = fpt_json(mut heap, inp)
+        vm.start(input)
+        let canon = fpt_vm_collect(mut vm, mut heap, mut io)
+        let fast = fpt_fast_collect(plan, mut heap, cf.program.consts, input)
+        assert canon == fast
+    }
+}
+
