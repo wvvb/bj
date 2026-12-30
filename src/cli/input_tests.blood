@@ -1,0 +1,68 @@
+namespace bj.cli.input
+
+priv fn it_write_bytes(
+    path: str,
+    data: [u8],
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn it_write_text(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn it_summary(
+    config: InputConfig,
+    files: [str],
+) -> str needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio, std.sys.Fs } fails { bj.value.ValueError } {
+    let h = bj.value.Heap.new()
+    let s = InputState.new(config, files)
+    let out = ""
+    let running = true
+    while running {
+        match s.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+                out.push("V:")
+                out.push(std.text.from_utf8_lossy(b.view_of()))
+                out.push("\n")
+            }
+            .ParseError(msg) => {
+                out.push("PE:")
+                out.push(msg)
+                out.push("\n")
+                running = false
+            }
+            .IgnoredParseError(msg) => {
+                out.push("IE:")
+                out.push(msg)
+                out.push("\n")
+            }
+            .Eof => {
+                running = false
+            }
+        }
+        let draining = true
+        while draining {
+            match s.take_error() {
+                .Some(msg) => {
+                    out.push("FE:")
+                    out.push(msg)
+                    out.push("\n")
+                }
+                .None => {
+                    draining = false
+                }
+            }
+        }
+    }
+    out.push("FAIL:")
+    std.text.push_u64(mut out, s.failure_count())
+    out.push("\n")
+    s.close()
+    out
+}
+
