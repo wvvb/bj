@@ -534,3 +534,84 @@ priv fn build_match(
     bj.value.object_finish(mut h, ob)
 }
 
+/// jq 1.8.2 `f_match` over a per-VM cache:
+/// `_match_impl(re; modifiers; testmode)`.
+pub fn match_impl_cached(
+    mut h: bj.value.Heap,
+    mut cache: RegexCache,
+    input: bj.value.Val,
+    regex: bj.value.Val,
+    modifiers: bj.value.Val,
+    testmode: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    if bj.value.kind(input) != .String {
+        return .Err(bj.jq.native_util.type_error(
+            h,
+            input,
+            "cannot be matched, as it is not a string",
+        ))
+    }
+    if bj.value.kind(regex) != .String {
+        return .Err(bj.jq.native_util.type_error(h, regex, "is not a string"))
+    }
+    let opts = match parse_modifiers(h, modifiers) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    let slot = match ensure_regex(mut cache, h, regex, opts.options) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let regex_ptr = cache.entries[slot].regex
+    let test_mode = testmode is .True
+    if test_mode {
+        let source = bj.value.string_bytes(h, input) ?? b""
+        let pos = bj.ffi.onig.Onig.bj_onig_search_test(regex_ptr, source, 0)
+        if pos < -1 {
+            let no_einfo = bj.ffi.onig.ErrorInfo { enc: 0, par: 0, par_end: 0 }
+            return .Err(regex_error(pos, no_einfo))
+        }
+        if pos >= 0 {
+            return .Ok(bj.value.Val.True)
+        }
+        return .Ok(bj.value.Val.False)
+    }
+
+    let input_bytes = bj.jq.native_util.copy_string_bytes(h, input)
+    let group_slots = cache.entries[slot].group_slots
+    let has_names = cache.entries[slot].has_names
+    let name_vals = if has_names {
+        cached_name_vals(mut h, cache, slot, group_slots)
+    } else {
+        Vec.new<bj.value.Val>()
+    }
+    if !cache.region_ready {
+        bj.ffi.onig.Onig.bj_onig_region_init(mut cache.rg)
+        cache.region_ready = true
+    }
+    let keys = Keys {
+        offset: bj.value.Val.Null,
+        length: bj.value.Val.Null,
+        string: bj.value.Val.Null,
+        captures: bj.value.Val.Null,
+        name: bj.value.Val.Null,
+    }
+    let keys_ready = false
+    let matches = bj.value.ArrayBuilder.new()
+    let search_failed = false
+    let search_error = ""
+    let start: u64 = 0
+    let input_len = input_bytes.len()
+    let cp_cursor = CpCursor { byte_pos: 0, cp_pos: 0 }
+    let running = true
+    while running {
+        let pos = bj.ffi.onig.Onig.bj_onig_search(
+            regex_ptr,
+            input_bytes.view_of(),
+            start,
+            mut cache.rg,
+        )
+        if pos >= 0 {
+            let rg = cache.rg
+            let beg0 = bj.ffi.onig.Onig.bj_onig_region_beg(rg, 0)
+            let end0 = bj.ffi.onig.Onig.bj_onig_region_end(rg, 0)
