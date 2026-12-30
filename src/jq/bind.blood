@@ -60,3 +60,65 @@ pub fn block_bind_subblock_inner(
         cur: body.first,
         break_distance,
         parent_inst: bj.jq.ir.NONE,
+        pending_inst: bj.jq.ir.NONE,
+        found: false,
+    })
+    let total_nrefs: i32 = 0
+    while frames.len() > 0 {
+        let fi = frames.len() - 1
+        if frames[fi].pending_inst != bj.jq.ir.NONE {
+            let pi = frames[fi].pending_inst
+            frames[fi].pending_inst = bj.jq.ir.NONE
+            if bj.jq.ir.inst_any_unbound(arena, pi) != 0 {
+                frames[fi].found = true
+            }
+            continue
+        }
+        let cur = frames[fi].cur
+        if cur == bj.jq.ir.NONE {
+            let done = frames[fi]
+            frames.truncate(fi)
+            if done.found && done.parent_inst != bj.jq.ir.NONE {
+                bj.jq.ir.set_inst_any_unbound(mut arena, done.parent_inst, 1)
+            }
+            continue
+        }
+        frames[fi].cur = bj.jq.ir.inst_next(arena, cur)
+        if bj.jq.ir.inst_any_unbound(arena, cur) == 0 {
+            continue
+        }
+        let flags = bj.jq.ir.op_flags(bj.jq.ir.inst_op(arena, cur))
+        let mut_bd = frames[fi].break_distance
+        let sym = bj.jq.ir.inst_symbol(arena, cur)
+        let bound = bj.jq.ir.inst_bound_by(arena, cur)
+        let flag_match = (flags & bindflags) == want
+        let wild_match = binder_symbol == sym
+        if flag_match && bound == bj.jq.ir.NONE && !wild_match && (bindflags & bj.jq.ir.OP_BIND_WILDCARD) != 0 &&
+            mut_bd <= 3 && sym.len() == 2 && sym.byte(0) == '*' &&
+            sym.byte(1) == '1' + mut_bd.to_u8() {
+            wild_match = true
+        }
+        if flag_match && bound == bj.jq.ir.NONE && wild_match {
+            let nact = bj.jq.ir.inst_nactuals(arena, cur)
+            if nact == -1 || nact == binder_nformals {
+                bj.jq.ir.set_inst_bound_by(mut arena, cur, binder_id)
+                total_nrefs += 1
+            }
+        } else if flag_match && bound != bj.jq.ir.NONE && binder_is_anonlabel &&
+            sym.starts_with("*anonlabel") {
+            frames[fi].break_distance = mut_bd + 1
+            mut_bd = frames[fi].break_distance
+        }
+        let now_bound = bj.jq.ir.inst_bound_by(arena, cur)
+        let unbound = sym.len() > 0 && now_bound == bj.jq.ir.NONE
+        bj.jq.ir.set_inst_any_unbound(mut arena, cur, if unbound { 1 } else { 0 })
+        let subfn = bj.jq.ir.inst_subfn(arena, cur)
+        let arglist = bj.jq.ir.inst_arglist(arena, cur)
+        let has_sub = subfn.first != bj.jq.ir.NONE
+        let has_arg = arglist.first != bj.jq.ir.NONE
+        if has_sub || has_arg {
+            frames[fi].pending_inst = cur
+            if has_arg {
+                frames.push(BindFrame {
+                    cur: arglist.first,
+                    break_distance: mut_bd,
