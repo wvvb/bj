@@ -307,3 +307,69 @@ priv fn ensure_regex(
     }
     let pat_str = std.text.from_utf8_lossy(pat)
     if cache.clock < 0xFFFFFFFFFFFFFFFF {
+        cache.clock += 1
+    }
+    let stamp = cache.clock
+    if cache.entries.len() < CACHE_CAP {
+        let slot = cache.entries.len()
+        cache.entries.push(CachedRegex {
+            pattern: pat_str,
+            options,
+            regex: regex_ptr,
+            group_slots,
+            has_names,
+            names: mut_names,
+            stamp,
+        })
+        return .Ok(slot)
+    }
+    let ev: u64 = 0
+    let ev_stamp = cache.entries[0].stamp
+    let k: u64 = 1
+    while k < CACHE_CAP {
+        let st = cache.entries[k].stamp
+        if st < ev_stamp {
+            ev = k
+            ev_stamp = st
+        }
+        k += 1
+    }
+    let old_regex = cache.entries[ev].regex
+    if !old_regex.is_null() {
+        bj.ffi.onig.Onig.onig_free(old_regex)
+    }
+    cache.entries[ev].pattern = pat_str
+    cache.entries[ev].options = options
+    cache.entries[ev].regex = regex_ptr
+    cache.entries[ev].group_slots = group_slots
+    cache.entries[ev].has_names = has_names
+    cache.entries[ev].names = mut_names
+    cache.entries[ev].stamp = stamp
+    .Ok(ev)
+}
+
+/// Builds the per-call heap `Val` name table from cached decoded names.
+priv fn cached_name_vals(
+    mut h: bj.value.Heap,
+    cache: RegexCache,
+    slot: u64,
+    groups: u64,
+) -> Vec<bj.value.Val> {
+    let vals = Vec.with_capacity<bj.value.Val>(groups)
+    let i: u64 = 0
+    while i < groups {
+        let name: str = if i < cache.entries[slot].names.len() {
+            cache.entries[slot].names.get_cloned(i) ?? ""
+        } else {
+            ""
+        }
+        if name.len() > 0 {
+            vals.push(bj.value.string_from_str(mut h, name))
+        } else {
+            vals.push(bj.value.Val.Null)
+        }
+        i += 1
+    }
+    vals
+}
+
