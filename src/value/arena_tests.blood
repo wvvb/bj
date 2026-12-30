@@ -517,3 +517,51 @@ test "total ordering ranks, keys, NaN quirk, and lexicographic arrays" {
         assert cmp(h, obj1, obj3)? == .Less
         assert cmp(h, obj3, obj1)? == .Greater
 
+        let nan = std.f64.from_bits(0x7FF8000000000000)
+        assert cmp(h, num(nan), num(1.0))? == .Less
+        assert cmp(h, num(1.0), num(nan))? == .Greater
+        assert cmp(h, num(nan), num(nan))? == .Less
+        assert cmp(h, null(), num(nan))? == .Less
+        assert cmp(h, num(nan), null())? == .Greater
+
+        let l1 = vt_lit(mut h, b"1")?
+        let l2 = vt_lit(mut h, b"1.0")?
+        assert cmp(h, l1, l2)? == .Equal
+        let big1 = vt_lit(mut h, b"13911860366432393")?
+        let big2 = vt_lit(mut h, b"13911860366432392")?
+        assert cmp(h, big1, big2)? == .Greater
+        assert cmp(h, big1, num(13911860366432392.0))? == .Equal
+        let huge = vt_lit(mut h, b"1E+1000")?
+        let huge2 = vt_lit(mut h, b"1E+999")?
+        assert cmp(h, huge, huge2)? == .Greater
+        assert cmp(h, huge, num(1.7976931348623157e308))? == .Greater
+    }
+}
+
+test "containment semantics across kinds" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        assert contains(h, null(), null())?
+        assert !contains(h, null(), bool_val(false))?
+        assert contains(h, bool_val(true), bool_val(true))?
+        assert !contains(h, bool_val(true), bool_val(false))?
+        assert contains(h, num(1.0), num(1.0))?
+        assert !contains(h, num(1.0), num(2.0))?
+        let nan = std.f64.from_bits(0x7FF8000000000000)
+        assert !contains(h, num(nan), num(nan))?
+        let lit1 = vt_lit(mut h, b"1")?
+        assert contains(h, lit1, num(1.0))?
+        assert contains(h, num(1.0), lit1)?
+
+        let hay = string_from_str(mut h, "hello world")
+        let needle = string_from_str(mut h, "o w")
+        let missing = string_from_str(mut h, "xyz")
+        let empty = string_from_str(mut h, "")
+        assert contains(h, hay, needle)?
+        assert !contains(h, hay, missing)?
+        assert contains(h, hay, empty)?
+        assert !contains(h, empty, needle)?
+        let n1 = string_from_bytes(mut h, b"a\x00b")
+        let n2 = string_from_bytes(mut h, b"\x00b")
+        assert contains(h, n1, n2)?
+
