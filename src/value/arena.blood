@@ -1219,3 +1219,69 @@ pub fn array_set(mut h: Heap, arr: Val, index: i64, val: Val) -> Val fails { Val
     Val.Arr(new_node)
 }
 
+pub fn array_slice(mut h: Heap, arr: Val, start: i64, end: i64) -> Val fails { ValueError } {
+    let node = match arr {
+        .Arr(idx) => array_node_at(h, idx) ?? fail ValueError.NotArray,
+        _ => fail ValueError.NotArray,
+    }
+    let (s, e) = bj.value.utf8.clamp_slice_params(node.len, start, end)
+    if s == e {
+        return array_new(mut h)
+    }
+    let abs_start = node.start + s
+    let len = e - s
+    // jq array handles store a 16-bit offset; past it, slicing materializes a
+    // fresh backing (and therefore a fresh identity).
+    if abs_start >= 65536 {
+        let tmp = Vec.with_capacity<Val>(len)
+        let i: u64 = 0
+        while i < len {
+            let x = array_get(h, arr, s + i) ?? Val.Null
+            tmp.push(x)
+            i += 1
+        }
+        return array_from_slice(mut h, tmp.view_of())
+    }
+    let new_node = h.array_nodes.len()
+    h.array_nodes.push(ArrayNode { backing: node.backing, start: abs_start, len })
+    Val.Arr(new_node)
+}
+
+pub fn ArrayBuilder.new() -> ArrayBuilder {
+    ArrayBuilder { values: Vec.new<Val>() }
+}
+
+pub fn ArrayBuilder.len(b: ArrayBuilder) -> u64 {
+    b.values.len()
+}
+
+pub fn ArrayBuilder.push(mut b: ArrayBuilder, v: Val) {
+    b.values.push(v)
+}
+
+pub fn ArrayBuilder.clear(mut b: ArrayBuilder) {
+    b.values.clear()
+}
+
+pub fn array_finish(mut h: Heap, b: ArrayBuilder) -> Val {
+    array_from_slice(mut h, b.values.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Objects
+// ---------------------------------------------------------------------------
+
+priv fn object_node_at(h: Heap, idx: u64) -> Option<ObjectNode> {
+    match h.obj_nodes.get_view(idx) {
+        .Some(n) => .Some(ObjectNode {
+            entry_off: n.entry_off,
+            len: n.len,
+            index_off: n.index_off,
+            index_len: n.index_len,
+            chunked: n.chunked,
+            dir_off: n.dir_off,
+        }),
+        .None => .None,
+    }
+}
+
