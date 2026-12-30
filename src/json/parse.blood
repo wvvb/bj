@@ -1201,3 +1201,64 @@ priv fn stream_token(mut p: Parser, mut h: bj.value.Heap, ch: u8) -> Option<Pars
     .None
 }
 
+priv fn finish_scan_error(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    move err: ParseError,
+    at_rs: bool,
+) -> ParseOutcome {
+    let resync = ((p.flags & PARSE_SEQ) != 0) && !at_rs && !err.at_eof
+    let e = ParseError {
+        message: err.message,
+        line: err.line,
+        column: err.column,
+        offset: err.offset,
+        at_eof: err.at_eof,
+        has_position: err.has_position,
+        resync: resync,
+    }
+    if (p.flags & PARSE_STREAM_ERRORS) != 0 {
+        let ps = path_copy(p.path)
+        let msg = e.jq_message()
+        let ev = emit_error_event(mut h, msg, ps)
+        reset_runtime(mut p)
+        if (p.flags & PARSE_SEQ) == 0 {
+            p.input.clear()
+            p.head = 0
+        }
+        return .Value(ev)
+    }
+    if (p.flags & PARSE_SEQ) != 0 {
+        reset_runtime(mut p)
+        return .Error(e)
+    }
+    if (p.flags & PARSE_RECOVER) != 0 {
+        reset_runtime(mut p)
+        p.input.clear()
+        p.head = 0
+        return .Error(e)
+    }
+    p.dead = true
+    .Error(e)
+}
+
+priv fn error_outcome_at_eof(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    move err: ParseError,
+) -> ParseOutcome {
+    if (p.flags & PARSE_STREAM_ERRORS) != 0 {
+        let ps = path_copy(p.path)
+        let msg = err.jq_message()
+        let ev = emit_error_event(mut h, msg, ps)
+        reset_runtime(mut p)
+        return .Value(ev)
+    }
+    if (p.flags & PARSE_SEQ) != 0 {
+        reset_runtime(mut p)
+        return .Error(err)
+    }
+    p.dead = true
+    .Error(err)
+}
+
