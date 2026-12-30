@@ -1086,3 +1086,63 @@ priv fn bind_bytecoded_builtins(
         bj.jq.ir.block_append(mut arena, mut builtins, path_fn)
     }
 
+    // last/1
+    if want_last {
+        let last_formals = bc_gen_param(mut arena, "arg")
+        let last_body = gen_last_1(mut arena, mut pool)
+        let last_fn = bc_gen_closure(mut arena, "last", last_formals, last_body)
+        bj.jq.ir.block_append(mut arena, mut builtins, last_fn)
+    }
+
+    // range/2
+    if want_range {
+        let rangevar = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "rangevar")
+        let rangestart = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "rangestart")
+        let range_body = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+        let call_start = bc_gen_call(mut arena, "start", bj.jq.ir.gen_noop())
+        range_body = bj.jq.ir.block_join(mut arena, range_body, call_start)
+        range_body = bj.jq.ir.block_join(mut arena, range_body, rangestart)
+        let call_end = bc_gen_call(mut arena, "end", bj.jq.ir.gen_noop())
+        range_body = bj.jq.ir.block_join(mut arena, range_body, call_end)
+        range_body = bj.jq.ir.block_join(mut arena, range_body, bj.jq.ir.gen_op_simple(mut arena, .Dup))
+        let load_start = bj.jq.ir.gen_op_bound(mut arena, .Loadv, rangestart)
+        range_body = bj.jq.ir.block_join(mut arena, range_body, load_start)
+        range_body = bj.jq.ir.block_join(mut arena, range_body, rangevar)
+        let range_op = bj.jq.ir.gen_op_bound(mut arena, .Range, rangevar)
+        range_body = bj.jq.ir.block_join(mut arena, range_body, range_op)
+        let range_formals = bj.jq.ir.block_join(
+            mut arena,
+            bc_gen_param(mut arena, "start"),
+            bc_gen_param(mut arena, "end"),
+        )
+        let range_fn = bc_gen_closure(mut arena, "range", range_formals, range_body)
+        bj.jq.ir.block_append(mut arena, mut builtins, range_fn)
+    }
+
+    bj.jq.ir.block_join(mut arena, builtins, parsed)
+}
+
+priv fn gen_builtin_list(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    builtins: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let names = bj.jq.bind.block_list_funcs(arena, builtins, true)
+    names.push("builtins/0")
+    let slots = Vec.new<u64>()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names.get_cloned(i) ?? ""
+        let name_bytes = std.bytes.of_str(name)
+        slots.push(pool.add_string(name_bytes.view_of()))
+        i += 1
+    }
+    let arr_slot = match pool.add_array_ids(slots.view_of()) {
+        .Ok(slot) => slot,
+        .Err(_) => pool.add_null(),
+    }
+    let body = bj.jq.ir.gen_const(mut arena, arr_slot)
+    let builtins_fn = bc_gen_closure(mut arena, "builtins", bj.jq.ir.gen_noop(), body)
+    bj.jq.ir.block_join(mut arena, builtins, builtins_fn)
+}
+
