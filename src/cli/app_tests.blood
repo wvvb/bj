@@ -130,3 +130,82 @@ priv fn at_same_result(
     }
 }
 
+priv fn at_is_nul_err(r: Result<bool, bj.cli.output.OutputError>) -> bool {
+    match r {
+        .Err(e) => e == bj.cli.output.OutputError.NulInRawOutput0,
+        .Ok(_) => false,
+    }
+}
+
+test "app append_result_with_scratch parity matrix and reuse" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let values: [bj.value.Val; 12] = [
+            at_parse(mut h, "null"),
+            at_parse(mut h, "false"),
+            at_parse(mut h, "true"),
+            at_parse(mut h, "0"),
+            at_parse(mut h, "1.5"),
+            at_parse(mut h, "\"abc\""),
+            at_parse(mut h, "\"\\u00e9\\u20ac\""),
+            at_parse(mut h, "\"a\\u0000b\""),
+            at_parse(mut h, "\"\""),
+            at_parse(mut h, "[1,2]"),
+            at_parse(mut h, "{\"b\":1,\"a\":[true,null]}"),
+            at_parse(mut h, "{\"c\":[],\"a\":\"x\"}"),
+        ]
+        let print_opts: [bj.json.PrintOptions; 5] = [
+            bj.json.PrintOptions.compact(),
+            bj.json.PrintOptions.new(),
+            bj.json.PrintOptions.tabbed(),
+            bj.json.PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: true },
+            bj.json.PrintOptions { pretty: true, indent: 3, tab: false, sort_keys: true, ascii_only: true },
+        ]
+        let custom = bj.json.parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8")).palette
+        let defpal = bj.json.default_palette()
+        let out = OutputBuffer.new()
+        let expected = std.bytes.Bytes.new()
+
+        let po: u64 = 0
+        while po < print_opts.len() {
+            let popts = print_opts[po]
+            let flag_mask: u64 = 0
+            while flag_mask < 16 {
+                let raw_output = (flag_mask & 1) != 0
+                let join_output = (flag_mask & 2) != 0
+                let raw_output0 = (flag_mask & 4) != 0
+                let seq = (flag_mask & 8) != 0
+                let color_kind: u64 = 0
+                while color_kind < 3 {
+                    let palette = if color_kind == 2 {
+                        custom.clone()
+                    } else {
+                        defpal.clone()
+                    }
+                    let cfg = bj.cli.output.OutputConfig {
+                        print: popts,
+                        color: color_kind != 0,
+                        palette: palette,
+                        raw_output: raw_output,
+                        join_output: join_output,
+                        raw_output0: raw_output0,
+                        seq: seq,
+                    }
+                    let vi: u64 = 0
+                    while vi < values.len() {
+                        let v = values[vi]
+                        expected.clear()
+                        out.bytes.clear()
+                        let r_ref = bj.cli.output.append_result(mut expected, h, v, cfg)
+                        let r_new = append_result_with_scratch(mut out, h, v, cfg)
+                        assert out.bytes.view_of() == expected.view_of()
+                        assert at_same_result(r_ref, r_new)
+                        vi += 1
+                    }
+                    color_kind += 1
+                }
+                flag_mask += 1
+            }
+            po += 1
+        }
+
