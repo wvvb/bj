@@ -886,3 +886,66 @@ test "persistent array concat semantics and growth" {
     }
 }
 
+test "persistent array_set snapshots, gap fill and chunked promotion" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let s0 = array_from_slice(mut h, [num(1.0), num(2.0), num(3.0)])
+        let s1 = array_set(mut h, s0, 1, num(9.0))?
+        assert array_offset(h, s1) == 0u64
+        assert vt_token(h, array_get(h, s0, 1) ?? null())? == "2"
+        assert vt_token(h, array_get(h, s1, 1) ?? null())? == "9"
+        assert (array_len(h, s0) ?? 0u64) == 3u64
+
+        let g = array_set(mut h, s0, 5, num(7.0))?
+        assert array_offset(h, g) == 0u64
+        assert (array_len(h, s0) ?? 0u64) == 3u64
+        assert (array_len(h, g) ?? 0u64) == 6u64
+        assert match (array_get(h, g, 3) ?? num(0.0)) { .Null => true, _ => false }
+        assert match (array_get(h, g, 4) ?? num(0.0)) { .Null => true, _ => false }
+        assert vt_token(h, array_get(h, g, 5) ?? null())? == "7"
+        let g2 = array_set(mut h, g, 7, num(8.0))?
+        assert (array_len(h, g) ?? 0u64) == 6u64
+        assert (array_len(h, g2) ?? 0u64) == 8u64
+        assert vt_token(h, array_get(h, g2, 5) ?? null())? == "7"
+        assert vt_token(h, array_get(h, g2, 7) ?? null())? == "8"
+
+        let b = ArrayBuilder.new()
+        let i: u64 = 0
+        while i < 20 {
+            ArrayBuilder.push(mut b, num(i.to_f64()))
+            i += 1
+        }
+        let big = array_finish(mut h, b)
+        let up = array_set(mut h, big, 5, num(555.0))?
+        assert array_offset(h, up) == 0u64
+        assert (array_len(h, up) ?? 0u64) == 20u64
+        assert vt_token(h, array_get(h, big, 5) ?? null())? == "5"
+        assert vt_token(h, array_get(h, up, 5) ?? null())? == "555"
+        assert vt_token(h, array_get(h, up, 19) ?? null())? == "19"
+        let up2 = array_set(mut h, up, 19, num(777.0))?
+        assert vt_token(h, array_get(h, up, 19) ?? null())? == "19"
+        assert vt_token(h, array_get(h, up2, 19) ?? null())? == "777"
+        assert vt_token(h, array_get(h, up2, 5) ?? null())? == "555"
+        assert vt_token(h, array_get(h, up2, 0) ?? null())? == "0"
+
+        let sl = array_slice(mut h, up2, 2, 20)?
+        assert array_offset(h, sl) == 2u64
+        let sl2 = array_set(mut h, sl, 0, num(888.0))?
+        assert array_offset(h, sl) == 2u64
+        assert array_offset(h, sl2) == 0u64
+        assert (array_len(h, sl2) ?? 0u64) == 18u64
+        assert vt_token(h, array_get(h, sl, 0) ?? null())? == "2"
+        assert vt_token(h, array_get(h, sl2, 0) ?? null())? == "888"
+        assert vt_token(h, array_get(h, sl2, 3) ?? null())? == "555"
+        assert vt_token(h, array_get(h, sl2, 17) ?? null())? == "777"
+
+        let gapc = array_set(mut h, up2, 23, num(42.0))?
+        assert array_offset(h, gapc) == 0u64
+        assert (array_len(h, up2) ?? 0u64) == 20u64
+        assert (array_len(h, gapc) ?? 0u64) == 24u64
+        assert vt_token(h, array_get(h, gapc, 5) ?? null())? == "555"
+        assert vt_token(h, array_get(h, gapc, 19) ?? null())? == "777"
+        assert match (array_get(h, gapc, 20) ?? num(0.0)) { .Null => true, _ => false }
+        assert match (array_get(h, gapc, 22) ?? num(0.0)) { .Null => true, _ => false }
+        assert vt_token(h, array_get(h, gapc, 23) ?? null())? == "42"
+
