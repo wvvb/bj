@@ -1148,3 +1148,84 @@ priv fn inst_const_at(a: bj.jq.ir.IrArena, id: u64) -> u64 {
     bj.jq.ir.inst_constant(a, id) ?? bj.jq.ir.NONE
 }
 
+/// Port of compile.c `gen_const_object`.
+priv fn gen_const_object(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    expr: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let is_const = true
+    let keys = Vec.new<str>()
+    let vals = Vec.new<u64>()
+    let i = expr.first
+    while i != bj.jq.ir.NONE && is_const {
+        let op = inst_op_at(arena, i)
+        let k_slot = bj.jq.ir.NONE
+        if op == .PushkUnder {
+            k_slot = inst_const_at(arena, i)
+            i = inst_next_at(arena, i)
+        } else if op == .SubexpBegin {
+            let n1 = inst_next_at(arena, i)
+            if n1 == bj.jq.ir.NONE || inst_op_at(arena, n1) != .Loadk {
+                is_const = false
+            } else {
+                let n2 = inst_next_at(arena, n1)
+                if n2 == bj.jq.ir.NONE || inst_op_at(arena, n2) != .SubexpEnd {
+                    is_const = false
+                } else {
+                    k_slot = inst_const_at(arena, n1)
+                    i = inst_next_at(arena, n2)
+                }
+            }
+        } else {
+            is_const = false
+        }
+        if is_const {
+            if i == bj.jq.ir.NONE {
+                is_const = false
+            } else {
+                let vop = inst_op_at(arena, i)
+                let v_slot = bj.jq.ir.NONE
+                if vop == .PushkUnder {
+                    v_slot = inst_const_at(arena, i)
+                    i = inst_next_at(arena, i)
+                } else if vop == .SubexpBegin {
+                    let n1 = inst_next_at(arena, i)
+                    if n1 == bj.jq.ir.NONE || inst_op_at(arena, n1) != .Loadk {
+                        is_const = false
+                    } else {
+                        let n2 = inst_next_at(arena, n1)
+                        if n2 == bj.jq.ir.NONE || inst_op_at(arena, n2) != .SubexpEnd {
+                            is_const = false
+                        } else {
+                            v_slot = inst_const_at(arena, n1)
+                            i = inst_next_at(arena, n2)
+                        }
+                    }
+                } else {
+                    is_const = false
+                }
+                if is_const {
+                    if i == bj.jq.ir.NONE || inst_op_at(arena, i) != .Insert {
+                        is_const = false
+                    } else {
+                        let kv = val_const(pool, k_slot)
+                        if bj.value.kind(kv) != .String {
+                            is_const = false
+                        } else {
+                            keys.push(val_str(pool, k_slot))
+                            vals.push(v_slot)
+                            i = inst_next_at(arena, i)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !is_const {
+        return bj.jq.ir.gen_noop()
+    }
+    let obj_slot = object_const_vec(mut pool, keys, vals)
+    bj.jq.ir.gen_const(mut arena, obj_slot)
+}
+
