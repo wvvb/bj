@@ -1,0 +1,54 @@
+/// M4 fused fast plan recognition and standalone evaluation for jq filters.
+///
+/// The recognizer inspects compiled bytecode structurally (never by function
+/// name) and produces either `.None` (fall back to the canonical VM) or a
+/// small flat plan over `FastExpr` arena nodes.  Recognition is conservative:
+/// any opcode, helper shape, or multi-output misuse that cannot be proven
+/// safe yields `.None`.
+///
+/// Evaluation is standalone (no VM hooks) and yields through `FastNext`:
+/// values in document order, then `Done`; runtime errors use `Error(payload)`
+/// with the payload already allocated in the document heap.  `Fallback` is
+/// returned only before any value was emitted (in practice only for `.None`
+/// plans or an internal stale constant pool; valid recognized plans reproduce
+/// canonical errors exactly).
+///
+/// Constant materialization copies from `ConstPool.heap` into the document
+/// heap lazily and caches handles in `FastState`, so a state (or `reset`) is
+/// per-document; start a fresh state whenever the document heap is reset.
+namespace bj.jq.fastplan
+
+@derive(Copy, Eq, Show)
+pub enum FastBinOp {
+    Plus,
+    Minus,
+    Multiply,
+    Divide,
+    Mod,
+    Equal,
+    NotEqual,
+    Less,
+    LessEq,
+    Greater,
+    GreaterEq,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FastUnOp {
+    Length,
+    Utf8ByteLength,
+    TypeName,
+    Negate,
+    Not,
+    ToString,
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyAggKind {
+    SortBy,
+    GroupBy,
+    UniqueBy,
+    MinBy,
+    MaxBy,
+}
+
