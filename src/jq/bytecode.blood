@@ -408,3 +408,43 @@ pub fn dump_operation(p: Program, func_id: u64, op_pc: u64) -> str needs { bj.ff
     out
 }
 
+priv fn dump_code_into(
+    p: Program,
+    func_id: u64,
+    indent: i32,
+    mut out: str,
+) needs { bj.ffi.decnumber.DecNumber } {
+    let codelen = match p.funcs.get_view(func_id) {
+        .Some(f) => f.code.len(),
+        .None => return,
+    }
+    let code = match p.funcs.get_view(func_id) {
+        .Some(f) => f.code.view_of(),
+        .None => return,
+    }
+    let pc: u64 = 0
+    while pc < codelen {
+        push_spaces(mut out, indent)
+        dump_operation_into(p, func_id, pc, mut out)
+        out.push("\n")
+        let step = bytecode_operation_length(code, pc)
+        if step == 0 {
+            pc += 1
+        } else {
+            pc += step
+        }
+    }
+}
+
+@derive(Copy)
+priv struct DumpTask {
+    func_id: u64,
+    indent: i32,
+    header: bool,
+    header_index: u64,
+}
+
+/// Exact port of `dump_disassembly`: dumps function body plus recursively
+/// (iterative worklist) each subfunction with its `<name>:<idx>:` header at
+/// the parent's indent and nested contents indented by 2. Returns the text
+/// without the CLI's final blank line.
