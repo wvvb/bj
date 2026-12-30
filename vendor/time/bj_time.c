@@ -8,8 +8,10 @@
  *
  * `bj_time_format_utc` temporarily overwrites the process-global TZ variable
  * and calls tzset() (jq's macOS strftime workaround), restoring the original
- * value afterwards. Like jq, this is not safe concurrently with other
- * timezone-sensitive calls on another thread.
+ * value afterwards. Every shim entry point that reads or writes TZ/locale
+ * state holds `bj_time_lock`, so concurrent shim calls are safe; unrelated
+ * libc time/locale calls outside this shim are still not serialized against
+ * the temporary TZ mutation.
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
