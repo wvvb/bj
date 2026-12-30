@@ -198,3 +198,74 @@ def gen_nested(path: Path) -> None:
         f.write("\n")
 
 
+def gen_ndjson(path: Path) -> None:
+    rng = random.Random(SEED_NDJSON)
+    n = 49_000
+    with atomic_text_writer(path) as f:
+        buf: list[str] = []
+        for i in range(n):
+            rec = make_long_record(rng, i, name_chars=330)
+            buf.append(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+            buf.append("\n")
+            if len(buf) >= 2048:
+                f.write("".join(buf))
+                buf.clear()
+        if buf:
+            f.write("".join(buf))
+
+
+def gen_numbers(path: Path) -> None:
+    rng = random.Random(SEED_NUMBERS)
+    n = 160_000
+    exponents = ["e+100", "e-45", "E+120", "e-300", "e+308", "e-308"]
+    with atomic_text_writer(path) as f:
+        f.write("[")
+        buf: list[str] = []
+        for i in range(n):
+            if i:
+                buf.append(",")
+            kind = rng.random()
+            if kind < 0.25:
+                v = str(rng.randrange(-(10**9), 10**9))
+            elif kind < 0.45:
+                digits = rng.randrange(1, 7)
+                v = f"{rng.uniform(-1e6, 1e6):.{digits}f}"
+            elif kind < 0.78:
+                int_len = rng.randrange(28, 70)
+                int_part = str(rng.randrange(1, 10)) + "".join(
+                    str(rng.randrange(10)) for _ in range(int_len - 1)
+                )
+                frac_len = rng.randrange(12, 28)
+                frac = "".join(str(rng.randrange(10)) for _ in range(frac_len))
+                v = f"{int_part}.{frac}"
+                if rng.random() < 0.5:
+                    v = "-" + v
+                if rng.random() < 0.3:
+                    v += rng.choice(exponents)
+            elif kind < 0.88:
+                mant = f"{rng.randrange(1, 10)}.{rng.randrange(10**6, 10**7)}"
+                v = mant + rng.choice(exponents)
+                if rng.random() < 0.5:
+                    v = "-" + v
+            else:
+                v = rng.choice(
+                    [
+                        "0",
+                        "-0.0",
+                        "1",
+                        "-1",
+                        "1e0",
+                        "1E+0",
+                        "2.5e-10",
+                        "-3.141592653589793238462643383279",
+                    ]
+                )
+            buf.append(v)
+            if len(buf) >= 4096:
+                f.write("".join(buf))
+                buf.clear()
+        if buf:
+            f.write("".join(buf))
+        f.write("]\n")
+
+
