@@ -474,3 +474,58 @@ test "builtins_bind lazy detection walks nested defs and modulemeta" {
         assert !out1.prelude_loaded
         assert !out1.builtins_list_built
 
+        // modulemeta is a native C builtin; its defs list excludes builtins.
+        let r2 = bj.jq.parse.parse_str("modulemeta", "<top-level>")
+        let a2 = r2.arena
+        let c2 = r2.consts
+        let e2 = r2.errors
+        let out2 = builtins_bind_outcome(mut a2, mut c2, mut e2, r2.program)
+        assert e2.is_empty()
+        assert !out2.prelude_loaded
+        assert !out2.builtins_list_built
+
+        // A user-defined builtins/0 shadows the synthesized one.
+        let r3 = bj.jq.parse.parse_str("def builtins: 1; builtins", "<top-level>")
+        let a3 = r3.arena
+        let c3 = r3.consts
+        let e3 = r3.errors
+        let out3 = builtins_bind_outcome(mut a3, mut c3, mut e3, r3.program)
+        assert e3.is_empty()
+        assert !out3.prelude_loaded
+        assert !out3.builtins_list_built
+    }
+}
+
+test "builtins list is only materialized when builtins/0 is referenced" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let r0 = bj.jq.parse.parse_str("map(.)", "<top-level>")
+        let a0 = r0.arena
+        let c0 = r0.consts
+        let e0 = r0.errors
+        let out0 = builtins_bind_outcome(mut a0, mut c0, mut e0, r0.program)
+        assert e0.is_empty()
+        assert out0.prelude_loaded
+        assert !out0.builtins_list_built
+        assert match out0.locfile {
+            .Some(lf) => {
+                lf.fname == "<builtin>" &&
+                    bj.jq.locfile.LocFile.length(lf) == BUILTIN_JQ.len()
+            }
+            .None => false,
+        }
+        let names0 = bj.jq.bind.block_list_funcs(a0, out0.program, true)
+        assert bt_names_has(names0, "map/1")
+        assert !bt_names_has(names0, "builtins/0")
+
+        let r1 = bj.jq.parse.parse_str("builtins", "<top-level>")
+        let a1 = r1.arena
+        let c1 = r1.consts
+        let e1 = r1.errors
+        let out1 = builtins_bind_outcome(mut a1, mut c1, mut e1, r1.program)
+        assert e1.is_empty()
+        assert out1.prelude_loaded
+        assert out1.builtins_list_built
+        let names1 = bj.jq.bind.block_list_funcs(a1, out1.program, true)
+        assert bt_names_has(names1, "builtins/0")
+    }
+}
