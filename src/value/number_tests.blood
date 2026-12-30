@@ -321,3 +321,70 @@ test "fast decimal literals: formats, cached f64, neg/abs, exact compare" {
         assert num_cmp(h, p3, num(num_to_f64(h, p1)? + num_to_f64(h, p2)?))? == .Equal
         assert std.f64.to_bits(num_to_f64(h, p3)?) == std.f64.to_bits(0.1 + 0.2)
 
+        let nz = num_literal(mut h, b"-0.0")?
+        let nz6 = num_literal(mut h, b"-0.000000")?
+        assert fmt_number_value(h, nz)? == "-0.0"
+        assert fmt_number_value(h, nz6)? == "-0.000000"
+        assert std.f64.to_bits(num_to_f64(h, nz)?) == 0x8000000000000000
+        let neg_nz = num_neg(mut h, nz)?
+        let abs_nz = num_abs(mut h, nz)?
+        assert fmt_number_value(h, neg_nz)? == "0.0"
+        assert fmt_number_value(h, abs_nz)? == "0.0"
+        assert std.f64.to_bits(num_to_f64(h, neg_nz)?) == 0x0
+        assert std.f64.to_bits(num_to_f64(h, abs_nz)?) == 0x0
+        assert num_cmp(h, nz, num_literal(mut h, b"0.0")?)? == .Equal
+
+        // Values outside the plain canonical fast layout keep exact fallback.
+        let e = num_literal(mut h, b"1.5E-7")?
+        assert fmt_number_value(h, e)? == "1.5E-7"
+        let tiny = num_literal(mut h, b"0.0000001")?
+        assert fmt_number_value(h, tiny)? == "1E-7"
+        let longplain = num_literal(mut h, b"123456789012345678901234567890.1234567890")?
+        assert fmt_number_value(h, longplain)? == "123456789012345678901234567890.1234567890"
+        assert num_cmp(h, longplain, num_literal(mut h, b"123456789012345678901234567890.1234567891")?)? == .Less
+        assert num_cmp(h, longplain, num_literal(mut h, b"123456789012345678901234567890.1234567890")?)? == .Equal
+    }
+}
+
+test "mixed literal/native comparisons and jq precision quirks" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let exact = num_literal(mut h, b"9007199254740993")?
+        let below = num_literal(mut h, b"9007199254740992")?
+        assert num_cmp(h, exact, below)? == .Greater
+        // Literal vs native compares through f64 (jq double-conversion quirk).
+        assert num_cmp(h, exact, num(9007199254740992.0))? == .Equal
+        let lit01 = num_literal(mut h, b"0.1")?
+        let lit03 = num_literal(mut h, b"0.30000000000000004")?
+        assert num_cmp(h, lit03, num(0.1 + 0.2))? == .Equal
+        assert num_cmp(h, lit01, num(0.1))? == .Equal
+        let lnan = num_literal(mut h, b"NaN")?
+        assert !num_has_literal(lnan)
+        assert num_is_nan(h, lnan)
+        assert num_cmp(h, num(std.f64.NAN), lnan)? == .Greater
+        assert num_cmp(h, lnan, num(1.0))? == .Greater
+    }
+}
+
+test "heap reset clears literal raw and blob storage" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let a = num_literal(mut h, b"1.50")?
+        let b = num_literal(mut h, b"1e123")?
+        let c = num_literal(mut h, b"123456789012345678901234567890.5")?
+        assert num_has_literal(a)
+        assert num_has_literal(b)
+        assert num_has_literal(c)
+        Heap.reset(mut h)
+        assert h.dec_meta.len() == 0
+        assert h.dec_words.len() == 0
+        assert h.dec_raw.len() == 0
+        let d = num_literal(mut h, b"2.500")?
+        match d {
+            .Dec(idx) => assert idx == 0,
+            _ => assert false,
+        }
+        assert fmt_number_value(h, d)? == "2.500"
+    }
+}
+
