@@ -355,3 +355,57 @@ test "regex cache hits, lru eviction, names, errors and cleanup" {
         assert mod_err
         assert cache.len() == 3
 
+        // Cleanup frees regexes + region; cache remains usable afterwards.
+        cache.clear()
+        assert cache.len() == 0
+        cache.clear()
+        let r3 = match match_impl_cached(mut h, mut cache, input, re_a, mods_g, bj.value.Val.False) {
+            .Ok(v) => bj.jq.ops.dump_compact(h, v),
+            .Err(_) => "",
+        }
+        assert r3 == r1
+        assert cache.len() == 1
+        cache.clear()
+        assert cache.len() == 0
+
+        // LRU eviction keeps at most 64 cached compiled regexes.
+        let cache2 = RegexCache.new()
+        let probe = rxt_parse(mut h, "\"x\"")
+        let i: u64 = 0
+        while i < 70 {
+            let pat = "p${i}"
+            let re_p = bj.value.string_from_str(mut h, pat)
+            let ok = false
+            match match_impl_cached(mut h, mut cache2, probe, re_p, mods_null, bj.value.Val.True) {
+                .Ok(v) => ok = v is .False,
+                .Err(_) => {}
+            }
+            assert ok
+            i += 1
+        }
+        assert cache2.len() == 64
+        // p0 was evicted; re-requesting it succeeds and keeps capacity at 64.
+        let re_p0 = bj.value.string_from_str(mut h, "p0")
+        let p0_ok = false
+        match match_impl_cached(mut h, mut cache2, probe, re_p0, mods_null, bj.value.Val.True) {
+            .Ok(v) => p0_ok = v is .False,
+            .Err(_) => {}
+        }
+        assert p0_ok
+        assert cache2.len() == 64
+        // Non-test cached match initializes the reusable region; clear frees it.
+        match match_impl_cached(mut h, mut cache2, input, re_a, mods_g, bj.value.Val.False) {
+            .Ok(_) => assert true,
+            .Err(_) => assert false,
+        }
+        assert cache2.len() == 64
+        cache2.clear()
+        assert cache2.len() == 0
+        // Reusing after clear re-initializes region and regexes.
+        match match_impl_cached(mut h, mut cache2, input, re_a, mods_g, bj.value.Val.False) {
+            .Ok(v) => assert bj.jq.ops.dump_compact(h, v) == r1,
+            .Err(_) => assert false,
+        }
+        cache2.clear()
+    }
+}
