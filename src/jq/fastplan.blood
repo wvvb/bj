@@ -1682,3 +1682,59 @@ priv fn scan_range(
                         stack.push(.E(final_id))
                         pc = ea.next
                         if pc > end {
+                            return .None
+                        }
+                        continue
+                    }
+                    .None => {}
+                }
+                let il = if_layout(p, fid, pc)
+                match il {
+                    .Some(layout) => {
+                        let n = stack.len()
+                        if n == 0 {
+                            return .None
+                        }
+                        let top = stack.get_cloned(n - 1) ?? return .None
+                        if tok_opt(b, top) {
+                            return .None
+                        }
+                        let base_id = match tok_expr(p, mut b, top) {
+                            .Some(x) => x,
+                            .None => return .None,
+                        }
+                        if b_opt(b, base_id) {
+                            return .None
+                        }
+                        let ia = match parse_if_expr_at(p, fid, mut b, layout) {
+                            .Some(x) => x,
+                            .None => return .None,
+                        }
+                        let final_id = if tok_is_identity(top) {
+                            ia.expr
+                        } else {
+                            match subst_expr(p, mut b, ia.expr, base_id) {
+                                .Some(x) => x,
+                                .None => return .None,
+                            }
+                        }
+                        stack.truncate(n - 1)
+                        stack.push(.E(final_id))
+                        pc = ia.next
+                        if pc > end {
+                            return .None
+                        }
+                        continue
+                    }
+                    .None => {}
+                }
+                if !st_dup(mut stack) {
+                    return .None
+                }
+                pc += 1
+            }
+            .Dupn => {
+                return .None
+            }
+            .PushkUnder => {
+                if pc + 2 > end {
