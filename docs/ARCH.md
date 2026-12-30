@@ -334,3 +334,42 @@ Implemented under `src/json/`:
   add targeted API, BOM, NUL, UTF-8/surrogate, offset, escaping, duplicate
   key, and 10000-depth tests.
 
+## Language front-end foundation (M2a1)
+
+Implemented under `src/jq/` (no parser/compiler/VM yet):
+
+- `locfile.blood` (`bj.jq.locfile`): `Location` (`(start, end)` byte offsets,
+  `Location.unknown()` = `(-1, -1)`), `LocFile` (`new`, `from_str`,
+  `source_bytes`, `length`, `line_count`, `get_line`) porting jq's line-start
+  table, and `locate`/`locate_error` exactly matching `locfile_locate`
+  (unknown-location `jq: error: <msg>`, known location with 1-based line/byte
+  column, line clipping, 4-space source/caret lines, tabs and UTF-8 bytes
+  preserved, multi-line token clipping). `CompileErrors` collects formatted
+  messages (`push`, `push_located`, `report`, `report_unknown`, `count`,
+  `message`, `messages`, `summary`); the CLI prints the final summary line.
+- `lex.blood` (`bj.jq.lex`): hand-written byte lexer porting `lexer.l`.
+  `TokenKind` covers every grammar terminal; `token_display_name` matches
+  Bison's `yytname` spellings (`end of file`, `catch`, `'|'`,
+  `INVALID_CHARACTER`). `Token` carries kind, byte `loc`, payload `text`
+  (ident/field/binding/format names, raw numeric literal, decoded/sanitized
+  QQSTRING text) and optional raw lexer `error` message (the token is still
+  returned and lexing continues like jq's `yylex` wrapper). `Lexer` keeps
+  the inclusive/exclusive start-condition stack for paren/bracket/brace,
+  string interpolation, nested strings and comments, including comment
+  backslash-newline/CRLF continuations, mismatched-closer errors without
+  popping, `jv_string_sized` raw string sanitization, and escaped chunks /
+  numeric literals validated through `bj.json.Parser` (`jv_parse_sized`
+  semantics and exact `Invalid escape... (while parsing '...')` messages).
+  EOF location is the last matched rule's span (skipped whitespace/comment
+  matches included), matching flex/Bison.
+- `ir.blood` (`bj.jq.ir`): `Op` (all 43 opcodes in `opcode_list.h` order),
+  `OpInfo` metadata (`op_info`: disassembly name, `OP_HAS_*` flags, length,
+  stack in/out; `op_is_call_pseudo`, `op_is_binder`). `IrArena` stores
+  `Inst` records indexed by `u64` ids (`NONE` sentinel) with linked
+  prev/next ids, branch target, constant slot, symbol, location/locfile id,
+  binding fields, `nformals`/`nactuals`, `subfn`/`arglist` blocks and M2b
+  placeholders (`bytecode_pos`, `compiled`). `Block` is a Copy `(first,last)`
+  pair with `block_join`/`block_append`/`block_take`/`block_take_last`,
+  const detection/resolution through `ConstPool`, and primitives
+  `gen_noop`, `gen_op_simple`, `gen_const`, `gen_error`, `gen_const_global`,
+  `gen_op_pushk_under`, `gen_op_unbound`, `gen_op_var_fresh`,
