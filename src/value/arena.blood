@@ -2054,3 +2054,88 @@ priv fn object_entry_lookup_hash(h: Heap, node: ObjectNode, e: Entry) -> u64 {
     }
 }
 
+/// Deletes every present key in one expected O(len + keys.len()) pass,
+/// preserving relative order. Missing/duplicate keys are harmless; if none
+/// match, the original handle is returned unchanged.
+pub fn object_delete_keys(mut h: Heap, obj: Val, keys: [Val]) -> Val fails { ValueError } {
+    let node = match obj {
+        .Obj(idx) => object_node_at(h, idx) ?? fail ValueError.NotObject,
+        _ => fail ValueError.NotObject,
+    }
+    if keys.len() == 0 {
+        return obj
+    }
+    let cap: u64 = 8
+    while cap < keys.len() * 2 {
+        cap = cap * 2
+    }
+    let set_keys = Vec.filled<Val>(cap, Val.Null)
+    let set_hashes = Vec.filled<u64>(cap, 0)
+    let mask = cap - 1
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let key = keys[ki]
+        let kb = match string_bytes(h, key) {
+            .Some(x) => x,
+            .None => fail ValueError.NotString,
+        }
+        let hash = hash_bytes(h, kb)
+        let bucket = hash & mask
+        let placed = false
+        while !placed {
+            let existing = set_keys.get_cloned(bucket) ?? Val.Null
+            match existing {
+                .Null => {
+                    set_keys[bucket] = key
+                    set_hashes[bucket] = hash
+                    placed = true
+                }
+                _ => {
+                    let eh = set_hashes.get_cloned(bucket) ?? 0
+                    if eh == hash && string_eq_bytes(h, existing, kb) {
+                        placed = true
+                    } else {
+                        bucket = (bucket + 1) & mask
+                    }
+                }
+            }
+        }
+        ki += 1
+    }
+    let matched = false
+    let i: u64 = 0
+    while i < node.len {
+        let e = object_entry_rel(h, node, i)
+        let eh = object_entry_lookup_hash(h, node, e)
+        if key_set_contains(h, set_keys, set_hashes, cap, e.key, eh) {
+            matched = true
+            break
+        }
+        i += 1
+    }
+    if !matched {
+        return obj
+    }
+    let new_off = h.obj_entries.len()
+    let count: u64 = 0
+    i = 0
+    while i < node.len {
+        let e = object_entry_rel(h, node, i)
+        let eh = object_entry_lookup_hash(h, node, e)
+        if !key_set_contains(h, set_keys, set_hashes, cap, e.key, eh) {
+            h.obj_entries.push(e)
+            count += 1
+        }
+        i += 1
+    }
+    if count > HASH_THRESHOLD && node.index_len == 0 && !node.chunked {
+        hash_flat_entries(mut h, new_off, count)
+    }
+    let (index_off, index_len) = build_object_index(mut h, new_off, count)
+    let new_node = h.obj_nodes.len()
+    h.obj_nodes.push(ObjectNode {
+        entry_off: new_off, len: count, index_off, index_len, chunked: false, dir_off: 0,
+    })
+    Val.Obj(new_node)
+}
+
