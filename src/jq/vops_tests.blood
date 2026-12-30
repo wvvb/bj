@@ -432,3 +432,61 @@ test "jv_dels batch deletion, identity, duplicates and reinsert order" {
         exp.push("}")
         assert vt_dump(h, deleted) == exp
 
+        let miss = match jv_dels(mut h, obj, [missing, missing]) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert bj.value.identical(h, miss, obj)
+        let miss_empty = match jv_dels(mut h, empty_obj, [missing]) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert bj.value.identical(h, miss_empty, empty_obj)
+
+        let num1 = bj.value.num(1.0)
+        assert vt_result(jv_dels(mut h, obj, [k0, num1, bj.value.Val.True]), h) ==
+            "ERR:Cannot delete number field of object"
+        assert vt_result(jv_dels(mut h, obj, [bj.value.Val.True, num1]), h) ==
+            "ERR:Cannot delete boolean field of object"
+        assert vt_dump(h, obj) == old_dump
+
+        let reinserted = match jv_set(mut h, deleted, k0, bj.value.num(999.0)) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        let exp_re = "{"
+        i = 0
+        while i < 24 {
+            if i != 0 && i != 5 && i != 23 {
+                exp_re.push("\"k")
+                std.text.push_u64(mut exp_re, i)
+                exp_re.push("\":")
+                std.text.push_u64(mut exp_re, i)
+                exp_re.push(",")
+            }
+            i += 1
+        }
+        exp_re.push("\"k0\":999}")
+        assert vt_dump(h, reinserted) == exp_re
+
+        let json24 = vt_obj_json_n(24)
+        let delpaths_exp = "{"
+        first = true
+        i = 0
+        while i < 24 {
+            if i != 0 && i != 5 && i != 23 {
+                if !first {
+                    delpaths_exp.push(",")
+                }
+                first = false
+                delpaths_exp.push("\"k")
+                std.text.push_u64(mut delpaths_exp, i)
+                delpaths_exp.push("\":")
+                std.text.push_u64(mut delpaths_exp, i)
+            }
+            i += 1
+        }
+        delpaths_exp.push("}")
+        assert vt_delpaths(json24, "[[\"k0\"],[\"k5\"],[\"k23\"],[\"k5\"],[\"missing\"]]") == delpaths_exp
+    }
+}
