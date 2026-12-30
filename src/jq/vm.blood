@@ -704,3 +704,71 @@ priv fn stack_restore(mut vm: Vm) -> u64 {
             }
             let prev = vm.data_stack[dlen - 1].prev
             vm.data_top = prev
+            vm.data_stack.truncate(dlen - 1)
+            vm.phys_count -= 1
+            continue
+        }
+        let flen = vm.frames.len()
+        if flen > 0 && vm.frames[flen - 1].seq == top_seq {
+            if vm.curr_frame.to_u64() != flen - 1 {
+                return NONE
+            }
+            frame_pop(mut vm)
+            continue
+        }
+        return NONE
+    }
+    if !have_fork {
+        return NONE
+    }
+    let fork_idx = vm.fork_top
+    if fork_idx == NONE32 || fork_idx.to_u64() >= vm.forks.len() {
+        return NONE
+    }
+    let fork = vm.forks[fork_idx.to_u64()]
+    vm.data_top = fork.saved_data
+    vm.curr_frame = fork.saved_frame
+    if vm.path_is_array && fork.path_len.to_u64() < vm.path.len() {
+        vm.path.truncate(fork.path_len.to_u64())
+    }
+    vm.value_at_path = fork.value_at_path
+    vm.subexp_nest = fork.subexp_nest
+    vm.fork_top = fork.prev
+    vm.forks.truncate(fork_idx.to_u64())
+    vm.phys_count -= 1
+    if fork.retaddr == NONE32 {
+        NONE
+    } else {
+        fork.retaddr.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frames and closures
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn current_func(vm: Vm) -> u64 {
+    let fr_idx = vm.curr_frame
+    if fr_idx == NONE32 || fr_idx.to_u64() >= vm.frames.len() {
+        return NONE
+    }
+    vm.frames[fr_idx.to_u64()].func.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn frame_level_idx(vm: Vm, level: u32) -> u32 {
+    let fr = vm.curr_frame
+    let i: u32 = 0
+    while i < level && fr != NONE32 {
+        if fr.to_u64() >= vm.frames.len() {
+            return NONE32
+        }
+        fr = vm.frames[fr.to_u64()].env
+        i += 1
+    }
+    fr
+}
+
