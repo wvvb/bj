@@ -641,3 +641,52 @@ test "fastplan corpus keyed arrays" {
     }
 }
 
+test "fastplan corpus tuples formats if binary unary" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let inputs = ["null", "1", "\"x\"", "true", "false", "[]", "[1,2]", "{}", "{\"a\":1,\"b\":2,\"c\":0}", "[{\"a\":1,\"b\":2},{\"a\":3}]"]
+        for src in [
+            "[.a, .b]", "[.a, 1, .b + 1]", "[.]", "[., .a]", "[.a, .]", "[if . then 1 else 2 end]", "[if . then .a else .b end, .c]",
+            "@csv", "@tsv", "@text", "@json", "@base64", "@base64d", "@uri", "@html", "@sh", ". | @csv", "[.a, .b] | @csv",
+            "map(@csv)", "[.[] | @csv]",
+            "if . then 1 else 2 end", "if .a then .b elif .c then .d else .e end", "if . then . else 2 end", "if . then 2 else . end",
+            "if .a then .b else .c end", "(if . then 1 else 2 end) + 3", "length", "utf8bytelength", "type", "tostring", "not",
+            "- .", "- .a", "length + 1", ".a + .b", ".a - .b", ".a * .b", ".a / .b", ".a % .b", ".a == .b", ".a != .b",
+            ".a < .b", ".a <= .b", ".a > .b", ".a >= .b", ".a + 1", "1 + .a", ". - 1", ". * 2", ". / 2", ". % 2",
+            ".a + .b + 1", "(.a + 1) * 2", "-(.a + 1)", ".a == 1", ".a != 1", ".a < 1",
+        ] {
+            fpt_check_same(src, inputs)
+        }
+        fpt_check_same("if .a then .b else .c end", ["1", "null", "{\"a\":true,\"b\":1,\"c\":2}", "{\"a\":false,\"b\":1,\"c\":2}"])
+        fpt_check_same("map(if . > 1 then .a else .b end)", ["[1,2]", "[{\"a\":1,\"b\":2}]"])
+        fpt_check_same(".a / .b", ["{\"a\":1,\"b\":0}", "{\"a\":1,\"b\":2}", "{\"a\":\"x\",\"b\":2}"])
+        fpt_check_same(".a % .b", ["{\"a\":5,\"b\":2}", "{\"a\":5,\"b\":0}", "{\"a\":\"x\",\"b\":2}"])
+        fpt_check_same("length", ["\"αβ\"", "\"\"", "-3", "{\"a\":1,\"b\":2}", "false"])
+        fpt_check_same("utf8bytelength", ["\"αβ\"", "1"])
+        fpt_check_same("tostring", ["\"x\"", "1.2300", "[1,2]", "null"])
+        fpt_check_same("- .", ["1.2300", "\"x\"", "null"])
+        fpt_check_same("@csv", ["[1,\"a,b\",null,true]", "1", "[]"])
+        fpt_check_same("@base64", ["\"abc\"", "1"])
+        fpt_check_same("@base64d", ["\"YWJj\"", "\"!!!\""])
+    }
+}
+
+test "fastplan number semantics and deepish arrays" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let nums = ["1.2300", "1.0000000000000000000000000001", "1e400", "-0.0", "9007199254740993", "1e-400", "0", "-0"]
+        for src in [".", ". + 1", ". * 2", ". - .", ". / .", ". == 1", ". < 2", ". % 2", "tostring", "length", "[.]", "[., 1]", "if . > 0 then 1 else 2 end"] {
+            fpt_check_same(src, nums)
+        }
+        let arr = "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99]"
+        let objarr = "[{\"a\":99},{\"a\":1},{\"a\":50},{\"a\":2},{\"a\":75},{\"a\":3},{\"a\":0}]"
+        fpt_check_same("map(. * 2)", [arr.clone()])
+        fpt_check_same("[.[] | select(. >= 50)] | length", [arr.clone()])
+        fpt_check_same("reduce .[] as $$x (0; . + $$x)", [arr.clone()])
+        fpt_check_same("add", [arr.clone()])
+        fpt_check_same("sort_by(.a)", [objarr.clone()])
+        fpt_check_same("min_by(.a)", [objarr.clone()])
+        fpt_check_same("max_by(.a)", [objarr.clone()])
+        fpt_check_same("map(.a) | add", [objarr.clone()])
+        fpt_check_same("[.[] | select(.a >= 50)] | length", [objarr.clone()])
+    }
+}
+
