@@ -2180,3 +2180,67 @@ pub fn Vm.next(
                                             let buf: [bj.value.Val; 3] = [v1, v2, v3]
                                             let argc = nargs - 1
                                             let ctx = bj.jq.native.NativeCtx {
+                                                path_active: vm.subexp_nest == 0 && vm.path_is_array,
+                                                value_at_path: vm.value_at_path,
+                                                input_available: io.has_input && vm.input_active,
+                                            }
+                                            let out = if id == .Input && io.has_input && vm.input_active {
+                                                bj.jq.native.NativeOutcome {
+                                                    result: input_builtin_result(mut vm, mut heap),
+                                                    path_update: .None,
+                                                }
+                                            } else if id == .Debug && io.has_debug {
+                                                vm.side_effects.push(SideEffect { kind: 0, value: v0 })
+                                                bj.jq.native.NativeOutcome {
+                                                    result: .Value(v0),
+                                                    path_update: .None,
+                                                }
+                                            } else if id == .Stderr && io.has_stderr {
+                                                vm.side_effects.push(SideEffect { kind: 1, value: v0 })
+                                                bj.jq.native.NativeOutcome {
+                                                    result: .Value(v0),
+                                                    path_update: .None,
+                                                }
+                                            } else {
+                                                sync_io_input(vm, mut io)
+                                                bj.jq.native.call(mut heap, id, v0, buf[0..argc], ctx, io)
+                                            }
+                                            match out.result {
+                                                .Value(v) => {
+                                                    match out.path_update {
+                                                        .None => {}
+                                                        .Extend { path: p, value: pv } => {
+                                                            path_extend(mut vm, heap, p, pv)
+                                                        }
+                                                    }
+                                                    stack_push(mut vm, v)
+                                                    Flow.Continue
+                                                }
+                                                .Empty => Flow.Backtrack,
+                                                .Error(payload) => {
+                                                    set_error(mut vm, payload)
+                                                    Flow.Backtrack
+                                                }
+                                                .Halt { code: hc, has_code, msg: hm, has_msg } => {
+                                                    vm.halted = true
+                                                    vm.has_exit_code = has_code
+                                                    vm.exit_code = hc
+                                                    vm.has_error_message = has_msg
+                                                    vm.error_message = hm
+                                                    stack_push(mut vm, bj.value.Val.True)
+                                                    Flow.Halted
+                                                }
+                                            }
+                                        }
+                                    }
+                                    }
+                                }
+                            }
+                            }
+                        }
+                    }
+                    OP_CALL_JQ | OP_TAIL_CALL_JQ => {
+                        let is_tail = raw == OP_TAIL_CALL_JQ
+                        let input = stack_pop(mut vm)
+                        let nclosures = code_at(vm.cache, base, flen, pc).to_u64()
+                        pc += 1
