@@ -554,3 +554,18 @@ test "vm pinned constants reset_to and copy-on-write across documents" {
             assert bj.value.Heap.byte_len(heapf) == pinned_f
             k += 1
         }
+        // A pinned object returned through STORE_GLOBAL/LOADK is reused
+        // directly: no per-document constant clone or arena growth.
+        let parsed_short = bj.jq.parse.parse_str("$$cfg", "<top-level>")
+        let args_short = bj.jq.compile.CompileArgs.new()
+        args_short.use_process_env(false)
+        let sob = std.bytes.of_str("{\"a\":1,\"b\":[2,3]}")
+        match parsed_short.consts.add_json(sob.view_of()) {
+            .Ok(slot) => args_short.set_named("cfg", slot),
+            .Err(_) => {}
+        }
+        let cs = bj.jq.compile.jq_compile(move parsed_short, args_short)
+        assert cs.is_ok()
+        let vms = Vm.new(move cs.program)
+        let hs = bj.value.Heap.new()
+        let ms = vms.pin_constants(mut hs)
