@@ -301,3 +301,55 @@ pub fn build_compile_args(
         .Err(_) => pool.add_null(),
     }
 
+    let final_names = Vec.new<str>()
+    let final_slots = Vec.new<u64>()
+    let has_args = false
+    let has_cfg = false
+    let fi: u64 = 0
+    while fi < user_names.len() {
+        let name = user_names[fi].clone()
+        if name == "ARGS" {
+            final_names.push(name)
+            final_slots.push(args_slot)
+            has_args = true
+        } else {
+            final_names.push(name)
+            final_slots.push(user_slots[fi])
+        }
+        if user_names[fi] == "JQ_BUILD_CONFIGURATION" {
+            has_cfg = true
+        }
+        fi += 1
+    }
+    if !has_args {
+        final_names.push("ARGS")
+        final_slots.push(args_slot)
+    }
+    if !has_cfg {
+        let cb = std.bytes.of_str(bj.cli.options.JQ_CONFIG)
+        let cfg_slot = pool.add_string(cb.view_of())
+        final_names.push("JQ_BUILD_CONFIGURATION")
+        final_slots.push(cfg_slot)
+    }
+    let cargs = bj.jq.compile.CompileArgs.new()
+    let ai: u64 = 0
+    while ai < final_names.len() {
+        cargs.set_named(final_names[ai].clone(), final_slots[ai])
+        ai += 1
+    }
+    cargs
+}
+
+priv fn drain_top_input_errors(mut vm: bj.jq.vm.Vm) needs { std.sys.Stdio } {
+    let running = true
+    while running {
+        match vm.take_input_error() {
+            .Some(msg) => {
+                write_stderr_text(msg)
+                write_stderr_text("\n")
+            }
+            .None => running = false,
+        }
+    }
+}
+
