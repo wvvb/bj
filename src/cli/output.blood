@@ -108,3 +108,60 @@ pub fn OutputConfig.from_print(print: bj.json.PrintOptions) -> OutputConfig {
     }
 }
 
+priv fn push_sgr(code: str, mut out: std.bytes.Bytes) {
+    out.push_bytes(b"\x1b[")
+    out.push_str(code)
+    out.push_byte('m')
+}
+
+priv fn push_reset(mut out: std.bytes.Bytes) {
+    out.push_bytes(b"\x1b[0m")
+}
+
+/// Dumps via `bj.json.dump_colored`, ignoring the unreachable `ValueError`
+/// for malformed internal numeric handles (valid jq values always format).
+priv fn dump_quiet(
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    opts: bj.json.PrintOptions,
+    color: bool,
+    palette: bj.json.ColorPalette,
+    mut out: std.bytes.Bytes,
+) needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.json.dump_colored(h, v, opts, color, palette, mut out)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len()
+}
+
+/// Appends the exact output bytes and newline/NUL framing of `main.c
+/// process()` for one jq result value.
+pub fn append_result(
+    mut out: std.bytes.Bytes,
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    cfg: OutputConfig,
+) -> Result<bool, OutputError> needs { bj.ffi.decnumber.DecNumber } {
+    // main.c's -j and --raw-output0 both set RAW_OUTPUT | RAW_NO_LF.
+    let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
+    let no_lf = cfg.join_output || cfg.raw_output0
+    let falsy = false
+    if raw && bj.value.kind(v) == .String {
+        if cfg.print.ascii_only {
+            // jq: jv_dumpf(result, stdout, JV_PRINT_ASCII) (no dumpopts).
+            let ascii_opts = bj.json.PrintOptions {
+                pretty: false,
+                indent: 2,
+                tab: false,
+                sort_keys: false,
+                ascii_only: true,
+            }
+            dump_quiet(h, v, ascii_opts, false, cfg.palette, mut out)
+        } else {
+            match bj.value.string_bytes(h, v) {
+                .Some(bytes) => {
+                    if cfg.raw_output0 && has_nul(bytes) {
