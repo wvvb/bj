@@ -2195,3 +2195,64 @@ priv fn sorted_object_entries(h: Heap, node: ObjectNode) -> Vec<u64> {
     ids
 }
 
+pub fn object_keys_sorted(h: Heap, obj: Val) -> Option<Vec<Val>> {
+    let node = match obj {
+        .Obj(idx) => object_node_at(h, idx) ?? return .None,
+        _ => return .None,
+    }
+    let ids = sorted_object_entries(h, node)
+    let keys = Vec.with_capacity<Val>(ids.len())
+    let i: u64 = 0
+    while i < ids.len() {
+        let rel = ids[i]
+        let e = object_entry_rel(h, node, rel)
+        keys.push(e.key)
+        i += 1
+    }
+    .Some(keys)
+}
+
+pub fn ObjectBuilder.new() -> ObjectBuilder {
+    ObjectBuilder {
+        entries: Vec.new<BuilderEntry>(),
+        index: Vec.new<u64>(),
+        live: 0,
+    }
+}
+
+pub fn ObjectBuilder.len(b: ObjectBuilder) -> u64 {
+    b.live
+}
+
+pub fn ObjectBuilder.clear(mut b: ObjectBuilder) {
+    b.entries.clear()
+    b.index.clear()
+    b.live = 0
+}
+
+/// True when a cleared builder's retained capacity is small enough for the
+/// parser's shared pool; oversized builders are dropped instead of pinned.
+pub fn ObjectBuilder.poolable(b: ObjectBuilder) -> bool {
+    b.entries.cap() <= 1024 && b.index.cap() <= 2048
+}
+
+priv fn builder_entry_at(b: ObjectBuilder, idx: u64) -> BuilderEntry {
+    match b.entries.get_view(idx) {
+        .Some(e) => BuilderEntry { key: e.key, value: e.value, hash: e.hash, alive: e.alive },
+        .None => BuilderEntry { key: Val.Null, value: Val.Null, hash: 0, alive: false },
+    }
+}
+
+// Linear lookup for small/indexless builders: no SipHash, only key bytes.
+priv fn builder_locate_small(b: ObjectBuilder, h: Heap, key_bytes: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < b.entries.len() {
+        let e = builder_entry_at(b, i)
+        if e.alive && string_eq_bytes(h, e.key, key_bytes) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
