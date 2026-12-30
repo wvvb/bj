@@ -1,0 +1,57 @@
+namespace bj.jq.compile
+
+priv fn ct_compile(src: str) -> CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let args = CompileArgs.new()
+    args.use_process_env(false)
+    jq_compile(move bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+priv fn ct_disasm(src: str) -> str needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let r = ct_compile(src)
+    if !r.is_ok() {
+        return ""
+    }
+    bj.jq.bytecode.dump_disassembly(r.program, 0)
+}
+
+priv fn ct_newlines(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\n' {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn ct_prog_with_code(move code: Vec<u16>) -> bj.jq.bytecode.Program {
+    let funcs = Vec.new<bj.jq.bytecode.Bytecode>()
+    funcs.push(bj.jq.bytecode.Bytecode {
+        code,
+        constants: Vec.new<u64>(),
+        nlocals: 1,
+        nclosures: 0,
+        params: Vec.new<str>(),
+        locals: Vec.new<str>(),
+        name: "",
+        parent: -1,
+        nsubfunctions: 0,
+        subfunctions: Vec.new<u64>(),
+    })
+    bj.jq.bytecode.Program {
+        funcs,
+        root: 0,
+        cfuncs: Vec.new<bj.jq.bytecode.CFunc>(),
+        consts: bj.jq.ops.ConstPool.new(),
+    }
+}
+
+priv fn ct_first_code(prog: bj.jq.bytecode.Program) -> u16 {
+    match prog.funcs.get_view(0) {
+        .Some(f) => f.code.get_cloned(0) ?? 0,
+        .None => 0,
+    }
+}
+
