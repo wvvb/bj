@@ -1394,3 +1394,76 @@ test "clone_into preserves raw and lazy literal representations" {
     }
 }
 
+test "string_from_valid_utf8 appends ASCII, valid multibyte and NUL" {
+    let h = Heap.new()
+    let s0 = string_from_valid_utf8(mut h, b"")
+    assert (string_len(h, s0) ?? 99u64) == 0u64
+    match string_bytes(h, s0) {
+        .Some(b) => assert b == b"",
+        .None => assert false,
+    }
+    let s1 = string_from_valid_utf8(mut h, b"hello")
+    assert (string_len(h, s1) ?? 0u64) == 5u64
+    assert vt_string(h, s1) == "hello"
+    match string_bytes(h, s1) {
+        .Some(b) => assert b == b"hello",
+        .None => assert false,
+    }
+    let utf8: [u8] = b"caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80"
+    let s2 = string_from_valid_utf8(mut h, utf8)
+    assert (string_len(h, s2) ?? 0u64) == utf8.len()
+    assert (string_codepoint_len(h, s2) ?? 0u64) == 8u64
+    match string_bytes(h, s2) {
+        .Some(b) => assert b == utf8,
+        .None => assert false,
+    }
+    let s3 = string_from_valid_utf8(mut h, b"a\x00b")
+    assert (string_len(h, s3) ?? 0u64) == 3u64
+    match string_bytes(h, s3) {
+        .Some(b) => assert b == b"a\x00b",
+        .None => assert false,
+    }
+    assert string_cmp(h, s1, s1)? == .Equal
+    assert string_cmp(h, s0, s1)? == .Less
+}
+
+test "lazy ObjectBuilder small object dedupe/update/delete/reinsert" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let h = Heap.new()
+    let b = ObjectBuilder.new()
+    let ka = string_from_str(mut h, "a")
+    let kab = string_from_str(mut h, "ab")
+    let kac = string_from_str(mut h, "ac")
+    let kad = string_from_str(mut h, "ad")
+    object_builder_set(mut b, h, ka, num(1.0))?
+    object_builder_set(mut b, h, kab, num(2.0))?
+    object_builder_set(mut b, h, kac, num(3.0))?
+    assert ObjectBuilder.len(b) == 3
+    assert vt_token(h, object_builder_get(b, h, kab)? ?? null())? == "2"
+    assert object_builder_get(b, h, kad)?.is_none()
+
+    // Duplicate updates in place; same-length distinct keys stay distinct.
+    object_builder_set(mut b, h, ka, num(10.0))?
+    object_builder_set(mut b, h, string_from_str(mut h, "a"), num(11.0))?
+    assert ObjectBuilder.len(b) == 3
+    assert vt_token(h, object_builder_get(b, h, ka)? ?? null())? == "11"
+    assert vt_token(h, object_builder_get(b, h, kac)? ?? null())? == "3"
+
+    // Delete then reinsert appends at the end (tombstone semantics).
+    assert object_builder_delete(mut b, h, kab)?
+    assert !object_builder_delete(mut b, h, kab)?
+    assert ObjectBuilder.len(b) == 2
+    assert object_builder_get(b, h, kab)?.is_none()
+    object_builder_set(mut b, h, kab, num(20.0))?
+    assert ObjectBuilder.len(b) == 3
+    let o = object_finish(mut h, b)
+    assert (object_len(h, o) ?? 0u64) == 3u64
+    assert vt_string(h, object_key_at(h, o, 0) ?? null()) == "a"
+    assert vt_string(h, object_key_at(h, o, 1) ?? null()) == "ac"
+    assert vt_string(h, object_key_at(h, o, 2) ?? null()) == "ab"
+    assert vt_token(h, object_get(h, o, ka) ?? null())? == "11"
+    assert vt_token(h, object_get(h, o, kac) ?? null())? == "3"
+    assert vt_token(h, object_get(h, o, kab) ?? null())? == "20"
+    }
+}
+
