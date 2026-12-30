@@ -343,3 +343,80 @@ test "native f64 formatting differential corpus ({len(f64_records)} cases from r
     assert count == {len(f64_records)}u64
 }}
 
+test "literal parse/format differential corpus ({len(lit_records)} cases from reference)" {{
+    provide {{ bj.ffi.decnumber.DecNumber }} {{
+        let h = Heap.new()
+        let lines = LITERAL_CORPUS.split("\\n")
+        let count: u64 = 0
+        for line in lines {{
+            if line.len() > 0 {{
+                let parts = line.split(" ")
+                let tok = parts[0]
+                let expected = parts[1]
+                let bytes = std.bytes.of_str(tok)
+                match (try num_literal(mut h, bytes)) {{
+                    .Ok(v) => {{
+                        assert expected != "INVALID"
+                        let out = std.bytes.Bytes.new()
+                        format_number(h, v, mut out)?
+                        assert out.to_str()? == expected
+                    }}
+                    .Err(_) => {{
+                        assert expected == "INVALID"
+                    }}
+                }}
+                count += 1
+            }}
+        }}
+        assert count == {len(lit_records)}u64
+    }}
+}}
+
+test "literal to f64 differential corpus ({len(lit_f64_records)} cases from reference)" {{
+    provide {{ bj.ffi.decnumber.DecNumber }} {{
+        let h = Heap.new()
+        let lines = LITERAL_F64_CORPUS.split("\\n")
+        let count: u64 = 0
+        for line in lines {{
+            if line.len() > 0 {{
+                let parts = line.split(" ")
+                let tok = parts[0]
+                let expected = parts[1]
+                let bytes = std.bytes.of_str(tok)
+                let v = num_literal(mut h, bytes)?
+                let f = num_to_f64(h, v)?
+                let got = formatted_native(f)?
+                assert got == expected
+                count += 1
+            }}
+        }}
+        assert count == {len(lit_f64_records)}u64
+    }}
+}}
+
+test "literal neg/abs differential corpus ({len(neg_abs_records)} cases from reference)" {{
+    provide {{ bj.ffi.decnumber.DecNumber }} {{
+        let h = Heap.new()
+        let lines = LITERAL_NEG_ABS_CORPUS.split("\\n")
+        let count: u64 = 0
+        for line in lines {{
+            if line.len() > 0 {{
+                let parts = line.split(" ")
+                let tok = parts[0]
+                let bytes = std.bytes.of_str(tok)
+                let v = num_literal(mut h, bytes)?
+                let nv = num_neg(mut h, v)?
+                let av = num_abs(mut h, v)?
+                if num_has_literal(v) {{
+                    assert num_has_literal(nv)
+                    assert num_has_literal(av)
+                }}
+                assert formatted_dec(h, nv)? == parts[1]
+                assert formatted_dec(h, av)? == parts[2]
+                count += 1
+            }}
+        }}
+        assert count == {len(neg_abs_records)}u64
+    }}
+}}
+
