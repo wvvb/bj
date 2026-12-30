@@ -626,3 +626,53 @@ priv fn string_repeat(mut h: bj.value.Heap, s: bj.value.Val, count: i64) -> Resu
     .Ok(v)
 }
 
+pub fn binop_multiply(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ka = bj.value.kind(a)
+    let kb = bj.value.kind(b)
+    if ka == .Number && kb == .Number {
+        return .Ok(bj.value.num(num_f64(h, a) * num_f64(h, b)))
+    }
+    if (ka == .String && kb == .Number) || (ka == .Number && kb == .String) {
+        let sv = if ka == .String { a } else { b }
+        let nv = if ka == .Number { a } else { b }
+        let d = num_f64(h, nv)
+        let count: i64 = if d < 0.0 || std.f64.is_nan(d) {
+            -1
+        } else if d > 2147483647.0 {
+            2147483647
+        } else {
+            d.to_i64()
+        }
+        return string_repeat(mut h, sv, count)
+    }
+    if ka == .Object && kb == .Object {
+        return object_merge_recursive(mut h, a, b)
+    }
+    .Err(type_error2(h, a, b, "cannot be multiplied"))
+}
+
+priv struct MergeFrame {
+    ob: bj.value.ObjectBuilder,
+    b: bj.value.Val,
+    b_len: u64,
+    idx: u64,
+    depth: u64,
+    pending_key: bj.value.Val,
+}
+
+priv fn builder_from_object(h: bj.value.Heap, a: bj.value.Val) -> Result<bj.value.ObjectBuilder, str> {
+    let ob = bj.value.ObjectBuilder.new()
+    let alen = bj.value.object_len(h, a) ?? 0
+    let i: u64 = 0
+    while i < alen {
+        let k = bj.value.object_key_at(h, a, i) ?? bj.value.Val.Null
+        let v = bj.value.object_value_at(h, a, i) ?? bj.value.Val.Null
+        match (try bj.value.object_builder_set(mut ob, h, k, v)) {
+            .Ok(_) => {}
+            .Err(_) => return .Err("Object too big"),
+        }
+        i += 1
+    }
+    .Ok(ob)
+}
+
