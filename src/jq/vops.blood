@@ -187,3 +187,83 @@ priv fn array_indexes(
     .Ok(bj.value.array_finish(mut h, ob))
 }
 
+/// Port of `jv_get`: object[string], array[number] (NaN -> null, float
+/// truncation, negative indexes, out of range -> null), array/string[object
+/// slice], array[array] subsequence indexes, null[string|number|object] ->
+/// null, and exact `Cannot index ...` errors otherwise.
+pub fn jv_get(
+    mut h: bj.value.Heap,
+    t: bj.value.Val,
+    k: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let tk = bj.value.kind(t)
+    let kk = bj.value.kind(k)
+    if tk == .Object && kk == .String {
+        return .Ok(bj.value.object_get(h, t, k) ?? bj.value.Val.Null)
+    }
+    if tk == .Array && kk == .Number {
+        if bj.value.num_is_nan(h, k) {
+            return .Ok(bj.value.Val.Null)
+        }
+        let didx = num_value(h, k)
+        let idx0 = clamp_i32(didx)
+        let len = (bj.value.array_len(h, t) ?? 0).to_i64()
+        let idx = if idx0 < 0 { idx0 + len } else { idx0 }
+        if idx < 0 || idx >= len {
+            return .Ok(bj.value.Val.Null)
+        }
+        return .Ok(bj.value.array_get(h, t, idx.to_u64()) ?? bj.value.Val.Null)
+    }
+    if tk == .Array && kk == .Object {
+        let s = match parse_slice(mut h, t, k) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(slice_array(mut h, t, s))
+    }
+    if tk == .String && kk == .Object {
+        let s = match parse_slice(mut h, t, k) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(slice_string(mut h, t, s))
+    }
+    if tk == .Array && kk == .Array {
+        return array_indexes(mut h, t, k)
+    }
+    if tk == .Null && (kk == .String || kk == .Number || kk == .Object) {
+        return .Ok(bj.value.Val.Null)
+    }
+    .Err(cannot_index_msg(h, t, k))
+}
+
+/// Port of `jv_has`.
+pub fn jv_has(
+    h: bj.value.Heap,
+    t: bj.value.Val,
+    k: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let tk = bj.value.kind(t)
+    let kk = bj.value.kind(k)
+    if tk == .Null {
+        return .Ok(bj.value.bool_val(false))
+    }
+    if tk == .Object && kk == .String {
+        return .Ok(bj.value.bool_val(bj.value.object_get(h, t, k).is_some()))
+    }
+    if tk == .Array && kk == .Number {
+        if bj.value.num_is_nan(h, k) {
+            return .Ok(bj.value.bool_val(false))
+        }
+        let idx = clamp_i32(num_value(h, k))
+        if idx < 0 {
+            return .Ok(bj.value.bool_val(false))
+        }
+        let len = (bj.value.array_len(h, t) ?? 0).to_i64()
+        return .Ok(bj.value.bool_val(idx < len))
+    }
+    let tname = bj.value.type_name(t)
+    let kname = bj.value.type_name(k)
+    .Err("Cannot check whether ${tname} has a ${kname} key")
+}
+
