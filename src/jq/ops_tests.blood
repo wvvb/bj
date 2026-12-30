@@ -282,3 +282,60 @@ test "large array subtraction fast path preserves jq equality" {
         assert (bj.value.array_len(h, res2) ?? 99u64) == 4u64
         assert dump_compact(h, res2) == "[1.0000000000000000001,1.0000000000000000001,1.0000000000000000001,1.0000000000000000001]"
 
+        let native_b = bj.value.ArrayBuilder.new()
+        k = 0
+        while k < 8 {
+            bj.value.ArrayBuilder.push(mut native_b, bj.value.num(1.0))
+            k += 1
+        }
+        let nb = bj.value.array_finish(mut h, native_b)
+        let res3 = ot_ok(binop_minus(mut h, ma, nb))
+        assert dump_compact(h, res3) == "[]"
+    }
+}
+
+priv fn pool_obj_pair(mut h: bj.value.Heap) -> (bj.value.Val, bj.value.Val) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    let ob = bj.value.ObjectBuilder.new()
+    let ka = bj.value.string_from_str(mut h, "a")
+    let ob_in = bj.value.ObjectBuilder.new()
+    let kb = bj.value.string_from_str(mut h, "b")
+    bj.value.object_builder_set(mut ob_in, h, kb, bj.value.num(1.0))?
+    let inner = bj.value.object_finish(mut h, ob_in)
+    bj.value.object_builder_set(mut ob, h, ka, inner)?
+    let left = bj.value.object_finish(mut h, ob)
+
+    let ob2 = bj.value.ObjectBuilder.new()
+    let ka2 = bj.value.string_from_str(mut h, "a")
+    let ob_in2 = bj.value.ObjectBuilder.new()
+    let kc = bj.value.string_from_str(mut h, "c")
+    bj.value.object_builder_set(mut ob_in2, h, kc, bj.value.num(2.0))?
+    let inner2 = bj.value.object_finish(mut h, ob_in2)
+    bj.value.object_builder_set(mut ob2, h, ka2, inner2)?
+    let right = bj.value.object_finish(mut h, ob2)
+    (left, right)
+}
+
+priv fn ot_chain(mut h: bj.value.Heap, depth: u64) -> bj.value.Val fails { bj.value.ValueError } {
+    let cur = bj.value.object_new(mut h)
+    let i: u64 = 0
+    while i < depth {
+        let ob = bj.value.ObjectBuilder.new()
+        let k = bj.value.string_from_str(mut h, "a")
+        bj.value.object_builder_set(mut ob, h, k, cur)?
+        cur = bj.value.object_finish(mut h, ob)
+        i += 1
+    }
+    cur
+}
+
+test "recursive object merge depth limit matches jq" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let d10000 = ot_chain(mut h, 10000)?
+        let merged = ot_ok(binop_multiply(mut h, d10000, d10000))
+        assert bj.value.kind(merged) == .Object
+        let d10001 = ot_chain(mut h, 10001)?
+        assert ot_err(binop_multiply(mut h, d10001, d10001)) == "Object merge too deep"
+    }
+}
+
