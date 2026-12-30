@@ -26,3 +26,29 @@ Blood-language reimplementation of **jq 1.8.2**, targeting a drop-in `jq` CLI
 - Reference jq 1.8.2 binary: `.ref/jq-1.8.2` (gitignored).
 - Upstream jq-1.8.2 source checkout: `/tmp/jq-1.8.2` (tag `jq-1.8.2`).
 
+## Commands
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood check
+blood test
+blood build -o jq
+./jq --version
+scripts/run-upstream-tests.sh              # against ./jq
+JQ=.ref/jq-1.8.2 scripts/run-upstream-tests.sh  # validates harness
+```
+
+## Layout
+
+- `package.blood` — Blood package manifest, FFI symbols, C sources/flags.
+- `src/main.blood` — M0 placeholder CLI.
+- `src/value/` — M1a value arena, numbers, UTF-8 helpers, value corpus/tests.
+- `src/json/` — M1b incremental JSON parser, jq-compatible serializer, tests.
+- `src/ffi/onig.blood`, `src/ffi/decnumber.blood` — FFI bindings + smoke tests.
+- `vendor/oniguruma/`, `vendor/decNumber/` — pinned vendored C dependencies.
+- `tests/upstream/` — verbatim jq 1.8.2 test tree.
+- `scripts/run-upstream-tests.sh` — upstream suite runner.
+- `scripts/gen-value-cases.sh`, `scripts/gen-json-cases.sh` — regenerate the
+  committed value/JSON differential corpora from `.ref/jq-1.8.2`.
+- `docs/PLAN.md` — locked decisions, milestones, test inventory/mechanics.
+- `docs/ARCH.md` — target Blood architecture.
