@@ -163,7 +163,11 @@ static void bj_set_tm_yday(struct tm *tm) {
 }
 
 /* jq main.c startup locale setup (also makes LC_ALL month/day names work). */
-void bj_time_setlocale(void) { (void)setlocale(LC_ALL, ""); }
+void bj_time_setlocale(void) {
+  pthread_mutex_lock(&bj_time_lock);
+  (void)setlocale(LC_ALL, "");
+  pthread_mutex_unlock(&bj_time_lock);
+}
 
 /* jq f_now: gettimeofday seconds with microsecond fraction. */
 double bj_time_now(void) {
