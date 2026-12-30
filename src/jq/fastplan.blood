@@ -840,3 +840,49 @@ priv fn validate_keyed_func(p: bj.jq.bytecode.Program, fid: u64) -> Option<KeyAg
     .Some(kind)
 }
 
+/// Validates the `add` arity-0 wrapper function:
+/// `CALL_JQ reduce_helper @lambda(EACH); RET`.  Returns the init const slot
+/// (null) from the reduce helper.
+priv fn validate_add_wrapper(p: bj.jq.bytecode.Program, fid: u64) -> Option<u64> {
+    if func_params_len(p, fid) != 0 || func_nclosures(p, fid) != 0 {
+        return .None
+    }
+    if code_len(p, fid) != 7 {
+        return .None
+    }
+    if code_at(p, fid, 0) != OP_CALL_JQ || code_at(p, fid, 1) != 1 {
+        return .None
+    }
+    let helper = match resolve_target(p, fid, code_at(p, fid, 2), code_at(p, fid, 3)) {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    let lam = match resolve_target(p, fid, code_at(p, fid, 4), code_at(p, fid, 5)) {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    if code_at(p, fid, 6) != OP_RET {
+        return .None
+    }
+    if func_params_len(p, lam) != 0 || func_nclosures(p, lam) != 0 {
+        return .None
+    }
+    if code_len(p, lam) != 2 || code_at(p, lam, 0) != OP_EACH || code_at(p, lam, 1) != OP_RET {
+        return .None
+    }
+    // Validate reduce helper shape with closure-param stream and op Plus.
+    if func_params_len(p, helper) != 1 || func_nclosures(p, helper) != 1 {
+        return .None
+    }
+    if code_len(p, helper) != 36 {
+        return .None
+    }
+    if code_at(p, helper, 0) != OP_DUP || code_at(p, helper, 1) != OP_LOADK {
+        return .None
+    }
+    let init_slot = match const_slot_at(p, helper, code_at(p, helper, 2).to_u64()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if code_at(p, helper, 3) != OP_STOREV || code_at(p, helper, 4) != 0 {
+        return .None
