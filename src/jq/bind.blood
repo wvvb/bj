@@ -1,0 +1,62 @@
+/// Parser-time and linker binding helpers ported from jq 1.8.2 `compile.c`
+/// (`block_bind_subblock_inner`, `block_bind_subblock`, `block_bind_each`,
+/// `block_bind`, `block_bind_referenced`, `block_bind_library`,
+/// `block_bind_self`, `block_drop_unreferenced`, `block_take_imports`,
+/// `block_list_funcs`, `gen_cbinding`, plus the small predicate helpers
+/// parser.y / the linker rely on).
+///
+/// Public API (namespace `bj.jq.bind`):
+/// * `block_bind_subblock(arena, binder, body, bindflags, break_distance)`:
+///   binds single-instruction `binder` into `body` (including nested
+///   `subfn`/`arglist` blocks), returning the number of references bound.
+///   Like jq's `block_bind_subblock`, the top-level out-parameter is unused.
+///   `block_bind_subblock_inner` is the same entry point (jq's inner helper
+///   with the out-pointer dropped).
+/// * `block_bind_each`, `block_bind`, `block_bind_referenced`,
+///   `block_bind_self`, `block_bind_library` (name-prefixed `lib::` binding
+///   with `STORE_GLOBAL` flag override; returns body without joining).
+/// * `block_mark_referenced`, `block_drop_unreferenced`: worklist
+///   reachability from instructions at/after `TOP` followed by dropping
+///   unreferenced self-bound top-level definitions.
+/// * `block_list_funcs`, `block_take_imports`, `gen_cbinding`.
+/// * `block_has_only_binders`, `block_has_only_binders_and_imports`,
+///   `block_has_main`.
+///
+/// Binding walks instruction linked lists with an explicit stack so deeply
+/// nested closures/argument lists do not consume Blood call stack.
+namespace bj.jq.bind
+
+@derive(Copy)
+priv struct BindFrame {
+    cur: u64,
+    break_distance: i32,
+    parent_inst: u64,
+    pending_inst: u64,
+    found: bool,
+}
+
+/// Port of `block_bind_subblock_inner` without the top-level `any_unbound`
+/// out pointer (its value is never observed; `block_bind_subblock` discards
+/// it). Returns the number of references bound to `binder`.
+pub fn block_bind_subblock_inner(
+    mut arena: bj.jq.ir.IrArena,
+    binder: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+    bindflags: i32,
+    break_distance: i32,
+) -> i32 {
+    if binder.first == bj.jq.ir.NONE {
+        return 0
+    }
+    let binder_id = binder.first
+    let binder_symbol = bj.jq.ir.inst_symbol(arena, binder_id)
+    let binder_nformals = bj.jq.ir.inst_nformals(arena, binder_id)
+    let binder_is_anonlabel = binder_symbol.starts_with("*anonlabel")
+    // `binder.first->bound_by = binder.first` (idempotent in jq).
+    bj.jq.ir.set_inst_bound_by(mut arena, binder_id, binder_id)
+    let want = bindflags & ~bj.jq.ir.OP_BIND_WILDCARD
+    let frames = Vec.new<BindFrame>()
+    frames.push(BindFrame {
+        cur: body.first,
+        break_distance,
+        parent_inst: bj.jq.ir.NONE,
