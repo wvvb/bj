@@ -553,3 +553,64 @@ priv fn emit_function(
     (code, constants, nlocals)
 }
 
+/// Compiles the bound IR block into `funcs`/`cfuncs`. Returns the root error
+/// count added (also recorded in `errors`).
+priv fn compile_tree(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    locfiles: Vec<bj.jq.locfile.LocFile>,
+    args: CompileArgs,
+    root_block: bj.jq.ir.Block,
+    mut funcs: Vec<bj.jq.bytecode.Bytecode>,
+    mut cfuncs: Vec<bj.jq.bytecode.CFunc>,
+) -> i32 needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let env_cache = EnvCache { built: false, slot: 0 }
+    let (root_expanded, root_expand_errs) = expand_block(
+        mut arena,
+        mut pool,
+        mut errors,
+        locfiles,
+        args,
+        mut env_cache,
+        root_block,
+    )
+    let ret_block = bj.jq.ir.gen_op_simple(mut arena, .Ret)
+    let root_b = bj.jq.ir.block_join(mut arena, root_expanded, ret_block)
+    funcs.push(bj.jq.bytecode.Bytecode {
+        code: Vec.new<u16>(),
+        constants: Vec.new<u64>(),
+        nlocals: 0,
+        nclosures: 0,
+        params: Vec.new<str>(),
+        locals: Vec.new<str>(),
+        name: "",
+        parent: -1,
+        nsubfunctions: 0,
+        subfunctions: Vec.new<u64>(),
+    })
+    let frames = Vec.new<CompileFrame>()
+    frames.push(CompileFrame {
+        func_id: 0,
+        phase: 0,
+        b: root_b,
+        scan: root_b.first,
+        errors: root_expand_errs,
+        pos: 0,
+        var_idx: 0,
+    })
+    let root_errors: i32 = 0
+    let running = true
+    while running {
+        let fi = frames.len() - 1
+        let frame = match frames.get_cloned(fi) {
+            .Some(f) => f,
+            .None => CompileFrame {
+                func_id: 0,
+                phase: 2,
+                b: bj.jq.ir.gen_noop(),
+                scan: bj.jq.ir.NONE,
+                errors: 0,
+                pos: 0,
+                var_idx: 0,
+            },
