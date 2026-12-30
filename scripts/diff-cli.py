@@ -144,3 +144,78 @@ def parse_mode(value: Any, where: str) -> int:
     return mode
 
 
+def validate_rel_path(path: str, where: str) -> str:
+    if not isinstance(path, str) or not path:
+        raise HarnessError(f"{where}: path must be a non-empty string")
+    if "\x00" in path:
+        raise HarnessError(f"{where}: path contains NUL")
+    pure = PurePosixPath(path)
+    if pure.is_absolute() or path.startswith("/"):
+        raise HarnessError(f"{where}: path must be relative: {path!r}")
+    if any(part in ("", ".", "..") for part in pure.parts):
+        raise HarnessError(f"{where}: path must not contain '.' or '..': {path!r}")
+    return pure.as_posix()
+
+
+def parse_file_spec(spec: Any, where: str) -> FileSpec:
+    if isinstance(spec, str):
+        return FileSpec(spec.encode("utf-8"), 0o644)
+    if not isinstance(spec, dict):
+        raise HarnessError(f"{where}: file content must be a string or object")
+    extra = set(spec) - {"text", "base64", "fixture", "mode"}
+    if extra:
+        raise HarnessError(f"{where}: unknown file field(s): {sorted(extra)}")
+    mode = parse_mode(spec["mode"], where) if "mode" in spec else 0o644
+    content_spec = {k: v for k, v in spec.items() if k != "mode"}
+    if not content_spec:
+        raise HarnessError(f"{where}: file needs text, base64, or fixture content")
+    return FileSpec(load_blob(content_spec, where), mode)
+
+
+def parse_skip(data: dict[str, Any], where: str) -> str | None:
+    if "skip" not in data:
+        return None
+    value = data["skip"]
+    if value is False:
+        return None
+    if value is True:
+        return "skipped"
+    if isinstance(value, str) and value:
+        return value
+    raise HarnessError(f"{where}: skip must be false, true, or a non-empty reason string")
+
+
+def parse_case(data: Any, category: str, where: str) -> Case:
+    if not isinstance(data, dict):
+        raise HarnessError(f"{where}: case must be a JSON object")
+    extra = set(data) - ALLOWED_CASE_KEYS
+    if extra:
+        raise HarnessError(f"{where}: unknown field(s): {sorted(extra)}")
+    name = data.get("name")
+    if not isinstance(name, str) or not name:
+        raise HarnessError(f"{where}: name must be a non-empty string")
+    if any(ch in name for ch in ("/", "\\", "\x00")) or name.strip() != name:
+        raise HarnessError(f"{where}: invalid case name {name!r}")
+    args = data.get("args")
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise HarnessError(f"{where}: args must be an array of strings")
+    if any("\x00" in a for a in args):
+        raise HarnessError(f"{where}: argv cannot contain NUL")
+
+    stdin = load_blob(data["stdin"], f"{where}: stdin") if "stdin" in data else b""
+
+    files: dict[str, FileSpec] = {}
+    raw_files = data.get("files", {})
+    if not isinstance(raw_files, dict):
+        raise HarnessError(f"{where}: files must be an object")
+    for raw_path, spec in raw_files.items():
+        rel = validate_rel_path(raw_path, f"{where}: files")
+        files[rel] = parse_file_spec(spec, f"{where}: files[{rel!r}]")
+    # Reject a file/symlink path conflicting with a parent directory entry.
+    for path in files:
+        parts = PurePosixPath(path).parts
+        for i in range(1, len(parts)):
+            prefix = "/".join(parts[:i])
+            if prefix in files:
+                raise HarnessError(f"{where}: file path {path!r} is under file {prefix!r}")
+
