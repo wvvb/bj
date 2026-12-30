@@ -320,3 +320,64 @@ priv fn load_data_slot(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Search list expansion and find_lib
+// ---------------------------------------------------------------------------
+
+priv fn try_candidate(path: str) -> Result<str, u8> needs { std.sys.Fs } {
+    // u8 result tag: 0 found (string), 1 ENOENT (try next candidate),
+    // 2 other stat error (next search path).
+    let rp = jq_realpath(path)
+    let os = std.path.OsPath.from_str(rp)
+    match (try std.sys.Fs.stat_follow_os(os)) {
+        .Ok(_) => .Ok(rp),
+        .Err(e) => match e.kind {
+            .NotFound => .Err(1),
+            _ => .Err(2),
+        },
+    }
+}
+
+/// `build_lib_search_chain`: expands `~` and `$ORIGIN/` entries and prefixes
+/// relative paths with `lib_origin` (unless the entry is exactly ".").
+priv fn build_search_chain(
+    search: Vec<str>,
+    jq_origin: Option<str>,
+    lib_origin: Option<str>,
+) -> (Vec<str>, Option<str>) needs { std.sys.Env } {
+    let expanded = Vec.new<str>()
+    let err: Option<str> = .None
+    let i: u64 = 0
+    while i < search.len() {
+        let raw = search.get_cloned(i) ?? ""
+        match expand_home(raw) {
+            .Err(msg) => {
+                err = .Some(msg)
+            }
+            .Ok(path) => {
+                let out = ""
+                if path == "." {
+                    out = "."
+                } else if path.starts_with(r"$ORIGIN/") {
+                    let origin = match jq_origin {
+                        .Some(s) => s.clone(),
+                        .None => "",
+                    }
+                    let rest: str = path[8..path.len()].clone()
+                    out = "${origin}/${rest}"
+                } else if path.len() == 0 || path.byte(0) != '/' {
+                    match lib_origin {
+                        .Some(lo) => out = "${lo}/${path}",
+                        .None => out = path,
+                    }
+                } else {
+                    out = path
+                }
+                expanded.push(out)
+            }
+        }
+        i += 1
+    }
+    (expanded, err)
+}
+
