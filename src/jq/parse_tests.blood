@@ -259,3 +259,56 @@ test "parser binding: parameters, closures, shadowing and self reference" {
         assert bj.jq.ir.inst_symbol(a4, callxin) == "x"
         assert bj.jq.ir.inst_bound_by(a4, callxin) == px
 
+        // . as $x | . as $x | $x (inner binding shadows outer)
+        let r5 = parse_str(". as $$x | . as $$x | $$x", "<top-level>")
+        assert r5.is_ok()
+        let a5 = r5.arena
+        let mut_cur5 = r5.program.first
+        let stores = Vec.new<u64>()
+        let load5 = bj.jq.ir.NONE
+        while mut_cur5 != bj.jq.ir.NONE {
+            let op = bj.jq.ir.inst_op(a5, mut_cur5)
+            if op == .Storev && bj.jq.ir.inst_symbol(a5, mut_cur5) == "x" {
+                stores.push(mut_cur5)
+                assert bj.jq.ir.inst_bound_by(a5, mut_cur5) == mut_cur5
+            } else if op == .Loadv && bj.jq.ir.inst_symbol(a5, mut_cur5) == "x" {
+                load5 = mut_cur5
+            }
+            mut_cur5 = bj.jq.ir.inst_next(a5, mut_cur5)
+        }
+        assert stores.len() == 2
+        assert load5 != bj.jq.ir.NONE
+        assert bj.jq.ir.inst_bound_by(a5, load5) == (stores.get_cloned(1) ?? 0)
+
+        // unreferenced definitions are dropped by block_bind_referenced
+        let r6 = parse_str("def f: 1; .", "<top-level>")
+        assert r6.is_ok()
+        assert r6.program.first == r6.program.last
+        assert bj.jq.ir.inst_op(r6.arena, r6.program.first) == .Top
+        let r7 = parse_str("def f: 1; def g: f; .", "<top-level>")
+        assert r7.is_ok()
+        assert r7.program.first == r7.program.last
+        assert bj.jq.ir.inst_op(r7.arena, r7.program.first) == .Top
+    }
+}
+
+test "parser IR code generation: folding, constants, locations and metadata" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        // constant folding
+        let r = parse_str("1+2*3", "<top-level>")
+        assert r.is_ok()
+        let second = bj.jq.ir.inst_next(r.arena, r.program.first)
+        assert bj.jq.ir.inst_op(r.arena, second) == .Loadk
+        assert pt_program_const(r, second) == "7"
+        let rerr = parse_str("1/0", "<top-level>")
+        assert rerr.is_ok()
+        let e = bj.jq.ir.inst_next(rerr.arena, rerr.program.first)
+        assert bj.jq.ir.inst_op(rerr.arena, e) == .Errork
+        assert pt_program_const(rerr, e) == "\"number (1) and number (0) cannot be divided because the divisor is zero\""
+        assert pt_fp("[1,2,3]") == "TOP\nLOADK [1,2,3]\n"
+        assert pt_fp("{a:1, b:2}") == "TOP\nLOADK {\"a\":1,\"b\":2}\n"
+        assert pt_fp("{a:1, a:2}") == "TOP\nLOADK {\"a\":2}\n"
+        assert pt_fp("-1") == "TOP\nLOADK 1\nCALL_JQ #_negate na=0\n"
+        assert pt_fp("@json") ==
+            "TOP\nCALL_JQ #format na=1\nARGS\n  CLOSURE_CREATE #@lambda nf=0\n  SUB\n    LOADK \"json\"\n"
+
