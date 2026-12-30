@@ -433,3 +433,63 @@ pub fn block_take_imports(
     pool.add_array_ids(slots.view_of())
 }
 
+/// Port of `block_list_funcs`: insertion-ordered list of `name/arity` keys
+/// for `CLOSURE_CREATE` and `CLOSURE_CREATE_C` instructions in `body`,
+/// deduplicated by key (first occurrence wins). When `omit_underscores` is
+/// true, definitions whose symbol starts with `_` are omitted.
+///
+pub fn block_list_funcs(
+    arena: bj.jq.ir.IrArena,
+    body: bj.jq.ir.Block,
+    omit_underscores: bool,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = body.first
+    while cur != bj.jq.ir.NONE {
+        let op = bj.jq.ir.inst_op(arena, cur)
+        if op == .ClosureCreate || op == .ClosureCreateC {
+            let sym = bj.jq.ir.inst_symbol(arena, cur)
+            if sym.len() > 0 && (!omit_underscores || sym.byte(0) != '_') {
+                let key = "${sym}/${bj.jq.ir.inst_nformals(arena, cur)}"
+                let seen = false
+                let j: u64 = 0
+                while j < out.len() {
+                    if (out.get_cloned(j) ?? "") == key {
+                        seen = true
+                    }
+                    j += 1
+                }
+                if !seen {
+                    out.push(key)
+                }
+            }
+        }
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+    out
+}
+
+/// Port of `gen_cbinding`: prepends one `CLOSURE_CREATE_C` binder for each
+/// entry in `names`/`nargs` (in order, so the final linked-list order is
+/// reversed relative to the inputs, matching jq). `nargs` includes the
+/// implicit input argument; the binder's `nformals` is `nargs - 1`.
+///
+pub fn gen_cbinding(
+    mut arena: bj.jq.ir.IrArena,
+    names: [str],
+    nargs: [i32],
+    code: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let out = code
+    let n = if names.len() < nargs.len() { names.len() } else { nargs.len() }
+    let i: u64 = 0
+    while i < n {
+        let id = bj.jq.ir.new_inst(mut arena, .ClosureCreateC)
+        bj.jq.ir.set_inst_symbol(mut arena, id, names[i])
+        bj.jq.ir.set_inst_nformals(mut arena, id, nargs[i] - 1)
+        bj.jq.ir.set_inst_any_unbound(mut arena, id, 0)
+        out = bj.jq.ir.block_join(mut arena, bj.jq.ir.inst_block(id), out)
+        i += 1
+    }
+    out
+}
