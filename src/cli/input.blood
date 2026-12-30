@@ -1,0 +1,61 @@
+/// jq 1.8.2 CLI input pipeline (`src/util.c` + raw/JSON streaming glue).
+///
+/// Public API (namespace `bj.cli.input`):
+/// * `InputConfig { raw_input, slurp, seq, stream, stream_errors }` with
+///   `InputConfig.new()` (all false).
+/// * `InputState.new(config, files)` and `InputState.add_input(s, name)`.
+///   `files` are argv input files; an empty list means stdin (`-`). `-` is
+///   stdin with display filename `<stdin>`; other names display verbatim.
+///   Files are opened lazily on the first `next` pull (so `-n` programs that
+///   never read input never open missing files). `add_input` replaces the
+///   implicit stdin when the state was created empty.
+/// * `InputState.next(s, h) -> InputOutcome` mirrors
+///   `jq_util_input_next_input`:
+///     - `Value(v)`: one JSON value, raw line string, slurped value, or
+///       `--stream` event, built in `h`.
+///     - `ParseError(msg)`: fatal parse error (non-`--seq`); `msg` is the
+///       exact text after `jq: parse error: `.
+///     - `IgnoredParseError(msg)`: recoverable `--seq` parse error; `msg` is
+///       the exact text after `jq: ignoring parse error: ` (parser state has
+///       already resynced for the next call).
+///     - `Eof`: no more values.
+///   `--stream-errors` errors arrive as ordinary `Value` events.
+///   File open/read failures do not become values; they are queued as exact
+///   stderr lines (`jq: error: ...`, without newline) and counted in
+///   `failure_count()`. The CLI must print/drain queued errors after each pull
+///   (`take_error`) and use `jq_util_input_errors` semantics: stop its main
+///   input loop once `failure_count() > 0`, then exit 2. Calls made after a
+///   failure from a program's `input` builtin still continue to work, like
+///   jq's callback.
+/// * `InputState.take_error(s) -> Option<str>` drains one queued error line.
+/// * `InputState.current_position(s) -> str` is `<filename>:<line>` or
+///   `<unknown>` before a file is selected; `current_filename(s) ->
+///   Option<str>`; `current_line(s) -> Option<u64>` (Some for a live state,
+///   line starts at 0 and increments per read chunk containing a newline).
+/// * `InputState.close(s)` releases the open file descriptor (call on exit).
+/// * File loaders matching `jv_load_file`:
+///   `read_all_file(path) -> Result<Bytes, str>` (error `Could not open
+///   <path>: <reason>` including `It's a directory`),
+///   `load_raw_string(path) -> Result<str, str>` (UTF-8 sanitized like
+///   `jv_string_sized`), and `load_json_array(path, mut h) -> Result<Val, str>`
+///   (parses every JSON value into a heap array; error is jq parser text).
+///   These are the payloads for `jq: Bad JSON in --<kind> <name> <file>: ...`.
+///
+/// Raw input follows `util.c`'s `buf[4096]`/`fgets(buf, 4092)` +
+/// `jvp_utf8_backtrack` behavior exactly: lines up to 4091 bytes (or through
+/// the first newline), incomplete trailing UTF-8 sequences pull up to 3 extra
+/// bytes, CR is preserved, NUL bytes are preserved, native `\n` is stripped
+/// for `-R` (but retained for `-Rs`), and trailing newline yields no extra
+/// empty line. `-R -s` concatenates all bytes into one string (empty input
+/// yields `""`).
+///
+/// Slurp JSON (`-s`) accumulates parsed values in one `ArrayBuilder` stored
+/// in `InputState`; the caller MUST keep passing the same `Heap` across calls
+/// until the slurped array is returned (main should only reset its document
+/// heap after consuming a complete `Value`, and for slurp not before the one
+/// array result). Non-slurp `Value` handles only live in the heap of that
+/// call; the parser's own cross-call state never stores heap handles except
+/// partial builders within a single in-progress document, so resetting the
+/// heap between complete top-level values is safe.
+namespace bj.cli.input
+
