@@ -707,3 +707,67 @@ priv fn str_bytes_at(h: Heap, idx: u64) -> Option<[u8]> {
     }
 }
 
+/// Borrowed bytes of a string value (empty slice for non-strings).
+pub fn string_bytes(h: Heap, v: Val) -> Option<[u8]> {
+    match v {
+        .Str(idx) => str_bytes_at(h, idx),
+        _ => .None,
+    }
+}
+
+/// Raw bytes of a string value; callers must have checked `kind(v) is
+/// bj.value.Kind.String`. Non-strings yield an empty slice.
+priv fn str_bytes_or_empty(h: Heap, v: Val) -> [u8] {
+    match v {
+        .Str(idx) => match str_bytes_at(h, idx) {
+            .Some(b) => b,
+            .None => h.str_bytes.view_of()[0..0],
+        },
+        _ => h.str_bytes.view_of()[0..0],
+    }
+}
+
+pub fn string_len(h: Heap, v: Val) -> Option<u64> {
+    match string_bytes(h, v) {
+        .Some(b) => .Some(b.len()),
+        .None => .None,
+    }
+}
+
+pub fn string_codepoint_len(h: Heap, v: Val) -> Option<u64> {
+    match string_bytes(h, v) {
+        .Some(b) => .Some(bj.value.utf8.codepoint_len(b)),
+        .None => .None,
+    }
+}
+
+/// Owned `str` copy of a string value (the arena keeps the canonical bytes).
+pub fn string_to_str(h: Heap, v: Val) -> str fails { ValueError } {
+    let bytes = match string_bytes(h, v) {
+        .Some(b) => b,
+        .None => fail ValueError.NotString,
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Raw UTF-8 byte comparison: memcmp then length, matching jq's string keys.
+pub fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    std.bytes.cmp(a, b)
+}
+
+pub fn string_cmp(h: Heap, a: Val, b: Val) -> Ordering fails { ValueError } {
+    let ab = match string_bytes(h, a) {
+        .Some(x) => x,
+        .None => fail ValueError.NotString,
+    }
+    let bb = match string_bytes(h, b) {
+        .Some(x) => x,
+        .None => fail ValueError.NotString,
+    }
+    bytes_cmp(ab, bb)
+}
+
+pub fn hash_bytes(h: Heap, bytes: [u8]) -> u64 {
+    std.crypto.siphash13(h.hash_k0, h.hash_k1, bytes)
+}
+
