@@ -583,3 +583,60 @@ test "input streaming events and stream-errors recovery" {
         assert it_summary(ecfg, ["/e1", "/e2"])? ==
             "V:[[0],1]\nV:[\"Expected another array element at line 1, column 4\",[1]]\nV:[[0],2]\nV:[[0]]\nFAIL:0\n"
 
+        it_write_text("/open", "[")?
+        assert it_summary(ecfg, ["/open"])? ==
+            "V:[\"Unfinished JSON term at EOF at line 1, column 1\",[0]]\nFAIL:0\n"
+
+        it_write_text("/open2", "[1,")?
+        assert it_summary(scfg, ["/open2"])? ==
+            "V:[[0],1]\nPE:Unfinished JSON term at EOF at line 1, column 3\nFAIL:0\n"
+    }
+}
+
+test "input lazy open, file errors, add_input, and loaders" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let cfg = it_json_config()
+        it_write_text("/good", "1\n2\n")?
+        let h = bj.value.Heap.new()
+
+        // Lazy: construction/add never opens, so no errors yet.
+        let s0 = InputState.new(cfg, ["/missing"])
+        assert s0.failure_count() == 0
+        assert !s0.had_error()
+        assert s0.current_position() == "<unknown>"
+        assert s0.current_filename() == Option.None
+        s0.close()
+
+        let s = InputState.new(cfg, ["/missing"])
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        assert s.failure_count() == 1
+        assert s.had_error()
+        assert s.take_error() == Option.Some("jq: error: Could not open file /missing: No such file or directory")
+        assert s.take_error() == Option.None
+        assert s.current_filename() == Option.Some("/missing")
+        assert s.current_line() == Option.Some(0)
+        assert s.current_position() == "/missing:0"
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s.close()
+
+        // A failing file does not stop the same pull from producing a value
+        // from a later file (jq_util_input_next_input keeps looping).
+        let s2 = InputState.new(cfg, ["/missing", "/good"])
+        match s2.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"1"
+            }
+            _ => assert false,
+        }
+        assert s2.failure_count() == 1
+        assert s2.take_error() == Option.Some("jq: error: Could not open file /missing: No such file or directory")
+        s2.close()
+
