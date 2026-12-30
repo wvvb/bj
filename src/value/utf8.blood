@@ -124,3 +124,73 @@ pub fn encode_codepoint(cp: u32, mut out: Vec<u8>) -> u64 {
     out.len() - before
 }
 
+/// Appends jq-sanitized UTF-8 bytes to `out`: valid sequences are copied and
+/// each invalid sequence becomes one U+FFFD replacement character.
+pub fn sanitize_into(bytes: [u8], mut out: Vec<u8>) {
+    let pos = 0u64
+    let len = bytes.len()
+    while pos < len {
+        let d = next(bytes, pos) ?? Decoded { codepoint: -1, next: len }
+        if d.codepoint < 0 {
+            out.push(0xEF)
+            out.push(0xBF)
+            out.push(0xBD)
+        } else {
+            append_scalar(mut out, d.codepoint.to_u32())
+        }
+        pos = d.next
+    }
+}
+
+/// Returns a fresh buffer containing jq-sanitized UTF-8 bytes.
+pub fn sanitize_bytes(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    sanitize_into(bytes, mut out)
+    out
+}
+
+/// Number of codepoint steps in the bytes (invalid steps count once, like
+/// jq's `jv_string_length_codepoints`).
+pub fn codepoint_len(bytes: [u8]) -> u64 {
+    let pos = 0u64
+    let count = 0u64
+    let len = bytes.len()
+    while pos < len {
+        let d = next(bytes, pos) ?? Decoded { codepoint: -1, next: len }
+        count += 1
+        pos = d.next
+    }
+    count
+}
+
+/// Number of codepoints in bytes known to be valid UTF-8 (the Heap string
+/// invariant). Counts non-continuation bytes in 32- and 16-byte SIMD blocks
+/// with a scalar tail; arbitrary/invalid bytes must use `codepoint_len`.
+@inline
+pub fn valid_utf8_codepoint_len(bytes: [u8]) -> u64 {
+    let len = bytes.len()
+    let i: u64 = 0
+    let cont: u64 = 0
+    while i + 32 <= len {
+        let v: simd<u8, 32> = std.simd.u8x32.load(bytes, i)
+        let m: simd<bool, 32> = std.simd.u8x32.in_range(v, 0x80u8, 0xBFu8)
+        let bits = m.bitmask()
+        cont += std.u32.popcount(bits).to_u64()
+        i += 32
+    }
+    if i + 16 <= len {
+        let v: simd<u8, 16> = std.simd.u8x16.load(bytes, i)
+        let m: simd<bool, 16> = std.simd.u8x16.in_range(v, 0x80u8, 0xBFu8)
+        let bits = m.bitmask()
+        cont += std.u32.popcount(bits).to_u64()
+        i += 16
+    }
+    while i < len {
+        if (bytes[i] & 0xC0) == 0x80 {
+            cont += 1
+        }
+        i += 1
+    }
+    len - cont
+}
+
