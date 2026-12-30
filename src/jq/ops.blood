@@ -790,3 +790,84 @@ priv fn bytes_copy(h: bj.value.Heap, v: bj.value.Val) -> std.bytes.Bytes {
     out
 }
 
+priv fn string_split(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> {
+    let ja = bytes_copy(h, a)
+    let jb = bytes_copy(h, b)
+    let js = ja.view_of()
+    let sep = jb.view_of()
+    let out = bj.value.ArrayBuilder.new()
+    let seplen = sep.len()
+    if seplen == 0 {
+        let pos: u64 = 0
+        while pos < js.len() {
+            let d = bj.value.utf8.next(js, pos) ?? bj.value.utf8.Decoded { codepoint: -1, next: js.len() }
+            let piece = bj.value.string_from_bytes(mut h, js[pos..d.next])
+            bj.value.ArrayBuilder.push(mut out, piece)
+            pos = d.next
+        }
+        return .Ok(bj.value.array_finish(mut h, out))
+    }
+    let p = 0
+    let jend = js.len()
+    let running = true
+    while running && p < jend {
+        let s = match bytes_find(js, sep, p) {
+            .Some(x) => x,
+            .None => jend,
+        }
+        let piece = bj.value.string_from_bytes(mut h, js[p..s])
+        bj.value.ArrayBuilder.push(mut out, piece)
+        if s + seplen == jend {
+            let empty = bj.value.string_from_bytes(mut h, b"")
+            bj.value.ArrayBuilder.push(mut out, empty)
+        }
+        p = s + seplen
+        if s == jend {
+            running = false
+        }
+    }
+    .Ok(bj.value.array_finish(mut h, out))
+}
+
+pub fn binop_mod(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ka = bj.value.kind(a)
+    let kb = bj.value.kind(b)
+    if ka != .Number || kb != .Number {
+        return .Err(type_error2(h, a, b, "cannot be divided (remainder)"))
+    }
+    let na = num_f64(h, a)
+    let nb = num_f64(h, b)
+    if std.f64.is_nan(na) || std.f64.is_nan(nb) {
+        return .Ok(bj.value.num(std.f64.NAN))
+    }
+    let bi = nb.to_i64()
+    if bi == 0 {
+        return .Err(type_error2(h, a, b, "cannot be divided (remainder) because the divisor is zero"))
+    }
+    let ai = na.to_i64()
+    let r: i64 = if bi == -1 { 0 } else { ai % bi }
+    .Ok(bj.value.num(r.to_f64()))
+}
+
+pub fn binop_equal(h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.value.equal(h, a, b)) {
+        .Ok(r) => .Ok(bj.value.bool_val(r)),
+        .Err(_) => .Err("Equality check too deep"),
+    }
+}
+
+pub fn binop_notequal(h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.value.equal(h, a, b)) {
+        .Ok(r) => .Ok(bj.value.bool_val(!r)),
+        .Err(_) => .Err("Equality check too deep"),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum OrderOp {
+    Less,
+    Greater,
+    LessEq,
+    GreaterEq,
+}
+
