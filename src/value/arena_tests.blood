@@ -1333,3 +1333,64 @@ test "heap reset clears grow and chunked pools" {
     }
 }
 
+test "clone_into preserves raw and lazy literal representations" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let src = Heap.new()
+        let dst = Heap.new()
+        let fast_int = num_literal(mut src, b"-12345")?
+        let fast_dec = num_literal(mut src, b"1.2300")?
+        let raw_long = num_literal(mut src, b"123456789012345678901234567890.1234567890")?
+        let exp_lit = num_literal(mut src, b"1.5e1000")?
+        let inf = num_literal(mut src, b"-Infinity")?
+        let nan = num_literal(mut src, b"NaN")?
+        let ab = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab, fast_int)
+        ArrayBuilder.push(mut ab, fast_dec)
+        ArrayBuilder.push(mut ab, raw_long)
+        ArrayBuilder.push(mut ab, exp_lit)
+        ArrayBuilder.push(mut ab, inf)
+        ArrayBuilder.push(mut ab, nan)
+        let arr = array_finish(mut src, ab)
+        let cl = clone_into(src, arr, mut dst)
+        assert (array_len(dst, cl) ?? 0) == 6
+        let g0 = array_get(dst, cl, 0) ?? Val.Null
+        let g1 = array_get(dst, cl, 1) ?? Val.Null
+        let g2 = array_get(dst, cl, 2) ?? Val.Null
+        let g3 = array_get(dst, cl, 3) ?? Val.Null
+        let g4 = array_get(dst, cl, 4) ?? Val.Null
+        let g5 = array_get(dst, cl, 5) ?? Val.Null
+        assert vt_token(dst, g0)? == "-12345"
+        assert vt_token(dst, g1)? == "1.2300"
+        assert vt_token(dst, g2)? == "123456789012345678901234567890.1234567890"
+        assert vt_token(dst, g3)? == "1.5E+1000"
+        assert vt_token(dst, g4)? == "-1.7976931348623157e+308"
+        assert vt_token(dst, g5)? == "null"
+        assert num_cmp(dst, g1, num(1.23))? == .Equal
+        assert num_cmp(dst, g2, num_literal(mut dst, b"123456789012345678901234567890.1234567890")?)? == .Equal
+        assert vt_token(dst, num_neg(mut dst, g0)?)? == "12345"
+        assert vt_token(dst, num_abs(mut dst, g0)?)? == "12345"
+        assert vt_token(dst, num_neg(mut dst, g1)?)? == "-1.2300"
+        assert vt_token(dst, num_abs(mut dst, g1)?)? == "1.2300"
+        assert vt_token(dst, num_neg(mut dst, g3)?)? == "-1.5E+1000"
+        // Fast raw-only literals must not materialize decNumber blobs on clone.
+        let dst2 = Heap.new()
+        let di = clone_into(src, fast_int, mut dst2)
+        let dd = clone_into(src, fast_dec, mut dst2)
+        assert vt_token(dst2, di)? == "-12345"
+        assert vt_token(dst2, dd)? == "1.2300"
+        assert dst2.dec_words.len() == 0
+        assert dst2.dec_raw.len() == 12
+        // Cloning a cloned fallback value (raw + blob) keeps both usable.
+        let dst3 = Heap.new()
+        let gc = clone_into(dst, cl, mut dst3)
+        let h0 = array_get(dst3, gc, 0) ?? Val.Null
+        let h1 = array_get(dst3, gc, 1) ?? Val.Null
+        let h2 = array_get(dst3, gc, 2) ?? Val.Null
+        let h3 = array_get(dst3, gc, 3) ?? Val.Null
+        assert vt_token(dst3, h0)? == "-12345"
+        assert vt_token(dst3, h1)? == "1.2300"
+        assert vt_token(dst3, h2)? == "123456789012345678901234567890.1234567890"
+        assert vt_token(dst3, h3)? == "1.5E+1000"
+    }
+}
+
