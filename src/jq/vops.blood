@@ -62,3 +62,66 @@ priv fn cannot_index_msg(h: bj.value.Heap, t: bj.value.Val, k: bj.value.Val) -> 
     "Cannot index ${tk} with ${kk} (${kd})"
 }
 
+// ---------------------------------------------------------------------------
+// Slices
+// ---------------------------------------------------------------------------
+
+/// Port of `jv_aux.c parse_slice`: defaults missing/null start/end (missing
+/// keys are errors because jq's `jv_object_get` returns invalid), floors start
+/// toward zero/clamps, and rounds end up when `end < dend` (jq's asymmetric
+/// `end += end < dend` rule). NaN start becomes 0; NaN end becomes len.
+pub fn parse_slice(
+    mut h: bj.value.Heap,
+    j: bj.value.Val,
+    slice: bj.value.Val,
+) -> Result<Slice, str> needs { bj.ffi.decnumber.DecNumber } {
+    let start_opt = bj.value.object_get_bytes(h, slice, b"start")
+    let end_opt = bj.value.object_get_bytes(h, slice, b"end")
+    let jk = bj.value.kind(j)
+    let len_u: u64 = if jk == .Array {
+        bj.value.array_len(h, j) ?? 0
+    } else if jk == .String {
+        let bytes = bj.value.string_bytes(h, j) ?? b""
+        bj.value.utf8.codepoint_len(bytes)
+    } else {
+        return .Err("Only arrays and strings can be sliced")
+    }
+    let start_raw = match start_opt {
+        .Some(v) => v,
+        .None => return .Err("Array/string slice indices must be integers"),
+    }
+    let end_raw = match end_opt {
+        .Some(v) => v,
+        .None => return .Err("Array/string slice indices must be integers"),
+    }
+    let sk = bj.value.kind(start_raw)
+    let ek = bj.value.kind(end_raw)
+    if (sk != .Number && sk != .Null) || (ek != .Number && ek != .Null) {
+        return .Err("Array/string slice indices must be integers")
+    }
+    let len_f = len_u.to_f64()
+    let dstart0 = if sk == .Null { 0.0 } else { num_value(h, start_raw) }
+    let dend0 = if ek == .Null { len_f } else { num_value(h, end_raw) }
+
+    let dstart = if std.f64.is_nan(dstart0) { 0.0 } else { dstart0 }
+    let dstart1 = if dstart < 0.0 { dstart + len_f } else { dstart }
+    let dstart2 = if dstart1 < 0.0 {
+        0.0
+    } else if dstart1 > len_f {
+        len_f
+    } else {
+        dstart1
+    }
+    let start_i: i64 = if dstart2 > 2147483647.0 { INT32_MAX_I } else { dstart2.to_i64() }
+
+    let dend = if std.f64.is_nan(dend0) { len_f } else { dend0 }
+    let dend1 = if dend < 0.0 { dend + len_f } else { dend }
+    let dend2 = if dend1 < 0.0 { start_i.to_f64() } else { dend1 }
+    let len_cap: i64 = if len_u > 2147483647 { INT32_MAX_I } else { len_u.to_i64() }
+    let end_a: i64 = if dend2 > 2147483647.0 { INT32_MAX_I } else { dend2.to_i64() }
+    let end_b = if end_a > len_cap { len_cap } else { end_a }
+    let end_c = if end_b < len_cap && end_b.to_f64() < dend2 { end_b + 1 } else { end_b }
+    let end_d = if end_c < start_i { start_i } else { end_c }
+    .Ok(Slice { start: start_i, end: end_d })
+}
+
