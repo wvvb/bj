@@ -425,3 +425,74 @@ priv fn src_avail(s: InputState) -> u64 {
     s.src_buf.len() - s.src_pos
 }
 
+priv fn src_compact(mut s: InputState) {
+    if s.src_pos == 0 {
+        return
+    }
+    // Retain src_buf's capacity and keep any unread suffix.
+    s.src_buf.consume(s.src_pos)
+    s.src_pos = 0
+}
+
+/// Reads once from the current source directly onto `src_buf`; returns bytes
+/// appended. On I/O error sets `src_error`/`src_err_msg` and returns 0.
+priv fn source_read_underlying(mut s: InputState) -> u64 needs { std.sys.Stdio, std.sys.Fs } {
+    if s.src_kind == SRC_STDIN {
+        s.src_buf.reserve(READ_BUF_SIZE)
+        let res = try std.sys.Stdio.read_in_max(mut s.src_buf, READ_BUF_SIZE)
+        match res {
+            .Ok(n) => n,
+            .Err(e) => {
+                s.src_error = true
+                s.src_err_msg = reason_of(e)
+                0
+            }
+        }
+    } else if s.src_kind == SRC_FILE {
+        s.src_buf.reserve(READ_BUF_SIZE)
+        let fd = std.os.from_raw(s.src_fd)
+        let res = try std.sys.Fs.read_some_max(fd, mut s.src_buf, READ_BUF_SIZE)
+        s.src_fd = std.os.into_raw(move fd)
+        match res {
+            .Ok(n) => n,
+            .Err(e) => {
+                s.src_error = true
+                s.src_err_msg = reason_of(e)
+                0
+            }
+        }
+    } else {
+        0
+    }
+}
+
+/// Appends raw bytes (fread) up to `need` to `chunk` for UTF-8 completion.
+priv fn source_read_direct(mut s: InputState, need: u64) -> u64 needs { std.sys.Stdio, std.sys.Fs } {
+    let got: u64 = 0
+    while got < need {
+        if src_avail(s) == 0 {
+            src_compact(mut s)
+            if s.src_eof || s.src_error {
+                break
+            }
+            let n = source_read_underlying(mut s)
+            if s.src_error {
+                break
+            }
+            if n == 0 {
+                s.src_eof = true
+                break
+            }
+        }
+        let avail = src_avail(s)
+        let left = need - got
+        let take = if avail < left { avail } else { left }
+        if take > 0 {
+            s.chunk.push_bytes(s.src_buf.view_of()[s.src_pos..s.src_pos + take])
+            s.src_pos += take
+            got += take
+        }
+    }
+    got
+}
+
