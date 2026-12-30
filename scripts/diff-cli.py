@@ -286,3 +286,91 @@ def load_cases() -> list[Case]:
     return cases
 
 
+def resolve_binary(value: str, label: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    path = path.resolve()
+    if not path.exists():
+        raise HarnessError(
+            f"{label} binary not found: {path}\n"
+            f"  pass --{label} PATH or build it first"
+        )
+    if not path.is_file():
+        raise HarnessError(f"{label} binary is not a regular file: {path}")
+    if not os.access(path, os.X_OK):
+        raise HarnessError(f"{label} binary is not executable: {path}")
+    return path
+
+
+def materialize_files(cwd: Path, files: dict[str, FileSpec]) -> None:
+    for rel, spec in sorted(files.items()):
+        dest = cwd / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "wb") as fh:
+            fh.write(spec.data)
+        os.chmod(dest, spec.mode)
+
+
+def execute(
+    binary: Path,
+    args: tuple[str, ...],
+    cwd: Path,
+    env: dict[str, str],
+    stdin_path: Path,
+    stdout_path: Path,
+    stderr_path: Path,
+    timeout_ms: int,
+) -> RunResult:
+    stdout_path.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        open(stdin_path, "rb") as stdin_fh,
+        open(stdout_path, "wb") as stdout_fh,
+        open(stderr_path, "wb") as stderr_fh,
+    ):
+        try:
+            proc = subprocess.Popen(
+                [str(binary), *args],
+                cwd=str(cwd),
+                env=env,
+                stdin=stdin_fh,
+                stdout=stdout_fh,
+                stderr=stderr_fh,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return RunResult(
+                stdout=b"",
+                stderr=b"",
+                returncode=None,
+                timed_out=False,
+                launch_error=f"{type(exc).__name__}: {exc}",
+            )
+        timed_out = False
+        try:
+            returncode = proc.wait(timeout=timeout_ms / 1000.0)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                returncode = proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                returncode = proc.wait()
+    return RunResult(
+        stdout=stdout_path.read_bytes(),
+        stderr=stderr_path.read_bytes(),
+        returncode=returncode,
+        timed_out=timed_out,
+        launch_error=None,
+    )
+
