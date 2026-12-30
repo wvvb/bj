@@ -374,3 +374,65 @@ def execute(
         launch_error=None,
     )
 
+
+def snapshot_tree(root: Path) -> dict[str, tuple[Any, ...]]:
+    """Snapshot regular files, symlinks, and directories below root."""
+    entries: dict[str, tuple[Any, ...]] = {}
+    if not root.exists():
+        return entries
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        base = Path(dirpath)
+        for dirname in dirnames:
+            path = base / dirname
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                entries[rel] = ("symlink", os.readlink(path))
+            else:
+                entries[rel] = ("dir",)
+        for filename in filenames:
+            path = base / filename
+            rel = path.relative_to(root).as_posix()
+            try:
+                st = path.lstat()
+            except OSError as exc:
+                entries[rel] = ("unstatable", exc.errno)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                entries[rel] = ("symlink", os.readlink(path))
+            elif stat.S_ISREG(st.st_mode):
+                mode = st.st_mode & 0o777
+                try:
+                    data = path.read_bytes()
+                    content: tuple[Any, ...] = ("bytes", data)
+                except OSError as exc:
+                    content = ("unreadable", exc.errno, st.st_size)
+                entries[rel] = ("file", mode, content)
+            else:
+                entries[rel] = ("other", stat.S_IFMT(st.st_mode))
+    return entries
+
+
+def first_diff_info(a: bytes, b: bytes) -> tuple[int, int, int]:
+    limit = min(len(a), len(b))
+    offset = 0
+    while offset < limit and a[offset] == b[offset]:
+        offset += 1
+    prefix = a[:offset]
+    line = prefix.count(b"\n") + 1
+    last_nl = prefix.rfind(b"\n")
+    column = offset - last_nl
+    return offset, line, column
+
+
+def is_text_bytes(data: bytes) -> bool:
+    if b"\x00" in data:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
