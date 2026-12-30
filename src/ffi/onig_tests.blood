@@ -52,3 +52,57 @@ priv fn ot_u32_le(bytes: [u8], off: u64) -> u64 {
     b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 }
 
+test "onig exposes capture offsets and named group records" {
+    provide { Onig } {
+        let einfo = ErrorInfo { enc: 0, par: 0, par_end: 0 }
+        let rc: i32 = 0
+        let compiled = Onig.bj_onig_compile("(a)(?<x>b)(?<x>c)", 256, mut rc, mut einfo)
+        assert rc == 0
+        assert compiled.is_some()
+        let regex = compiled ?? std.ffi.MutPtr.null<u8>()
+        assert Onig.bj_onig_num_captures(regex) == 3
+        let rg = empty_region()
+        Onig.bj_onig_region_init(mut rg)
+        let pos = Onig.bj_onig_search(regex, "abc", 0, mut rg)
+        assert pos == 0
+        assert Onig.bj_onig_region_num_regs(rg) == 4
+        assert Onig.bj_onig_region_beg(rg, 0) == 0
+        assert Onig.bj_onig_region_end(rg, 0) == 3
+        assert Onig.bj_onig_region_beg(rg, 1) == 0
+        assert Onig.bj_onig_region_end(rg, 1) == 1
+        assert Onig.bj_onig_region_beg(rg, 2) == 1
+        assert Onig.bj_onig_region_end(rg, 2) == 2
+        assert Onig.bj_onig_region_beg(rg, 3) == 2
+        assert Onig.bj_onig_region_end(rg, 3) == 3
+        assert Onig.bj_onig_region_beg(rg, 4) == -1
+        assert Onig.bj_onig_region_end(rg, -1) == -1
+
+        let size = Onig.bj_onig_names_size(regex)
+        assert size == 18
+        let buf = std.Vec.zeroed_u8(size)
+        let slice = buf.slice_mut(0, size)
+        let filled = Onig.bj_onig_names_fill(regex, mut slice)
+        assert filled == size
+        let seen2 = false
+        let seen3 = false
+        let off: u64 = 0
+        while off + 8 <= size {
+            let g = ot_u32_le(slice, off)
+            let l = ot_u32_le(slice, off + 4)
+            assert l == 1
+            assert slice[off + 8] == 'x'
+            if g == 2 {
+                seen2 = true
+            }
+            if g == 3 {
+                seen3 = true
+            }
+            off = off + 8 + l
+        }
+        assert off == size
+        assert seen2 && seen3
+        Onig.bj_onig_region_free(mut rg)
+        Onig.onig_free(regex)
+    }
+}
+
