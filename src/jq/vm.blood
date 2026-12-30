@@ -647,3 +647,60 @@ priv fn stack_save(mut vm: Vm, retaddr: u64, sp_data: u32, sp_frame: u32) {
     vm.curr_frame = sp_frame
 }
 
+/// Pops the current frame. Frees its side-pool vars/closures and physical
+/// slot when the frame block is the latest allocation (`stack_pop_will_free`).
+@inline(always)
+@overflow(wrap)
+priv fn frame_pop(mut vm: Vm) {
+    let idx = vm.curr_frame
+    if idx == NONE32 || idx.to_u64() >= vm.frames.len() {
+        return
+    }
+    let fi = idx.to_u64()
+    let prev = vm.frames[fi].prev
+    let seq = vm.frames[fi].seq
+    vm.curr_frame = prev
+    if seq + 1 == vm.phys_count {
+        let coff = vm.frames[fi].closures_off.to_u64()
+        let voff = vm.frames[fi].vars_off.to_u64()
+        if vm.frame_closures.len() > coff {
+            vm.frame_closures.truncate(coff)
+        }
+        if vm.frame_vars.len() > voff {
+            vm.frame_vars.truncate(voff)
+        }
+        vm.frames.truncate(fi)
+        vm.phys_count -= 1
+    }
+}
+
+/// Port of `stack_restore`: pops data/frame blocks newer than the top
+/// forkpoint, pops the forkpoint, restores data/frame/path/subexp state and
+/// returns its return address (or NONE when the stack is exhausted).
+@overflow(wrap)
+priv fn stack_restore(mut vm: Vm) -> u64 {
+    let fork_idx0 = vm.fork_top
+    let have_fork = fork_idx0 != NONE32 && fork_idx0.to_u64() < vm.forks.len()
+    let target_seq: u32 = if have_fork { vm.forks[fork_idx0.to_u64()].seq } else { 0 }
+    let running = true
+    while running {
+        if have_fork {
+            if vm.phys_count == target_seq + 1 {
+                running = false
+                break
+            }
+            if vm.phys_count <= target_seq + 1 {
+                return NONE
+            }
+        } else if vm.phys_count == 0 {
+            return NONE
+        }
+        let top_seq = vm.phys_count - 1
+        let dlen = vm.data_stack.len()
+        if dlen > 0 && vm.data_stack[dlen - 1].seq == top_seq {
+            if vm.data_top.to_u64() != dlen - 1 {
+                // C asserts here; return exhausted rather than trapping.
+                return NONE
+            }
+            let prev = vm.data_stack[dlen - 1].prev
+            vm.data_top = prev
