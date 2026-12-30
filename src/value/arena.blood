@@ -3083,3 +3083,80 @@ priv fn contains_arr_step(h: Heap, a: Val, b: Val, bi: u64, ai: u64, child_depth
     })
 }
 
+/// jq `jv_contains` for objects/arrays/strings/scalars. Fails with
+/// `ContainmentTooDeep` past jq's 10000 depth limit.
+pub fn contains(h: Heap, a: Val, b: Val) -> bool needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    let ra = rank(a)
+    let rb = rank(b)
+    if ra != rb {
+        return false
+    }
+    if ra < 4 {
+        return true
+    }
+    if ra == 4 {
+        return num_cmp(h, a, b)? == .Equal
+    }
+    if ra == 5 {
+        return bytes_contains(str_bytes_or_empty(h, a), str_bytes_or_empty(h, b))
+    }
+    let frames = Vec.new<ContainsFrame>()
+    let cur_a = a
+    let cur_b = b
+    let cur_d: u64 = 0
+    let have_result = false
+    let result: ContainsRes = ContainsRes.No
+
+    while stack_needed(frames.len(), have_result) {
+        if !have_result {
+            if cur_d > MAX_DEPTH {
+                result = .Deep
+                have_result = true
+            } else if rank(cur_a) != rank(cur_b) {
+                result = .No
+                have_result = true
+            } else {
+                let r = rank(cur_a)
+                if r == 4 {
+                    let ord = num_cmp(h, cur_a, cur_b)?
+                    result = if ord == .Equal { .Yes } else { .No }
+                    have_result = true
+                } else if r == 5 {
+                    let hay = str_bytes_or_empty(h, cur_a)
+                    let needle = str_bytes_or_empty(h, cur_b)
+                    result = if bytes_contains(hay, needle) { .Yes } else { .No }
+                    have_result = true
+                } else if r == 6 {
+                    let step = contains_arr_step(h, cur_a, cur_b, 0, 0, cur_d + 1)
+                    match step {
+                        .Done(code) => {
+                            result = code
+                            have_result = true
+                        }
+                        .Need(ca, cb, cd, frame) => {
+                            frames.push(frame)
+                            cur_a = ca
+                            cur_b = cb
+                            cur_d = cd
+                        }
+                    }
+                } else if r == 7 {
+                    let step = contains_obj_step(h, cur_a, cur_b, 0, cur_d + 1)
+                    match step {
+                        .Done(code) => {
+                            result = code
+                            have_result = true
+                        }
+                        .Need(ca, cb, cd, frame) => {
+                            frames.push(frame)
+                            cur_a = ca
+                            cur_b = cb
+                            cur_d = cd
+                        }
+                    }
+                } else {
+                    // null/false/true equal when their ranks match.
+                    result = .Yes
+                    have_result = true
+                }
+            }
