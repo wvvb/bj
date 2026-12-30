@@ -98,3 +98,80 @@ has 2
 contains 2
 length 1
 utf8bytelength 1
+type 1
+isinfinite 1
+isnan 1
+isnormal 1
+infinite 1
+nan 1
+sort 1
+_sort_by_impl 2
+_group_by_impl 2
+unique 1
+_unique_by_impl 2
+bsearch 2
+min 1
+max 1
+_min_by_impl 2
+_max_by_impl 2
+error 1
+format 2
+env 1
+halt 1
+halt_error 2
+get_search_list 1
+get_prog_origin 1
+get_jq_origin 1
+_match_impl 4
+modulemeta 1
+input 1
+debug 1
+stderr 1
+strptime 2
+strftime 2
+strflocaltime 2
+mktime 1
+gmtime 1
+localtime 1
+now 1
+input_filename 1
+input_line_number 1
+have_decnum 1
+have_literal_numbers 1"#
+
+priv fn bt_contains_str(r: bj.jq.parse.ParseResult, key: str) -> bool {
+    let cur = r.program.first
+    while cur != bj.jq.ir.NONE {
+        let op = bj.jq.ir.inst_op(r.arena, cur)
+        if op == .ClosureCreate || op == .ClosureCreateC {
+            let sym = bj.jq.ir.inst_symbol(r.arena, cur)
+            if sym == key {
+                return true
+            }
+        }
+        cur = bj.jq.ir.inst_next(r.arena, cur)
+    }
+    false
+}
+
+test "native builtin table matches builtin.c function_list" {
+    assert native_count() == 136
+    assert native_table().len() == 136
+    let lines = NATIVE_EXPECT.split("\n")
+    assert lines.len() == 136
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines.get_cloned(i) ?? ""
+        let parts = line.split(" ")
+        let exp_name = parts.get_cloned(0) ?? ""
+        let exp_nargs: i32 = (std.text.parse_i64(parts.get_cloned(1) ?? "0") ?? 0).to_i32()
+        let id = match native_from_index(i) {
+            .Some(x) => x,
+            .None => bj.jq.builtins.NativeBuiltin.Acos,
+        }
+        assert native_index(id) == i
+        assert native_name(id) == exp_name
+        assert native_nargs(id) == exp_nargs
+        let info = native_info(id)
+        assert info.id == id
+        assert info.name == exp_name
