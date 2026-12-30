@@ -108,3 +108,56 @@ possible on this reference build. Use `--filter` to iterate quickly, and
 --manifest PATH workload manifest (default bench/workloads.txt)
 ```
 
+### Measurement methodology and sensitivity
+
+- **Timing**: `time.perf_counter()` around each child process; wall clock.
+  Stdout is sent to `/dev/null`; stderr is captured only for error reporting
+  (or by `--rss`).
+- **Interleaving**: for each workload, each engine gets warmup runs, then timed
+  runs alternate engine order (ref→ours on even runs, ours→ref on odd) so drift
+  and thermal effects hit both engines similarly.
+- **Warm cache**: warmup runs (default 1) ensure page cache and binary pages
+  are warm before timed runs. This measures steady-state performance, not cold
+  disk.
+- **Stats**: median wall ms, min, MAD (median absolute deviation), plus stdev
+  in JSON. Throughput is dataset bytes / median seconds using decimal MB
+  (1 MB = 1,000,000 bytes).
+- **RSS**: `--rss` wraps each timed invocation in `/usr/bin/time -l` on macOS
+  (bytes) or `/usr/bin/time -v` on Linux (KiB). Reported value is the maximum
+  peak RSS across timed runs (MiB). For the startup workload the timed loop is
+  run unwrapped (so per-invocation timing does not include the wrapper) and RSS
+  is sampled from one wrapped invocation. `time(1)` adds a small fixed
+  overhead to non-startup wall times; compare runs with the same `--rss`
+  setting.
+- **Output check**: `--check` runs a separate non-timed pass that pipes stdout
+  and hashes it incrementally with SHA-256 (plus byte count), then compares
+  ref and ours. Pipe backpressure and hashing make check timings
+  unrepresentative, so do not use `--check` runs as performance numbers. For
+  `startup_200`, `--check` compares one invocation's output, not all 200.
+- **Serializer cost**: jq's parse/serialize workloads include output
+  formatting (pretty vs compact, `-S`, `-a`). With output to `/dev/null` this
+  is purely CPU cost; throughput reflects whole-pipeline speed, not parse-only
+  speed. Sorting/grouping workloads also serialize their full result array,
+  which is a large fraction of their wall time (~20 MB/s serializer ceiling).
+  Filter/workload names and commands are always printed in the report so
+  before/after comparisons are unambiguous.
+- **Errors**: missing engines/datasets, nonzero exits, RSS parse failures, and
+  check mismatches all fail with a nonzero exit and the failing command/stderr.
+
+## How M4 uses it
+
+1. Keep the reference baseline in `bench/baseline-ref.md` (Apple M2, macOS
+   27.0, jq 1.8.2, `--runs 3 --warmup 1 --rss`) as the fixed comparison point.
+2. As M4 optimizations land, run:
+   ```sh
+   bench/run.sh --engine both --runs 5 --rss --check --out bench/m4-<label>.md
+   ```
+   Check median and min ms, MB/s, and peak RSS per category against the
+   baseline. Interleaving makes ref and ours directly comparable in the same
+   process/thermal window.
+3. Optimize one category at a time with `--filter parse`, `--filter aggregate`,
+   etc.; use `--check` (or default exit checks) to ensure visible behavior did
+   not change.
+4. Startup is tracked separately via `startup_200` (per-invocation ms); RSS
+   deltas are most visible on `large_array` both parse/serialize and
+   sort/group/unique workloads, and on `numbers`/`wide_object`.
