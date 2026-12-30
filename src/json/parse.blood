@@ -60,3 +60,68 @@ pub const JV_PARSE_STREAM_ERRORS: u64 = 4
 /// contract of the existing default parser API.
 pub const PARSE_RECOVER: u64 = 8
 
+priv const MAX_PARSING_DEPTH: u64 = 10000
+priv const OBJ_POOL_MAX: u64 = 64
+priv const BOM_STATE_MALFORMED: u8 = 0xFF
+
+/// Bytes that interrupt a raw string scan: ASCII controls, quote, backslash.
+priv const STR_STOP_SET: std.bytes.ByteSet = std.bytes.ByteSet.ascii_ctrl_or(b"\"\\")
+
+/// Parse error with jq-compatible base message and source position.
+pub struct ParseError {
+    /// jq error text without the trailing ` at line ...`/` at EOF ...`.
+    pub message: str
+    /// 1-based line (incremented on `\n`).
+    pub line: u64
+    /// Byte column since the last `\n` (0 immediately after a newline).
+    pub column: u64
+    /// Number of raw input bytes consumed from the stream (includes BOM).
+    pub offset: u64
+    /// True when jq's suffix is ` at EOF at line ...`.
+    pub at_eof: bool
+    /// False only for the positionless `Malformed BOM` error.
+    pub has_position: bool
+    /// True when jq appends ` (need RS to resync)` (seq scan errors away
+    /// from an RS byte).
+    pub resync: bool
+}
+
+/// Exact jq parser error text (the part printed after `jq: parse error: `).
+pub fn ParseError.jq_message(e: ParseError) -> str {
+    if !e.has_position {
+        return e.message.clone()
+    }
+    let s = ""
+    s.push(e.message)
+    if e.at_eof {
+        s.push(" at EOF at line ")
+    } else {
+        s.push(" at line ")
+    }
+    std.text.push_u64(mut s, e.line)
+    s.push(", column ")
+    std.text.push_u64(mut s, e.column)
+    if e.resync {
+        s.push(" (need RS to resync)")
+    }
+    s
+}
+
+/// One call to `Parser.next`.
+pub enum ParseOutcome {
+    Value(bj.value.Val)
+    NeedMore
+    Eof
+    Error(ParseError)
+}
+
+@derive(Copy, Eq)
+priv enum LastSeen {
+    None,
+    OpenArray,
+    OpenObject,
+    Colon,
+    Comma,
+    Value,
+}
+
