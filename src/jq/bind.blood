@@ -122,3 +122,65 @@ pub fn block_bind_subblock_inner(
                 frames.push(BindFrame {
                     cur: arglist.first,
                     break_distance: mut_bd,
+                    parent_inst: cur,
+                    pending_inst: bj.jq.ir.NONE,
+                    found: false,
+                })
+            }
+            if has_sub {
+                frames.push(BindFrame {
+                    cur: subfn.first,
+                    break_distance: mut_bd,
+                    parent_inst: cur,
+                    pending_inst: bj.jq.ir.NONE,
+                    found: false,
+                })
+            }
+        } else if bj.jq.ir.inst_any_unbound(arena, cur) != 0 {
+            frames[fi].found = true
+        }
+    }
+    total_nrefs
+}
+
+/// Port of `block_bind_subblock`.
+pub fn block_bind_subblock(
+    mut arena: bj.jq.ir.IrArena,
+    binder: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+    bindflags: i32,
+    break_distance: i32,
+) -> i32 {
+    block_bind_subblock_inner(mut arena, binder, body, bindflags, break_distance)
+}
+
+/// Port of `block_bind_each`.
+pub fn block_bind_each(
+    mut arena: bj.jq.ir.IrArena,
+    binder: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+    bindflags: i32,
+) -> i32 {
+    let flags = bindflags | bj.jq.ir.OP_HAS_BINDING
+    let nrefs: i32 = 0
+    let cur = binder.first
+    while cur != bj.jq.ir.NONE {
+        let next = bj.jq.ir.inst_next(arena, cur)
+        nrefs += block_bind_subblock(mut arena, bj.jq.ir.inst_block(cur), body, flags, 0)
+        cur = next
+    }
+    nrefs
+}
+
+/// Port of `block_bind`: binds every binder instruction into `body` and
+/// returns `binder + body`.
+pub fn block_bind(
+    mut arena: bj.jq.ir.IrArena,
+    binder: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+    bindflags: i32,
+) -> bj.jq.ir.Block {
+    let _ = block_bind_each(mut arena, binder, body, bindflags)
+    bj.jq.ir.block_join(mut arena, binder, body)
+}
+
