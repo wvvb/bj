@@ -2332,3 +2332,50 @@ priv fn rebuild_builder_index(mut b: ObjectBuilder, h: Heap) {
     }
 }
 
+pub fn object_builder_set(mut b: ObjectBuilder, h: Heap, key: Val, value: Val) fails { ValueError } {
+    let kb = match string_bytes(h, key) {
+        .Some(x) => x,
+        .None => fail ValueError.NotString,
+    }
+    if b.index.len() == 0 {
+        match builder_locate_small(b, h, kb) {
+            .Some(idx) => {
+                b.entries[idx].value = value
+            }
+            .None => {
+                b.entries.push(BuilderEntry { key, value, hash: 0, alive: true })
+                b.live += 1
+                if b.entries.len() > HASH_THRESHOLD {
+                    promote_builder_index(mut b, h)
+                }
+            }
+        }
+        return
+    }
+    let hash = hash_bytes(h, kb)
+    match builder_locate_indexed(b, h, kb, hash) {
+        .Some((idx, _)) => {
+            b.entries[idx].value = value
+        }
+        .None => {
+            let new_idx = b.entries.len()
+            b.entries.push(BuilderEntry { key, value, hash, alive: true })
+            b.live += 1
+            if b.live * 2 > b.index.len() {
+                rebuild_builder_index(mut b, h)
+            } else {
+                let mask = b.index.len() - 1
+                let bucket = hash & mask
+                loop {
+                    let slot = b.index.get_cloned(bucket) ?? INDEX_EMPTY
+                    if slot == INDEX_EMPTY || slot == INDEX_DELETED {
+                        b.index[bucket] = new_idx
+                        break
+                    }
+                    bucket = (bucket + 1) & mask
+                }
+            }
+        }
+    }
+}
+
