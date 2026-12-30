@@ -434,3 +434,71 @@ priv fn push_indent(opts: PrintOptions, n: u64, mut out: std.bytes.Bytes) {
     }
 }
 
+priv fn push_sgr(code: str, mut out: std.bytes.Bytes) {
+    out.push_bytes(b"\x1b[")
+    out.push_str(code)
+    out.push_byte('m')
+}
+
+priv fn push_reset(mut out: std.bytes.Bytes) {
+    out.push_bytes(b"\x1b[0m")
+}
+
+priv fn push_value_color(v: bj.value.Val, palette: ColorPalette, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => push_sgr(palette.null_code, mut out),
+        .False => push_sgr(palette.false_code, mut out),
+        .True => push_sgr(palette.true_code, mut out),
+        .Num(_) | .Dec(_) => push_sgr(palette.number_code, mut out),
+        .Str(_) => push_sgr(palette.string_code, mut out),
+        .Arr(_) => push_sgr(palette.array_code, mut out),
+        .Obj(_) => push_sgr(palette.object_code, mut out),
+    }
+}
+
+priv fn push_container_color(kind: DumpKind, palette: ColorPalette, mut out: std.bytes.Bytes) {
+    match kind {
+        .Array => push_sgr(palette.array_code, mut out),
+        .Object => push_sgr(palette.object_code, mut out),
+    }
+}
+
+priv fn pair_key_cmp(h: bj.value.Heap, a: SortPair, b: SortPair) -> std.Ordering {
+    match (bj.value.string_bytes(h, a.key), bj.value.string_bytes(h, b.key)) {
+        (.Some(ab), .Some(bb)) => std.bytes.cmp(ab, bb),
+        (.Some(ab), .None) => if ab.len() == 0 { .Equal } else { .Greater },
+        (.None, .Some(bb)) => if bb.len() == 0 { .Equal } else { .Less },
+        (.None, .None) => .Equal,
+    }
+}
+
+priv fn sort_pairs(h: bj.value.Heap, mut seg: [SortPair]) {
+    let n = seg.len()
+    if n < 2 {
+        return
+    }
+    if n <= 16 {
+        // Small objects (common JSON records) sort faster with inline
+        // insertion sort than the generic stack-indexed merge sort.
+        let i: u64 = 1
+        while i < n {
+            let cur = seg[i]
+            let j: u64 = i
+            let moving = true
+            while moving && j > 0 {
+                let prev = seg[j - 1]
+                if pair_key_cmp(h, prev, cur) is .Greater {
+                    seg[j] = prev
+                    j -= 1
+                } else {
+                    moving = false
+                }
+            }
+            seg[j] = cur
+            i += 1
+        }
+    } else {
+        std.slice.sort_by(mut seg, { a, b => pair_key_cmp(h, a, b) })
+    }
+}
+
