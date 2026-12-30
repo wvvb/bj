@@ -1666,3 +1666,67 @@ pub fn Vm.next(
                         if !raising {
                             let _ = stack_pop(mut vm)
                             Flow.Backtrack
+                        } else if vm.has_error && vm.err_wrap >= 2 {
+                            vm.err_wrap -= 1
+                            Flow.Backtrack
+                        } else {
+                            let off = code_at(vm.cache, base, flen, pc).to_u64()
+                            pc += 1 + off
+                            let payload = vm.err_value
+                            let _ = stack_pop(mut vm)
+                            stack_push(mut vm, payload)
+                            clear_error(mut vm)
+                            Flow.Continue
+                        }
+                    }
+                    OP_TRY_END => {
+                        if raising && vm.has_error {
+                            if vm.err_wrap < 0xFFFFFFFF {
+                                vm.err_wrap += 1
+                            }
+                        }
+                        Flow.Backtrack
+                    }
+                    OP_RANGE => {
+                        let lraw = code_at(vm.cache, base, flen, pc).to_u32()
+                        let vraw = code_at(vm.cache, base, flen, pc + 1).to_u32()
+                        pc += 2
+                        let var_v = get_local(vm, lraw, vraw)
+                        let max_v = stack_pop(mut vm)
+                        if raising {
+                            Flow.Backtrack
+                        } else if !is_number_val(var_v) || !is_number_val(max_v) {
+                            set_error_msg(mut vm, mut heap, "Range bounds must be numeric")
+                            Flow.Backtrack
+                        } else {
+                            let vf = num_to_f64(heap, var_v)
+                            let mf = num_to_f64(heap, max_v)
+                            if vf >= mf {
+                                Flow.Backtrack
+                            } else {
+                                set_local(mut vm, lraw, vraw, bj.value.Val.Num(vf + 1.0))
+                                let sp_data = vm.data_top
+                                let sp_frame = vm.curr_frame
+                                stack_push(mut vm, bj.value.Val.Num(mf))
+                                stack_save(mut vm, op_index, sp_data, sp_frame)
+                                stack_push(mut vm, var_v)
+                                Flow.Continue
+                            }
+                        }
+                    }
+                    OP_PATH_BEGIN | OP_PATH_END => {
+                        let old_path = stack_pop(mut vm)
+                        restore_path(mut vm, heap, old_path)
+                        Flow.Backtrack
+                    }
+                    OP_RET => Flow.Backtrack,
+                    _ => Flow.Backtrack,
+                }
+            } else {
+                match raw {
+                    OP_TOP => Flow.Continue,
+                    OP_ERRORK => {
+                        let imm = code_at(vm.cache, base, flen, pc).to_u64()
+                        pc += 1
+                        let v = materialize(mut vm, mut heap, op_func, imm) ?? bj.value.Val.Null
+                        set_error(mut vm, v)
