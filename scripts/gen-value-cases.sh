@@ -420,3 +420,68 @@ test "literal neg/abs differential corpus ({len(neg_abs_records)} cases from ref
     }}
 }}
 
+test "literal comparison differential corpus ({len(cmp_records)} pairs from reference)" {{
+    provide {{ bj.ffi.decnumber.DecNumber }} {{
+        let h = Heap.new()
+        let vals = Vec.new<Val>()
+        for line in CMP_TOKENS.split("\\n") {{
+            if line.len() > 0 {{
+                let bytes = std.bytes.of_str(line)
+                vals.push(num_literal(mut h, bytes)?)
+            }}
+        }}
+        let count: u64 = 0
+        for line in CMP_PAIRS.split("\\n") {{
+            if line.len() > 0 {{
+                let parts = line.split(" ")
+                let i = std.num.parse_u64(parts[0])?
+                let j = std.num.parse_u64(parts[1])?
+                let expected = parts[2]
+                let va = vals.get_cloned(i) ?? Val.Null
+                let vb = vals.get_cloned(j) ?? Val.Null
+                assert sign_str(num_cmp(h, va, vb)?) == expected
+                assert equal(h, va, vb)? == (expected == "0")
+                count += 1
+            }}
+        }}
+        assert count == {len(cmp_records)}u64
+    }}
+}}
+
+test "literal vs arithmetic mixed comparison corpus ({len(mixed_records)} pairs from reference)" {{
+    provide {{ bj.ffi.decnumber.DecNumber }} {{
+        let h = Heap.new()
+        let vals = Vec.new<Val>()
+        for line in CMP_TOKENS.split("\\n") {{
+            if line.len() > 0 {{
+                let bytes = std.bytes.of_str(line)
+                vals.push(num_literal(mut h, bytes)?)
+            }}
+        }}
+        let count: u64 = 0
+        for line in MIXED_CMP_PAIRS.split("\\n") {{
+            if line.len() > 0 {{
+                let parts = line.split(" ")
+                let i = std.num.parse_u64(parts[0])?
+                let j = std.num.parse_u64(parts[1])?
+                let expected = parts[2]
+                let va = vals.get_cloned(i) ?? Val.Null
+                let vb = vals.get_cloned(j) ?? Val.Null
+                let native_b = Val.Num(num_to_f64(h, vb)?)
+                assert sign_str(num_cmp(h, va, native_b)?) == expected
+                assert equal(h, va, native_b)? == (expected == "0")
+                let rev = sign_str(num_cmp(h, native_b, va)?)
+                let want_rev = if expected == "-1" {{ "1" }} else if expected == "1" {{ "-1" }} else {{ "0" }}
+                assert rev == want_rev
+                count += 1
+            }}
+        }}
+        assert count == {len(mixed_records)}u64
+    }}
+}}
+'''
+out_path.write_text(text)
+print(f"wrote {out_path}: {len(f64_records)} f64 cases, {len(lit_records)} literal cases, "
+      f"{len(lit_f64_records)} literal->f64 cases, {len(neg_abs_records)} neg/abs cases, "
+      f"{len(cmp_records)} cmp pairs, {len(mixed_records)} mixed cmp pairs")
+PY
