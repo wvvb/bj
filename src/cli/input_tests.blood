@@ -764,3 +764,61 @@ test "input JSON 4091-byte chunk recovery boundaries" {
         }
         s.close()
 
+        // --stream-errors turns the bad chunk into an error event, discards
+        // only that chunk, and continues with the next chunk in the file.
+        let se = std.bytes.Bytes.with_capacity(4091)
+        se.push_str("x ")
+        let si: u64 = 0
+        while si < 817 {
+            se.push_str("[9,9]")
+            si += 1
+        }
+        let pad: u64 = 0
+        while pad < 4 {
+            se.push_byte(' ')
+            pad += 1
+        }
+        assert se.len() == 4091
+        se.push_str("[2]\n")
+        it_write_bytes("/chunk_stream_errors", se.view_of())?
+        let ecfg = InputConfig.new()
+        ecfg.stream = true
+        ecfg.stream_errors = true
+        assert it_summary(ecfg, ["/chunk_stream_errors"])? ==
+            "V:[\"Invalid numeric literal at line 1, column 2\",[]]\nV:[[0],2]\nV:[[0]]\nFAIL:0\n"
+
+        // A long JSON string spanning two 4091-byte chunks still reports the
+        // line of the chunk that completed it and returns all characters.
+        let js = std.bytes.Bytes.with_capacity(5004)
+        js.push_byte('"')
+        let ji: u64 = 0
+        while ji < 5000 {
+            js.push_byte('q')
+            ji += 1
+        }
+        js.push_byte('"')
+        js.push_byte('\n')
+        it_write_bytes("/json_long_string", js.view_of())?
+        let s2 = InputState.new(cfg, ["/json_long_string"])
+        match s2.next(mut h) {
+            .Value(v) => {
+                assert bj.value.string_len(h, v) == Option.Some(5000)
+            }
+            _ => assert false,
+        }
+        assert s2.current_line() == Option.Some(1)
+        assert s2.current_position() == "/json_long_string:1"
+        match s2.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s2.close()
+    }
+}
+
+test "input raw lines and slurp across 4091 and 256 KiB boundaries" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+        let cfg = it_raw_config()
+        let rscfg = it_raw_slurp_config()
+
