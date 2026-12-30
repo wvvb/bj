@@ -566,3 +566,67 @@ priv fn call_builtin_info(
     .Some((nargs, id))
 }
 
+// ---------------------------------------------------------------------------
+// Helper function structural validation
+// ---------------------------------------------------------------------------
+
+priv fn validate_empty_func(p: bj.jq.bytecode.Program, fid: u64) -> bool {
+    if func_params_len(p, fid) != 0 {
+        return false
+    }
+    if code_len(p, fid) != 2 {
+        return false
+    }
+    code_at(p, fid, 0) == OP_BACKTRACK && code_at(p, fid, 1) == OP_RET
+}
+
+priv fn validate_not_func(p: bj.jq.bytecode.Program, fid: u64) -> bool {
+    if func_params_len(p, fid) != 0 || func_nclosures(p, fid) != 0 {
+        return false
+    }
+    if code_len(p, fid) != 9 {
+        return false
+    }
+    if code_at(p, fid, 0) != OP_JUMP_F {
+        return false
+    }
+    let t0 = 0 + 2 + code_at(p, fid, 1).to_u64()
+    if t0 != 6 {
+        return false
+    }
+    if code_at(p, fid, 2) != OP_LOADK || code_at(p, fid, 4) != OP_JUMP || code_at(p, fid, 6) != OP_LOADK || code_at(p, fid, 8) != OP_RET {
+        return false
+    }
+    let t1 = 4 + 2 + code_at(p, fid, 5).to_u64()
+    if t1 != 8 {
+        return false
+    }
+    let sf = match const_slot_at(p, fid, code_at(p, fid, 3).to_u64()) { .Some(x) => x, .None => return false }
+    let st = match const_slot_at(p, fid, code_at(p, fid, 7).to_u64()) { .Some(x) => x, .None => return false }
+    match (p.consts.const_val(sf), p.consts.const_val(st)) {
+        (.Some(.False), .Some(.True)) => true,
+        _ => false,
+    }
+}
+
+priv fn validate_map_func(p: bj.jq.bytecode.Program, fid: u64) -> bool {
+    if func_params_len(p, fid) != 1 || func_nclosures(p, fid) != 1 {
+        return false
+    }
+    if code_len(p, fid) != 21 {
+        return false
+    }
+    if code_at(p, fid, 0) != OP_DUP || code_at(p, fid, 1) != OP_LOADK {
+        return false
+    }
+    let eslot = match const_slot_at(p, fid, code_at(p, fid, 2).to_u64()) { .Some(x) => x, .None => return false }
+    match p.consts.const_val(eslot) {
+        .Some(v) => {
+            if bj.value.kind(v) != .Array {
+                return false
+            }
+            if (bj.value.array_len(p.consts.heap, v) ?? 0) != 0 {
+                return false
+            }
+        }
+        .None => return false,
