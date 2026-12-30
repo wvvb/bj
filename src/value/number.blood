@@ -323,3 +323,73 @@ pub fn num_to_f64(h: Heap, v: Val) -> f64 needs { bj.ffi.decnumber.DecNumber } f
     }
 }
 
+/// Cached f64 for a fast literal metadata entry (`DF_FAST_INT` or
+/// `DF_HAS_F64`); `None` when the literal needs the decNumber FFI path.
+priv fn dec_meta_f64(m: DecMeta) -> Option<f64> {
+    if (m.flags & DF_FAST_INT) != 0 {
+        if m.val == 0 {
+            if (m.bits & DECNEG) != 0 {
+                return .Some(-0.0)
+            }
+            return .Some(0.0)
+        }
+        let mag = m.val.to_f64()
+        if (m.bits & DECNEG) != 0 {
+            return .Some(-mag)
+        }
+        return .Some(mag)
+    }
+    if (m.flags & DF_HAS_F64) != 0 {
+        return .Some(std.f64.from_bits(m.val))
+    }
+    .None
+}
+
+/// Fast f64 view of a number value without decNumber FFI calls. Handles
+/// native numbers and cached fast literals (`DF_FAST_INT`, `DF_HAS_F64`);
+/// blob-only literals and non-numbers return `None` so callers can fall back
+/// to the exact `num_to_f64` / native path.
+pub fn fast_num_f64(h: Heap, v: Val) -> Option<f64> {
+    match v {
+        .Num(x) => .Some(x),
+        .Dec(idx) => match dec_meta_at(h, idx) {
+            .Some(m) => dec_meta_f64(m),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// `length` fast path for nonnegative fast literals: mirrors `num_abs` on a
+/// positive `DF_FAST_INT`/`DF_HAS_F64` literal by materializing a fresh
+/// literal handle with the same raw text and cleared sign (jq's
+/// `decNumberAbs` also allocates a new literal, which `jv_identical` and
+/// `path(length)` observe). Negative and blob-only literals return `None` and
+/// fall back to `num_abs`.
+pub fn fast_num_abs_copy(mut h: Heap, v: Val) -> Option<Val> {
+    match v {
+        .Dec(idx) => {
+            let m = match dec_meta_at(h, idx) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if (m.flags & (DF_FAST_INT | DF_HAS_F64)) == 0 ||
+                (m.bits & DECNEG) != 0 {
+                return .None
+            }
+            let r = copy_raw_adjusted(mut h, m, 0)
+            h.dec_meta.push(DecMeta {
+                off: 0,
+                raw_off: r.off,
+                val: m.val,
+                raw_len: r.len.to_u32(),
+                words: 0,
+                bits: m.bits & (~DECNEG),
+                flags: m.flags,
+            })
+            .Some(Val.Dec(h.dec_meta.len() - 1))
+        }
+        _ => .None,
+    }
+}
+
