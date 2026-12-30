@@ -206,8 +206,10 @@ int64_t bj_time_mktime_utc(const int32_t *fields, size_t len) {
   bj_fill_tm(fields, len, &tm);
   /* jv2tm(..., localtime=0) normalizes tm via timegm; my_mktime calls it
      again. */
+  pthread_mutex_lock(&bj_time_lock);
   (void)bj_timegm(&tm);
   time_t t = bj_timegm(&tm);
+  pthread_mutex_unlock(&bj_time_lock);
   return (int64_t)t;
 }
 
