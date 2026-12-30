@@ -275,3 +275,92 @@ test "builtins_bind binds referenced prelude and C builtins only" {
     }
 }
 
+test "compiled builtins constant array matches jq order and content" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let r = bj.jq.parse.parse_str("builtins", "<top-level>")
+        let args = bj.jq.compile.CompileArgs.new()
+        args.use_process_env(false)
+        let cr = bj.jq.compile.jq_compile(move r, args)
+        assert cr.is_ok()
+        let prog = cr.program
+        // The synthesized `builtins` function is the only subfunction.
+        let fid: u64 = bj.jq.ir.NONE
+        let i: u64 = 0
+        while i < prog.funcs.len() {
+            let fname = prog.func_name(i) ?? ""
+            if fname == "builtins" {
+                fid = i
+            }
+            i += 1
+        }
+        assert fid != bj.jq.ir.NONE
+        let arr = prog.func_constant(fid, 0) ?? bj.value.Val.Null
+        assert bj.value.kind(arr) == .Array
+        let n = bj.value.array_len(prog.consts.heap, arr) ?? 0
+        assert n == 226
+        let first = bj.value.array_get(prog.consts.heap, arr, 0) ?? bj.value.Val.Null
+        let last = bj.value.array_get(prog.consts.heap, arr, 225) ?? bj.value.Val.Null
+        let first_s = match (try bj.value.string_to_str(prog.consts.heap, first)) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let last_s = match (try bj.value.string_to_str(prog.consts.heap, last)) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        assert first_s == "have_literal_numbers/0"
+        assert last_s == "builtins/0"
+        let saw_map = false
+        let saw_range = false
+        let saw_empty = false
+        let saw_plus = false
+        let k: u64 = 0
+        while k < n {
+            let v = bj.value.array_get(prog.consts.heap, arr, k) ?? bj.value.Val.Null
+            let s = match (try bj.value.string_to_str(prog.consts.heap, v)) {
+                .Ok(x) => x,
+                .Err(_) => "",
+            }
+            if s == "map/1" { saw_map = true }
+            if s == "range/2" { saw_range = true }
+            if s == "empty/0" { saw_empty = true }
+            if s == "_plus/2" || s == "_plus/3" { saw_plus = true }
+            k += 1
+        }
+        assert saw_map && saw_range && saw_empty
+        assert !saw_plus
+    }
+}
+
+priv fn bt_find_call(
+    arena: bj.jq.ir.IrArena,
+    b: bj.jq.ir.Block,
+    sym: str,
+) -> Option<u64> {
+    let stack = Vec.new<u64>()
+    let cur = b.first
+    while cur != bj.jq.ir.NONE {
+        stack.push(cur)
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+    while stack.len() > 0 {
+        let id = stack.pop() ?? 0
+        if bj.jq.ir.inst_op(arena, id) == .CallJq && bj.jq.ir.inst_symbol(arena, id) == sym {
+            return .Some(id)
+        }
+        let sub = bj.jq.ir.inst_subfn(arena, id)
+        let sc = sub.first
+        while sc != bj.jq.ir.NONE {
+            stack.push(sc)
+            sc = bj.jq.ir.inst_next(arena, sc)
+        }
+        let arg = bj.jq.ir.inst_arglist(arena, id)
+        let ac = arg.first
+        while ac != bj.jq.ir.NONE {
+            stack.push(ac)
+            ac = bj.jq.ir.inst_next(arena, ac)
+        }
+    }
+    .None
+}
+
