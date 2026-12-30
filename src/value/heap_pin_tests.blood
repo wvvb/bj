@@ -556,3 +556,80 @@ test "heap reset_to immediate shrink preserves pinned and kept values" {
     }
     assert base_len < pol.immediate_doc
 
+    // Huge ephemeral document (many strings) grows arena capacities.
+    let body = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let i: u64 = 0
+    while i < 1000 {
+        let _s = string_from_str(mut h, body)
+        i += 1
+    }
+    let big_doc_len = Heap.byte_len(h)
+    let big_cap = Heap.byte_cap(h)
+    assert big_doc_len > pol.immediate_doc
+    assert big_cap > pol.immediate_cap
+    // Large document itself does not trigger immediate shrink (doc too big).
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    assert Heap.byte_len(h) == base_len
+
+    // Shrink copies through a checkpoint mark above the pin (kept values
+    // survive the immediate shrink; only later ephemeral data is dropped).
+    let kept_s = string_from_str(mut h, "kept")
+    let kept_k = string_from_str(mut h, "kk")
+    let kept_o = object_set(mut h, o0, kept_k, num(44.0))?
+    let kept_mark = Heap.mark(h)
+    let kept_len = Heap.byte_len(h)
+    assert kept_len < pol.immediate_doc
+    reset_to_with_policy(mut h, kept_mark, pol)
+    let small_cap = Heap.byte_cap(h)
+    assert small_cap < big_cap
+    assert Heap.mark(h) == kept_mark
+    assert Heap.byte_len(h) == kept_len
+    assert hp_str(h, s0) == "prefix"
+    assert hp_str(h, kept_s) == "kept"
+    assert hp_arr_num(h, a0, 0) == 1.0
+    assert hp_arr_num(h, a0, 1) == 2.0
+    assert hp_get_num(h, o0, k0) == 9.0
+    assert hp_get_num(h, kept_o, kept_k) == 44.0
+    assert hp_get_num(h, kept_o, k0) == 9.0
+
+    // Resetting to the pin drops the kept checkpoint data and keeps pinned
+    // constants intact.
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.mark(h) == pin
+    assert Heap.byte_len(h) == base_len
+    assert string_len(h, kept_s).is_none()
+    assert object_get(h, kept_o, kept_k).is_none()
+    assert hp_str(h, s0) == "prefix"
+    assert hp_get_num(h, o0, k0) == 9.0
+}
+
+test "heap reset_to gradual shrink streak and reset behavior" {
+    let h = Heap.new()
+    let s0 = string_from_str(mut h, "prefix")
+    let a0 = array_from_slice(mut h, [num(1.0), num(2.0)])
+    let k0 = string_from_str(mut h, "p")
+    let o0 = object_set(mut h, object_new(mut h), k0, num(9.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+    let pol = ShrinkPolicy {
+        immediate_cap: 1000000,
+        immediate_doc: 1,
+        gradual_cap: 1000,
+        streak_limit: 3,
+        min_container_bytes: 512,
+        min_capacity: 128,
+    }
+    let body = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let i: u64 = 0
+    while i < 1000 {
+        let _s = string_from_str(mut h, body)
+        i += 1
+    }
+    let big_cap = Heap.byte_cap(h)
+    assert big_cap > pol.gradual_cap
+    // Large doc: gradual condition fails, so no shrink and streak resets.
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    assert Heap.byte_len(h) == base_len
+
