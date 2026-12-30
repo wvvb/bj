@@ -179,3 +179,72 @@ test "pinned arrays keep M4-A in-place paths copy-on-write" {
     assert (array_len(h, gap_ep) ?? 0u64) == 7u64
     assert hp_arr_num(h, gap_ep, 6) == 8.0
 
+    // Repeated document cycles keep pinned arrays intact and restore cleanly.
+    let cycle: u64 = 0
+    while cycle < 8 {
+        let v = 100.0 + cycle.to_f64()
+        let grow = array_push(mut h, p1, num(v))?
+        let cat2 = array_concat(mut h, grow, one)?
+        let gap2 = array_set(mut h, g3, 4, num(v + 50.0))?
+        assert (array_len(h, grow) ?? 0u64) == 2u64
+        assert hp_arr_num(h, grow, 0) == 10.0
+        assert hp_arr_num(h, grow, 1) == v
+        assert (array_len(h, cat2) ?? 0u64) == 3u64
+        assert hp_arr_num(h, cat2, 0) == 10.0
+        assert hp_arr_num(h, cat2, 1) == v
+        assert hp_arr_num(h, cat2, 2) == 20.0
+        assert (array_len(h, gap2) ?? 0u64) == 5u64
+        assert hp_is_null(array_get(h, gap2, 3) ?? num(0.0))
+        assert hp_arr_num(h, gap2, 4) == v + 50.0
+        Heap.reset_to(mut h, pin)
+        assert Heap.mark(h) == pin
+        assert (array_len(h, p1) ?? 0u64) == 1u64
+        assert hp_arr_num(h, p1, 0) == 10.0
+        assert (array_len(h, g3) ?? 0u64) == 3u64
+        assert hp_arr_num(h, g3, 0) == 1.0
+        assert hp_arr_num(h, g3, 2) == 3.0
+        assert array_len(h, p3).is_none()
+        cycle += 1
+    }
+    assert Heap.byte_len(h) == base_len
+}
+
+test "pinned chunked arrays keep persistent updates and resets intact" {
+    let h = Heap.new()
+    let ab = ArrayBuilder.new()
+    let i: u64 = 0
+    while i < 20 {
+        ArrayBuilder.push(mut ab, num(i.to_f64()))
+        i += 1
+    }
+    let flat_big = array_finish(mut h, ab)
+    let chunked = array_set(mut h, flat_big, 3, num(300.0))?
+    let one = array_from_slice(mut h, [num(1000.0)])
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+
+    let updated = array_set(mut h, chunked, 10, num(1000.0))?
+    assert (array_len(h, chunked) ?? 0u64) == 20u64
+    assert hp_arr_num(h, chunked, 10) == 10.0
+    assert (array_len(h, updated) ?? 0u64) == 20u64
+    assert hp_arr_num(h, updated, 10) == 1000.0
+    assert hp_arr_num(h, updated, 3) == 300.0
+
+    let pushed = array_push(mut h, chunked, num(21.0))?
+    assert (array_len(h, chunked) ?? 0u64) == 20u64
+    assert (array_len(h, pushed) ?? 0u64) == 21u64
+    assert hp_arr_num(h, pushed, 19) == 19.0
+    assert hp_arr_num(h, pushed, 20) == 21.0
+
+    let cat = array_concat(mut h, chunked, one)?
+    assert (array_len(h, chunked) ?? 0u64) == 20u64
+    assert (array_len(h, cat) ?? 0u64) == 21u64
+    assert hp_arr_num(h, cat, 0) == 0.0
+    assert hp_arr_num(h, cat, 20) == 1000.0
+
+    let sl = array_slice(mut h, chunked, 2, 18)?
+    assert (array_len(h, sl) ?? 0u64) == 16u64
+    assert hp_arr_num(h, sl, 0) == 2.0
+    assert hp_arr_num(h, sl, 15) == 17.0
+    assert identical(h, chunked, called_slice_full(mut h, chunked)?)
+
