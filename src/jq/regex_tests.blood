@@ -122,3 +122,52 @@ test "regex match result shape, named and duplicate captures" {
     }
 }
 
+test "regex flags, testmode and global zero-width matches" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert rxt_run("[match(\"a\"; \"gi\")]", "\"aA\"")
+            == "V:[{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[]},{\"offset\":1,\"length\":1,\"string\":\"A\",\"captures\":[]}]|DONE"
+        assert rxt_run("[match(\"a\"; \"gi\")]", "\"āáàä\"") == "V:[]|DONE"
+        assert rxt_run("[match(\"a.b\")]", "\"a\\nb\"") == "V:[]|DONE"
+        assert rxt_run("[match(\"a.b\"; \"m\")]", "\"a\\nb\"")
+            == "V:[{\"offset\":0,\"length\":3,\"string\":\"a\\nb\",\"captures\":[]}]|DONE"
+        assert rxt_run("[match(\"a.b\"; \"p\")]", "\"a\\nb\"")
+            == "V:[{\"offset\":0,\"length\":3,\"string\":\"a\\nb\",\"captures\":[]}]|DONE"
+        assert rxt_run("[match(\"a.b\"; \"s\")]", "\"a\\nb\"") == "V:[]|DONE"
+        assert rxt_run("[match(\"a b c\"; \"x\")]", "\"abc\"")
+            == "V:[{\"offset\":0,\"length\":3,\"string\":\"abc\",\"captures\":[]}]|DONE"
+        assert rxt_run("[match(\"a+?\"; \"l\")]", "\"aaa\"")
+            == "V:[{\"offset\":0,\"length\":3,\"string\":\"aaa\",\"captures\":[]}]|DONE"
+        assert rxt_run("[match(\"( )*\"; \"gn\")]", "\"abc\"") == "V:[]|DONE"
+        assert rxt_run("[test(\"( )*\"; \"gn\")]", "\"abc\"") == "V:[false]|DONE"
+        assert rxt_run("[match(\"( )*\"; \"g\")]", "\"abc\"")
+            == "V:[{\"offset\":0,\"length\":0,\"string\":\"\",\"captures\":[{\"offset\":-1,\"string\":null,\"length\":0,\"name\":null}]},{\"offset\":1,\"length\":0,\"string\":\"\",\"captures\":[{\"offset\":-1,\"string\":null,\"length\":0,\"name\":null}]},{\"offset\":2,\"length\":0,\"string\":\"\",\"captures\":[{\"offset\":-1,\"string\":null,\"length\":0,\"name\":null}]},{\"offset\":3,\"length\":0,\"string\":\"\",\"captures\":[{\"offset\":-1,\"string\":null,\"length\":0,\"name\":null}]}]|DONE"
+        assert rxt_run("[match(\"\"; \"g\")]", "\"ab\"")
+            == "V:[{\"offset\":0,\"length\":0,\"string\":\"\",\"captures\":[]},{\"offset\":1,\"length\":0,\"string\":\"\",\"captures\":[]},{\"offset\":2,\"length\":0,\"string\":\"\",\"captures\":[]}]|DONE"
+        assert rxt_run("[match(\"\"; \"g\")]", "\"\"")
+            == "V:[{\"offset\":0,\"length\":0,\"string\":\"\",\"captures\":[]}]|DONE"
+        assert rxt_run("[match(\"\"; \"g\") | .offset]", "\"ā\"") == "V:[0,1,1]|DONE"
+        assert rxt_run("[_match_impl(\"a\"; null; true), _match_impl(\"a\"; null; false), _match_impl(\"z\"; null; true)]", "\"a\"")
+            == "V:[true,[{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[]}],false]|DONE"
+        assert rxt_run("_match_impl(\"a\"; null; 1)", "\"a\"")
+            == "V:[{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[]}]|DONE"
+        assert rxt_run("test(\"a\")", "\"a\"") == "V:true|DONE"
+        assert rxt_run("test(\"a\")", "\"b\"") == "V:false|DONE"
+        assert rxt_run("[match([\"foo\", \"ig\"])]", "\"foo bar FOO\"")
+            == "V:[{\"offset\":0,\"length\":3,\"string\":\"foo\",\"captures\":[]},{\"offset\":8,\"length\":3,\"string\":\"FOO\",\"captures\":[]}]|DONE"
+    }
+}
+
+test "regex offsets count codepoints and multibyte UTF-8" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert rxt_run("[match(\"bar\")]", "\"ā bar with a combining codepoint U+0304\"")
+            == "V:[{\"offset\":3,\"length\":3,\"string\":\"bar\",\"captures\":[]}]|DONE"
+        assert rxt_run("[match(\"ba\\u0304r\") | [.offset, .length, (.string | length)]]", "\"a ba\\u0304r\"")
+            == "V:[[2,4,4]]|DONE"
+        assert rxt_run("[match(\"β\")]", "\"αβγ\"")
+            == "V:[{\"offset\":1,\"length\":1,\"string\":\"β\",\"captures\":[]}]|DONE"
+        assert rxt_run("[match(\"x\")]", "\"😀x\"")
+            == "V:[{\"offset\":1,\"length\":1,\"string\":\"x\",\"captures\":[]}]|DONE"
+        assert rxt_run("\"’\" | sub(\"(?<x>.)\"; \"\\(.x)!\")", "null") == "V:\"’!\"|DONE"
+    }
+}
+
