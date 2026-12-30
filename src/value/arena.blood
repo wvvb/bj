@@ -1160,3 +1160,62 @@ pub fn array_set(mut h: Heap, arr: Val, index: i64, val: Val) -> Val fails { Val
                 h.array_backings.push(ArrayBacking { off: new_root, len: node.len, cap: 0, layout: ArrayLayout.Chunked })
                 let new_node = h.array_nodes.len()
                 h.array_nodes.push(ArrayNode { backing: new_backing, start: 0, len: node.len })
+                return Val.Arr(new_node)
+            }
+        }
+        let off = h.array_vals.len()
+        h.array_vals.reserve(node.len)
+        let i: u64 = 0
+        while i < node.len {
+            if i == idx_u {
+                h.array_vals.push(val)
+            } else {
+                let x = match array_get(h, arr, i) {
+                    .Some(v) => v,
+                    .None => fail ValueError.NotArray,
+                }
+                h.array_vals.push(x)
+            }
+            i += 1
+        }
+        let backing = h.array_backings.len()
+        h.array_backings.push(ArrayBacking { off, len: node.len, cap: node.len, layout: ArrayLayout.Flat })
+        let new_node = h.array_nodes.len()
+        h.array_nodes.push(ArrayNode { backing, start: 0, len: node.len })
+        return Val.Arr(new_node)
+    }
+    let new_len = idx_u + 1
+    let backing = backing_at(h, node.backing)
+    if node.start == 0 && backing.layout == .Grow && node.len == backing.len && new_len <= backing.cap
+        && array_grow_in_place_ok(h, node.backing, backing.off + node.len) {
+        let pos = node.len
+        while pos < idx_u {
+            h.array_grow[backing.off + pos] = Val.Null
+            pos += 1
+        }
+        h.array_grow[backing.off + idx_u] = val
+        h.array_backings[node.backing].len = new_len
+        let new_node = h.array_nodes.len()
+        h.array_nodes.push(ArrayNode { backing: node.backing, start: 0, len: new_len })
+        return Val.Arr(new_node)
+    }
+    let cap = array_grow_cap_for(new_len)
+    let off = array_alloc_grow(mut h, cap)
+    let i: u64 = 0
+    while i < node.len {
+        let x = match array_get(h, arr, i) {
+            .Some(v) => v,
+            .None => fail ValueError.NotArray,
+        }
+        h.array_grow[off + i] = x
+        i += 1
+    }
+    // Slots between old len and idx_u were pre-filled with Null.
+    h.array_grow[off + idx_u] = val
+    let new_backing = h.array_backings.len()
+    h.array_backings.push(ArrayBacking { off, len: new_len, cap, layout: ArrayLayout.Grow })
+    let new_node = h.array_nodes.len()
+    h.array_nodes.push(ArrayNode { backing: new_backing, start: 0, len: new_len })
+    Val.Arr(new_node)
+}
+
