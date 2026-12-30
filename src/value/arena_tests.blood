@@ -949,3 +949,65 @@ test "persistent array_set snapshots, gap fill and chunked promotion" {
         assert match (array_get(h, gapc, 22) ?? num(0.0)) { .Null => true, _ => false }
         assert vt_token(h, array_get(h, gapc, 23) ?? null())? == "42"
 
+        let full = array_slice(mut h, up2, 0, 20)?
+        assert identical(h, up2, full)
+        let neg = array_set(mut h, up2, -1, num(1234.0))?
+        assert array_offset(h, neg) == 0u64
+        assert (array_len(h, neg) ?? 0u64) == 20u64
+        assert vt_token(h, array_get(h, up2, 19) ?? null())? == "777"
+        assert vt_token(h, array_get(h, neg, 19) ?? null())? == "1234"
+        assert vt_token(h, array_get(h, neg, 5) ?? null())? == "555"
+        let sl_a = array_slice(mut h, up2, 0, 10)?
+        let sl_b = array_slice(mut h, up2, 1, 11)?
+        assert equal(h, sl_a, sl_b)?
+    }
+}
+
+test "persistent object chunked promotion snapshots and operations" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let pair = vt_build_object(mut h, 20, "k")?
+        let o = pair.0
+        let keys = pair.1
+        assert (object_len(h, o) ?? 0u64) == 20u64
+        let k5 = string_from_str(mut h, "k5")
+        let o1 = object_set(mut h, o, k5, num(555.0))?
+        assert !identical(h, o, o1)
+        assert (object_len(h, o) ?? 0u64) == 20u64
+        assert (object_len(h, o1) ?? 0u64) == 20u64
+        assert vt_token(h, object_get(h, o, k5) ?? null())? == "5"
+        assert vt_token(h, object_get(h, o1, k5) ?? null())? == "555"
+        assert vt_string(h, object_key_at(h, o1, 5) ?? null()) == "k5"
+        let ck: u64 = 0
+        while ck < 20 {
+            let got = object_get(h, o1, keys[ck]) ?? null()
+            if ck == 5 {
+                assert vt_token(h, got)? == "555"
+            } else {
+                assert vt_token(h, got)? == vt_token(h, num(ck.to_f64()))?
+            }
+            ck += 1
+        }
+
+        let k5b = string_from_str(mut h, "k5")
+        let o2 = object_set(mut h, o1, k5b, num(777.0))?
+        assert vt_token(h, object_get(h, o1, k5) ?? null())? == "555"
+        assert vt_token(h, object_get(h, o2, k5) ?? null())? == "777"
+        assert identical(h, object_key_at(h, o2, 5) ?? null(), keys[5])
+
+        let k20 = string_from_str(mut h, "k20")
+        let o3 = object_set(mut h, o2, k20, num(20.0))?
+        assert (object_len(h, o2) ?? 0u64) == 20u64
+        assert (object_len(h, o3) ?? 0u64) == 21u64
+        assert vt_string(h, object_key_at(h, o3, 20) ?? null()) == "k20"
+        assert vt_token(h, object_get(h, o3, k20) ?? null())? == "20"
+        assert object_get(h, o2, k20).is_none()
+        assert object_get(h, o, k20).is_none()
+
+        let k21 = string_from_str(mut h, "k21")
+        let o4 = object_set(mut h, o3, k21, num(21.0))?
+        assert (object_len(h, o4) ?? 0u64) == 22u64
+        assert vt_token(h, object_get(h, o4, k20) ?? null())? == "20"
+        assert vt_token(h, object_get(h, o4, k21) ?? null())? == "21"
+        assert object_get(h, o3, k21).is_none()
+
