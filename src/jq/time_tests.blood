@@ -1,0 +1,58 @@
+// Reference-derived expectations for M2c2b date/time builtins.
+namespace bj.jq.time
+
+priv fn tt_compile(src: str) -> bj.jq.compile.CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(move bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+priv fn tt_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let bytes = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(bytes.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn tt_err_text(h: bj.value.Heap, e: bj.jq.vm.VmError) -> str needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(e.payload) == .String {
+        match (try bj.value.string_to_str(h, e.payload)) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    } else {
+        bj.jq.ops.dump_compact(h, e.payload)
+    }
+}
+
+priv fn tt_run(src: str, input_json: str) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let c = tt_compile(src)
+    if !c.is_ok() {
+        let msgs = c.messages()
+        let first = if msgs.len() > 0 { msgs[0].clone() } else { "" }
+        return "COMPILE_ERR:${first}"
+    }
+    let heap = bj.value.Heap.new()
+    let input = tt_parse(mut heap, input_json)
+    let vm = bj.jq.vm.Vm.new(move c.program)
+    vm.start(input)
+    let io = bj.jq.native.IoState.none()
+    let outs = ""
+    let done = "DONE"
+    let err_text = ""
+    let err_wrap: u32 = 0
+    let running = true
+    while running {
+        match vm.next(mut heap, mut io) {
+            .Value(v) => {
+                let s = bj.jq.ops.dump_compact(heap, v)
+                if outs.len() > 0 {
+                    outs.push(";")
+                }
+                outs.push(s)
+            }
+            .Done => {
