@@ -2012,3 +2012,45 @@ pub fn object_delete(mut h: Heap, obj: Val, key: Val) -> Val fails { ValueError 
     Val.Obj(new_node)
 }
 
+priv fn key_set_contains(
+    h: Heap,
+    set_keys: Vec<Val>,
+    set_hashes: Vec<u64>,
+    cap: u64,
+    key: Val,
+    hash: u64,
+) -> bool {
+    let kb = match string_bytes(h, key) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let mask = cap - 1
+    let bucket = hash & mask
+    let steps: u64 = 0
+    while steps < cap {
+        let k = set_keys.get_cloned(bucket) ?? Val.Null
+        match k {
+            .Null => return false,
+            _ => {
+                let kh = set_hashes.get_cloned(bucket) ?? 0
+                if kh == hash && string_eq_bytes(h, k, kb) {
+                    return true
+                }
+            }
+        }
+        bucket = (bucket + 1) & mask
+        steps += 1
+    }
+    false
+}
+
+// Entry hashes are only valid for indexed/chunked objects; small indexless
+// flat entries may carry hash=0, so derive the probe hash from key bytes.
+priv fn object_entry_lookup_hash(h: Heap, node: ObjectNode, e: Entry) -> u64 {
+    if node.index_len > 0 || node.chunked {
+        e.hash
+    } else {
+        hash_bytes(h, str_bytes_or_empty(h, e.key))
+    }
+}
+
