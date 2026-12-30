@@ -2541,3 +2541,55 @@ priv fn match_root_call_special(
             return .None
         }
         if (c1.arg0_raw & 0x1000) == 0 {
+            return .None
+        }
+        let lam = match c1.arg0 {
+            .Some(.Func(x)) => x,
+            _ => return .None,
+        }
+        let out = match parse_lambda_expr(p, lam, mut b) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let sp = split_select(b, out.expr)
+        if !sp.has || !expr_is_identity(b, sp.body) {
+            return .None
+        }
+        return .Some(PlanKind.CountWhere { opt: false, pred: sp.pred })
+    }
+    if c1.next != ret {
+        return .None
+    }
+    if call_kind_keyed(p, c1) {
+        return match_keyed_call_root(p, c1, mut b)
+    }
+    if call_callee_is_map(p, c1) {
+        return match_map_call_root(p, c1, mut b)
+    }
+    if call_callee_is_add(p, c1) {
+        return match_add_call_root(p, c1, mut b)
+    }
+    .None
+}
+
+priv fn call_callee_is_map(p: bj.jq.bytecode.Program, call: CallDecoded) -> bool {
+    match call.callee {
+        .Func(f) => validate_map_func(p, f),
+        .Param { .. } => false,
+    }
+}
+
+priv fn call_kind_keyed(p: bj.jq.bytecode.Program, call: CallDecoded) -> bool {
+    match call.callee {
+        .Func(f) => validate_keyed_func(p, f).is_some(),
+        .Param { .. } => false,
+    }
+}
+
+priv fn call_callee_is_add(p: bj.jq.bytecode.Program, call: CallDecoded) -> bool {
+    match call.callee {
+        .Func(f) => validate_add_wrapper(p, f).is_some(),
+        .Param { .. } => false,
+    }
+}
+
