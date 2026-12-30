@@ -1586,3 +1586,67 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
             p.escaped = false
             match check_done_plain(mut p) {
                 .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            if captured {
+                return .Value(cap_val)
+            }
+            let content_start = p.head
+            let scan = scan_str_stop(data, content_start, len)
+            let hit = scan.stop
+            if hit < len {
+                let stop_ch = data[hit]
+                if stop_ch == '"' {
+                    // Contiguous close-quote with no escapes/controls: the
+                    // scan also proved ASCII, so skip UTF-8 validation.
+                    let sv = if !scan.non_ascii {
+                        bj.value.string_from_valid_utf8(mut h, data[content_start..hit])
+                    } else {
+                        bj.value.string_from_bytes(mut h, data[content_start..hit])
+                    }
+                    advance_flat(mut p, hit - content_start + 1)
+                    p.in_string = false
+                    p.escaped = false
+                    if p.have_next {
+                        return finish_scan_error(
+                            mut p,
+                            mut h,
+                            move parse_error(p, "Expected separator between values", false),
+                            false,
+                        )
+                    }
+                    p.have_next = true
+                    p.next_val = sv
+                    match check_done_plain(mut p) {
+                        .Some(v) => return .Value(v),
+                        .None => {}
+                    }
+                    continue
+                }
+                // Escape or control byte: hand the preserved prefix to the
+                // byte-wise string path so escape/control diagnostics match.
+                p.token.push_bytes(data[content_start..hit + 1])
+                advance_flat(mut p, hit - content_start)
+                advance_char(mut p, stop_ch)
+                p.in_string = true
+                if stop_ch == '\\' {
+                    p.escaped = true
+                } else {
+                    p.escaped = false
+                }
+                continue
+            }
+            // String continues past this buffer: keep its bytes in token and
+            // let the input buffer be compacted before the next feed.
+            p.token.push_bytes(data[content_start..len])
+            advance_flat(mut p, len - content_start)
+            p.in_string = true
+            p.escaped = false
+            continue
+        }
+        if is_json_struct(ch) {
+            advance_char(mut p, ch)
+            p.last_ch_was_ws = false
