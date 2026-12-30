@@ -128,3 +128,54 @@ test "jv_get indexing, slices, subsequences and errors" {
     }
 }
 
+test "jv_get NaN and large indexes" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let arr = vt_parse(mut h, "[1,2,3]")
+        let nan = bj.value.Val.Num(std.f64.NAN)
+        assert vt_result(jv_get(mut h, arr, nan), h) == "null"
+        let inf = bj.value.Val.Num(std.f64.INFINITY)
+        assert vt_result(jv_get(mut h, arr, inf), h) == "null"
+        let ninf = bj.value.Val.Num(std.f64.NEG_INFINITY)
+        assert vt_result(jv_get(mut h, arr, ninf), h) == "null"
+        let big = bj.value.Val.Num(3000000000.0)
+        assert vt_result(jv_get(mut h, arr, big), h) == "null"
+    }
+}
+
+test "parse_slice rounding and clamping" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert vt_slice_pair("[1,2,3]", bj.value.num(0.9), bj.value.num(1.1), true, true) == "0,2"
+        assert vt_slice_pair("[1,2,3]", bj.value.num(1.9), bj.value.num(2.9), true, true) == "1,3"
+        assert vt_slice_pair("[1,2,3]", bj.value.num(-1.5), bj.value.num(2.0), true, true) == "1,2"
+        assert vt_slice_pair("[1,2,3]", bj.value.null(), bj.value.num(2.1), true, true) == "0,3"
+        assert vt_slice_pair("[1,2,3]", bj.value.null(), bj.value.null(), true, true) == "0,3"
+        assert vt_slice_pair("[1,2,3]", bj.value.Val.Num(std.f64.NAN), bj.value.null(), true, true) == "0,3"
+        assert vt_slice_pair("[1,2,3]", bj.value.null(), bj.value.Val.Num(std.f64.NAN), true, true) == "0,3"
+        assert vt_slice_pair("[1,2,3]", bj.value.num(-100.0), bj.value.num(100.0), true, true) == "0,3"
+        assert vt_slice_pair("[1,2,3]", bj.value.num(3.0), bj.value.num(1.0), true, true) == "3,3"
+        assert vt_slice_pair("\"αβγ\"", bj.value.num(1.0), bj.value.num(2.0), true, true) == "1,2"
+        assert vt_slice_pair("[1,2,3]", bj.value.num(1.0), bj.value.num(2.0), true, false) == "ERR:Array/string slice indices must be integers"
+        assert vt_slice_pair("[1,2,3]", bj.value.num(1.0), bj.value.num(2.0), false, true) == "ERR:Array/string slice indices must be integers"
+        assert vt_slice_pair("1", bj.value.num(1.0), bj.value.num(2.0), true, true) == "ERR:Only arrays and strings can be sliced"
+    }
+}
+
+test "jv_set auto-vivification, indexes and slices" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert vt_set("null", "\"a\"", "1") == "{\"a\":1}"
+        assert vt_set("[1]", "-1", "9") == "[9]"
+        assert vt_set("[1]", "-2", "9") == "ERR:Out of bounds negative array index"
+        assert vt_set("[1]", "1.9", "9") == "[1,9]"
+        assert vt_set("[1]", "nan", "9") == "ERR:Cannot set array element at NaN index"
+        assert vt_set("[1,2,3]", "{\"start\":1,\"end\":2}", "[9,8]") == "[1,9,8,3]"
+        assert vt_set("[1,2,3]", "{\"start\":1,\"end\":2}", "9") == "ERR:A slice of an array can only be assigned another array"
+        assert vt_set("\"abc\"", "{\"start\":0,\"end\":1}", "\"x\"") == "ERR:Cannot update string slices"
+        assert vt_set("1", "\"a\"", "2") == "ERR:Cannot update field at string index of number"
+        assert vt_set("{}", "1", "2") == "ERR:Cannot update field at number index of object"
+        assert vt_set("[]", "\"a\"", "2") == "ERR:Cannot update field at string index of array"
+        assert vt_set("[]", "true", "2") == "ERR:Cannot update field at boolean index of array"
+        assert vt_set("null", "{\"start\":0,\"end\":0}", "[1,2]") == "[1,2]"
+    }
+}
+
