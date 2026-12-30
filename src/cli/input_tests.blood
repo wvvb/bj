@@ -324,3 +324,70 @@ test "input raw UTF-8 4096-byte fgets boundaries" {
         assert sz1.current_line() == Option.Some(1)
         sz1.close()
 
+        let z2 = std.bytes.Bytes.with_capacity(4098)
+        i = 0
+        while i < 4095 {
+            z2.push_byte(0)
+            i += 1
+        }
+        z2.push_bytes(b"\xff\n")
+        it_write_bytes("/z2", z2.view_of())?
+        let sz2 = InputState.new(cfg, ["/z2"])
+        match sz2.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4098
+                        assert bs[4094] == 0
+                        assert bs[4095] == 0xEF
+                        assert bs[4096] == 0xBF
+                        assert bs[4097] == 0xBD
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert sz2.current_line() == Option.Some(1)
+        sz2.close()
+    }
+}
+
+test "input JSON files, positions, cross-file documents and slurp" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        it_write_text("/a", "1\n2\n3\n")?
+        it_write_text("/b", "4\n5\n")?
+        let cfg = it_json_config()
+        assert it_summary(cfg, ["/a", "/b"])? ==
+            "V:1\nV:2\nV:3\nV:4\nV:5\nFAIL:0\n"
+
+        let h = bj.value.Heap.new()
+        let s = InputState.new(cfg, ["/a", "/b"])
+        assert s.current_position() == "<unknown>"
+        assert s.current_filename() == Option.None
+        assert s.current_line() == Option.Some(0)
+        let lines = Vec.new<u64>()
+        let names = Vec.new<str>()
+        let running = true
+        while running {
+            match s.next(mut h) {
+                .Value(_) => {
+                    lines.push(s.current_line() ?? 99)
+                    names.push(s.current_filename() ?? "")
+                }
+                .Eof => { running = false }
+                _ => assert false,
+            }
+        }
+        assert lines.len() == 5
+        assert (lines.get_cloned(0) ?? 0) == 1
+        assert (lines.get_cloned(1) ?? 0) == 2
+        assert (lines.get_cloned(2) ?? 0) == 3
+        assert (lines.get_cloned(3) ?? 0) == 1
+        assert (lines.get_cloned(4) ?? 0) == 2
+        assert (names.get_cloned(0) ?? "") == "/a"
+        assert (names.get_cloned(3) ?? "") == "/b"
+        assert s.current_filename() == Option.Some("/b")
+        assert s.current_position() == "/b:2"
+        s.close()
+
