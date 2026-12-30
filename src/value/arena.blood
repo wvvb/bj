@@ -3289,3 +3289,67 @@ priv fn clone_dec_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
         let j: u64 = 0
         while j < n {
             let w = src.dec_words.get_cloned(m.off + j) ?? 0
+            dst.dec_words.push(w)
+            j += 1
+        }
+    }
+    let new_raw_off: u64 = 0
+    if (m.flags & DF_RAW) != 0 {
+        new_raw_off = dst.dec_raw.len()
+        let n = m.raw_len.to_u64()
+        dst.dec_raw.reserve(n)
+        let j: u64 = 0
+        while j < n {
+            let b = src.dec_raw.get_cloned(m.raw_off + j) ?? 0
+            dst.dec_raw.push(b)
+            j += 1
+        }
+    }
+    let words_out = if (m.flags & DF_BLOB) != 0 { m.words } else { 0 }
+    let raw_len_out = if (m.flags & DF_RAW) != 0 { m.raw_len } else { 0 }
+    dst.dec_meta.push(DecMeta {
+        off: new_off,
+        raw_off: new_raw_off,
+        val: m.val,
+        raw_len: raw_len_out,
+        words: words_out,
+        bits: m.bits,
+        flags: m.flags,
+    })
+    Val.Dec(dst.dec_meta.len() - 1)
+}
+
+/// Deep-copies `v` from `src` into `dst`, preserving exact kinds: native
+/// numbers keep their f64 bits (NaN payloads, -0), literal numbers copy their
+/// raw decNumber blob (and/or canonical raw text) byte-for-byte, strings copy UTF-8 bytes including NUL,
+/// arrays copy elements recursively, and objects keep insertion order and
+/// entries. `src` and `dst` must be distinct heaps. Iterative (explicit task
+/// stack): safe on 10000+ depth values.
+pub fn clone_into(src: Heap, v: Val, mut dst: Heap) -> Val {
+    match v {
+        .Null => return Val.Null,
+        .False => return Val.False,
+        .True => return Val.True,
+        .Num(f) => return Val.Num(f),
+        .Dec(idx) => return clone_dec_meta(src, idx, mut dst),
+        .Str(idx) => {
+            let m = match src.str_meta.get_view(idx) {
+                .Some(s) => StrMeta { off: s.off, len: s.len },
+                .None => StrMeta { off: 0, len: 0 },
+            }
+            let off = dst.str_bytes.len()
+            dst.str_bytes.push_bytes(src.str_bytes.view_of()[m.off..m.off + m.len])
+            dst.str_meta.push(StrMeta { off, len: m.len })
+            return Val.Str(dst.str_meta.len() - 1)
+        }
+        _ => {}
+    }
+    let stack = Vec.new<CloneTask>()
+    let results = Vec.new<Val>()
+    stack.push(.Visit(v))
+    while stack.len() > 0 {
+        let ti = stack.len() - 1
+        let task = stack.get_cloned(ti) ?? CloneTask.Visit(Val.Null)
+        stack.truncate(ti)
+        match task {
+            .Visit(x) => match x {
