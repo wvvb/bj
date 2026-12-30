@@ -238,3 +238,49 @@ pub fn strftime_val(
     .Ok(bj.value.string_from_bytes(mut h, out_slice[0..n.to_u64()]))
 }
 
+/// jq f_strptime.
+pub fn strptime_val(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    fmt_val: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber, bj.ffi.time.Time } {
+    if bj.value.kind(input) != .String || bj.value.kind(fmt_val) != .String {
+        return .Err("strptime/1 requires string inputs and arguments")
+    }
+    let (in_buf, in_len) = cstring_prefix(h, input)
+    let (fmt_buf, fmt_len) = cstring_prefix(h, fmt_val)
+    let fields = Vec.filled<i32>(8, 0)
+    let fslice = fields.slice_mut(0, 8)
+    let consumed = bj.ffi.time.Time.bj_time_strptime(
+        in_buf.view_of(),
+        fmt_buf.view_of(),
+        mut fslice,
+    )
+    if consumed < 0 {
+        let in_s = std.text.from_utf8_lossy(in_buf.view_of()[0..in_len])
+        let fmt_s = std.text.from_utf8_lossy(fmt_buf.view_of()[0..fmt_len])
+        return .Err("date \"${in_s}\" does not match format \"${fmt_s}\"")
+    }
+    let ob = bj.value.ArrayBuilder.new()
+    let i: u64 = 0
+    while i < 8 {
+        let v = if i == 0 {
+            (fslice[0].to_i64() + 1900).to_f64()
+        } else {
+            fslice[i].to_f64()
+        }
+        bj.value.ArrayBuilder.push(mut ob, bj.value.num(v))
+        i += 1
+    }
+    let c_u = consumed.to_u64()
+    if c_u < in_len {
+        let tail = bj.value.string_from_bytes(mut h, in_buf.view_of()[c_u..in_len])
+        bj.value.ArrayBuilder.push(mut ob, tail)
+    }
+    .Ok(bj.value.array_finish(mut h, ob))
+}
+
+/// jq f_now.
+pub fn now_val() -> bj.value.Val needs { bj.ffi.time.Time } {
+    bj.value.num(bj.ffi.time.Time.bj_time_now())
+}
