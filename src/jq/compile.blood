@@ -412,3 +412,82 @@ priv fn u16_of(v: i64) -> u16 {
     p.to_u64().to_u16()
 }
 
+priv fn nesting_level(
+    funcs: Vec<bj.jq.bytecode.Bytecode>,
+    arena: bj.jq.ir.IrArena,
+    current_func_id: u64,
+    target_inst: u64,
+) -> u16 {
+    if target_inst == bj.jq.ir.NONE || target_inst >= bj.jq.ir.IrArena.len(arena) {
+        return 0
+    }
+    let compiled = bj.jq.ir.inst_compiled(arena, target_inst)
+    if compiled == 0 {
+        return 0
+    }
+    let target_func = compiled - 1
+    let cur = current_func_id
+    let level: u64 = 0
+    let steps: u64 = 0
+    while cur != target_func && steps <= funcs.len() {
+        let parent = match funcs.get_view(cur) {
+            .Some(f) => f.parent,
+            .None => return 0,
+        }
+        if parent < 0 {
+            return 0
+        }
+        cur = parent.to_u64()
+        level += 1
+        steps += 1
+    }
+    if cur != target_func {
+        return 0
+    }
+    if level > 65535 {
+        return 0
+    }
+    level.to_u16()
+}
+
+priv fn emit_function(
+    funcs: Vec<bj.jq.bytecode.Bytecode>,
+    arena: bj.jq.ir.IrArena,
+    func_id: u64,
+    b: bj.jq.ir.Block,
+) -> (Vec<u16>, Vec<u64>, u64) {
+    let code = Vec.with_capacity<u16>(64)
+    let constants = Vec.new<u64>()
+    let maxvar: i64 = -1
+    let cur = b.first
+    while cur != bj.jq.ir.NONE {
+        let op = bj.jq.ir.inst_op(arena, cur)
+        let info = bj.jq.ir.op_info(op)
+        if info.length == 0 {
+            cur = bj.jq.ir.inst_next(arena, cur)
+            continue
+        }
+        code.push(bj.jq.bytecode.op_code(op))
+        if op == .CallBuiltin {
+            let imm = bj.jq.ir.inst_intval(arena, cur)
+            code.push(u16_of(imm.to_i64()))
+            let binder = bj.jq.ir.inst_bound_by(arena, cur)
+            let cidx = bj.jq.ir.inst_intval(arena, binder)
+            code.push(u16_of(cidx.to_i64()))
+        } else if op == .CallJq {
+            let imm = bj.jq.ir.inst_intval(arena, cur)
+            code.push(u16_of(imm.to_i64()))
+            let binder = bj.jq.ir.inst_bound_by(arena, cur)
+            let level = nesting_level(funcs, arena, func_id, binder)
+            code.push(level)
+            let bidx = bj.jq.ir.inst_intval(arena, binder)
+            let new_bit: i64 = if bj.jq.ir.inst_op(arena, binder) == .ClosureCreate { 4096 } else { 0 }
+            code.push(u16_of(bidx.to_i64() + new_bit))
+            let arg = bj.jq.ir.inst_arglist(arena, cur).first
+            while arg != bj.jq.ir.NONE {
+                let abinder = bj.jq.ir.inst_bound_by(arena, arg)
+                let alevel = nesting_level(funcs, arena, func_id, abinder)
+                code.push(alevel)
+                let aidx = bj.jq.ir.inst_intval(arena, abinder)
+                code.push(u16_of(aidx.to_i64() + 4096))
+                arg = bj.jq.ir.inst_next(arena, arg)
