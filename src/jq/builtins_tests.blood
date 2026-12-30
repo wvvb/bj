@@ -175,3 +175,70 @@ test "native builtin table matches builtin.c function_list" {
         let info = native_info(id)
         assert info.id == id
         assert info.name == exp_name
+        assert info.nargs == exp_nargs
+        assert match native_by_name(exp_name) {
+            .Some(found) => found == id,
+            .None => false,
+        }
+        i += 1
+    }
+    assert match native_from_index(136) { .Some(_) => false, .None => true }
+    assert match native_by_name("no_such_builtin") { .Some(_) => false, .None => true }
+    // Explicit enum/id stability checks.
+    assert native_name(.Plus) == "_plus"
+    assert native_nargs(.Plus) == 3
+    assert native_name(.Length) == "length"
+    assert native_nargs(.Length) == 1
+    assert native_name(.Has) == "has"
+    assert native_nargs(.Has) == 2
+    assert native_name(.MatchImpl) == "_match_impl"
+    assert native_nargs(.MatchImpl) == 4
+    assert native_name(.Negate) == "_negate"
+    assert native_nargs(.Negate) == 1
+    assert native_name(.HaveLiteralNumbers) == "have_literal_numbers"
+    assert native_index(.HaveLiteralNumbers) == 135
+    assert native_name(.Acos) == "acos"
+    assert native_index(.Acos) == 0
+}
+
+test "bytecoded builtin metadata" {
+    assert bytecoded_count() == 5
+    let table = bytecoded_table()
+    assert table.len() == 5
+    let names: [str; 5] = ["empty", "not", "path", "last", "range"]
+    let arities: [i32; 5] = [0, 0, 1, 1, 2]
+    let i: u64 = 0
+    while i < 5 {
+        let info = table.get_cloned(i) ?? bytecoded_info(.Empty)
+        assert info.name == names[i]
+        assert info.nformals == arities[i]
+        i += 1
+    }
+    assert bytecoded_info(.Empty).name == "empty"
+    assert bytecoded_info(.Not).nformals == 0
+    assert bytecoded_info(.Path).nformals == 1
+    assert bytecoded_info(.Last).name == "last"
+    assert bytecoded_info(.Range).nformals == 2
+}
+
+test "embedded builtin.jq is verbatim and parses as library" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert BUILTIN_JQ.len() == 9631
+        assert BUILTIN_JQ.starts_with("def halt_error: halt_error(5);\n")
+        assert BUILTIN_JQ.ends_with("def IN(src; s): any(src == s; .);\n")
+        let r = bj.jq.parse.parse_library_str(BUILTIN_JQ, "<builtin>")
+        assert r.is_ok()
+        let names = bj.jq.bind.block_list_funcs(r.arena, r.program, true)
+        assert names.len() == 103
+        let found = false
+        let i: u64 = 0
+        while i < names.len() {
+            if (names.get_cloned(i) ?? "") == "map/1" {
+                found = true
+            }
+            i += 1
+        }
+        assert found
+    }
+}
+
