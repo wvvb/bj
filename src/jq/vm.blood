@@ -1474,3 +1474,69 @@ priv fn fast_builtin_result(
                 }
                 .None => {}
             },
+            .Mod => match fast_num_pair(heap, a0, a1) {
+                .Some(xy) => {
+                    let x = xy.0
+                    let y = xy.1
+                    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+                        return .Some(bj.value.Val.Num(std.f64.NAN))
+                    }
+                    let bi = y.to_i64()
+                    if bi == 0 {
+                        return .None
+                    }
+                    let ai = x.to_i64()
+                    let r: i64 = if bi == -1 { 0 } else { ai % bi }
+                    return .Some(bj.value.Val.Num(r.to_f64()))
+                }
+                .None => {}
+            },
+            .Equal => match fast_equal_values(heap, a0, a1) {
+                .Some(eq) => return .Some(fast_bool_val(eq)),
+                .None => {}
+            },
+            .Notequal => match fast_equal_values(heap, a0, a1) {
+                .Some(eq) => return .Some(fast_bool_val(!eq)),
+                .None => {}
+            },
+            .Less => match fast_order_values(heap, a0, a1) {
+                .Some(o) => return .Some(fast_bool_val(o == .Less)),
+                .None => {}
+            },
+            .Lesseq => match fast_order_values(heap, a0, a1) {
+                .Some(o) => return .Some(fast_bool_val(o != .Greater)),
+                .None => {}
+            },
+            .Greater => match fast_order_values(heap, a0, a1) {
+                .Some(o) => return .Some(fast_bool_val(o == .Greater)),
+                .None => {}
+            },
+            .Greatereq => match fast_order_values(heap, a0, a1) {
+                .Some(o) => return .Some(fast_bool_val(o != .Less)),
+                .None => {}
+            },
+            _ => {}
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn try_fast_builtin(
+    mut vm: Vm,
+    mut heap: bj.value.Heap,
+    id: bj.jq.builtins.NativeBuiltin,
+    nargs: u64,
+    input: bj.value.Val,
+    a0: bj.value.Val,
+    a1: bj.value.Val,
+) -> Option<Flow> needs { bj.ffi.decnumber.DecNumber } {
+    match fast_builtin_result(mut heap, id, nargs, input, a0, a1) {
+        .Some(v) => {
+            stack_push(mut vm, v)
+            .Some(Flow.Continue)
+        }
+        .None => .None,
+    }
+}
+
