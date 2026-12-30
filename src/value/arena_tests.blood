@@ -1593,3 +1593,63 @@ test "builder-finished small object hashless mutations and promotion" {
     }
 }
 
+test "object_finish_reuse snapshots, clears and retains capacity" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let h = Heap.new()
+    let b = ObjectBuilder.new()
+    let ka = string_from_str(mut h, "a")
+    let kb = string_from_str(mut h, "b")
+    let kc = string_from_str(mut h, "c")
+    object_builder_set(mut b, h, ka, num(1.0))?
+    object_builder_set(mut b, h, kb, num(2.0))?
+    object_builder_set(mut b, h, kc, num(3.0))?
+    assert ObjectBuilder.poolable(b)
+    let o1 = object_finish_reuse(mut h, mut b)
+    assert ObjectBuilder.len(b) == 0
+    assert ObjectBuilder.poolable(b)
+    assert (object_len(h, o1) ?? 0u64) == 3u64
+    assert vt_token(h, object_get(h, o1, kb) ?? null())? == "2"
+
+    let kx = string_from_str(mut h, "x")
+    let ky = string_from_str(mut h, "y")
+    object_builder_set(mut b, h, ky, num(22.0))?
+    object_builder_set(mut b, h, kx, num(11.0))?
+    let o2 = object_finish_reuse(mut h, mut b)
+    assert ObjectBuilder.len(b) == 0
+    assert (object_len(h, o2) ?? 0u64) == 2u64
+    assert vt_string(h, object_key_at(h, o2, 0) ?? null()) == "y"
+    assert vt_string(h, object_key_at(h, o2, 1) ?? null()) == "x"
+    assert vt_token(h, object_get(h, o2, ky) ?? null())? == "22"
+    // Earlier snapshot is unchanged.
+    assert (object_len(h, o1) ?? 0u64) == 3u64
+    assert vt_token(h, object_get(h, o1, ka) ?? null())? == "1"
+    assert object_get(h, o1, kx).is_none()
+    assert object_builder_get(b, h, kx)?.is_none()
+
+    let o0 = object_finish_reuse(mut h, mut b)
+    assert (object_len(h, o0) ?? 9u64) == 0u64
+
+    // Wide builder retains oversized capacity and is not poolable even after clear.
+    let wb = ObjectBuilder.new()
+    let i: u64 = 0
+    while i < 1100 {
+        let s = "w"
+        std.text.push_u64(mut s, i)
+        let k = string_from_str(mut h, s)
+        object_builder_set(mut wb, h, k, num(i.to_f64()))?
+        i += 1
+    }
+    assert !ObjectBuilder.poolable(wb)
+    let wo = object_finish_reuse(mut h, mut wb)
+    assert ObjectBuilder.len(wb) == 0
+    assert !ObjectBuilder.poolable(wb)
+    assert (object_len(h, wo) ?? 0u64) == 1100u64
+    let wlast = string_from_str(mut h, "w1099")
+    assert vt_token(h, object_get(h, wo, wlast) ?? null())? == "1099"
+    object_builder_set(mut wb, h, kx, num(5.0))?
+    let wsmall = object_finish_reuse(mut h, mut wb)
+    assert (object_len(h, wsmall) ?? 0u64) == 1u64
+    assert vt_token(h, object_get(h, wsmall, kx) ?? null())? == "5"
+    }
+}
+
