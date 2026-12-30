@@ -115,3 +115,63 @@ pub fn gmtime_val(
     }
 }
 
+/// jq f_localtime.
+pub fn localtime_val(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber, bj.ffi.time.Time } {
+    if bj.value.kind(input) != .Number {
+        return .Err("localtime() requires numeric inputs")
+    }
+    let fsecs = num_f64(h, input)
+    match epoch_tm(fsecs, true) {
+        .Ok(t) => .Ok(epoch_array(mut h, t)),
+        .Err(_) => .Err("error converting number of seconds since epoch to datetime"),
+    }
+}
+
+/// jq f_mktime (always UTC via timegm).
+pub fn mktime_val(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber, bj.ffi.time.Time } {
+    if bj.value.kind(input) != .Array {
+        return .Err("mktime requires array inputs")
+    }
+    let fields = match fields_from_array(h, input) {
+        .Ok(f) => f,
+        .Err(_) => return .Err("mktime requires parsed datetime inputs"),
+    }
+    let t = bj.ffi.time.Time.bj_time_mktime_utc(fields.view_of())
+    if t == -1 {
+        return .Err("invalid gmtime representation")
+    }
+    if t == -2 {
+        return .Err("mktime not supported on this platform")
+    }
+    .Ok(bj.value.num(t.to_f64()))
+}
+
+/// jq f_strftime (local=false) / f_strflocaltime (local=true).
+pub fn strftime_val(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    fmt_val: bj.value.Val,
+    local: bool,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber, bj.ffi.time.Time } {
+    let parsed_msg: str = if local {
+        "strflocaltime/1 requires parsed datetime inputs"
+    } else {
+        "strftime/1 requires parsed datetime inputs"
+    }
+    let format_msg: str = if local {
+        "strflocaltime/1 requires a string format"
+    } else {
+        "strftime/1 requires a string format"
+    }
+    let failure_msg: str = if local {
+        "strflocaltime/1: unknown system failure"
+    } else {
+        "strftime/1: unknown system failure"
+    }
+
