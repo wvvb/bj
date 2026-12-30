@@ -436,3 +436,73 @@ def is_text_bytes(data: bytes) -> bool:
     return True
 
 
+def escape_line(line: str, max_chars: int = 220) -> str:
+    out: list[str] = []
+    for ch in line:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            else:
+                out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    rendered = "".join(out)
+    if len(rendered) > max_chars:
+        return rendered[:max_chars] + f"... (+{len(rendered) - max_chars} chars)"
+    return rendered
+
+
+def format_hex_window(data: bytes, offset: int, width: int = 64) -> str:
+    if not data:
+        return "<empty>"
+    start = max(0, offset - 16)
+    if start >= len(data):
+        start = max(0, len(data) - width)
+    end = min(len(data), start + width)
+    chunk = data[start:end]
+    hex_bytes = " ".join(f"{byte:02x}" for byte in chunk)
+    ascii_bytes = "".join(chr(byte) if 0x20 <= byte < 0x7F else "." for byte in chunk)
+    return f"offset 0x{start:04x}: {hex_bytes}\n                 ascii: {ascii_bytes}"
+
+
+def render_byte_diff(label: str, a: bytes, b: bytes, indent: str = "  ") -> str:
+    offset, line, column = first_diff_info(a, b)
+    lines = [
+        f"{indent}{label} differs: ours={len(a)} bytes, ref={len(b)} bytes; "
+        f"first diff at byte {offset} (line {line}, col {column})"
+    ]
+    detail_indent = indent + "    "
+    if is_text_bytes(a) and is_text_bytes(b):
+        a_lines = a.decode("utf-8").splitlines()
+        b_lines = b.decode("utf-8").splitlines()
+        diff = list(
+            difflib.unified_diff(
+                a_lines, b_lines, fromfile="ours", tofile="ref", lineterm="", n=2
+            )
+        )
+        if not diff:
+            # Bytes differ only in trailing newline handling; splitlines() hides it.
+            lines.append(
+                f"{detail_indent}(difference is line-ending/trailing-newline only)"
+            )
+            lines.append(f"{detail_indent}ours: {escape_line(a.decode('utf-8'))}")
+            lines.append(f"{detail_indent}ref:  {escape_line(b.decode('utf-8'))}")
+            return "\n".join(lines)
+        max_lines = 18
+        truncated = len(diff) > max_lines
+        for diff_line in diff[:max_lines]:
+            if diff_line.startswith(("---", "+++", "@@")):
+                lines.append(detail_indent + diff_line[:240])
+            else:
+                marker = diff_line[:1]
+                payload = diff_line[1:]
+                lines.append(detail_indent + marker + escape_line(payload))
+        if truncated:
+            lines.append(detail_indent + f"... ({len(diff) - max_lines} diff lines truncated)")
+        return "\n".join(lines)
+
