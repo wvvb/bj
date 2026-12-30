@@ -815,3 +815,82 @@ priv fn pt_chunked_run(
     out
 }
 
+test "parser fast-path chunk boundaries match whole-input scan" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let cases: Vec<[u8]> = [
+            b"",
+            b" ",
+            b"\t\r\n",
+            b"\"\"",
+            b"\"abc\"",
+            b"\"a\\nb\\t\\r\\b\\f\\/\\\"\\\\\"",
+            b"\"\\u0000\\u001f\\uD83D\\uDE00\\uDC00\"",
+            b"\"a\x01b\"",
+            b"\"a\nb\"",
+            b"\"a\r\nb\"",
+            b"\"a\\\"b\"",
+            b"\"a\\\\b\"",
+            b"\"\\uD800\"",
+            b"\"a\xff\xfe\xc3\xa9\x7fb\"",
+            b"\"a\xe2\x82b\"",
+            b"\"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\"",
+            b"\"abc\xc3\xa9def\\nghi\xffjkl\nmno\"",
+            b"12345678901234567890123456789012 ",
+            b"[1\x00x,true,false,null]",
+            b"123 -4.5e+6 0 01 .5 1. NaN Infinity -Infinity",
+            b"1\x00x",
+            b"NaN\x00y",
+            b"'x'",
+            b"tru fals nulk",
+            b"[\"a\\nb\",true,false,null,{},[],1]",
+            b"{\"k\":\"v\",\"n\":1,\"a\":[1,2,{\"x\":null}]}",
+            b"{\"a\" 1}",
+            b"{\"a\":1,}",
+            b"{\"a\":1,\"a\":2}",
+            b"[1 2]",
+            b"[1,]",
+            b"1e\n",
+            b"tru",
+            b"1\n2 3",
+            b"\xef\xbb\xbf\"ok\"",
+            b"\"unfinished",
+            b"{\"a\":1}\n{\"b\":[2,3]}\n",
+            b"   \n\t { \"x\" : [ ] } \r\n",
+        ]
+        // PARSE_STREAM_ERRORS intentionally discards the remainder of the
+        // fed buffer on error, so its output depends on buffer boundaries and
+        // is exercised by the stream-errors corpus instead.
+        let flags_list: Vec<u64> = [
+            0,
+            bj.json.PARSE_STREAMING,
+            bj.json.PARSE_SEQ,
+            bj.json.PARSE_SEQ | bj.json.PARSE_STREAMING,
+        ]
+        let chunks: Vec<u64> = [1, 2, 3, 5, 16, 17, 31, 32, 33, 64]
+        for inp in cases {
+            for flags in flags_list {
+                let full = pt_run_all(mut h, inp, flags)?
+                for c in chunks {
+                    let got = pt_chunked_run(mut h, inp, flags, c)?
+                    assert got.view_of() == full.view_of()
+                }
+            }
+        }
+        // Malformed BOM is chunk-invariant outside --seq; in --seq mode jq
+        // latches the malformed flag and resets parser state on each next()
+        // call, so chunk boundaries can drop a partial token (covered by the
+        // BOM/seq tests).
+        let non_seq: Vec<u64> = [0, bj.json.PARSE_STREAMING]
+        let mful = pt_run_all(mut h, b"\xef\xbb1", 0)?
+        assert mful.view_of() == b"ERR:Malformed BOM\n"
+        for flags in non_seq {
+            let full = pt_run_all(mut h, b"\xef\xbb1", flags)?
+            for c in chunks {
+                let got = pt_chunked_run(mut h, b"\xef\xbb1", flags, c)?
+                assert got.view_of() == full.view_of()
+            }
+        }
+    }
+}
+
