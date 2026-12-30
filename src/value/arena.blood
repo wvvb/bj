@@ -3234,3 +3234,58 @@ pub fn contains(h: Heap, a: Val, b: Val) -> bool needs { bj.ffi.decnumber.DecNum
     }
 }
 
+// ---------------------------------------------------------------------------
+// Cross-heap cloning and array offsets
+// ---------------------------------------------------------------------------
+
+/// jq array handle offset (`jvp_array_offset`): the starting index of a
+/// slice in its backing array (0 for non-arrays and unsliced arrays).
+pub fn array_offset(h: Heap, v: Val) -> u64 {
+    match v {
+        .Arr(idx) => match array_node_at(h, idx) {
+            .Some(n) => n.start,
+            .None => 0,
+        },
+        _ => 0,
+    }
+}
+
+@derive(Copy)
+priv enum CloneTask {
+    Visit(Val),
+    FinishArray(u64),
+    FinishObject(u64),
+}
+
+// Copies one literal record's metadata plus whichever backing (raw bytes and/or
+// decNumber blob) it actually has; raw-only fast literals never materialize a
+// blob and fallback blobs are copied byte-for-byte without touching dec_raw.
+priv fn clone_dec_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
+    let m = match src.dec_meta.get_view(idx) {
+        .Some(d) => DecMeta {
+            off: d.off,
+            raw_off: d.raw_off,
+            val: d.val,
+            raw_len: d.raw_len,
+            words: d.words,
+            bits: d.bits,
+            flags: d.flags,
+        },
+        .None => DecMeta {
+            off: 0,
+            raw_off: 0,
+            val: 0,
+            raw_len: 0,
+            words: 0,
+            bits: 0,
+            flags: 0,
+        },
+    }
+    let new_off: u64 = 0
+    if (m.flags & DF_BLOB) != 0 {
+        new_off = dst.dec_words.len()
+        let n = m.words.to_u64()
+        dst.dec_words.reserve(n)
+        let j: u64 = 0
+        while j < n {
+            let w = src.dec_words.get_cloned(m.off + j) ?? 0
