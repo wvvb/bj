@@ -49,3 +49,55 @@ pub fn endswith(
     .Ok(bj.value.bool_val(std.bytes.ends_with(av, bv)))
 }
 
+pub fn split(
+    mut h: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Result<bj.value.Val, str> {
+    if bj.value.kind(a) != .String || bj.value.kind(b) != .String {
+        return .Err("split input and separator must be strings")
+    }
+    let raw = bj.jq.native_util.copy_string_bytes(h, a)
+    let sep = bj.jq.native_util.copy_string_bytes(h, b)
+    let bytes = raw.view_of()
+    let sepv = sep.view_of()
+    let ob = bj.value.ArrayBuilder.new()
+    if sepv.len() == 0 {
+        let pos: u64 = 0
+        while pos < bytes.len() {
+            let d = bj.value.utf8.next(bytes, pos) ?? bj.value.utf8.Decoded { codepoint: -1, next: bytes.len() }
+            let piece = bj.value.string_from_bytes(mut h, bytes[pos..d.next])
+            bj.value.ArrayBuilder.push(mut ob, piece)
+            pos = d.next
+        }
+    } else {
+        let p: u64 = 0
+        let seplen = sepv.len()
+        while p < bytes.len() {
+            let s = find_bytes(bytes, p, sepv) ?? bytes.len()
+            let piece = bj.value.string_from_bytes(mut h, bytes[p..s])
+            bj.value.ArrayBuilder.push(mut ob, piece)
+            if bytes.len() - s == seplen {
+                bj.value.ArrayBuilder.push(mut ob, bj.value.string_from_str(mut h, ""))
+            }
+            p = s + seplen
+        }
+    }
+    .Ok(bj.value.array_finish(mut h, ob))
+}
+
+pub fn explode(mut h: bj.value.Heap, a: bj.value.Val) -> Result<bj.value.Val, str> {
+    if bj.value.kind(a) != .String {
+        return .Err("explode input must be a string")
+    }
+    let bytes = bj.value.string_bytes(h, a) ?? b""
+    let ob = bj.value.ArrayBuilder.new()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let d = bj.value.utf8.next(bytes, pos) ?? bj.value.utf8.Decoded { codepoint: -1, next: bytes.len() }
+        bj.value.ArrayBuilder.push(mut ob, bj.value.num(d.codepoint.to_f64()))
+        pos = d.next
+    }
+    .Ok(bj.value.array_finish(mut h, ob))
+}
+
