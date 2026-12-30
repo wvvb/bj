@@ -575,3 +575,75 @@ priv fn cache_cfunc_native(c: ProgramCache, index: u64) -> Option<bj.jq.builtins
     c.cfunc_native[index]
 }
 
+// ---------------------------------------------------------------------------
+// Compact cactus stack: typed pools with allocation-sequence physical order
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn stack_push(mut vm: Vm, val: bj.value.Val) {
+    let seq = vm.phys_count
+    vm.phys_count = seq + 1
+    vm.data_stack.push(DataSlot { seq, prev: vm.data_top, val })
+    vm.data_top = (vm.data_stack.len() - 1).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stack_pop(mut vm: Vm) -> bj.value.Val {
+    let idx = vm.data_top
+    if idx == NONE32 || idx.to_u64() >= vm.data_stack.len() {
+        return bj.value.Val.Null
+    }
+    let slot = vm.data_stack[idx.to_u64()]
+    vm.data_top = slot.prev
+    if slot.seq + 1 == vm.phys_count {
+        vm.data_stack.truncate(idx.to_u64())
+        vm.phys_count -= 1
+    }
+    slot.val
+}
+
+/// Like `stack_pop` but overwrites a shared data slot with null instead of
+/// freeing it (`execute.c stack_popn`).
+@inline(always)
+@overflow(wrap)
+priv fn stack_popn(mut vm: Vm) -> bj.value.Val {
+    let idx = vm.data_top
+    if idx == NONE32 || idx.to_u64() >= vm.data_stack.len() {
+        return bj.value.Val.Null
+    }
+    let slot = vm.data_stack[idx.to_u64()]
+    vm.data_top = slot.prev
+    if slot.seq + 1 == vm.phys_count {
+        vm.data_stack.truncate(idx.to_u64())
+        vm.phys_count -= 1
+    } else if idx.to_u64() < vm.data_stack.len() {
+        vm.data_stack[idx.to_u64()] = DataSlot { seq: slot.seq, prev: slot.prev, val: bj.value.Val.Null }
+    }
+    slot.val
+}
+
+/// Pushes a forkpoint block and restores the current stack position to
+/// `(sp_data, sp_frame)` (pre-push position for generator opcodes).
+@inline(always)
+@overflow(wrap)
+priv fn stack_save(mut vm: Vm, retaddr: u64, sp_data: u32, sp_frame: u32) {
+    let path_len = if vm.path_is_array { vm.path.len().to_u32() } else { 0u32 }
+    let seq = vm.phys_count
+    vm.phys_count = seq + 1
+    vm.forks.push(ForkSlot {
+        seq,
+        prev: vm.fork_top,
+        saved_data: vm.data_top,
+        saved_frame: vm.curr_frame,
+        path_len,
+        value_at_path: vm.value_at_path,
+        subexp_nest: vm.subexp_nest,
+        retaddr: retaddr.to_u32(),
+    })
+    vm.fork_top = (vm.forks.len() - 1).to_u32()
+    vm.data_top = sp_data
+    vm.curr_frame = sp_frame
+}
+
