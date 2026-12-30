@@ -1467,3 +1467,60 @@ test "lazy ObjectBuilder small object dedupe/update/delete/reinsert" {
     }
 }
 
+test "ObjectBuilder promotes to indexed at 17 entries with tombstones" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let h = Heap.new()
+    let b = ObjectBuilder.new()
+    let keys = Vec.with_capacity<Val>(20)
+    let i: u64 = 0
+    while i < 16 {
+        let s = "p"
+        std.text.push_u64(mut s, i)
+        let k = string_from_str(mut h, s)
+        keys.push(k)
+        object_builder_set(mut b, h, k, num(i.to_f64()))?
+        i += 1
+    }
+    assert ObjectBuilder.len(b) == 16
+    assert object_builder_delete(mut b, h, keys[3])?
+    assert object_builder_delete(mut b, h, keys[7])?
+    assert object_builder_delete(mut b, h, keys[15])?
+    assert ObjectBuilder.len(b) == 13
+
+    // Entries.len() reaches 17 while live is only 14: promotion still hashes
+    // all live entries including tombstone-adjacent ones.
+    let k16 = string_from_str(mut h, "p16")
+    object_builder_set(mut b, h, k16, num(16.0))?
+    assert ObjectBuilder.len(b) == 14
+    assert vt_token(h, object_builder_get(b, h, k16)? ?? null())? == "16"
+    assert vt_token(h, object_builder_get(b, h, keys[0])? ?? null())? == "0"
+    assert object_builder_get(b, h, keys[3])?.is_none()
+    assert object_builder_get(b, h, keys[7])?.is_none()
+    assert object_builder_get(b, h, keys[15])?.is_none()
+
+    // Indexed builder update, delete and reinsert after promotion.
+    object_builder_set(mut b, h, keys[4], num(400.0))?
+    assert ObjectBuilder.len(b) == 14
+    assert vt_token(h, object_builder_get(b, h, keys[4])? ?? null())? == "400"
+    assert object_builder_delete(mut b, h, keys[5])?
+    assert ObjectBuilder.len(b) == 13
+    object_builder_set(mut b, h, keys[5], num(500.0))?
+    assert ObjectBuilder.len(b) == 14
+    let o = object_finish(mut h, b)
+    assert (object_len(h, o) ?? 0u64) == 14u64
+    assert vt_token(h, object_get(h, o, keys[4]) ?? null())? == "400"
+    assert object_get(h, o, keys[3]).is_none()
+    assert object_get(h, o, keys[7]).is_none()
+    assert object_get(h, o, keys[15]).is_none()
+    let j: u64 = 0
+    while j < 16 {
+        if j != 3 && j != 7 && j != 15 && j != 4 && j != 5 {
+            let got = object_get(h, o, keys[j]) ?? null()
+            assert vt_token(h, got)? == vt_token(h, num(j.to_f64()))?
+        }
+        j += 1
+    }
+    assert vt_token(h, object_get(h, o, k16) ?? null())? == "16"
+    }
+}
+
