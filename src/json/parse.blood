@@ -1650,3 +1650,78 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
         if is_json_struct(ch) {
             advance_char(mut p, ch)
             p.last_ch_was_ws = false
+            if lit_pending {
+                match accept_value(mut p, lit_val, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+                lit_pending = false
+            } else if p.token.len() > 0 {
+                match check_literal(mut p, mut h, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+            }
+            let captured = false
+            let cap_val = bj.value.Val.Null
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            match parse_token(mut p, mut h, ch) {
+                .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                .None => {}
+            }
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            if captured {
+                return .Value(cap_val)
+            }
+            continue
+        }
+        // Literal run (number/literal token bytes) up to the next delimiter.
+        let start = p.head
+        let i = start
+        let scanning = true
+        while i < len && scanning {
+            let b = data[i]
+            if is_json_ws(b) || b == '"' || is_json_struct(b) {
+                scanning = false
+            } else {
+                i += 1
+            }
+        }
+        if i < len && p.token.len() == 0 {
+            // Literal ends at a delimiter in this slice and there is no
+            // chunk-spanning token: parse directly from input. Errors fall
+            // back to the token path so diagnostics keep exact positions.
+            match literal_parse(mut h, data[start..i]) {
+                .Value(v) => {
+                    lit_pending = true
+                    lit_val = v
+                }
+                .Empty => {}
+                .Err(_) => {
+                    p.token.push_bytes(data[start..i])
+                }
+            }
+        } else {
+            p.token.push_bytes(data[start..i])
+        }
+        let n = i - start
+        p.head = i
+        p.offset += n
+        p.column += n
+        p.last_ch_was_ws = false
+    }
+    .Eof
+}
+
