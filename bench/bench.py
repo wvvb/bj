@@ -692,3 +692,60 @@ def main(argv: Optional[list[str]] = None) -> int:
                 }
             )
 
+    report = {
+        "generated_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "machine": host_info(),
+        "engines": engines_report,
+        "options": {
+            "runs": args.runs,
+            "warmup": args.warmup,
+            "engine": args.engine,
+            "filter": args.filter,
+            "rss": args.rss,
+            "check": args.check,
+            "startup_n": args.startup_n,
+        },
+        "notes": notes,
+        "datasets": list_datasets(),
+        "workloads": [
+            {
+                "name": w.name,
+                "category": w.category,
+                "dataset": w.dataset,
+                "input": w.input_label(),
+                "args": list(w.args),
+                "command": w.display_command("jq", args.startup_n),
+                "startup_n": args.startup_n if w.is_startup else None,
+            }
+            for w in workloads
+        ],
+        "results": results,
+    }
+
+    output = (
+        json.dumps(report, indent=2) + "\n"
+        if args.json
+        else render_markdown(report)
+    )
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(output, encoding="utf-8")
+    else:
+        sys.stdout.write(output)
+    return 0
+
+
+def cli() -> int:
+    try:
+        return main()
+    except BenchError as exc:
+        print(f"bench: error: {exc}", file=sys.stderr)
+        return 2
+    except RunError as exc:
+        print(f"bench: engine run failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())
