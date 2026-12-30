@@ -1262,3 +1262,60 @@ test "parser literal fast path semantics and delimiter splits" {
     }
 }
 
+test "parser object builder pool across sequences and resets" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+
+        // Repeated nested objects reuse builders from the pool.
+        let p = Parser.new()
+        let input = std.bytes.Bytes.with_capacity(4096)
+        let i: u64 = 0
+        while i < 70 {
+            input.push_bytes(b"{\"a\":")
+            input.push_u64(i)
+            input.push_bytes(b",\"b\":{\"x\":[true,false,null]}} ")
+            i += 1
+        }
+        p.feed(input.view_of())
+        p.finish()
+        let count: u64 = 0
+        let running = true
+        let ka = bj.value.string_from_str(mut h, "a")
+        let kb = bj.value.string_from_str(mut h, "b")
+        while running {
+            match p.next(mut h) {
+                .Value(v) => {
+                    assert (bj.value.object_len(h, v) ?? 0u64) == 2u64
+                    assert bj.value.object_get(h, v, ka).is_some()
+                    let bv = bj.value.object_get(h, v, kb) ?? bj.value.Val.Null
+                    assert (bj.value.object_len(h, bv) ?? 0u64) == 1u64
+                    count += 1
+                }
+                .Eof => running = false,
+                _ => assert false,
+            }
+        }
+        assert count == 70u64
+
+        // Recover reset drains an active object builder and reuses it.
+        let pr = Parser.new_with_flags(bj.json.PARSE_RECOVER)
+        pr.feed(b"{\"a\":1]")
+        match pr.next(mut h) {
+            .Error(e) => assert e.message == "Unmatched ']'",
+            _ => assert false,
+        }
+        pr.feed(b"{\"b\":[1,2]}")
+        pr.finish()
+        match pr.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"{\"b\":[1,2]}"
+            }
+            _ => assert false,
+        }
+        match pr.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
