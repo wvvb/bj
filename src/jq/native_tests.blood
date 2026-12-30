@@ -57,3 +57,59 @@ priv fn nt_eval(id: bj.jq.builtins.NativeBuiltin, input_json: str, args_json: [s
     nt_result_str(h, out)
 }
 
+priv fn nt_eval1(id: bj.jq.builtins.NativeBuiltin, input_json: str) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs } {
+    let none: [str; 0] = []
+    nt_eval(id, input_json, none, nt_ctx())
+}
+
+priv fn nt_eval2(id: bj.jq.builtins.NativeBuiltin, input_json: str, a: str) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs } {
+    let args: [str; 1] = [a.clone()]
+    nt_eval(id, input_json, args, nt_ctx())
+}
+
+priv fn nt_eval3(id: bj.jq.builtins.NativeBuiltin, input_json: str, a: str, b: str) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs } {
+    let args: [str; 2] = [a.clone(), b.clone()]
+    nt_eval(id, input_json, args, nt_ctx())
+}
+
+test "native binops and negate" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert nt_eval3(.Plus, "null", "1", "2") == "3"
+        assert nt_eval3(.Minus, "null", "5", "2") == "3"
+        assert nt_eval3(.Multiply, "null", "3", "4") == "12"
+        assert nt_eval3(.Divide, "null", "9", "2") == "4.5"
+        assert nt_eval3(.Mod, "null", "7", "3") == "1"
+        assert nt_eval3(.Equal, "null", "1", "1") == "true"
+        assert nt_eval3(.Notequal, "null", "1", "2") == "true"
+        assert nt_eval3(.Less, "null", "1", "2") == "true"
+        assert nt_eval3(.Lesseq, "null", "2", "2") == "true"
+        assert nt_eval3(.Greater, "null", "3", "2") == "true"
+        assert nt_eval3(.Greatereq, "null", "2", "2") == "true"
+        assert nt_eval1(.Negate, "5") == "-5"
+        assert nt_eval3(.Plus, "null", "1", "\"x\"") == "ERR:number (1) and string (\"x\") cannot be added"
+        assert nt_eval3(.Divide, "null", "1", "0") == "ERR:number (1) and number (0) cannot be divided because the divisor is zero"
+        assert nt_eval1(.Negate, "\"x\"") == "ERR:string (\"x\") cannot be negated"
+    }
+}
+
+test "native type, length, utf8bytelength, tostring, tojson" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert nt_eval1(.Type, "[1]") == "\"array\""
+        assert nt_eval1(.Type, "false") == "\"boolean\""
+        assert nt_eval1(.Type, "null") == "\"null\""
+        assert nt_eval1(.Length, "[1,2,3]") == "3"
+        assert nt_eval1(.Length, "{\"a\":1,\"b\":2}") == "2"
+        assert nt_eval1(.Length, "\"αβ\"") == "2"
+        assert nt_eval1(.Length, "-3.5") == "3.5"
+        assert nt_eval1(.Length, "null") == "0"
+        assert nt_eval1(.Length, "true") == "ERR:boolean (true) has no length"
+        assert nt_eval1(.Utf8bytelength, "\"αβ\"") == "4"
+        assert nt_eval1(.Utf8bytelength, "\"a\"") == "1"
+        assert nt_eval1(.Utf8bytelength, "1") == "ERR:number (1) only strings have UTF-8 byte length"
+        assert nt_eval1(.Tostring, "\"abc\"") == "\"abc\""
+        assert nt_eval1(.Tostring, "{\"a\":1}") == "\"{\\\"a\\\":1}\""
+        assert nt_eval1(.Tojson, "\"abc\"") == "\"\\\"abc\\\"\""
+        assert nt_eval1(.Tojson, "[1,true]") == "\"[1,true]\""
+    }
+}
+
