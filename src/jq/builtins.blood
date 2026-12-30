@@ -1,0 +1,64 @@
+/// jq 1.8.2 builtin registry and embedded prelude binding (`builtin.c`).
+///
+/// Public API (namespace `bj.jq.builtins`):
+/// * `BUILTIN_JQ`: the verbatim jq 1.8.2 `src/builtin.jq` source.
+/// * `NativeBuiltin`: stable id for every entry of `builtin.c`'s
+///   `function_list` (libm entries + binops + native functions), in that
+///   exact order.
+/// * `BuiltinInfo { id, name, nargs }`; `native_info(id)`, `native_name(id)`,
+///   `native_nargs(id)`, `native_index(id)`, `native_from_index(i)`,
+///   `native_count()`, `native_table()`, `native_by_name(name)`.
+///   `nargs` includes the implicit input argument (`length` = 1, `has` = 2,
+///   `_plus` = 3, `_match_impl` = 4), matching `struct cfunction`.
+/// * `BytecodedBuiltin` / `BytecodedInfo { id, name, nformals }` for the
+///   five jq-coded builtins registered by `bind_bytecoded_builtins`:
+///   `empty/0`, `not/0`, `path/1`, `last/1`, `range/2`.
+/// * `builtins_bind(arena, consts, errors, program)`: binds builtins into
+///   `program` (returns the block). `builtins_bind_outcome` returns the same
+///   block plus the parsed `<builtin>` locfile and lazy-path flags.
+///   Programs whose unbound calls are all native/bytecoded skip parsing
+///   `BUILTIN_JQ`; the synthesized `builtins` constant list is only built
+///   when `builtins/0` is referenced.
+namespace bj.jq.builtins
+
+/// Verbatim jq 1.8.2 `src/builtin.jq` (including its trailing newline).
+pub const BUILTIN_JQ: str = r#"def halt_error: halt_error(5);
+def error(msg): msg|error;
+def map(f): [.[] | f];
+def select(f): if f then . else empty end;
+def sort_by(f): _sort_by_impl(map([f]));
+def group_by(f): _group_by_impl(map([f]));
+def unique_by(f): _unique_by_impl(map([f]));
+def max_by(f): _max_by_impl(map([f]));
+def min_by(f): _min_by_impl(map([f]));
+def add(f): reduce f as $x (null; . + $x);
+def add: add(.[]);
+def del(f): delpaths([path(f)]);
+def abs: if . < 0 then - . else . end;
+def _assign(paths; $value): reduce path(paths) as $p (.; setpath($p; $value));
+def _modify(paths; update):
+    reduce path(paths) as $p ([., []];
+        . as $dot
+      | null
+      | label $out
+      | ($dot[0] | getpath($p)) as $v
+      | (
+          (   $$$$v
+            | update
+            | (., break $out) as $v
+            | $$$$dot
+            | setpath([0] + $p; $v)
+          ),
+          (
+              $$$$dot
+            | setpath([1, (.[1] | length)]; $p)
+          )
+        )
+    ) | . as $dot | $dot[0] | delpaths($dot[1]);
+def map_values(f): .[] |= f;
+
+# recurse
+def recurse(f): def r: ., (f | r); r;
+def recurse(f; cond): def r: ., (f | select(cond) | r); r;
+def recurse: recurse(.[]?);
+
