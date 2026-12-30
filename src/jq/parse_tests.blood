@@ -69,3 +69,56 @@ priv fn pt_fp_block(
     }
 }
 
+priv fn pt_fp(src: str) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let r = parse_str(src, "<top-level>")
+    let out = ""
+    if !r.is_ok() {
+        out.push(pt_result_errors(r))
+        return out
+    }
+    pt_fp_block(r.arena, r.consts, r.program, mut out, "")
+    out
+}
+
+priv fn pt_program_const(r: ParseResult, inst: u64) -> str needs { bj.ffi.decnumber.DecNumber } {
+    match bj.jq.ir.inst_constant(r.arena, inst) {
+        .Some(slot) => r.consts.dump_compact(slot) ?? "?",
+        .None => "",
+    }
+}
+
+test "parser public API and result helpers" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let r = parse(b"1+2", "test.jq")
+        assert r.is_ok()
+        assert r.error_count() == 0
+        assert r.program.first != bj.jq.ir.NONE
+        assert r.locfile.fname == "test.jq"
+        assert r.messages().len() == 0
+        let bad = parse_str("{", "bad.jq")
+        assert !bad.is_ok()
+        assert bad.error_count() == 1
+        assert bad.program.first == bj.jq.ir.NONE
+        assert bad.summary() == "jq: 1 compile error"
+        assert bad.messages().len() == 1
+        let lf = bj.jq.locfile.LocFile.from_str("lf.jq", "1")
+        let r2 = parse_with_locfile(move lf, false)
+        assert r2.is_ok()
+        assert r2.locfile.fname == "lf.jq"
+        let lib = parse_library(b"def f: 1;", "lib.jq")
+        assert lib.is_ok()
+        let lib2 = parse_library_str("def f: 1; f", "lib.jq")
+        assert lib2.error_count() == 1
+        assert (lib2.errors.message(0) ?? "") ==
+            "jq: error: jq: error: library should only have function definitions, not a main expression"
+        assert lib2.summary() == "jq: 1 compile error"
+        let lib3 = parse_library_str("wat;", "tests/modules/syntaxerror/syntaxerror.jq")
+        assert lib3.error_count() == 1
+        assert pt_result_errors(lib3) == r#"jq: error: syntax error, unexpected ';', expecting end of file at tests/modules/syntaxerror/syntaxerror.jq, line 1, column 4:
+    wat;
+       ^"#
+        let lib4 = parse_library_str("module {\"a\":1}; include \"x\"; def f: 1;", "lib.jq")
+        assert lib4.is_ok()
+    }
+}
+
