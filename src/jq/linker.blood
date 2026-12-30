@@ -443,3 +443,69 @@ priv fn find_lib(
 // Dependency metadata extraction
 // ---------------------------------------------------------------------------
 
+priv struct DepMeta {
+    relpath: str
+    as_name: str
+    is_data: bool
+    raw: bool
+    optional: bool
+    search_missing: bool
+    search_paths: Vec<str>
+}
+
+priv struct LibEntry {
+    name: str
+    def: bj.jq.ir.Block
+    loading: bool
+}
+
+priv fn is_true(v: bj.value.Val) -> bool {
+    match v {
+        .True => true,
+        _ => false,
+    }
+}
+
+priv fn val_as_str(h: bj.value.Heap, v: bj.value.Val) -> Option<str> {
+    match bj.value.string_bytes(h, v) {
+        .Some(b) => .Some(std.text.from_utf8_lossy(b)),
+        .None => .None,
+    }
+}
+
+priv fn extract_deps(pool: bj.jq.ops.ConstPool, slot: u64) -> Vec<DepMeta> {
+    let out = Vec.new<DepMeta>()
+    let arr = match pool.const_val(slot) {
+        .Some(v) => v,
+        .None => bj.value.Val.Null,
+    }
+    let n = match bj.value.array_len(pool.heap, arr) {
+        .Some(x) => x,
+        .None => 0,
+    }
+    let i: u64 = 0
+    while i < n {
+        let dep = match bj.value.array_get(pool.heap, arr, i) {
+            .Some(v) => v,
+            .None => bj.value.Val.Null,
+        }
+        let relpath = match bj.value.object_get_bytes(pool.heap, dep, b"relpath") {
+            .Some(rv) => match val_as_str(pool.heap, rv) {
+                .Some(s) => s,
+                .None => "",
+            },
+            .None => "",
+        }
+        let as_name = match bj.value.object_get_bytes(pool.heap, dep, b"as") {
+            .Some(av) => match val_as_str(pool.heap, av) {
+                .Some(s) => s,
+                .None => "",
+            },
+            .None => "",
+        }
+        let is_data = match bj.value.object_get_bytes(pool.heap, dep, b"is_data") {
+            .Some(v) => is_true(v),
+            .None => false,
+        }
+        let raw = match bj.value.object_get_bytes(pool.heap, dep, b"raw") {
+            .Some(v) => is_true(v),
