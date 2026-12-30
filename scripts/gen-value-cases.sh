@@ -72,3 +72,50 @@ for h in [
 ]:
     add_bits(h)
 
+def classify(h):
+    sign = (h >> 63) & 1
+    exp = (h >> 52) & 0x7FF
+    frac = h & ((1 << 52) - 1)
+    if exp == 0x7FF:
+        if frac != 0:
+            return "nan"
+        return "ninf" if sign else "pinf"
+    if exp == 0 and frac == 0:
+        return "nzero" if sign else "pzero"
+    return "finite"
+
+special_expected = {
+    "nan": run_ref(["-cn", "nan + 0"]).strip(),
+    "pinf": run_ref(["-cn", "infinite + 0"]).strip(),
+    "ninf": run_ref(["-cn", "0 - infinite"]).strip(),
+    "nzero": run_ref(["-cn", "(0 - 1) * 0"]).strip(),
+    "pzero": run_ref(["-cn", "0"]).strip(),
+}
+
+finite_reprs = []
+finite_bits = []
+for h in bits_list:
+    if classify(h) in ("finite", "pzero"):
+        x = struct.unpack(">d", struct.pack(">Q", h))[0]
+        finite_reprs.append(repr(x))
+        finite_bits.append(h)
+json_input = ("[" + ",".join(finite_reprs) + "]").encode()
+out = run_ref(["-c", "map(. + 0)[]"], json_input)
+finite_expected = out.splitlines()
+if len(finite_expected) != len(finite_reprs):
+    raise SystemExit(f"expected {len(finite_reprs)} native outputs, got {len(finite_expected)}")
+expected_by_bits = {}
+for h, exp in zip(finite_bits, finite_expected):
+    expected_by_bits[h] = exp
+
+f64_records = []
+for h in bits_list:
+    kind = classify(h)
+    if kind in ("finite", "pzero"):
+        exp = expected_by_bits[h]
+    else:
+        exp = special_expected[kind]
+    if any(c.isspace() for c in exp) or exp == "":
+        raise SystemExit(f"bad expected token for {h:x}: {exp!r}")
+    f64_records.append((f"{h:x}", exp))
+
