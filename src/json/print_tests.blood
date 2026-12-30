@@ -688,3 +688,63 @@ test "print scratch parity across options, colors, and reuse" {
                 dump_colored_with_scratch(h, v, o, false, custom, mut scratch, mut out)?
                 assert out.view_of() == ref_out.view_of()
 
+                assert scratch.frames.len() == 0
+                assert scratch.pairs.len() == 0
+                oi += 1
+            }
+            vi += 1
+        }
+        assert scratch.pairs.cap() >= 100
+
+        // Deep skip marker parity and retained frame capacity.
+        let deep = pr_nest_arrays(mut h, 10001)
+        let compact = PrintOptions.compact()
+        ref_out.clear()
+        dump(h, deep, compact, mut ref_out)?
+        out.clear()
+        dump_with_scratch(h, deep, compact, mut scratch, mut out)?
+        assert out.view_of() == ref_out.view_of()
+        assert scratch.frames.len() == 0
+        let deep_cap = scratch.frames.cap()
+        assert deep_cap >= 10001
+
+        ref_out.clear()
+        dump_colored(h, deep, compact, true, defpal, mut ref_out)?
+        out.clear()
+        dump_colored_with_scratch(h, deep, compact, true, defpal, mut scratch, mut out)?
+        assert out.view_of() == ref_out.view_of()
+        assert scratch.frames.cap() >= deep_cap
+
+        // Reuse over repeated calls does not disturb earlier output and
+        // retains capacity without stale frames/pairs.
+        let out1 = std.bytes.Bytes.new()
+        let sorted = PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: false }
+        dump_colored_with_scratch(h, wide, sorted, true, custom, mut scratch, mut out1)?
+        let saved = std.bytes.Bytes.with_capacity(out1.len())
+        saved.push_bytes(out1.view_of())
+        let out2 = std.bytes.Bytes.new()
+        out2.push_str("pre")
+        dump_with_scratch(h, nested, compact, mut scratch, mut out2)?
+        assert out1.view_of() == saved.view_of()
+        assert out2.view_of() == b"pre{\"b\":{\"z\":1,\"a\":[]},\"a\":{}}"
+        assert scratch.frames.cap() >= deep_cap
+        assert scratch.pairs.cap() >= 100
+        assert scratch.frames.len() == 0
+        assert scratch.pairs.len() == 0
+
+        // A failed dump (invalid internal number handle) must not corrupt
+        // the next call reusing the same scratch.
+        let bad_slice: [bj.value.Val; 1] = [bj.value.Val.Dec(999999)]
+        let bad_arr = bj.value.array_from_slice(mut h, bad_slice)
+        out.clear()
+        let bad_res = try dump_colored_with_scratch(h, bad_arr, compact, false, defpal, mut scratch, mut out)
+        assert bad_res.is_err()
+        out.clear()
+        ref_out.clear()
+        dump(h, nested, compact, mut ref_out)?
+        dump_with_scratch(h, nested, compact, mut scratch, mut out)?
+        assert out.view_of() == ref_out.view_of()
+        assert scratch.frames.len() == 0
+        assert scratch.pairs.len() == 0
+    }
+}
