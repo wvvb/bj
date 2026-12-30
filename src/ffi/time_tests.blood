@@ -66,3 +66,31 @@ test "time shim localtime and local formatting succeed" {
         assert Time.bj_time_now() > 1600000000.0
     }
 }
+
+priv fn tt_worker(_n: u64) -> i64 needs { Time } {
+    let fields = tt_fields()
+    if Time.bj_time_mktime_utc(fields.view_of()) != 1425599507 { return -1 }
+    let (fmt, _flen) = tt_cstr("%Y-%m-%dT%H:%M:%SZ")
+    let buf = std.Vec.zeroed_u8(32)
+    let bslice = buf.slice_mut(0, 32)
+    let n = Time.bj_time_format_utc(fields.view_of(), fmt.view_of(), mut bslice)
+    let (input, _ilen) = tt_cstr("2015-03-05T23:51:47Z")
+    let out = Vec.filled<i32>(8, 0)
+    let slice = out.slice_mut(0, 8)
+    let consumed = Time.bj_time_strptime(input.view_of(), fmt.view_of(), mut slice)
+    if n != 20 || consumed != 20 || slice[0] != 115 { return -2 }
+    n
+}
+
+test "time shim is callable from pool workers" {
+    provide { Time, std.tasks.PoolTasks } {
+        let items = Vec.filled<u64>(32, 0)
+        let results = std.tasks.par_map(items, tt_worker)
+        assert results.len() == 32
+        let i: u64 = 0
+        while i < results.len() {
+            assert results[i] == 20
+            i += 1
+        }
+    }
+}
