@@ -220,3 +220,85 @@ test "regex invalid types, modifiers and patterns" {
     }
 }
 
+test "regex integration through sub, gsub, splits, scan and capture" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert rxt_run("\"Abcabc\" | gsub(\"(?<x>.)[^a]*\"; \"+\\(.x)-\")", "null")
+            == "V:\"+A-+a-\"|DONE"
+        assert rxt_run("\"abcdef\" | sub(\"^(?<head>.)\"; \"Head=\\(.head) Tail=\")", "null")
+            == "V:\"Head=a Tail=bcdef\"|DONE"
+        assert rxt_run("\"ab\" | [splits(\"\")]", "null")
+            == "V:[\"\",\"a\",\"b\",\"\"]|DONE"
+        assert rxt_run("\"ab\" | [splits(\"c\")]", "null") == "V:[\"ab\"]|DONE"
+        assert rxt_run("\"abaabbaaabbb\" | [scan(\"(a+)(b+)\")]", "null")
+            == "V:[[\"a\",\"b\"],[\"aa\",\"bb\"],[\"aaa\",\"bbb\"]]|DONE"
+        assert rxt_run("\"ab,cd, ef\" | split(\", *\"; null)", "null")
+            == "V:[\"ab\",\"cd\",\"ef\"]|DONE"
+        assert rxt_run("[.[] | scan(\"b+\"; \"i\")]", "[\"\",\"bBb\",\"abcABBBCabbbc\"]")
+            == "V:[\"bBb\",\"b\",\"BBB\",\"bbb\"]|DONE"
+        assert rxt_run("\"qux\" | gsub(\"(?=u)\"; \"u\")", "null") == "V:\"quux\"|DONE"
+        assert rxt_run("\"a\" | gsub(\"\"; \"a\"; \"g\")", "null") == "V:\"aaa\"|DONE"
+        assert rxt_run("\"a\" | gsub(\"^\"; \"a\")", "null") == "V:\"aa\"|DONE"
+        assert rxt_run("\"aaa\" | gsub(\"^.*a\"; \"b\")", "null") == "V:\"b\"|DONE"
+        assert rxt_run("\"aaa\" | gsub(\"^.*?a\"; \"b\")", "null") == "V:\"baa\"|DONE"
+        assert rxt_run("\"xyzzy-14\" | capture(\"(?<a>[a-z]+)-(?<n>[0-9]+)\")", "null")
+            == "V:{\"a\":\"xyzzy\",\"n\":\"14\"}|DONE"
+        assert rxt_run("[splits(\", *\")]", "\"ab,cd,   ef, gh\"")
+            == "V:[\"ab\",\"cd\",\"ef\",\"gh\"]|DONE"
+        assert rxt_run("[splits(\",? *\"; \"n\")]", "\"ab,cd ef,  gh\"")
+            == "V:[\"ab\",\"cd\",\"ef\",\"gh\"]|DONE"
+        assert rxt_run("\"123abc456def\" | sub(\"[^a-z]*(?<x>[a-z]+)\"; \"Z\\(.x)\"; \"g\")", "null")
+            == "V:\"ZabcZdef\"|DONE"
+    }
+}
+
+test "regex cursor offsets across lookarounds and nested captures" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert rxt_run("[match(\"(?<=(b))a\")]", "\"éba\"")
+            == "V:[{\"offset\":2,\"length\":1,\"string\":\"a\",\"captures\":[{\"offset\":1,\"length\":1,\"string\":\"b\",\"name\":null}]}]|DONE"
+        assert rxt_run("[match(\"a(?=(?<x>é))\")]", "\"aéb\"")
+            == "V:[{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[{\"offset\":1,\"length\":1,\"string\":\"é\",\"name\":\"x\"}]}]|DONE"
+        assert rxt_run("[match(\"α(?<o>β(?<i>γ))δ\")]", "\"αβγδ\"")
+            == "V:[{\"offset\":0,\"length\":4,\"string\":\"αβγδ\",\"captures\":[{\"offset\":1,\"length\":2,\"string\":\"βγ\",\"name\":\"o\"},{\"offset\":2,\"length\":1,\"string\":\"γ\",\"name\":\"i\"}]}]|DONE"
+        assert rxt_run("[match(\"(?<c>a)\";\"g\")]", "\"éaéa\"")
+            == "V:[{\"offset\":1,\"length\":1,\"string\":\"a\",\"captures\":[{\"offset\":1,\"length\":1,\"string\":\"a\",\"name\":\"c\"}]},{\"offset\":3,\"length\":1,\"string\":\"a\",\"captures\":[{\"offset\":3,\"length\":1,\"string\":\"a\",\"name\":\"c\"}]}]|DONE"
+        assert rxt_run("[match(\"(?<=(?<b>é))a\")]", "\"éaé\"")
+            == "V:[{\"offset\":1,\"length\":1,\"string\":\"a\",\"captures\":[{\"offset\":0,\"length\":1,\"string\":\"é\",\"name\":\"b\"}]}]|DONE"
+        assert rxt_run("[match(\"a(?=(?<x>é))é(?<y>b)c\")]", "\"aébc\"")
+            == "V:[{\"offset\":0,\"length\":4,\"string\":\"aébc\",\"captures\":[{\"offset\":1,\"length\":1,\"string\":\"é\",\"name\":\"x\"},{\"offset\":2,\"length\":1,\"string\":\"b\",\"name\":\"y\"}]}]|DONE"
+    }
+}
+
+test "regex cache hits, lru eviction, names, errors and cleanup" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let h = bj.value.Heap.new()
+        let input = rxt_parse(mut h, "\"a a a\"")
+        let re_a = rxt_parse(mut h, "\"a\"")
+        let mods_g = rxt_parse(mut h, "\"g\"")
+        let mods_null = rxt_parse(mut h, "null")
+        let cache = RegexCache.new()
+        assert cache.len() == 0
+        let r1 = match match_impl_cached(mut h, mut cache, input, re_a, mods_g, bj.value.Val.False) {
+            .Ok(v) => bj.jq.ops.dump_compact(h, v),
+            .Err(_) => "",
+        }
+        assert r1 == "[{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[]},{\"offset\":2,\"length\":1,\"string\":\"a\",\"captures\":[]},{\"offset\":4,\"length\":1,\"string\":\"a\",\"captures\":[]}]"
+        assert cache.len() == 1
+        let r2 = match match_impl_cached(mut h, mut cache, input, re_a, mods_g, bj.value.Val.False) {
+            .Ok(v) => bj.jq.ops.dump_compact(h, v),
+            .Err(_) => "",
+        }
+        assert r2 == r1
+        assert cache.len() == 1
+        // Global is not part of the compiled-regex cache key.
+        let single = match match_impl_cached(mut h, mut cache, input, re_a, mods_null, bj.value.Val.False) {
+            .Ok(v) => bj.jq.ops.dump_compact(h, v),
+            .Err(_) => "",
+        }
+        assert single == "[{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[]}]"
+        assert cache.len() == 1
+        match match_impl_cached(mut h, mut cache, input, re_a, mods_null, bj.value.Val.True) {
+            .Ok(v) => assert v is .True,
+            .Err(_) => assert false,
+        }
+        assert cache.len() == 1
+
