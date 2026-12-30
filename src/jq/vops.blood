@@ -774,3 +774,68 @@ pub fn jv_delpaths(
             delkeys_base: 0,
             pending_key: bj.value.Val.Null,
         }
+        if fr.next_i >= fr.hi {
+            let base = fr.delkeys_base
+            let total = delkeys.len()
+            let keys_slice = delkeys.view_of()[base..total]
+            let r = jv_dels(mut h, fr.object, keys_slice)
+            delkeys.truncate(base)
+            frames.truncate(fi)
+            match r {
+                .Err(e) => return .Err(e),
+                .Ok(v) => {
+                    if frames.len() == 0 {
+                        return .Ok(v)
+                    }
+                    child_val = v
+                    have_child = true
+                }
+            }
+            continue
+        }
+        let gi = fr.next_i
+        let path_i = sorted[gi].val
+        let start = fr.start
+        let plen = bj.value.array_len(h, path_i) ?? 0
+        let delkey = plen == start + 1
+        let key = bj.value.array_get(h, path_i, start) ?? bj.value.Val.Null
+        let j: u64 = gi + 1
+        let grouping = true
+        while grouping && j < fr.hi {
+            let pj = sorted[j].val
+            let kj = bj.value.array_get(h, pj, start) ?? bj.value.Val.Null
+            let eq = match (try bj.value.equal(h, key, kj)) {
+                .Ok(e) => e,
+                .Err(_) => false,
+            }
+            if !eq {
+                grouping = false
+            } else {
+                j += 1
+            }
+        }
+        frames[fi].next_i = j
+        if delkey {
+            delkeys.push(key)
+            continue
+        }
+        match jv_get(mut h, fr.object, key) {
+            .Err(e) => return .Err(e),
+            .Ok(subobject) => {
+                if bj.value.kind(subobject) == .Null {
+                    continue
+                }
+                frames[fi].pending_key = key
+                frames.push(DpFrame {
+                    object: subobject,
+                    start: start + 1,
+                    next_i: gi,
+                    hi: j,
+                    delkeys_base: delkeys.len(),
+                    pending_key: bj.value.Val.Null,
+                })
+            }
+        }
+    }
+    .Ok(bj.value.Val.Null)
+}
