@@ -269,3 +269,72 @@ def gen_numbers(path: Path) -> None:
         f.write("]\n")
 
 
+def gen_strings(path: Path) -> None:
+    rng = random.Random(SEED_STRINGS)
+    target = 10_000_000
+    written = 0
+    i = 0
+    ascii_words = ["alpha", "beta", "snow", "blue", "json", "stream", "jq", "quoted", "value", "x"]
+    with atomic_text_writer(path) as f:
+        buf: list[str] = []
+        while written < target:
+            r = rng.random()
+            if r < 0.50:
+                nwords = rng.randrange(4, 16)
+                line = f"line_{i:07d} " + " ".join(rng.choice(ascii_words) for _ in range(nwords))
+            elif r < 0.72:
+                line = (
+                    f"ユニコード_{i:07d} 東京 café naïve résumé "
+                    + rng.choice(["😀", "🚀", "λ", "Ω", "日本語"])
+                )
+            elif r < 0.80:
+                line = ""
+            elif r < 0.84:
+                line = f'short_{i:07d} "quoted" and \\backslash'
+            elif r < 0.998:
+                line = f"plain_{i:07d}_" + "abc" * rng.randrange(1, 12)
+            else:
+                # Long line (~1.5-5 KB).
+                reps = rng.randrange(150, 500)
+                line = f"long_{i:07d}_" + ("abcdefghij" * reps)
+            buf.append(line)
+            buf.append("\n")
+            written += len(line.encode("utf-8")) + 1
+            i += 1
+            if len(buf) >= 4096:
+                f.write("".join(buf))
+                buf.clear()
+        if buf:
+            f.write("".join(buf))
+
+
+def gen_wide_object(path: Path) -> None:
+    rng = random.Random(SEED_WIDE)
+    n = 50_000
+    with atomic_text_writer(path) as f:
+        f.write("{")
+        buf: list[str] = []
+        for i in range(n):
+            if i:
+                buf.append(",")
+            key = f"key_{i:05d}"
+            val = {
+                "id": i,
+                "name": make_name(rng, i),
+                "score": round(rng.uniform(0.0, 100.0), 4),
+                "ok": bool(rng.getrandbits(1)),
+                "tags": None
+                if rng.random() < 0.15
+                else [rng.choice(TAGS) for _ in range(rng.randrange(1, 4))],
+            }
+            buf.append(json.dumps(key, ensure_ascii=False))
+            buf.append(":")
+            buf.append(json.dumps(val, ensure_ascii=False, separators=(",", ":")))
+            if len(buf) >= 2048:
+                f.write("".join(buf))
+                buf.clear()
+        if buf:
+            f.write("".join(buf))
+        f.write("}\n")
+
+
