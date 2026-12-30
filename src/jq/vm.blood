@@ -385,3 +385,60 @@ pub fn Vm.set_input(mut vm: Vm, move input: bj.cli.input.InputState) {
     vm.input_active = true
 }
 
+/// Pulls one top-level input value from the attached CLI input state.
+pub fn Vm.input_next(
+    mut vm: Vm,
+    mut heap: bj.value.Heap,
+) -> bj.cli.input.InputOutcome needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio, std.sys.Fs } {
+    if vm.input_active {
+        vm.input.next(mut heap)
+    } else {
+        .Eof
+    }
+}
+
+pub fn Vm.take_input_error(mut vm: Vm) -> Option<str> {
+    if vm.input_active {
+        vm.input.take_error()
+    } else {
+        .None
+    }
+}
+
+pub fn Vm.input_failure_count(vm: Vm) -> u64 {
+    if vm.input_active {
+        vm.input.failure_count()
+    } else {
+        0
+    }
+}
+
+pub fn Vm.input_position(vm: Vm) -> str {
+    if vm.input_active {
+        vm.input.current_position()
+    } else {
+        "<unknown>"
+    }
+}
+
+pub fn Vm.close_input(mut vm: Vm) needs { std.sys.Fs } {
+    if vm.input_active {
+        vm.input.close()
+    }
+}
+
+/// Releases cached Oniguruma regexes and the reusable region. Call once before
+/// dropping a VM (e.g. `vm.clear_regex_cache()` at the end of a CLI run);
+/// `Vm.start` intentionally keeps the cache across documents.
+pub fn Vm.clear_regex_cache(mut vm: Vm) needs { bj.ffi.onig.Onig } {
+    bj.jq.regex.RegexCache.clear(mut vm.regex_cache)
+}
+
+/// Returns the next queued debug/stderr/input-error side effect (FIFO).
+/// Drains VM `--debug-trace` stdout text accumulated since the last call.
+pub fn Vm.take_trace(mut vm: Vm) -> str {
+    let s = std.text.from_utf8_lossy(vm.trace_buf.view_of())
+    vm.trace_buf.clear()
+    s
+}
+
