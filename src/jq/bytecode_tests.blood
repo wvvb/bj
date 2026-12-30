@@ -177,3 +177,56 @@ test "STORE_GLOBAL prints constant and LOADV prints local name" {
     }
 }
 
+test "disassembly params headers, subfunction indices and CALL_JQ closure levels" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let root_code = Vec.new<u16>()
+        root_code.push(op_code(.CallJq))
+        root_code.push(0)
+        root_code.push(0)
+        root_code.push(4096)
+        root_code.push(op_code(.Ret))
+        let root_sub = Vec.new<u64>()
+        root_sub.push(1)
+        let params = Vec.new<str>()
+        params.push("x")
+        let child_code = Vec.new<u16>()
+        child_code.push(op_code(.CallJq))
+        child_code.push(0)
+        child_code.push(1)
+        child_code.push(4096)
+        child_code.push(op_code(.Ret))
+        let funcs = Vec.new<Bytecode>()
+        funcs.push(Bytecode {
+            code: root_code,
+            constants: Vec.new<u64>(),
+            nlocals: 1,
+            nclosures: 0,
+            params: Vec.new<str>(),
+            locals: Vec.new<str>(),
+            name: "",
+            parent: -1,
+            nsubfunctions: 1,
+            subfunctions: root_sub,
+        })
+        funcs.push(Bytecode {
+            code: child_code,
+            constants: Vec.new<u64>(),
+            nlocals: 1,
+            nclosures: 1,
+            params,
+            locals: Vec.new<str>(),
+            name: "f",
+            parent: 0,
+            nsubfunctions: 0,
+            subfunctions: Vec.new<u64>(),
+        })
+        let prog = Program {
+            funcs,
+            root: 0,
+            cfuncs: Vec.new<CFunc>(),
+            consts: bj.jq.ops.ConstPool.new(),
+        }
+        assert dump_disassembly(prog, 0) ==
+            "0000 CALL_JQ f:0\n0004 RET\nf:0:\n  [params: x]\n  0000 CALL_JQ f:0^1\n  0004 RET\n"
+    }
+}
