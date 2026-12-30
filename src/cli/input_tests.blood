@@ -391,3 +391,58 @@ test "input JSON files, positions, cross-file documents and slurp" {
         assert s.current_position() == "/b:2"
         s.close()
 
+        // Same physical line holds two documents -> same current_line.
+        it_write_text("/same", "1 2\n3 4\n")?
+        let s2 = InputState.new(cfg, ["/same"])
+        let l2 = Vec.new<u64>()
+        let running2 = true
+        while running2 {
+            match s2.next(mut h) {
+                .Value(_) => l2.push(s2.current_line() ?? 99),
+                .Eof => { running2 = false }
+                _ => assert false,
+            }
+        }
+        assert l2.len() == 4
+        assert (l2.get_cloned(0) ?? 0) == 1
+        assert (l2.get_cloned(1) ?? 0) == 1
+        assert (l2.get_cloned(2) ?? 0) == 2
+        assert (l2.get_cloned(3) ?? 0) == 2
+        s2.close()
+
+        // Parser state spans files: JSON term split across two files.
+        it_write_bytes("/empty", b"")?
+        it_write_text("/part1", "{\"a\":")?
+        it_write_text("/part2", "1}\n")?
+        assert it_summary(cfg, ["/part1", "/part2"])? ==
+            "V:{\"a\":1}\nFAIL:0\n"
+        // Digits concatenate across files (no implicit whitespace).
+        it_write_text("/one", "1")?
+        it_write_text("/two", "2")?
+        assert it_summary(cfg, ["/one", "/two"])? == "V:12\nFAIL:0\n"
+        it_write_text("/ws", " 2")?
+        assert it_summary(cfg, ["/one", "/ws"])? == "V:1\nV:2\nFAIL:0\n"
+
+        // Slurp JSON: all values into one array.
+        let scfg = InputConfig.new()
+        scfg.slurp = true
+        it_write_text("/docs", "[1,2][3]")?
+        assert it_summary(scfg, ["/docs"])? == "V:[[1,2],[3]]\nFAIL:0\n"
+        assert it_summary(scfg, ["/empty"])? == "V:[]\nFAIL:0\n"
+
+        // -s --stream collects stream events into an array.
+        let sscfg = InputConfig.new()
+        sscfg.slurp = true
+        sscfg.stream = true
+        it_write_text("/arrs", "[1][2]")?
+        assert it_summary(sscfg, ["/arrs"])? ==
+            "V:[[[0],1],[[0]],[[0],2],[[0]]]\nFAIL:0\n"
+
+        // Fatal parse error in default mode.
+        it_write_text("/bad", "xx")?
+        assert it_summary(cfg, ["/bad"])? ==
+            "PE:Invalid numeric literal at EOF at line 1, column 2\nFAIL:0\n"
+        it_write_text("/bad2", "[1,\n2")?
+        assert it_summary(cfg, ["/bad2"])? ==
+            "PE:Unfinished JSON term at EOF at line 2, column 1\nFAIL:0\n"
+
