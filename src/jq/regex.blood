@@ -113,3 +113,92 @@ priv fn cp_advance(bytes: [u8], cur: CpCursor, target: u64) -> (u64, CpCursor) {
     (count, CpCursor { byte_pos: p, cp_pos: count })
 }
 
+/// Looks up a capture offset relative to a match anchor, advancing when
+/// possible and falling back to the anchor (or byte 0 for lookbehind) only
+/// when a capture lies before the current cursor.
+priv fn cp_lookup(
+    bytes: [u8],
+    cur: CpCursor,
+    anchor: CpCursor,
+    target: u64,
+) -> (u64, CpCursor) {
+    let base = cur
+    if target < base.byte_pos {
+        if target >= anchor.byte_pos {
+            base = anchor
+        } else {
+            base = CpCursor { byte_pos: 0, cp_pos: 0 }
+        }
+    }
+    cp_advance(bytes, base, target)
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u64 {
+    let b0 = bytes[off].to_u64()
+    let b1 = bytes[off + 1].to_u64()
+    let b2 = bytes[off + 2].to_u64()
+    let b3 = bytes[off + 3].to_u64()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn bytes_eq_str(b: [u8], s: str) -> bool {
+    if b.len() != s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != s.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_modifiers(
+    h: bj.value.Heap,
+    modifiers: bj.value.Val,
+) -> Result<ModifierOpts, str> needs { bj.ffi.decnumber.DecNumber } {
+    let mk = bj.value.kind(modifiers)
+    if mk == .String {
+        let bytes = bj.value.string_bytes(h, modifiers) ?? b""
+        let options: u32 = ONIG_OPTION_CAPTURE_GROUP
+        let global = false
+        let i: u64 = 0
+        let ok = true
+        while ok && i < bytes.len() {
+            let c = bytes[i]
+            if c == 'g' {
+                global = true
+            } else if c == 'i' {
+                options |= ONIG_OPTION_IGNORECASE
+            } else if c == 'x' {
+                options |= ONIG_OPTION_EXTEND
+            } else if c == 'm' {
+                options |= ONIG_OPTION_MULTILINE
+            } else if c == 's' {
+                options |= ONIG_OPTION_SINGLELINE
+            } else if c == 'p' {
+                options |= ONIG_OPTION_MULTILINE | ONIG_OPTION_SINGLELINE
+            } else if c == 'l' {
+                options |= ONIG_OPTION_FIND_LONGEST
+            } else if c == 'n' {
+                options |= ONIG_OPTION_FIND_NOT_EMPTY
+            } else {
+                ok = false
+            }
+            i += 1
+        }
+        if !ok {
+            let bad = std.text.from_utf8_lossy(bytes)
+            bad.push(" is not a valid modifier string")
+            return .Err(bad)
+        }
+        return .Ok(ModifierOpts { options, global })
+    }
+    if mk == .Null {
+        return .Ok(ModifierOpts { options: ONIG_OPTION_CAPTURE_GROUP, global: false })
+    }
+    .Err(bj.jq.native_util.type_error(h, modifiers, "is not a string"))
+}
+
