@@ -717,3 +717,60 @@ priv fn symbol_display(sym: i32) -> str {
     "?"
 }
 
+/// Port of Bison 3.8.2 `yysyntax_error` / `yypcontext_expected_tokens` for
+/// the jq grammar tables. Returns the message passed to `yyerror`
+/// (without `jq: error: ` or location).
+priv fn syntax_error_message(top_state: i32, yytoken: i32) -> str {
+    // Up to 5 arguments: unexpected + up to 4 expected tokens.
+    let args = Vec.new<i32>()
+    if yytoken != -2 {
+        args.push(yytoken)
+        let expected: u64 = 0
+        let overflow = false
+        let yyn = tget(TBL_YYPACT, top_state.to_u64())
+        if yyn != YYPACT_NINF {
+            let begin = if yyn < 0 { -yyn } else { 0 }
+            let checklim = YYLAST - yyn + 1
+            let end = if checklim < YYNTOKENS { checklim } else { YYNTOKENS }
+            let yyx = begin
+            let scanning = true
+            while scanning && yyx < end {
+                let idx = (yyn + yyx).to_u64()
+                if tget(TBL_YYCHECK, idx) == yyx && yyx != 1 && tget(TBL_YYTABLE, idx) != YYTABLE_NINF {
+                    if expected == 4 {
+                        overflow = true
+                        scanning = false
+                    } else {
+                        args.push(yyx)
+                        expected += 1
+                    }
+                }
+                yyx += 1
+            }
+        }
+        if overflow {
+            // Bison returns 0 from yypcontext_expected_tokens when more than
+            // 4 expected tokens exist, leaving only the unexpected token.
+            args.truncate(1)
+        }
+    }
+    if args.len() == 0 {
+        return "syntax error"
+    }
+    let first = symbol_display(args.get_cloned(0) ?? 0)
+    if args.len() == 1 {
+        return "syntax error, unexpected ${first}"
+    }
+    let s = "syntax error, unexpected ${first}, expecting "
+    let i: u64 = 1
+    while i < args.len() {
+        if i > 1 {
+            s.push(" or ")
+        }
+        s.push(symbol_display(args.get_cloned(i) ?? 0))
+        i += 1
+    }
+    s
+}
+
+
