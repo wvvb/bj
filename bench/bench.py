@@ -341,3 +341,71 @@ def stats_from_ms(samples: list[float]) -> dict:
         "stdev_ms": stdev,
     }
 
+
+def fmt_num(x: Optional[float], digits: int = 2) -> str:
+    if x is None:
+        return "-"
+    return f"{x:.{digits}f}"
+
+
+def render_markdown(report: dict) -> str:
+    lines: list[str] = []
+    lines.append("# Benchmark report")
+    lines.append("")
+    m = report["machine"]
+    machine_bits = []
+    if m.get("cpu_brand"):
+        machine_bits.append(m["cpu_brand"])
+    if m.get("macos_version"):
+        machine_bits.append(f"macOS {m['macos_version']} ({m.get('macos_build', 'unknown')})")
+    else:
+        machine_bits.append(f"{m.get('system', 'unknown')} {m.get('release', '')}".strip())
+    machine_bits.append(m.get("machine", "unknown"))
+    if m.get("cpus"):
+        machine_bits.append(f"{m['cpus']} CPUs")
+    if m.get("memory_bytes"):
+        machine_bits.append(f"{m['memory_bytes'] / (1024**3):.1f} GiB RAM")
+    lines.append(f"- Machine: {', '.join(machine_bits)}")
+    lines.append(f"- Python: {m.get('python')}")
+    lines.append(f"- Generated: {report['generated_at']}")
+
+    for eng_name in ("ref", "ours"):
+        e = report["engines"].get(eng_name)
+        if not e:
+            continue
+        status = e["status"]
+        if status == "ready":
+            status_s = f"`{e['version']}`"
+        elif status == "not_ready":
+            status_s = "CLI not ready (skip)"
+        elif status == "not_selected":
+            status_s = "not selected"
+        else:
+            status_s = status
+        lines.append(f"- {eng_name}: `{e['path']}` — {status_s}")
+
+    opts = report["options"]
+    lines.append(
+        f"- Runs/workload: {opts['runs']}; warmup: {opts['warmup']}; "
+        f"RSS measured: {'yes (/usr/bin/time)' if opts['rss'] else 'no'}; "
+        f"output check: {'yes' if opts['check'] else 'no'}; "
+        f"startup iterations: {opts['startup_n']}"
+    )
+    lines.append("")
+
+    if report["notes"]:
+        lines.append("## Notes")
+        for note in report["notes"]:
+            lines.append(f"- {note}")
+        lines.append("")
+
+    datasets = report["datasets"]
+    if datasets:
+        lines.append("## Datasets")
+        lines.append("")
+        lines.append("| Dataset | Size (MB) | Bytes |")
+        lines.append("|---|---:|---:|")
+        for d in datasets:
+            lines.append(f"| `{d['name']}` | {d['mb']:.2f} | {d['bytes']} |")
+        lines.append("")
+
