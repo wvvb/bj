@@ -171,3 +171,42 @@ test "block_drop_unreferenced prunes unreferenced defs transitively" {
     }
 }
 
+priv const HOME1_JQ: str = "def foo: \"baz\";\ndef f: \"wat\";\ndef f: \"foo\";\ndef g: \"bar\";\ndef fg: f+g;\n"
+
+test "HOME modules home1 drops foo and shadowed f, keeping f/g/fg" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let arena = bj.jq.ir.IrArena.new()
+        let consts = bj.jq.ops.ConstPool.new()
+        let errors = bj.jq.locfile.CompileErrors.new()
+        let lf_lib = bj.jq.locfile.LocFile.from_str("<lib>", HOME1_JQ)
+        let lib_raw = bj.jq.parse.parse_into(mut arena, mut consts, mut errors, lf_lib, true, 1)
+        let lib = block_bind_self(mut arena, lib_raw, bj.jq.ir.OP_IS_CALL_PSEUDO)
+        let lf_main = bj.jq.locfile.LocFile.from_str("<top-level>", "fg")
+        let main = bj.jq.parse.parse_into(mut arena, mut consts, mut errors, lf_main, false, 0)
+        let bound_main = block_bind_library(mut arena, lib, main, bj.jq.ir.OP_IS_CALL_PSEUDO, "")
+        let combined = bj.jq.ir.block_join(mut arena, lib, bound_main)
+        let dropped = block_drop_unreferenced(mut arena, combined)
+        let funcs = block_list_funcs(arena, dropped, false)
+        assert funcs.len() == 3
+        assert (funcs.get_cloned(0) ?? "") == "f/0"
+        assert (funcs.get_cloned(1) ?? "") == "g/0"
+        assert (funcs.get_cloned(2) ?? "") == "fg/0"
+        let pr = bj.jq.parse.ParseResult {
+            arena,
+            consts,
+            program: dropped,
+            errors,
+            locfile: lf_main,
+        }
+        let args = bj.jq.compile.CompileArgs.new()
+        args.use_process_env(false)
+        let cr = bj.jq.compile.jq_compile(move pr, args)
+        assert cr.is_ok()
+        let dis = bj.jq.bytecode.dump_disassembly(cr.program, 0)
+        assert dis.contains("f:0:\n")
+        assert dis.contains("g:1:\n")
+        assert dis.contains("fg:2:\n")
+        assert !dis.contains("foo:")
+        assert !dis.contains("wat")
+    }
+}
