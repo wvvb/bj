@@ -3196,3 +3196,47 @@ priv fn eval_reduce_each(
         }
         .One(acc)
     } else {
+        let i: u64 = 0
+        while i < len {
+            let elem = container_value(heap, container, ck, i)
+            let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
+            match eo {
+                .Fallback => return .Fallback,
+                .Err(x) => return .Err(x),
+                .Zero => return .Fallback,
+                .One(v) => match bj.jq.ops.apply_binop(mut heap, bop, acc, v) {
+                    .Ok(nv) => acc = nv,
+                    .Err(msg) => return error_from_str(mut heap, msg),
+                },
+            }
+            i += 1
+        }
+        .One(acc)
+    }
+}
+
+priv fn eval_keyed(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    kind: KeyAggKind,
+    key_expr: u32,
+) -> Out needs { bj.ffi.decnumber.DecNumber } {
+    let container = s.input
+    let ck = bj.value.kind(container)
+    if ck != .Array && ck != .Object {
+        return .Err(cannot_iterate_val(mut heap, container))
+    }
+    let len = container_len(heap, container, ck)
+    let keys_ob = bj.value.ArrayBuilder.new()
+    let i: u64 = 0
+    while i < len {
+        let elem = container_value(heap, container, ck, i)
+        let ko = eval_expr(plan, mut s, mut heap, consts, key_expr, elem)
+        match ko {
+            .Fallback => return .Fallback,
+            .Err(x) => return .Err(x),
+            .Zero => return .Fallback,
+            .One(kv) => {
+                // jq's sort_by(f) collects `[f]` per element; keep the same
