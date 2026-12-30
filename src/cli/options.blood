@@ -685,3 +685,66 @@ pub fn parse_options(args: [str]) -> ParseResult needs { bj.ffi.decnumber.DecNum
                 let which = if is_raw { "rawfile" } else { "slurpfile" }
                 if i + 2 >= args.len() {
                     return .Error(named_arity_error(which))
+                }
+                let name = args[i + 1].clone()
+                if !has_named(opts.named, name) {
+                    let path = args[i + 2].clone()
+                    let kind = if is_raw { NamedKind.RawFile } else { NamedKind.SlurpFile }
+                    let loaded: Result<str, str> = if is_raw {
+                        load_rawfile(path)
+                    } else {
+                        load_slurpfile(path)
+                    }
+                    match loaded {
+                        .Ok(value) => {
+                            opts.named.push(NamedArg { name: name, kind: kind, value: value })
+                        }
+                        .Err(inner) => {
+                            let ctx = BadFileContext { which: which, name: name, path: path }
+                            return .Error(bad_file_error(ctx, inner))
+                        }
+                    }
+                }
+                i += 2
+            } else if rest == "debug-dump-disasm" {
+                opts.debug_dump_disasm = true
+            } else if rest == "debug-trace=all" {
+                opts.debug_trace = true
+                opts.debug_trace_all = true
+            } else if rest == "debug-trace" {
+                opts.debug_trace = true
+            } else if rest == "help" {
+                opts.mode = .Help
+                return .Options(opts)
+            } else if rest == "version" {
+                opts.mode = .Version
+                return .Options(opts)
+            } else if rest == "build-configuration" {
+                opts.mode = .BuildConfiguration
+                return .Options(opts)
+            } else if rest == "run-tests" {
+                opts.mode = .RunTests
+                let j = i + 1
+                while j < args.len() {
+                    opts.run_tests_args.push(args[j].clone())
+                    j += 1
+                }
+                return .Options(opts)
+            } else {
+                return .Error(unknown_long_error(rest))
+            }
+        } else {
+            let pos: u64 = 1
+            let scanning = true
+            while scanning && pos < arg.len() {
+                let c = arg.byte(pos)
+                if c == 's' {
+                    opts.slurp = true
+                    pos += 1
+                } else if c == 'r' {
+                    opts.raw_output = true
+                    pos += 1
+                } else if c == 'j' {
+                    opts.raw_output = true
+                    opts.join_output = true
+                    pos += 1
