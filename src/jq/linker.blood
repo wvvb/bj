@@ -381,3 +381,65 @@ priv fn build_search_chain(
     (expanded, err)
 }
 
+/// `find_lib`: resolve validated `relpath` with `suffix` through `search`.
+priv fn find_lib(
+    relpath: str,
+    search: Vec<str>,
+    suffix: str,
+    jq_origin: Option<str>,
+    lib_origin: Option<str>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let (expanded, expand_err) = build_search_chain(search, jq_origin, lib_origin)
+    // jv_basename keeps the last '/' (so "c/d" -> "/d").
+    let slash: i64 = -1
+    let i: u64 = 0
+    while i < relpath.len() {
+        if relpath.byte(i) == '/' {
+            slash = i.to_i64()
+        }
+        i += 1
+    }
+    let bname = if slash >= 0 {
+        let s = slash.to_u64()
+        relpath[s..relpath.len()].clone()
+    } else {
+        relpath.clone()
+    }
+    let si: u64 = 0
+    while si < expanded.len() {
+        let spath = expanded.get_cloned(si) ?? ""
+        if spath.len() > 0 {
+            let c1 = "${spath}/${relpath}${suffix}"
+            match try_candidate(c1) {
+                .Ok(p) => return .Ok(p),
+                .Err(code) => {
+                    if code == 1 {
+                        let c2 = "${spath}/${relpath}/jq/main${suffix}"
+                        match try_candidate(c2) {
+                            .Ok(p2) => return .Ok(p2),
+                            .Err(code2) => {
+                                if code2 == 1 {
+                                    let c3 = "${spath}/${relpath}/${bname}${suffix}"
+                                    match try_candidate(c3) {
+                                        .Ok(p3) => return .Ok(p3),
+                                        .Err(_) => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        si += 1
+    }
+    match expand_err {
+        .Some(e) => .Err("module not found: ${relpath} (${e})"),
+        .None => .Err("module not found: ${relpath}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dependency metadata extraction
+// ---------------------------------------------------------------------------
+
