@@ -1,0 +1,62 @@
+/// jq 1.8.2 CLI result/output formatting (`main.c` `process`, `debug_cb`,
+/// `stderr_cb`, halt_error handling, and color-mode resolution).
+///
+/// Public API (namespace `bj.cli.output`):
+/// * `ColorMode` (`Auto`/`Always`/`Never`) and `resolve_color(mode,
+///   no_color_env, stdout_is_tty)` matching main.c's `-C`/`-M`/tty/NO_COLOR
+///   precedence (`-C` overrides NO_COLOR, `-M` overrides `-C`: callers with
+///   both option bits set must pass `.Never`).
+/// * `OutputConfig`: `print` (`bj.json.PrintOptions`), `color`, `palette`
+///   (`bj.json.ColorPalette`), `raw_output` (`-r`), `join_output` (`-j`),
+///   `raw_output0` (`--raw-output0`), `seq` (`--seq`). `new()` and
+///   `from_print(print)` construct defaults. As in main.c, `-j` and
+///   `--raw-output0` imply raw string output and suppress the trailing
+///   newline; `--raw-output0` also appends NUL after each result.
+/// * `append_result(out, h, v, cfg) -> Result<bool, OutputError>`: appends
+///   the exact bytes `main.c process()` writes for one result. `bool` is
+///   true iff the result was `null` or `false` (jq's `JQ_OK_NULL_KIND`,
+///   used for `-e`; raw strings are always truthy). `Err(NulInRawOutput0)`
+///   is returned without appending anything when `--raw-output0` sees a
+///   string containing NUL (jq aborts output with that error).
+/// * `append_debug(out, h, v, print_opts_for_stderr, color, palette)`:
+///   appends `["DEBUG:", v]\n` compact (`JV_PRINT_PRETTY` cleared, other
+///   dump flags preserved: sort/ascii/color).
+/// * `append_stderr_value(out, h, v)`: jq `stderr` callback; string -> raw
+///   bytes, other value -> compact JSON with flags 0 (no color/sort/ascii),
+///   no trailing newline.
+/// * `append_halt_error(out, h, msg)`: jq `halt_error` stderr message;
+///   string -> raw bytes, null -> nothing, other -> compact JSON flags 0
+///   plus `\n`.
+///
+/// JSON dump failures (`bj.value.ValueError`) are unreachable for values
+/// produced by the value layer; these output helpers treat them as no-ops
+/// so their signatures match jq's infallible output callbacks.
+namespace bj.cli.output
+
+@derive(Copy, Eq, Show)
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+/// Resolves whether ANSI color is enabled. main.c enables color on a tty
+/// unless `NO_COLOR` is non-empty, then `-C` forces it on and `-M` forces it
+/// off. `NO_COLOR=""` does not disable color; `-C` overrides `NO_COLOR`.
+pub fn resolve_color(mode: ColorMode, no_color_env: Option<str>, stdout_is_tty: bool) -> bool {
+    match mode {
+        .Always => true,
+        .Never => false,
+        .Auto => {
+            if !stdout_is_tty {
+                false
+            } else {
+                match no_color_env {
+                    .None => true,
+                    .Some(value) => value.len() == 0,
+                }
+            }
+        }
+    }
+}
+
