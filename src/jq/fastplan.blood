@@ -2715,3 +2715,59 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> FastPlan {
     FastPlan { kind, exprs: b.exprs, arg_exprs: b.args }
 }
 
+// ---------------------------------------------------------------------------
+// Standalone evaluator
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum Out {
+    One(bj.value.Val),
+    Zero,
+    Err(bj.value.Val),
+    Fallback,
+}
+
+priv fn binop_to_ops(op: FastBinOp) -> bj.jq.ops.BinOp {
+    match op {
+        .Plus => bj.jq.ops.BinOp.Plus,
+        .Minus => bj.jq.ops.BinOp.Minus,
+        .Multiply => bj.jq.ops.BinOp.Multiply,
+        .Divide => bj.jq.ops.BinOp.Divide,
+        .Mod => bj.jq.ops.BinOp.Mod,
+        .Equal => bj.jq.ops.BinOp.Equal,
+        .NotEqual => bj.jq.ops.BinOp.NotEqual,
+        .Less => bj.jq.ops.BinOp.Less,
+        .LessEq => bj.jq.ops.BinOp.LessEq,
+        .Greater => bj.jq.ops.BinOp.Greater,
+        .GreaterEq => bj.jq.ops.BinOp.GreaterEq,
+    }
+}
+
+priv fn materialize_const(
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    slot: u64,
+) -> Option<bj.value.Val> {
+    if slot < s.const_ready.len() {
+        if s.const_ready[slot] {
+            return .Some(s.const_vals[slot])
+        }
+    }
+    let raw = match consts.const_val(slot) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let v = match raw {
+        .Null | .False | .True | .Num(_) => raw,
+        _ => bj.value.clone_into(consts.heap, raw, mut heap),
+    }
+    while s.const_vals.len() <= slot {
+        s.const_vals.push(bj.value.Val.Null)
+        s.const_ready.push(false)
+    }
+    s.const_vals[slot] = v
+    s.const_ready[slot] = true
+    .Some(v)
+}
+
