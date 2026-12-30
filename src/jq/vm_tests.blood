@@ -569,3 +569,22 @@ test "vm pinned constants reset_to and copy-on-write across documents" {
         let vms = Vm.new(move cs.program)
         let hs = bj.value.Heap.new()
         let ms = vms.pin_constants(mut hs)
+        let base_len = bj.value.Heap.byte_len(hs)
+        let iosh = bj.jq.native.IoState.none()
+        let di: u64 = 0
+        while di < 3 {
+            let input = vmt_parse(mut hs, "null")
+            vms.start(input)
+            match vms.next(mut hs, mut iosh) {
+                .Value(v) => assert bj.jq.ops.dump_compact(hs, v) == "{\"a\":1,\"b\":[2,3]}",
+                _ => assert false,
+            }
+            assert bj.value.Heap.mark(hs) == ms
+            assert bj.value.Heap.byte_len(hs) == base_len
+            match vms.next(mut hs, mut iosh) {
+                .Done => assert true,
+                _ => assert false,
+            }
+            bj.value.Heap.reset_to(mut hs, ms)
+            di += 1
+        }
