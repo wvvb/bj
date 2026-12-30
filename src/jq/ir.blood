@@ -503,3 +503,68 @@ pub fn block_take(mut a: IrArena, mut b: Block) -> u64 {
     i
 }
 
+/// Removes and returns the last instruction id (`block_take_last`), or `NONE`.
+pub fn block_take_last(mut a: IrArena, mut b: Block) -> u64 {
+    let i = b.last
+    if i == NONE {
+        return NONE
+    }
+    let p = a.insts[i].prev
+    if p != NONE {
+        a.insts[p].next = NONE
+        b.last = p
+    } else {
+        b.first = NONE
+        b.last = NONE
+    }
+    a.insts[i].prev = NONE
+    i
+}
+
+/// True for a single `LOADK` or `PUSHK_UNDER` instruction (`block_is_const`).
+pub fn block_is_const(a: IrArena, b: Block) -> bool {
+    if !block_is_single(b) {
+        return false
+    }
+    let op = a.insts[b.first].op
+    op == .Loadk || op == .PushkUnder
+}
+
+/// Constant-pool slot of a constant block, or None.
+pub fn block_const_id(a: IrArena, b: Block) -> Option<u64> {
+    if !block_is_const(a, b) {
+        return .None
+    }
+    let c = a.insts[b.first].constant
+    if c == NONE {
+        .None
+    } else {
+        .Some(c)
+    }
+}
+
+/// Constant value of a constant block resolved through `pool`.
+pub fn block_const(a: IrArena, pool: bj.jq.ops.ConstPool, b: Block) -> Option<bj.value.Val> {
+    match block_const_id(a, b) {
+        .Some(id) => pool.const_val(id),
+        .None => .None,
+    }
+}
+
+/// Kind of a constant block's value, or None.
+pub fn block_const_kind(a: IrArena, pool: bj.jq.ops.ConstPool, b: Block) -> Option<bj.value.Kind> {
+    match block_const(a, pool, b) {
+        .Some(v) => .Some(bj.value.kind(v)),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generators (compile.c primitives)
+// ---------------------------------------------------------------------------
+
+pub fn gen_op_simple(mut a: IrArena, op: Op) -> Block {
+    let id = new_inst(mut a, op)
+    inst_block(id)
+}
+
