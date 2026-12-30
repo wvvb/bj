@@ -188,3 +188,61 @@ priv enum LexState {
     InComment,
 }
 
+priv enum DecodeOutcome {
+    Text(str),
+    Error(str),
+}
+
+/// Stateful byte lexer. The source is copied so the lexer is self-contained.
+pub struct Lexer {
+    source: std.bytes.Bytes,
+    pos: u64,
+    state: LexState,
+    stack: Vec<LexState>,
+    last_start: i64,
+    last_end: i64,
+    /// Scratch heap for decoded strings and literal validation.
+    scratch: bj.value.Heap,
+}
+
+pub fn Lexer.new(source: [u8]) -> Lexer {
+    let data = std.bytes.Bytes.with_capacity(source.len())
+    data.push_bytes(source)
+    Lexer {
+        source: data,
+        pos: 0,
+        state: .Initial,
+        stack: Vec.new<LexState>(),
+        last_start: 1,
+        last_end: 1,
+        scratch: bj.value.Heap.new(),
+    }
+}
+
+pub fn Lexer.from_str(source: str) -> Lexer {
+    let data = std.bytes.Bytes.with_capacity(source.len())
+    let i: u64 = 0
+    while i < source.len() {
+        data.push_byte(source.byte(i))
+        i += 1
+    }
+    Lexer {
+        source: data,
+        pos: 0,
+        state: .Initial,
+        stack: Vec.new<LexState>(),
+        last_start: 1,
+        last_end: 1,
+        scratch: bj.value.Heap.new(),
+    }
+}
+
+/// Builds a lexer over a `LocFile`'s source bytes.
+pub fn Lexer.from_locfile(lf: bj.jq.locfile.LocFile) -> Lexer {
+    Lexer.new(bj.jq.locfile.source_bytes(lf))
+}
+
+// ---------------------------------------------------------------------------
+// Byte predicates and regex matchers
+// ---------------------------------------------------------------------------
+
