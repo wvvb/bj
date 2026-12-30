@@ -287,3 +287,92 @@ pub fn block_has_main(arena: bj.jq.ir.IrArena, top: bj.jq.ir.Block) -> bool {
     false
 }
 
+/// Port of `block_bind_library`: binds the binder definitions from last to
+/// first into `body`, prefixing their symbols with `<libname>::` when
+/// `libname` is non-empty. Binders carrying `OP_HAS_VARIABLE` or
+/// `OP_HAS_CONSTANT` (e.g. `STORE_GLOBAL`) bind with
+/// `OP_HAS_VARIABLE | OP_HAS_BINDING` instead of the caller's flags. The
+/// original binder symbols are restored and the binder is not joined into
+/// the returned body (used by the M2c module linker).
+///
+pub fn block_bind_library(
+    mut arena: bj.jq.ir.IrArena,
+    binder: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+    bindflags: i32,
+    libname: str,
+) -> bj.jq.ir.Block {
+    let flags = bindflags | bj.jq.ir.OP_HAS_BINDING
+    let prefix = if libname.len() > 0 { "${libname}::" } else { "" }
+    let curr = binder.last
+    while curr != bj.jq.ir.NONE {
+        let prev = bj.jq.ir.inst_prev(arena, curr)
+        let op_flags = bj.jq.ir.op_flags(bj.jq.ir.inst_op(arena, curr))
+        let bindflags2 = if (op_flags & (bj.jq.ir.OP_HAS_VARIABLE | bj.jq.ir.OP_HAS_CONSTANT)) != 0 {
+            bj.jq.ir.OP_HAS_VARIABLE | bj.jq.ir.OP_HAS_BINDING
+        } else {
+            flags
+        }
+        let orig = bj.jq.ir.inst_symbol(arena, curr)
+        let qualified = if prefix.len() > 0 { "${prefix}${orig}" } else { orig.clone() }
+        bj.jq.ir.set_inst_symbol(mut arena, curr, qualified)
+        let _ = block_bind_subblock(
+            mut arena,
+            bj.jq.ir.inst_block(curr),
+            body,
+            bindflags2,
+            0,
+        )
+        bj.jq.ir.set_inst_symbol(mut arena, curr, orig)
+        curr = prev
+    }
+    body
+}
+
+@derive(Copy)
+priv struct MarkFrame {
+    cur: u64,
+    saw_top: bool,
+}
+
+/// Port of `block_mark_referenced`: walks blocks backward from the tail,
+/// marking each bound target referenced and recursing into `arglist` then
+/// `subfn`. Once `TOP` has been passed (i.e. instructions before `TOP`),
+/// self-bound unreferenced definitions are skipped entirely. Iterative via
+/// an explicit frame stack (no Blood recursion on closure nesting).
+///
+pub fn block_mark_referenced(mut arena: bj.jq.ir.IrArena, body: bj.jq.ir.Block) {
+    let frames = Vec.new<MarkFrame>()
+    if body.last != bj.jq.ir.NONE {
+        frames.push(MarkFrame { cur: body.last, saw_top: false })
+    }
+    while frames.len() > 0 {
+        let fi = frames.len() - 1
+        let cur = frames[fi].cur
+        if cur == bj.jq.ir.NONE {
+            frames.truncate(fi)
+            continue
+        }
+        frames[fi].cur = bj.jq.ir.inst_prev(arena, cur)
+        if frames[fi].saw_top && bj.jq.ir.inst_bound_by(arena, cur) == cur &&
+            !bj.jq.ir.inst_referenced(arena, cur) {
+            continue
+        }
+        if bj.jq.ir.inst_op(arena, cur) == .Top {
+            frames[fi].saw_top = true
+        }
+        let bound = bj.jq.ir.inst_bound_by(arena, cur)
+        if bound != bj.jq.ir.NONE {
+            bj.jq.ir.set_inst_referenced(mut arena, bound, true)
+        }
+        let arg = bj.jq.ir.inst_arglist(arena, cur)
+        let sub = bj.jq.ir.inst_subfn(arena, cur)
+        if sub.last != bj.jq.ir.NONE {
+            frames.push(MarkFrame { cur: sub.last, saw_top: false })
+        }
+        if arg.last != bj.jq.ir.NONE {
+            frames.push(MarkFrame { cur: arg.last, saw_top: false })
+        }
+    }
+}
+
