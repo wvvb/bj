@@ -139,3 +139,60 @@ for prog, ignore, exp in fails:
             f"ambiguous %%FAIL classification for {prog!r}:\n{err}"
         )
 
+# Library modules: every .jq file under tests/upstream/modules except the
+# deliberately broken syntaxerror module parses as a library with no errors.
+lib_ok = []
+lib_err = []
+for path in sorted(Path("tests/upstream/modules").rglob("*.jq")):
+    if not path.is_file():
+        continue
+    rel = path.relative_to("tests/upstream").as_posix()  # tests/modules/... -> modules/...
+    logical = "tests/" + rel
+    if "syntaxerror" in rel:
+        lib_err.append((logical, path.read_text(), None))
+    else:
+        lib_ok.append((logical, path.read_text()))
+if len(lib_err) != 1:
+    raise SystemExit(f"expected one syntaxerror module, got {len(lib_err)}")
+syntax_prog, syntax_src, _ = lib_err[0]
+p = subprocess.run(
+    [ref, "-n", "-L", "tests/upstream/modules", 'import "syntaxerror" as e; .'],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    timeout=20,
+)
+syntax_err = p.stderr.decode("utf-8", "replace")
+slines = syntax_err.splitlines()
+if slines and slines[-1].startswith("jq: ") and "compile error" in slines[-1]:
+    slines = slines[:-1]
+syntax_err = "\n".join(slines).replace(
+    str(Path("tests/upstream/modules").resolve()), "tests/modules"
+)
+if "syntax error, unexpected ';'" not in syntax_err:
+    raise SystemExit(f"unexpected syntaxerror module error: {syntax_err!r}")
+
+
+def hx(s):
+    return s.encode("utf-8").hex()
+
+
+def q(s):
+    out = '"'
+    for ch in s:
+        if ch == "\\":
+            out += "\\\\"
+        elif ch == '"':
+            out += '\\"'
+        elif ch == "\n":
+            out += "\\n"
+        elif ch == "\t":
+            out += "\\t"
+        elif ch == "\r":
+            out += "\\r"
+        elif ch == "$":
+            out += "$$"
+        else:
+            out += ch
+    return out + '"'
+
+
