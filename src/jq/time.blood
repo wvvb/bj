@@ -54,3 +54,64 @@ priv fn epoch_array(mut h: bj.value.Heap, t: EpochTm) -> bj.value.Val {
     bj.value.array_finish(mut h, ob)
 }
 
+/// jq `jv2tm` field conversion for an array input (missing trailing fields
+/// are zero; non-number/NaN fails; year subtracts 1900 before int saturation).
+priv fn fields_from_array(
+    h: bj.value.Heap,
+    arr: bj.value.Val,
+) -> Result<Vec<i32>, ()> needs { bj.ffi.decnumber.DecNumber } {
+    let fields = Vec.with_capacity<i32>(8)
+    let len = bj.value.array_len(h, arr) ?? 0
+    let i: u64 = 0
+    while i < 8 {
+        if i >= len {
+            fields.push(0)
+        } else {
+            let v = bj.value.array_get(h, arr, i) ?? bj.value.Val.Null
+            if bj.value.kind(v) != .Number || bj.value.num_is_nan(h, v) {
+                return .Err(())
+            }
+            let d0 = num_f64(h, v)
+            let d = if i == 0 { d0 - 1900.0 } else { d0 }
+            fields.push(d.to_i32())
+        }
+        i += 1
+    }
+    .Ok(fields)
+}
+
+/// Copies the bytes of a string value up to its first NUL and appends a NUL,
+/// returning the buffer and the C-string prefix length.
+priv fn cstring_prefix(h: bj.value.Heap, v: bj.value.Val) -> (std.bytes.Bytes, u64) {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let len: u64 = 0
+    match bj.value.string_bytes(h, v) {
+        .Some(b) => {
+            let i: u64 = 0
+            while i < b.len() && b[i] != 0 {
+                out.push_byte(b[i])
+                i += 1
+            }
+            len = out.len()
+        }
+        .None => {}
+    }
+    out.push_byte(0)
+    (out, len)
+}
+
+/// jq f_gmtime.
+pub fn gmtime_val(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber, bj.ffi.time.Time } {
+    if bj.value.kind(input) != .Number {
+        return .Err("gmtime() requires numeric inputs")
+    }
+    let fsecs = num_f64(h, input)
+    match epoch_tm(fsecs, false) {
+        .Ok(t) => .Ok(epoch_array(mut h, t)),
+        .Err(_) => .Err("error converting number of seconds since epoch to datetime"),
+    }
+}
+
