@@ -843,3 +843,79 @@ pub fn num_cmp(h: Heap, a: Val, b: Val) -> Ordering needs { bj.ffi.decnumber.Dec
                         if fa < fb {
                             return .Less
                         }
+                        if fa > fb {
+                            return .Greater
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if (ma.flags & DF_RAW) != 0 && (mb.flags & DF_RAW) != 0 {
+                let ra = h.dec_raw.view_of()[ma.raw_off..ma.raw_off + ma.raw_len.to_u64()]
+                let rb = h.dec_raw.view_of()[mb.raw_off..mb.raw_off + mb.raw_len.to_u64()]
+                return raw_decimal_cmp(ra, rb)
+            }
+            if (ma.flags & DF_BLOB) != 0 && (mb.flags & DF_BLOB) != 0 {
+                let ba = h.dec_words.view_of()[ma.off..ma.off + ma.words.to_u64()]
+                let bb = h.dec_words.view_of()[mb.off..mb.off + mb.words.to_u64()]
+                return order_from_i32(bj.ffi.decnumber.compare(ba, bb))
+            }
+            if (ma.flags & DF_BLOB) != 0 {
+                let rb = h.dec_raw.view_of()[mb.raw_off..mb.raw_off + mb.raw_len.to_u64()]
+                let tmp = parse_temp_blob(rb)
+                let ba = h.dec_words.view_of()[ma.off..ma.off + ma.words.to_u64()]
+                let bt = tmp.view_of()[0..tmp.len()]
+                return order_from_i32(bj.ffi.decnumber.compare(ba, bt))
+            }
+            if (mb.flags & DF_BLOB) != 0 {
+                let ra = h.dec_raw.view_of()[ma.raw_off..ma.raw_off + ma.raw_len.to_u64()]
+                let tmp = parse_temp_blob(ra)
+                let ta = tmp.view_of()[0..tmp.len()]
+                let bb = h.dec_words.view_of()[mb.off..mb.off + mb.words.to_u64()]
+                return order_from_i32(bj.ffi.decnumber.compare(ta, bb))
+            }
+            fail ValueError.InvalidNumber
+        }
+        (.Dec(_), .Num(_)) | (.Num(_), .Dec(_)) => {
+            match (fast_num_f64(h, a), fast_num_f64(h, b)) {
+                (.Some(da), .Some(db)) => cmp_f64(da, db),
+                _ => {
+                    let da = num_to_f64(h, a)?
+                    let db = num_to_f64(h, b)?
+                    cmp_f64(da, db)
+                }
+            }
+        }
+        _ => fail ValueError.NotNumber,
+    }
+}
+
+/// Formats a native f64 exactly like jq's `jvp_dtoa_fmt` (Gay dtoa mode 0 +
+/// jq's fixed/scientific split). NaN renders as `null`; infinities clamp to
+/// +/-DBL_MAX like `jv_print.c`; `-0` renders as `-0`.
+pub fn format_native(x: f64, mut out: std.bytes.Bytes) {
+    if std.f64.is_nan(x) {
+        out.push_bytes(b"null")
+        return
+    }
+    let v = if std.f64.is_infinite(x) {
+        if (std.f64.to_bits(x) >> 63) != 0 {
+            -std.f64.MAX
+        } else {
+            std.f64.MAX
+        }
+    } else {
+        x
+    }
+    // Exact integral values below 1e15 always take jq's fixed layout and fit
+    // an i64 exactly; -0 must keep its sign through the general path.
+    if v == std.f64.trunc(v) && std.f64.abs(v) < 1000000000000000.0 &&
+        std.f64.to_bits(v) != 0x8000000000000000 {
+        out.push_i64(v.to_i64())
+        return
+    }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, v)
+    format_shortest_bytes(s, mut out)
+}
+
