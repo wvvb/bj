@@ -251,3 +251,72 @@ test "parser error fields, messages, positions, and offsets" {
         assert e9.jq_message() == "Invalid literal at EOF at line 1, column 3"
         assert e9.at_eof && e9.column == 3 && e9.offset == 3
 
+        let e10 = pt_error_for(mut h, b"\x00")
+        assert e10.message == "Invalid numeric literal"
+        assert e10.jq_message() == "Invalid numeric literal at EOF at line 1, column 1"
+        assert e10.at_eof && e10.offset == 1
+
+        let e11 = pt_error_for(mut h, b"{\"a\":}")
+        assert e11.message == "Unmatched '}'"
+        assert e11.jq_message() == "Unmatched '}' at line 1, column 6"
+        assert !e11.at_eof && e11.line == 1 && e11.column == 6 && e11.offset == 6
+
+        let e12 = pt_error_for(mut h, b"1.2.3")
+        assert e12.message == "Invalid numeric literal"
+        assert e12.jq_message() == "Invalid numeric literal at EOF at line 1, column 5"
+        assert e12.at_eof && e12.offset == 5
+
+        // Values returned before an error, and EOF state after a value.
+        let p = Parser.new()
+        p.feed(b"1[")
+        p.finish()
+        match p.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"1"
+            }
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .Error(e) => {
+                assert e.message == "Unfinished JSON term"
+                assert e.jq_message() == "Unfinished JSON term at EOF at line 1, column 2"
+                assert e.at_eof && e.line == 1 && e.column == 2 && e.offset == 2
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "parser BOM handling and terminal state" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+
+        // BOM stripped across chunk boundaries, then a value.
+        let p = Parser.new()
+        p.feed(b"\xef")
+        match p.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p.feed(b"\xbb")
+        match p.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p.feed(b"\xbf1 ")
+        match p.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"1"
+            }
+            _ => assert false,
+        }
+        p.finish()
+        match p.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
