@@ -364,3 +364,71 @@ test "pinned flat and chunked objects keep index and chunk writes copy-on-write"
     assert object_get(h, chunk_del2, ckeys[38]).is_none()
     assert hp_get_num(h, chunk_del2, ckeys[39]) == 39.0
 
+    // Repeated document cycles (like `$ENV + {..}` / setpath) never corrupt
+    // pinned indexes, chunks, or directories.
+    let cycle: u64 = 0
+    while cycle < 10 {
+        let zname = "z"
+        std.text.push_u64(mut zname, cycle)
+        let zk = string_from_str(mut h, zname)
+        let ze = object_set(mut h, chunked, zk, num(900.0 + cycle.to_f64()))?
+        assert (object_len(h, ze) ?? 0u64) == 41u64
+        assert hp_get_num(h, ze, zk) == 900.0 + cycle.to_f64()
+        assert hp_get_num(h, ze, ckeys[0]) == 400.0
+        let zname2 = "w"
+        std.text.push_u64(mut zname2, cycle)
+        let wk = string_from_str(mut h, zname2)
+        let ze2 = object_set(mut h, ze, wk, num(700.0 + cycle.to_f64()))?
+        assert (object_len(h, ze2) ?? 0u64) == 42u64
+        assert hp_get_num(h, ze2, wk) == 700.0 + cycle.to_f64()
+        let fe = object_set(mut h, flat, zk, num(600.0 + cycle.to_f64()))?
+        assert hp_get_num(h, fe, zk) == 600.0 + cycle.to_f64()
+        assert hp_get_num(h, fe, fkeys[19]) == 19.0
+        let se = object_set(mut h, small, zk, num(500.0 + cycle.to_f64()))?
+        assert hp_get_num(h, se, zk) == 500.0 + cycle.to_f64()
+        assert hp_get_num(h, se, sk) == 1.0
+        Heap.reset_to(mut h, pin)
+        assert Heap.mark(h) == pin
+        assert (object_len(h, small) ?? 0u64) == 1u64
+        assert hp_get_num(h, small, sk) == 1.0
+        assert (object_len(h, flat) ?? 0u64) == 20u64
+        assert hp_get_num(h, flat, fkeys[0]) == 0.0
+        assert hp_get_num(h, flat, fkeys[19]) == 19.0
+        assert (object_len(h, chunked) ?? 0u64) == 40u64
+        assert hp_get_num(h, chunked, ckeys[0]) == 400.0
+        assert hp_get_num(h, chunked, ckeys[39]) == 39.0
+        assert object_get(h, chunked, zk).is_none()
+        cycle += 1
+    }
+    assert Heap.byte_len(h) == base_len
+}
+
+test "pinned chunked objects at chunk and 64-chunk directory boundaries" {
+    let h = Heap.with_hash_keys(0x1234, 0x5678)
+    // 32 entries promotes to chunked; appending triggers directory growth
+    // from 1 to 2 chunks (existing root directory slot).
+    let pair32 = hp_build_object(mut h, 32, "b")?
+    let base32 = pair32.0
+    let k32 = pair32.1
+    let chunk32 = object_set(mut h, base32, k32[0], num(1000.0))?
+    // 2080 entries (65 chunks) puts the append exactly on a chunk boundary
+    // whose level-2 leaf directory slot is an empty pinned slot.
+    let pair2080 = hp_build_object(mut h, 2080, "l")?
+    let base2080 = pair2080.0
+    let k2080 = pair2080.1
+    let chunk2080 = object_set(mut h, base2080, k2080[0], num(2000.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+
+    let x32 = string_from_str(mut h, "x32")
+    let c33 = object_set(mut h, chunk32, x32, num(33.0))?
+    assert (object_len(h, chunk32) ?? 0u64) == 32u64
+    assert object_get(h, chunk32, x32).is_none()
+    assert (object_len(h, c33) ?? 0u64) == 33u64
+    assert hp_get_num(h, c33, x32) == 33.0
+    assert hp_get_num(h, c33, k32[31]) == 31.0
+    let x33 = string_from_str(mut h, "x33")
+    let c34 = object_set(mut h, c33, x33, num(34.0))?
+    assert (object_len(h, c34) ?? 0u64) == 34u64
+    assert hp_get_num(h, c34, x33) == 34.0
+
