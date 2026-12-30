@@ -1419,3 +1419,69 @@ priv fn build_object_index(mut h: Heap, entry_off: u64, len: u64) -> (u64, u64) 
     (index_off, buckets)
 }
 
+// Callers must ensure the chunked entries have valid hashes.
+priv fn build_chunked_object_index(mut h: Heap, node: ObjectNode) -> (u64, u64) {
+    let buckets: u64 = 32
+    let want = node.len * 2
+    while buckets < want {
+        buckets = buckets * 2
+    }
+    let index_off = h.obj_index.len()
+    let i: u64 = 0
+    while i < buckets {
+        h.obj_index.push(INDEX_EMPTY)
+        i += 1
+    }
+    let mask = buckets - 1
+    let j: u64 = 0
+    while j < node.len {
+        let e = object_entry_rel(h, node, j)
+        let bucket = e.hash & mask
+        loop {
+            let slot = index_at(h, index_off + bucket)
+            if slot == INDEX_EMPTY {
+                h.obj_index[index_off + bucket] = j
+                break
+            }
+            bucket = (bucket + 1) & mask
+        }
+        j += 1
+    }
+    (index_off, buckets)
+}
+
+priv fn flat_index_reusable(node: ObjectNode) -> bool {
+    node.index_len > 0
+        && (node.index_len & (node.index_len - 1)) == 0
+        && node.index_len >= node.len * 2
+}
+
+// Inserts the just-appended key (at node.len - 1) into a shared or fresh
+// open-addressing index. Shared inserts only occupy an EMPTY slot so older
+// snapshots skip the new position (`rel >= old.len`) while probing.
+priv fn object_index_insert(
+    mut h: Heap,
+    node: ObjectNode,
+    hash: u64,
+    candidate_off: u64,
+    candidate_len: u64,
+) -> (u64, u64) {
+    let new_pos = node.len - 1
+    if candidate_len == 0 || node.len * 2 > candidate_len || candidate_off < h.pin.obj_index {
+        return build_chunked_object_index(mut h, node)
+    }
+    let mask = candidate_len - 1
+    let bucket = hash & mask
+    let steps: u64 = 0
+    while steps < candidate_len {
+        let slot = index_at(h, candidate_off + bucket)
+        if slot == INDEX_EMPTY {
+            h.obj_index[candidate_off + bucket] = new_pos
+            return (candidate_off, candidate_len)
+        }
+        bucket = (bucket + 1) & mask
+        steps += 1
+    }
+    build_chunked_object_index(mut h, node)
+}
+
