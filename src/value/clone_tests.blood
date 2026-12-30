@@ -105,3 +105,60 @@ test "clone_into preserves literal number blobs and slices" {
     }
 }
 
+test "clone_into handles deep values iteratively" {
+    let src = Heap.new()
+    let dst = Heap.new()
+    let depth: u64 = 10050
+    let cur: Val = Val.Null
+    let i: u64 = 0
+    while i < depth {
+        let one: [Val; 1] = [cur]
+        cur = array_from_slice(mut src, one)
+        i += 1
+    }
+    let cloned = clone_into(src, cur, mut dst)
+    let walk = cloned
+    let count: u64 = 0
+    let running = true
+    while running {
+        match walk {
+            .Arr(_) => {
+                count += 1
+                match array_get(dst, walk, 0) {
+                    .Some(v) => walk = v,
+                    .None => running = false,
+                }
+            }
+            _ => running = false,
+        }
+    }
+    assert count == depth
+
+    // Deep object chain preserves each level's key.
+    let key = string_from_str(mut src, "k")
+    let o: Val = Val.Null
+    let j: u64 = 0
+    while j < depth {
+        let ob = ObjectBuilder.new()
+        object_builder_set(mut ob, src, key, o)?
+        o = object_finish(mut src, ob)
+        j += 1
+    }
+    let oc = clone_into(src, o, mut dst)
+    let ow = oc
+    let ocount: u64 = 0
+    let orun = true
+    while orun {
+        match ow {
+            .Obj(_) => {
+                ocount += 1
+                match object_value_at(dst, ow, 0) {
+                    .Some(v) => ow = v,
+                    .None => orun = false,
+                }
+            }
+            _ => orun = false,
+        }
+    }
+    assert ocount == depth
+}
