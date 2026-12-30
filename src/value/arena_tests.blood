@@ -318,3 +318,66 @@ test "identical follows jq jv_identical rules" {
         assert !identical(h, num(nan1), num(nan2))
         assert num_is_nan(h, num(nan1))
 
+        let lit_a = vt_lit(mut h, b"1")?
+        let lit_a_copy = lit_a
+        let lit_b = vt_lit(mut h, b"1")?
+        let native1 = num(1.0)
+        assert identical(h, lit_a, lit_a_copy)
+        assert !identical(h, lit_a, lit_b)
+        assert !identical(h, lit_a, native1)
+        let lit_neg = num_neg(mut h, lit_a)?
+        assert !identical(h, lit_a, lit_neg)
+        let lit_abs = num_abs(mut h, lit_neg)?
+        assert !identical(h, lit_neg, lit_abs)
+
+        let s1 = string_from_str(mut h, "same")
+        let s1_copy = s1
+        let s2 = string_from_str(mut h, "same")
+        assert identical(h, s1, s1_copy)
+        assert !identical(h, s1, s2)
+
+        let ab = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab, num(1.0))
+        ArrayBuilder.push(mut ab, num(2.0))
+        let arr = array_finish(mut h, ab)
+        let ab2 = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab2, num(1.0))
+        ArrayBuilder.push(mut ab2, num(2.0))
+        let arr2 = array_finish(mut h, ab2)
+        assert !identical(h, arr, arr2)
+        let full = array_slice(mut h, arr, 0, 2)?
+        assert identical(h, arr, full)
+        let slice_a = array_slice(mut h, arr, 0, 1)?
+        let slice_a2 = array_slice(mut h, arr, 0, 1)?
+        assert identical(h, slice_a, slice_a2)
+        let slice_b = array_slice(mut h, arr, 1, 2)?
+        assert !identical(h, slice_a, slice_b)
+        let empty1 = array_slice(mut h, arr, 0, 0)?
+        let empty2 = array_slice(mut h, arr, 0, 0)?
+        assert !identical(h, empty1, empty2)
+
+        let kb = ObjectBuilder.new()
+        let k = string_from_str(mut h, "x")
+        object_builder_set(mut kb, h, k, num(1.0))?
+        let ob1 = object_finish(mut h, kb)
+        let kb2 = ObjectBuilder.new()
+        let k2 = string_from_str(mut h, "x")
+        object_builder_set(mut kb2, h, k2, num(1.0))?
+        let ob2 = object_finish(mut h, kb2)
+        assert identical(h, ob1, ob1)
+        assert !identical(h, ob1, ob2)
+    }
+}
+
+test "structural equality and jq array offset quirk" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        assert equal(h, null(), null())?
+        assert !equal(h, null(), bool_val(false))?
+        assert !equal(h, bool_val(false), bool_val(true))?
+        assert equal(h, num(1.0), num(1.0))?
+        // native -0.0 == 0.0 is true (unlike raw bit identity)
+        assert equal(h, num(0.0), num(-0.0))?
+        let nan = std.f64.from_bits(0x7FF8000000000000)
+        assert !equal(h, num(nan), num(nan))?
+
