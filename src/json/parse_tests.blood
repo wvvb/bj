@@ -1130,3 +1130,68 @@ test "parser fast-path SIMD edge strings" {
             assert full_b.view_of().len() > 0
         }
 
+        // Mixed ASCII, valid multibyte, escape, invalid bytes and control.
+        let mixed = std.bytes.Bytes.with_capacity(64)
+        mixed.push_byte('"')
+        mixed.push_bytes(b"abc\xC3\xA9def\\nghi\xFFjkl\nmno")
+        mixed.push_byte('"')
+        let full_m = pt_assert_chunks(mut h, mixed.view_of(), 0, chunks)?
+        assert full_m.view_of().len() > 0
+
+        // Long pure-ASCII strings across buffer compaction thresholds.
+        let long_ascii = std.bytes.Bytes.with_capacity(8100)
+        long_ascii.push_byte('"')
+        let k: u64 = 0
+        while k < 8000 {
+            long_ascii.push_byte('a')
+            k += 1
+        }
+        long_ascii.push_byte('"')
+        let full_l = pt_assert_chunks(mut h, long_ascii.view_of(), 0, chunks)?
+        assert full_l.view_of().len() == 8003
+        // Direct check that the fast path preserves every byte.
+        let p = Parser.new()
+        p.feed(long_ascii.view_of())
+        p.finish()
+        match p.next(mut h) {
+            .Value(v) => assert (bj.value.string_len(h, v) ?? 0u64) == 8000u64,
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+    }
+}
+
+test "parser literal fast path semantics and delimiter splits" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let chunks: Vec<u64> = [1, 2, 3, 5, 16, 17, 31, 32, 33, 64]
+
+        assert pt_assert_chunks(mut h, b"42 true false null", 0, chunks)?.view_of() ==
+            b"42\ntrue\nfalse\nnull\n"
+        assert pt_assert_chunks(mut h, b"[1,true,false,null,2,\"x\",[3],{\"a\":4},5]", 0, chunks)?.view_of() ==
+            b"[1,true,false,null,2,\"x\",[3],{\"a\":4},5]\n"
+        assert pt_assert_chunks(mut h, b"{\"a\":1,\"b\":true,\"c\":null,\"d\":[2,3]}", 0, chunks)?.view_of() ==
+            b"{\"a\":1,\"b\":true,\"c\":null,\"d\":[2,3]}\n"
+        assert pt_assert_chunks(mut h, b"1 2\ntrue false\nnull \"x\" [1] {\"a\":2}", 0, chunks)?.view_of() ==
+            b"1\n2\ntrue\nfalse\nnull\n\"x\"\n[1]\n{\"a\":2}\n"
+
+        // Literal runs ending exactly at a chunk boundary vs with the
+        // delimiter present in the same slice.
+        let short_chunks: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8]
+        assert pt_assert_chunks(mut h, b"true 42 null ", 0, short_chunks)?.view_of() ==
+            b"true\n42\nnull\n"
+
+        // NUL truncation quirk at delimiter and EOF.
+        assert pt_assert_chunks(mut h, b"1\x00x", 0, chunks)?.view_of() == b"1\n"
+        assert pt_assert_chunks(mut h, b"[1\x00x,2,NaN\x00y]", 0, chunks)?.view_of() == b"[1,2,null]\n"
+        assert pt_assert_chunks(mut h, b"{\"a\":1\x00junk}", 0, chunks)?.view_of() == b"{\"a\":1}\n"
+        let e_nul = pt_error_for(mut h, b"true\x00z")
+        assert e_nul.message == "Invalid literal"
+        assert e_nul.at_eof && e_nul.offset == 6
+        assert e_nul.jq_message() == "Invalid literal at EOF at line 1, column 6"
+        assert pt_assert_chunks(mut h, b"true\x00z", 0, chunks)?.view_of() ==
+            b"ERR:Invalid literal at EOF at line 1, column 6\n"
+
