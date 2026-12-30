@@ -570,3 +570,66 @@ priv fn literal_parse(mut h: bj.value.Heap, tok: [u8]) -> LitResult needs { bj.f
         let ok = len == plen
         let i: u64 = 0
         while i < plen && ok {
+            if tok[i] != pat.byte(i) {
+                ok = false
+            }
+            i += 1
+        }
+        if !ok {
+            return .Err("Invalid literal")
+        }
+        let v: bj.value.Val = if kind == 1 {
+            bj.value.Val.True
+        } else if kind == 2 {
+            bj.value.Val.False
+        } else {
+            bj.value.Val.Null
+        }
+        return .Value(v)
+    }
+    // Numeric token: jq passes tokenbuf as a NUL-terminated C string, so an
+    // embedded NUL truncates the literal (e.g. "1\0x" parses as 1).
+    let nlen = len
+    let found_zero = false
+    let z: u64 = 0
+    while z < len && !found_zero {
+        if tok[z] == 0 {
+            nlen = z
+            found_zero = true
+        }
+        z += 1
+    }
+    match (try bj.value.num_literal(mut h, tok[0..nlen])) {
+        .Ok(v) => .Value(v),
+        .Err(_) => .Err("Invalid numeric literal"),
+    }
+}
+
+/// Mirrors `check_literal`: flushes a completed token into `next`.
+priv fn check_literal(mut p: Parser, mut h: bj.value.Heap, at_eof: bool) -> Option<ParseError> needs { bj.ffi.decnumber.DecNumber } {
+    if p.token.len() == 0 {
+        return .None
+    }
+    match literal_parse(mut h, p.token.view_of()) {
+        .Empty => return .None,
+        .Err(msg) => return .Some(parse_error(p, msg, at_eof)),
+        .Value(v) => {
+            match accept_value(mut p, v, at_eof) {
+                .Some(err) => return .Some(err),
+                .None => {}
+            }
+            p.token.clear()
+            .None
+        }
+    }
+}
+
+@inline
+priv fn top_is_array(p: Parser) -> bool {
+    if p.frames.len() == 0 {
+        return false
+    }
+    let f = p.frames[p.frames.len() - 1]
+    f.kind == FrameKind.Array
+}
+
