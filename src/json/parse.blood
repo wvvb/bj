@@ -443,3 +443,61 @@ priv fn decode_string_token(mut tok: std.bytes.Bytes) -> StrDecode {
                 if cp > 0x10FFFF {
                     cp = 0xFFFD
                 }
+                // jvp_utf8_encode (does not reject surrogate codepoints;
+                // string_from_bytes sanitizes them to U+FFFD afterwards).
+                if cp <= 0x7F {
+                    tok.set(outp, cp.to_u8())
+                    outp += 1
+                } else if cp <= 0x7FF {
+                    tok.set(outp, (0xC0 | ((cp >> 6) & 0x1F)).to_u8())
+                    tok.set(outp + 1, (0x80 | (cp & 0x3F)).to_u8())
+                    outp += 2
+                } else if cp <= 0xFFFF {
+                    tok.set(outp, (0xE0 | ((cp >> 12) & 0x0F)).to_u8())
+                    tok.set(outp + 1, (0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                    tok.set(outp + 2, (0x80 | (cp & 0x3F)).to_u8())
+                    outp += 3
+                } else {
+                    tok.set(outp, (0xF0 | ((cp >> 18) & 0x07)).to_u8())
+                    tok.set(outp + 1, (0x80 | ((cp >> 12) & 0x3F)).to_u8())
+                    tok.set(outp + 2, (0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                    tok.set(outp + 3, (0x80 | (cp & 0x3F)).to_u8())
+                    outp += 4
+                }
+            } else {
+                return .BadEscape
+            }
+        } else {
+            if c <= 0x1F {
+                return .Control
+            }
+            tok.set(outp, c)
+            outp += 1
+        }
+    }
+    tok.truncate(outp)
+    .Ok
+}
+
+/// Mirrors jq's `value()`: stores a parsed value in `next`, with the
+/// streaming separator/last_seen rules.
+priv fn accept_value(mut p: Parser, val: bj.value.Val, at_eof: bool) -> Option<ParseError> {
+    if (p.flags & PARSE_STREAMING) != 0 {
+        if p.have_next || p.last_seen == LastSeen.Value {
+            return .Some(parse_error(p, "Expected separator between values", at_eof))
+        }
+        if p.path.len() > 0 {
+            p.last_seen = LastSeen.Value
+        } else {
+            p.last_seen = LastSeen.None
+        }
+    } else {
+        if p.have_next {
+            return .Some(parse_error(p, "Expected separator between values", at_eof))
+        }
+    }
+    p.have_next = true
+    p.next_val = val
+    .None
+}
+
