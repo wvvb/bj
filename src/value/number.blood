@@ -45,3 +45,97 @@ priv struct PlainScan {
     mag: u64,
 }
 
+// Classifies a token before any FFI parse. kinds:
+//   0: not canonical plain syntax (fallback, no raw text kept)
+//   1: canonical integer <=17 digits (fast int, no blob)
+//   2: canonical plain decimal whose decNumberToString equals the input and
+//      whose coefficient has <=17 digits (fast decimal, no blob)
+//   3: canonical plain syntax whose decNumberToString equals the input, but
+//      too many digits for the fast f64 cache (fallback blob + raw text)
+priv fn scan_plain_literal(bytes: [u8]) -> PlainScan {
+    let len = bytes.len()
+    let i: u64 = 0
+    let neg = false
+    if i < len && bytes[i] == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= len || !is_digit(bytes[i]) {
+        return PlainScan { kind: 0, neg, mag: 0 }
+    }
+    let int_zero = false
+    let int_digits: u64 = 0
+    let mag: u64 = 0
+    if bytes[i] == '0' {
+        int_zero = true
+        int_digits = 1
+        i += 1
+        if i < len && is_digit(bytes[i]) {
+            return PlainScan { kind: 0, neg, mag: 0 }
+        }
+    } else {
+        while i < len && is_digit(bytes[i]) {
+            if int_digits < 17 {
+                mag = mag * 10 + (bytes[i] - '0').to_u64()
+            }
+            int_digits += 1
+            i += 1
+        }
+    }
+    if i == len {
+        if int_zero {
+            return PlainScan { kind: 1, neg, mag: 0 }
+        }
+        if int_digits <= 17 {
+            return PlainScan { kind: 1, neg, mag }
+        }
+        return PlainScan { kind: 3, neg, mag: 0 }
+    }
+    if bytes[i] != '.' {
+        return PlainScan { kind: 0, neg, mag: 0 }
+    }
+    i += 1
+    let frac_start = i
+    while i < len && is_digit(bytes[i]) {
+        i += 1
+    }
+    let frac_len = i - frac_start
+    if frac_len == 0 || i != len {
+        return PlainScan { kind: 0, neg, mag: 0 }
+    }
+    if int_zero {
+        let j = frac_start
+        let first_nz = len
+        while j < len {
+            if bytes[j] != '0' {
+                first_nz = j
+                break
+            }
+            j += 1
+        }
+        if first_nz == len {
+            // Zero fractional layouts print plain only through 6 decimals;
+            // longer ones become E-notation in decNumberToString.
+            if frac_len <= 6 {
+                return PlainScan { kind: 2, neg, mag: 0 }
+            }
+            return PlainScan { kind: 0, neg, mag: 0 }
+        }
+        let lead_zeros = first_nz - frac_start
+        // decToString uses plain form only when pre = digits + exp >= -5.
+        if lead_zeros > 5 {
+            return PlainScan { kind: 0, neg, mag: 0 }
+        }
+        let coeff_digits = len - first_nz
+        if coeff_digits <= 17 {
+            return PlainScan { kind: 2, neg, mag: 0 }
+        }
+        return PlainScan { kind: 3, neg, mag: 0 }
+    }
+    let coeff_digits = int_digits + frac_len
+    if coeff_digits <= 17 {
+        return PlainScan { kind: 2, neg, mag: 0 }
+    }
+    PlainScan { kind: 3, neg, mag: 0 }
+}
+
