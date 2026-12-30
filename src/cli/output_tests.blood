@@ -63,3 +63,65 @@ test "output config and color resolution" {
     let c = OutputConfig.from_print(bj.json.PrintOptions.compact())
     assert !c.print.pretty && !c.color && !c.raw_output && c.palette.string_code == "0;32"
 
+    assert resolve_color(.Always, Option.None, false)
+    assert resolve_color(.Always, Option.Some("1"), false)
+    assert resolve_color(.Always, Option.Some(""), false)
+    assert !resolve_color(.Never, Option.None, true)
+    assert !resolve_color(.Never, Option.Some(""), true)
+
+    assert resolve_color(.Auto, Option.None, true)
+    assert resolve_color(.Auto, Option.Some(""), true)
+    assert !resolve_color(.Auto, Option.Some("1"), true)
+    assert !resolve_color(.Auto, Option.Some("0"), true)
+    assert !resolve_color(.Auto, Option.None, false)
+    assert !resolve_color(.Auto, Option.Some(""), false)
+    assert !resolve_color(.Auto, Option.Some("1"), false)
+
+    assert OutputError.message(OutputError.NulInRawOutput0) ==
+        "Cannot dump a string containing NUL with --raw-output0 option"
+}
+
+test "append_result json pretty, compact, color, sort, ascii" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let out = std.bytes.Bytes.new()
+
+        let r = ot_append_json(mut out, mut h, b"{\"a\":[1]}", OutputConfig.new())
+        assert ot_matches(r, false)
+        assert out.to_str()? == "{\n  \"a\": [\n    1\n  ]\n}\n"
+
+        out.clear()
+        let cfg_color = ot_cfg(bj.json.PrintOptions.compact(), true, false, false, false, false)
+        let r2 = ot_append_json(mut out, mut h, b"null", cfg_color)
+        assert ot_matches(r2, true)
+        assert out.view_of() == b"\x1b[0;90mnull\x1b[0m\n"
+
+        out.clear()
+        let cfg_compact = ot_cfg(bj.json.PrintOptions.compact(), false, false, false, false, false)
+        let r3 = ot_append_json(mut out, mut h, b"{\"a\":1,\"b\":[true,false]}", cfg_compact)
+        assert ot_matches(r3, false)
+        assert out.to_str()? == "{\"a\":1,\"b\":[true,false]}\n"
+
+        // -S -a -C with custom palette.
+        let custom = bj.json.parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8")).palette
+        let sorted_ascii = bj.json.PrintOptions {
+            pretty: false,
+            indent: 2,
+            tab: false,
+            sort_keys: true,
+            ascii_only: true,
+        }
+        let cfg_custom = OutputConfig {
+            print: sorted_ascii,
+            color: true,
+            palette: custom,
+            raw_output: false,
+            join_output: false,
+            raw_output0: false,
+            seq: false,
+        }
+        out.clear()
+        let r4 = ot_append_json(mut out, mut h, b"{\"b\":1,\"a\":\"\xc3\xa9\"}", cfg_custom)
+        assert ot_matches(r4, false)
+        assert out.view_of() == b"\x1b[7m{\x1b[0m\x1b[8m\"a\"\x1b[0m\x1b[7m:\x1b[0m\x1b[5m\"\\u00e9\"\x1b[0m\x1b[7m,\x1b[0m\x1b[8m\"b\"\x1b[0m\x1b[7m:\x1b[0m\x1b[4m1\x1b[0m\x1b[7m}\x1b[0m\n"
+
