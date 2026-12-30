@@ -1876,3 +1876,56 @@ priv fn at_loc(locs: Vec<bj.jq.locfile.Location>, base: u64, i: u64) -> bj.jq.lo
     locs.get_cloned(idx) ?? bj.jq.locfile.Location.unknown()
 }
 
+priv fn sem_blk(b: bj.jq.ir.Block) -> SemOut {
+    SemOut { blk: b, text: "" }
+}
+
+priv fn sem_txt(s: str) -> SemOut {
+    SemOut { blk: bj.jq.ir.gen_noop(), text: s.clone() }
+}
+
+priv fn lex_next_token(
+    mut lx: bj.jq.lex.Lexer,
+    mut errors: bj.jq.locfile.CompileErrors,
+    lf: bj.jq.locfile.LocFile,
+) -> LexOut needs { bj.ffi.decnumber.DecNumber } {
+    let bj.jq.lex.Token { kind, loc, text, error } = lx.next()
+    let sym = token_symbol(kind)
+    let mut_err = false
+    match error {
+        .Some(msg) => {
+            errors.report(lf, loc, msg)
+            mut_err = true
+        }
+        .None => {}
+    }
+    let out_text = if mut_err { "" } else { text }
+    LexOut { sym, loc, text: out_text, is_null: mut_err }
+}
+
+priv fn key_is_object(
+    arena: bj.jq.ir.IrArena,
+    pool: bj.jq.ops.ConstPool,
+    b: bj.jq.ir.Block,
+) -> bool {
+    match bj.jq.ir.block_const_kind(arena, pool, b) {
+        .Some(k) => k == .Object,
+        .None => false,
+    }
+}
+
+priv fn const_str_of_block(
+    arena: bj.jq.ir.IrArena,
+    pool: bj.jq.ops.ConstPool,
+    b: bj.jq.ir.Block,
+) -> str {
+    match bj.jq.ir.block_const_id(arena, b) {
+        .Some(slot) => val_str(pool, slot),
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Semantic actions: TopLevel, Module, Imports, FuncDefs, Query, Expr (2..38)
+// ---------------------------------------------------------------------------
+
