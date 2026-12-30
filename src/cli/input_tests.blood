@@ -1019,3 +1019,65 @@ test "input raw lines and slurp across 4091 and 256 KiB boundaries" {
         }
         s6.close()
 
+        let rb3 = std.bytes.Bytes.with_capacity(4106)
+        it_fill_repeat(mut rb3, 'a', 4091)
+        rb3.push_byte(0xff)
+        rb3.push_byte(0x80)
+        it_fill_repeat(mut rb3, 'b', 10)
+        it_write_bytes("/rs_boundary3", rb3.view_of())?
+        let s7 = InputState.new(rscfg, ["/rs_boundary3"])
+        match s7.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4107
+                        assert bs[4090] == 'a'
+                        assert bs[4091] == 0xEF
+                        assert bs[4093] == 0xBD
+                        assert bs[4094] == 0xEF
+                        assert bs[4096] == 0xBD
+                        assert bs[4097] == 'b'
+                        assert bs[4106] == 'b'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        s7.close()
+
+        // Long raw line continues across files; current_line resets per file.
+        let cf1 = std.bytes.Bytes.with_capacity(4091)
+        it_fill_repeat(mut cf1, 'a', 4091)
+        it_write_bytes("/raw_cont1", cf1.view_of())?
+        it_write_bytes("/raw_cont2", b"bc\n")?
+        let s8 = InputState.new(cfg, ["/raw_cont1", "/raw_cont2"])
+        match s8.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4093
+                        assert bs[0] == 'a'
+                        assert bs[4090] == 'a'
+                        assert bs[4091] == 'b'
+                        assert bs[4092] == 'c'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s8.current_filename() == Option.Some("/raw_cont2")
+        assert s8.current_line() == Option.Some(1)
+        match s8.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s8.close()
+    }
+}
+
+test "input stdin large streams across read buffer boundaries" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+
