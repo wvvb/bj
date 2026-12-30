@@ -58,3 +58,69 @@ pub fn next(bytes: [u8], at: u64) -> Option<Decoded> {
         let ch = bytes[at + i]
         if ch < 0x80 || ch > 0xBF {
             cp = -1
+            consumed = i
+            break
+        }
+        cp = (cp << 6) | (ch & 0x3F).to_i32()
+        i += 1
+    }
+    let first_cp: i32 = if consumed >= 4 {
+        0x10000
+    } else if consumed == 3 {
+        0x800
+    } else if consumed == 2 {
+        0x80
+    } else {
+        0
+    }
+    if cp < first_cp {
+        cp = -1
+    }
+    if cp >= 0xD800 && cp <= 0xDFFF {
+        cp = -1
+    }
+    if cp > 0x10FFFF {
+        cp = -1
+    }
+    .Some(Decoded { codepoint: cp, next: at + consumed })
+}
+
+/// True when the bytes are valid UTF-8 under jq's decoder. Strict RFC 3629
+/// well-formedness matches `next`'s acceptance (verified on exhaustive 1-2
+/// byte sequences plus boundary 3-4 byte and random length corpora); use the
+/// SIMD validator.
+pub fn is_valid(bytes: [u8]) -> bool {
+    std.bytes.is_valid_utf8(bytes)
+}
+
+priv fn append_scalar(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7F {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push((0xC0 | ((cp >> 6) & 0x1F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push((0xE0 | ((cp >> 12) & 0x0F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | ((cp >> 18) & 0x07)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Appends the UTF-8 encoding of `cp` to `out`. Invalid scalar values are
+/// replaced with U+FFFD. Returns the number of bytes appended.
+pub fn encode_codepoint(cp: u32, mut out: Vec<u8>) -> u64 {
+    let before = out.len()
+    let scalar = if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        0xFFFD
+    } else {
+        cp
+    }
+    append_scalar(mut out, scalar)
+    out.len() - before
+}
+
