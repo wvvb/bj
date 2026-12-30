@@ -114,3 +114,66 @@ test "Program accessors and disassembly of constants and builtins" {
         let prog = Program { funcs, root: 0, cfuncs, consts: pool }
         assert prog.is_valid()
         assert prog.func_count() == 1
+        assert prog.cfunc_count() == 1
+        assert prog.func_name(0) == .Some("")
+        assert prog.func_name(9).is_none()
+        assert prog.cfunc_name(0) == .Some("length")
+        assert prog.cfunc_name(1).is_none()
+        assert prog.const_dump(slot) == .Some("\"hi\"")
+        assert prog.constant_val(slot).is_some()
+        assert prog.func_constant(0, 0).is_some()
+        assert prog.func_constant(0, 1).is_none()
+        assert dump_disassembly(prog, 0) ==
+            "0000 TOP\n0001 PUSHK_UNDER \"hi\"\n0003 CALL_BUILTIN length\n0006 RET\n"
+        let empty_prog = Program {
+            funcs: Vec.new<Bytecode>(),
+            root: bj.jq.ir.NONE,
+            cfuncs: Vec.new<CFunc>(),
+            consts: bj.jq.ops.ConstPool.new(),
+        }
+        assert !empty_prog.is_valid()
+        assert dump_disassembly(empty_prog, 0) == ""
+    }
+}
+
+test "STORE_GLOBAL prints constant and LOADV prints local name" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let pool = bj.jq.ops.ConstPool.new()
+        let slot = pool.add_string(b"x")
+        let code = Vec.new<u16>()
+        code.push(op_code(.StoreGlobal))
+        code.push(0)
+        code.push(0)
+        code.push(0)
+        code.push(op_code(.Loadv))
+        code.push(0)
+        code.push(0)
+        code.push(op_code(.Ret))
+        let constants = Vec.new<u64>()
+        constants.push(slot)
+        let locals = Vec.new<str>()
+        locals.push("d")
+        let funcs = Vec.new<Bytecode>()
+        funcs.push(Bytecode {
+            code,
+            constants,
+            nlocals: 2,
+            nclosures: 0,
+            params: Vec.new<str>(),
+            locals,
+            name: "",
+            parent: -1,
+            nsubfunctions: 0,
+            subfunctions: Vec.new<u64>(),
+        })
+        let prog = Program {
+            funcs,
+            root: 0,
+            cfuncs: Vec.new<CFunc>(),
+            consts: pool,
+        }
+        assert dump_disassembly(prog, 0) ==
+            "0000 STORE_GLOBAL \"x\"\n0004 LOADV $$d:0\n0007 RET\n"
+    }
+}
+
