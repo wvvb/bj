@@ -1262,3 +1262,69 @@ priv fn error_outcome_at_eof(
     .Error(err)
 }
 
+/// EOF handling from `jv_parser_next`: unfinished string, pending literal,
+/// unfinished term, otherwise emit the pending value/event or clean EOF.
+priv fn eof_step(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    p.eof_done = true
+    if p.waiting_rs {
+        let e = parse_error(p, "Unfinished abandoned text", true)
+        return error_outcome_at_eof(mut p, mut h, move e)
+    }
+    if p.in_string {
+        let e = parse_error(p, "Unfinished string", true)
+        return error_outcome_at_eof(mut p, mut h, move e)
+    }
+    match check_literal(mut p, mut h, true) {
+        .Some(e) => return error_outcome_at_eof(mut p, mut h, move e),
+        .None => {}
+    }
+    let unfinished = if (p.flags & PARSE_STREAMING) != 0 {
+        p.path.len() != 0
+    } else {
+        stack_pos(p) != 0
+    }
+    if unfinished {
+        let e = parse_error(p, "Unfinished JSON term", true)
+        return error_outcome_at_eof(mut p, mut h, move e)
+    }
+    if (p.flags & PARSE_STREAMING) != 0 {
+        if p.have_next {
+            let v = p.next_val
+            p.have_next = false
+            p.next_val = bj.value.Val.Null
+            let ev = emit_path_value(mut h, p.path, v)
+            return .Value(ev)
+        }
+        return .Eof
+    }
+    if p.have_next {
+        let v = p.next_val
+        let is_num = bj.value.kind(v) == .Number
+        let last_ws = p.last_ch_was_ws
+        p.have_next = false
+        p.next_val = bj.value.Val.Null
+        if (p.flags & PARSE_SEQ) != 0 && !last_ws && is_num {
+            let e = parse_error(p, "Potentially truncated top-level numeric value", true)
+            return error_outcome_at_eof(mut p, mut h, move e)
+        }
+        return .Value(v)
+    }
+    .Eof
+}
+
+@inline
+priv fn is_json_ws(ch: u8) -> bool {
+    ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+}
+
+@inline
+priv fn is_json_struct(ch: u8) -> bool {
+    ch == '[' || ch == ']' || ch == '{' || ch == '}' || ch == ':' || ch == ','
+}
+
+@derive(Copy)
+priv struct StrStop {
+    stop: u64,
+    non_ascii: bool,
+}
+
