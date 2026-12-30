@@ -1,0 +1,59 @@
+/// jq 1.8.2 compatible JSON serializer.
+///
+/// Mirrors `jv_print.c` exactly for compact/pretty output, indentation
+/// (spaces 0..7, tab, `--indent -1`), `-S` sorted keys, `-a` ASCII-only
+/// escaping, and ANSI colors (`JQ_COLORS` palette).
+///
+/// Public API (namespace `bj.json`):
+/// * `PrintOptions` (`new` = pretty indent 2, `compact`, `from_indent`,
+///   `tabbed`; public fields `pretty`, `indent`, `tab`, `sort_keys`,
+///   `ascii_only`; `from_indent` implements jq's `JV_PRINT_INDENT_FLAGS`).
+/// * `ColorPalette` (8 SGR parameter strings without `ESC [` / `m`, in jq's
+///   order: null, false, true, number, string, array, object, field) and
+///   `default_palette()`.
+/// * `parse_jq_colors(spec) -> ColorPaletteResult { palette, ok }` mirrors
+///   `jq_set_colors`: `None`/`Some("")` mean defaults; invalid input returns
+///   defaults with `ok == false`; valid prefixes up to 8 colon-separated slots
+///   override only those slots (empty interior slots produce `ESC [m`).
+/// * `dump(h, v, opts, out)` appends one JSON value to `out` (no trailing
+///   newline), color disabled. Iterative; matches jq's 10000-depth
+///   `<skipped: too deep>` truncation. Needs the decNumber service for
+///   literal-preserving numbers.
+/// * `dump_colored(h, v, opts, color, palette, out)` same, optionally matching
+///   `jv_dump_term(..., JV_PRINT_COLOR)` byte for byte.
+/// * `DumpScratch` and `dump_colored_with_scratch(...)` / `dump_with_scratch(...)`
+///   reuse the iterative dump frame/pair storage across calls.
+/// * `dump_string(h, v, opts)` convenience returning an owned `str`.
+namespace bj.json
+
+priv const MAX_PRINT_DEPTH: u64 = 10000
+
+/// Output flags equivalent to jq's `jv_dump` flag bits.
+@derive(Copy, Eq, Show)
+pub struct PrintOptions {
+    pub pretty: bool
+    /// Spaces per indent level (used when `tab` is false).
+    pub indent: u8
+    /// Emit one `\t` per indent level instead of spaces.
+    pub tab: bool
+    /// `-S`: sort object keys (UTF-8 byte order) instead of insertion order.
+    pub sort_keys: bool
+    /// `-a`: escape every codepoint above U+007E as `\uXXXX`.
+    pub ascii_only: bool
+}
+
+/// jq's default: pretty output with two spaces of indentation.
+pub fn PrintOptions.new() -> PrintOptions {
+    PrintOptions { pretty: true, indent: 2, tab: false, sort_keys: false, ascii_only: false }
+}
+
+/// `-c`: compact output; no newlines or spaces.
+pub fn PrintOptions.compact() -> PrintOptions {
+    PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: false, ascii_only: false }
+}
+
+/// Pretty output with tab indentation (`--tab` / `--indent -1`).
+pub fn PrintOptions.tabbed() -> PrintOptions {
+    PrintOptions { pretty: true, indent: 0, tab: true, sort_keys: false, ascii_only: false }
+}
+
