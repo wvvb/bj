@@ -1619,3 +1619,66 @@ priv fn subst_expr(
 /// When `allow_each` is true, a single EACH/EACH_OPT may appear, acting as a
 /// generator binding: the element becomes the canonical Identity token while
 /// constants/wrappers lifted before EACH remain on the symbolic stack.
+priv fn scan_range(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    mut b: Build,
+    start: u64,
+    end: u64,
+    opts: ScanOpts,
+) -> Option<ScanOut> {
+    let clen = code_len(p, fid)
+    if end > clen || start > end {
+        return .None
+    }
+    let stack = Vec.new<Tok>()
+    stack.push(.E(0))
+    let each_seen = false
+    let each_opt = false
+    let x_seen = false
+    let pc = start
+    while pc < end {
+        let raw = code_at(p, fid, pc)
+        let op = match bj.jq.bytecode.code_op(raw) {
+            .Some(o) => o,
+            .None => return .None,
+        }
+        match op {
+            .Top => {
+                pc += 1
+            }
+            .Dup => {
+                let cl = collector_layout(p, fid, pc)
+                match cl {
+                    .Some(layout) => {
+                        let n = stack.len()
+                        if n == 0 {
+                            return .None
+                        }
+                        let top = stack.get_cloned(n - 1) ?? return .None
+                        if tok_opt(b, top) {
+                            return .None
+                        }
+                        let base_id = match tok_expr(p, mut b, top) {
+                            .Some(x) => x,
+                            .None => return .None,
+                        }
+                        if b_opt(b, base_id) {
+                            return .None
+                        }
+                        let ea = match parse_collector_array_at(p, fid, mut b, pc, layout) {
+                            .Some(x) => x,
+                            .None => return .None,
+                        }
+                        let final_id = if tok_is_identity(top) {
+                            ea.expr
+                        } else {
+                            match subst_expr(p, mut b, ea.expr, base_id) {
+                                .Some(x) => x,
+                                .None => return .None,
+                            }
+                        }
+                        stack.truncate(n - 1)
+                        stack.push(.E(final_id))
+                        pc = ea.next
+                        if pc > end {
