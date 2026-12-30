@@ -1492,3 +1492,59 @@ priv fn gen_destructure_alt(mut arena: bj.jq.ir.IrArena, matcher: bj.jq.ir.Block
     bj.jq.ir.inst_block(id)
 }
 
+priv fn gen_array_matcher(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    left: bj.jq.ir.Block,
+    curr: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let index: f64 = 0.0
+    if !bj.jq.ir.block_is_noop(left) {
+        let first = left.first
+        if first != bj.jq.ir.NONE {
+            let n1 = bj.jq.ir.inst_next(arena, first)
+            let iconst = bj.jq.ir.NONE
+            if n1 != bj.jq.ir.NONE && bj.jq.ir.inst_op(arena, n1) == .PushkUnder {
+                iconst = n1
+            } else if n1 != bj.jq.ir.NONE && bj.jq.ir.inst_op(arena, n1) == .SubexpBegin {
+                let n2 = bj.jq.ir.inst_next(arena, n1)
+                if n2 != bj.jq.ir.NONE && bj.jq.ir.inst_op(arena, n2) == .Loadk {
+                    iconst = n2
+                }
+            }
+            if iconst != bj.jq.ir.NONE {
+                let slot = bj.jq.ir.inst_constant(arena, iconst) ?? bj.jq.ir.NONE
+                let v = val_const(pool, slot)
+                match v {
+                    .Num(x) => {
+                        index = 1.0 + x
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let idx_slot = pool.add_number(index)
+    let idx_const = bj.jq.ir.gen_const(mut arena, idx_slot)
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let sub = bj.jq.ir.gen_subexp(mut arena, idx_const)
+    let idxop = bj.jq.ir.gen_op_simple(mut arena, .Index)
+    let r = bj.jq.ir.block_join(mut arena, dup, sub)
+    let r2 = bj.jq.ir.block_join(mut arena, r, idxop)
+    let r3 = bj.jq.ir.block_join(mut arena, r2, curr)
+    bj.jq.ir.block_join(mut arena, r3, left)
+}
+
+priv fn gen_object_matcher(
+    mut arena: bj.jq.ir.IrArena,
+    name: bj.jq.ir.Block,
+    curr: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let sub = bj.jq.ir.gen_subexp(mut arena, name)
+    let idxop = bj.jq.ir.gen_op_simple(mut arena, .Index)
+    let r = bj.jq.ir.block_join(mut arena, dup, sub)
+    let r2 = bj.jq.ir.block_join(mut arena, r, idxop)
+    bj.jq.ir.block_join(mut arena, r2, curr)
+}
+
