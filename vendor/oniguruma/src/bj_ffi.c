@@ -23,6 +23,13 @@ static void bj_onig_init_once(void) {
   /* jq main.c lowers the parser depth limit to protect against stack
      exhaustion (GHSA-f946-j5j2-4w5m); set once before any compile. */
   onig_set_parse_depth_limit(1024);
+  /* Oniguruma's onig_version() rewrites a function-static buffer on every
+     call; snapshot it once during single-threaded init. */
+  const char* v = onig_version();
+  size_t n = strlen(v);
+  if (n >= sizeof(bj_onig_version_buf)) n = sizeof(bj_onig_version_buf) - 1;
+  memcpy(bj_onig_version_buf, v, n);
+  bj_onig_version_buf[n] = '\0';
 }
 
 static void bj_onig_ensure_init(void) {
