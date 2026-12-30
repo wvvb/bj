@@ -242,3 +242,36 @@ test "embedded builtin.jq is verbatim and parses as library" {
     }
 }
 
+test "builtins_bind binds referenced prelude and C builtins only" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let r0 = bj.jq.parse.parse_str("1", "<top-level>")
+        assert r0.is_ok()
+        let arena0 = r0.arena
+        let consts0 = r0.consts
+        let errors0 = r0.errors
+        let bound0 = builtins_bind(mut arena0, mut consts0, mut errors0, r0.program)
+        assert errors0.is_empty()
+        assert bound0.first != bj.jq.ir.NONE
+        let f0 = bj.jq.bind.block_list_funcs(arena0, bound0, false)
+        assert f0.len() == 0
+
+        let r1 = bj.jq.parse.parse_str("map(.)", "<top-level>")
+        assert r1.is_ok()
+        let arena1 = r1.arena
+        let consts1 = r1.consts
+        let errors1 = r1.errors
+        let bound1 = builtins_bind(mut arena1, mut consts1, mut errors1, r1.program)
+        assert errors1.is_empty()
+        let f1 = bj.jq.bind.block_list_funcs(arena1, bound1, true)
+        let has_map = false
+        let j: u64 = 0
+        while j < f1.len() {
+            if (f1.get_cloned(j) ?? "") == "map/1" {
+                has_map = true
+            }
+            j += 1
+        }
+        assert has_map
+    }
+}
+
