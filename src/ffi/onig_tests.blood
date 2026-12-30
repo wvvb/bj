@@ -106,3 +106,59 @@ test "onig exposes capture offsets and named group records" {
     }
 }
 
+test "onig enforces jq parse depth limit" {
+    provide { Onig } {
+        let pat = ""
+        let i: u64 = 0
+        while i < 1100 {
+            pat.push("(")
+            i += 1
+        }
+        pat.push("a")
+        let j: u64 = 0
+        while j < 1100 {
+            pat.push(")")
+            j += 1
+        }
+        let einfo = ErrorInfo { enc: 0, par: 0, par_end: 0 }
+        let rc: i32 = 0
+        let compiled = Onig.bj_onig_compile(pat, 0, mut rc, mut einfo)
+        assert compiled.is_none()
+        assert rc != 0
+        let buf: [u8; 128] = [0; 128]
+        let n = Onig.bj_onig_error_message(rc, einfo, mut buf)
+        assert n > 0
+        let msg = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+        assert msg == "parse depth limit over"
+    }
+}
+
+test "onig error message includes parameter" {
+    provide { Onig } {
+        let einfo = ErrorInfo { enc: 0, par: 0, par_end: 0 }
+        let rc: i32 = 0
+        let compiled = Onig.bj_onig_compile("(?<1>a)", 0, mut rc, mut einfo)
+        assert compiled.is_none()
+        assert rc < 0
+        let buf: [u8; 128] = [0; 128]
+        let n = Onig.bj_onig_error_message(rc, einfo, mut buf)
+        let msg = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+        assert msg == "invalid group name <1>"
+    }
+}
+
+test "onig test-search wrapper matches without a region" {
+    provide { Onig } {
+        let einfo = ErrorInfo { enc: 0, par: 0, par_end: 0 }
+        let rc: i32 = 0
+        let compiled = Onig.bj_onig_compile("a+", 0, mut rc, mut einfo)
+        assert rc == 0
+        assert compiled.is_some()
+        let regex = compiled ?? std.ffi.MutPtr.null<u8>()
+        assert Onig.bj_onig_search_test(regex, "baaa", 0) == 1
+        assert Onig.bj_onig_search_test(regex, "baaa", 2) == 2
+        assert Onig.bj_onig_search_test(regex, "xyz", 0) == -1
+        assert Onig.bj_onig_search_test(regex, "a", 2) == -1
+        Onig.onig_free(regex)
+    }
+}
