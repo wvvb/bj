@@ -385,3 +385,48 @@ pub fn parse_library_str(source: str, fname: str) -> ParseResult needs { bj.ffi.
     parse_with_locfile(move lf, true)
 }
 
+/// Parses with an existing LocFile.
+pub fn parse_with_locfile(move lf: bj.jq.locfile.LocFile, library: bool) -> ParseResult needs { bj.ffi.decnumber.DecNumber } {
+    let arena = bj.jq.ir.IrArena.new()
+    let pool = bj.jq.ops.ConstPool.new()
+    let errors = bj.jq.locfile.CompileErrors.new()
+    let program = parse_into(mut arena, mut pool, mut errors, lf, library, 0)
+    ParseResult { arena, consts: pool, program, errors, locfile: lf }
+}
+
+/// Parses into caller-provided arena/const pool/error collector, returning
+/// the program block (empty on parse errors, like jq_parse).
+pub fn parse_into(
+    mut arena: bj.jq.ir.IrArena,
+    mut consts: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    lf: bj.jq.locfile.LocFile,
+    library: bool,
+    locfile_id: i64,
+) -> bj.jq.ir.Block needs { bj.ffi.decnumber.DecNumber } {
+    let initial_errors = errors.count()
+    let program = run_parser(mut arena, mut consts, mut errors, lf, locfile_id)
+    if errors.count() > initial_errors {
+        return bj.jq.ir.gen_noop()
+    }
+    if library && bj.jq.bind.block_has_main(arena, program) {
+        // jq_parse_library calls locfile_locate(UNKNOWN_LOCATION,
+        // "jq: error: library should only ..."), which prefixes another
+        // "jq: error: " for unknown locations.
+        errors.report_unknown(lf, "jq: error: library should only have function definitions, not a main expression")
+    }
+    program
+}
+
+struct SemOut {
+    blk: bj.jq.ir.Block,
+    text: str,
+}
+
+struct LexOut {
+    sym: i32,
+    loc: bj.jq.locfile.Location,
+    text: str,
+    is_null: bool,
+}
+
