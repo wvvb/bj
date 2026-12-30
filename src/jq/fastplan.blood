@@ -364,3 +364,53 @@ priv fn program_guard(p: bj.jq.bytecode.Program) -> bool {
                     return false
                 }
                 let cidx = code_at(p, fid, pc + 2).to_u64()
+                match p.cfuncs.get_view(cidx) {
+                    .Some(c) => match c.native {
+                        .Some(id) => {
+                            if !native_supported(id) {
+                                return false
+                            }
+                        }
+                        .None => return false,
+                    },
+                    .None => return false,
+                }
+            }
+            if op == .CallJq || op == .TailCallJq {
+                if pc + 3 >= clen {
+                    return false
+                }
+                let nargs = code_at(p, fid, pc + 1).to_u64()
+                let total = 2 + 2 * (1 + nargs)
+                if pc + total > clen {
+                    return false
+                }
+                let ci: u64 = 0
+                let pairs = nargs + 1
+                while ci < pairs {
+                    let cpc = pc + 2 + ci * 2
+                    let lvl = code_at(p, fid, cpc)
+                    let rawc = code_at(p, fid, cpc + 1)
+                    if resolve_target(p, fid, lvl, rawc).is_none() {
+                        return false
+                    }
+                    ci += 1
+                }
+            }
+            let step = match p.funcs.get_view(fid) {
+                .Some(f) => bj.jq.bytecode.bytecode_operation_length(f.code.view_of(), pc),
+                .None => return false,
+            }
+            if step == 0 {
+                return false
+            }
+            if pc + step > clen {
+                return false
+            }
+            pc += step
+        }
+        fid += 1
+    }
+    true
+}
+
