@@ -349,3 +349,61 @@ test "compile limits: 4097 args hits 4095 local function/parameter cap" {
     }
 }
 
+test "compile limits: function with 4097 parameters reports param cap" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let params = ""
+        let args = ""
+        let i: u64 = 0
+        while i < 4097 {
+            if i > 0 {
+                params.push(";")
+                args.push(";")
+            }
+            params.push("a")
+            std.text.push_u64(mut params, i)
+            std.text.push_u64(mut args, i)
+            i += 1
+        }
+        let src = ""
+        src.push("def f(")
+        src.push(params)
+        src.push("): .; def g: f(")
+        src.push(args)
+        src.push("); g")
+        let r = ct_compile(src)
+        assert !r.is_ok()
+        assert r.error_count() == 2
+        assert (r.errors.message(0) ?? "") ==
+            "jq: error: function has too many parameters (max 4095)"
+        assert (r.errors.message(1) ?? "") ==
+            "jq: error: too many function parameters or local function definitions (max 4095)"
+        assert !r.program.is_valid()
+    }
+}
+
+test "compile lazy prelude paths preserve disassembly and errors" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        // No-call program skips the prelude entirely.
+        assert ct_disasm("1") == "0000 TOP\n0001 LOADK 1\n0003 RET\n"
+        // Native-only program binds directly to CALL_BUILTIN.
+        assert ct_disasm("length") == "0000 TOP\n0001 CALL_BUILTIN length\n0004 RET\n"
+        // Bytecoded-only program binds the range/2 bytecoded closure.
+        let r = ct_compile("range(0;3)")
+        assert r.is_ok()
+        let dis = bj.jq.bytecode.dump_disassembly(r.program, 0)
+        assert dis.contains("CALL_JQ range:0")
+        assert dis.contains("range:0:")
+        assert !dis.contains("map:")
+        // Prelude-requiring program still compiles.
+        let r2 = ct_compile("map(.)")
+        assert r2.is_ok()
+        let dis2 = bj.jq.bytecode.dump_disassembly(r2.program, 0)
+        assert dis2.contains("CALL_JQ map:")
+        // Undefined calls still report through the full-prelude path.
+        let r3 = ct_compile("length + no_such_func")
+        assert !r3.is_ok()
+        assert r3.error_count() == 1
+        assert (r3.errors.message(0) ?? "") ==
+            "jq: error: no_such_func/0 is not defined at <top-level>, line 1, column 10:\n    length + no_such_func\n             ^^^^^^^^^^^^"
+    }
+}
