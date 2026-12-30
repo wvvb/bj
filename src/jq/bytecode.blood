@@ -290,3 +290,60 @@ priv fn getlevel_func(p: Program, func_id: u64, level: u64) -> u64 {
     cur
 }
 
+priv fn dump_operation_into(
+    p: Program,
+    func_id: u64,
+    op_pc: u64,
+    mut out: str,
+) needs { bj.ffi.decnumber.DecNumber } {
+    let code = match p.funcs.get_view(func_id) {
+        .Some(f) => f.code.view_of(),
+        .None => return,
+    }
+    push_pad4(mut out, op_pc)
+    out.push(" ")
+    let raw = code_at(code, op_pc)
+    let op = match code_op(raw) {
+        .Some(x) => x,
+        .None => {
+            out.push("#INVALID")
+            return
+        }
+    }
+    let info = bj.jq.ir.op_info(op)
+    out.push(info.name)
+    if info.length <= 1 {
+        return
+    }
+    let imm = code_at(code, op_pc + 1)
+    let pc_after_imm = op_pc + 2
+    if op == .CallJq || op == .TailCallJq {
+        let cursor = op_pc + 2
+        let total = imm.to_u64() + 1
+        let i: u64 = 0
+        while i < total {
+            let level = code_at(code, cursor)
+            let raw_idx = code_at(code, cursor + 1)
+            cursor += 2
+            let newclosure = (raw_idx & 0x1000) != 0
+            let idx = if newclosure { raw_idx & 0xEFFF } else { raw_idx }
+            let level_func = getlevel_func(p, func_id, level.to_u64())
+            let name = if newclosure {
+                match p.funcs.get_view(level_func) {
+                    .Some(f) => match f.subfunctions.get_cloned(idx.to_u64()) {
+                        .Some(child) => match p.funcs.get_view(child) {
+                            .Some(cf) => cf.name.clone(),
+                            .None => "",
+                        },
+                        .None => "",
+                    },
+                    .None => "",
+                }
+            } else {
+                match p.funcs.get_view(level_func) {
+                    .Some(f) => f.params.get_cloned(idx.to_u64()) ?? "",
+                    .None => "",
+                }
+            }
+            out.push(" ")
+            out.push(name)
