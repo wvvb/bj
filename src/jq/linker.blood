@@ -256,3 +256,67 @@ pub fn jq_realpath(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
+// ---------------------------------------------------------------------------
+// File helpers
+// ---------------------------------------------------------------------------
+
+/// Read the whole regular file at `path`; errors match `jv_load_file`
+/// (`Could not open <path>: <reason>`).
+priv fn read_raw_bytes(path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read_regular_bounded(path, 1073741824)) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => {
+            let reason = match e.kind {
+                .IsDir => "It's a directory",
+                .NotFound => "No such file or directory",
+                .NotDir => "Not a directory",
+                .Denied => "Permission denied",
+                .NotPermitted => "Operation not permitted",
+                other => other.message(),
+            }
+            .Err("Could not open ${path}: ${reason}")
+        }
+    }
+}
+
+/// Parses all JSON values in `bytes` into an array constant slot.
+priv fn parse_json_array(
+    mut pool: bj.jq.ops.ConstPool,
+    bytes: [u8],
+) -> Result<u64, str> needs { bj.ffi.decnumber.DecNumber } {
+    let p = bj.json.Parser.new()
+    p.feed(bytes)
+    p.finish()
+    let builder = bj.value.ArrayBuilder.new()
+    let running = true
+    while running {
+        match p.next(mut pool.heap) {
+            .Value(v) => bj.value.ArrayBuilder.push(mut builder, v),
+            .Eof => running = false,
+            .NeedMore => return .Err("Unfinished JSON term at EOF"),
+            .Error(e) => return .Err(e.jq_message()),
+        }
+    }
+    let arr = bj.value.array_finish(mut pool.heap, builder)
+    .Ok(pool.add(arr))
+}
+
+/// `jv_load_file`: raw string (sanitized) or array of parsed JSON values.
+priv fn load_data_slot(
+    path: str,
+    raw: bool,
+    mut pool: bj.jq.ops.ConstPool,
+) -> Result<u64, str> needs { bj.ffi.decnumber.DecNumber, std.sys.Fs } {
+    match read_raw_bytes(path) {
+        .Err(msg) => .Err(msg),
+        .Ok(bytes) => {
+            if raw {
+                let v = bj.value.string_from_bytes(mut pool.heap, bytes.view_of())
+                .Ok(pool.add(v))
+            } else {
+                parse_json_array(mut pool, bytes.view_of())
+            }
+        }
+    }
+}
+
