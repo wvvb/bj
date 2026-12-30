@@ -1,0 +1,65 @@
+/// jq 1.8.2 module linker (port of `linker.c`).
+///
+/// Public API (namespace `bj.jq.linker`):
+/// * `LinkOptions { library_paths, jq_origin, prog_origin }`: raw
+///   `JQ_LIBRARY_PATH` search list plus the optional `jq_get_jq_origin` /
+///   `jq_get_prog_origin` strings (None when the attr is unset).
+/// * `LinkedProgram { arena, consts, program, errors, main_locfile,
+///   module_locfiles }`: output of `load_program` / `load_program_str`.
+///   Module locfiles have IR locfile ids `2 + index` (0 is main, 1 is
+///   reserved for `<builtin>`).
+/// * `load_program(source, fname, opts)` / `load_program_str(...)`: parse the
+///   top-level program, inject the optional `~/.jq` include, resolve and bind
+///   imports/includes/data imports, join loaded library blocks before the
+///   program, and run `block_drop_unreferenced` (the exact `load_program` flow).
+/// * `validate_relpath`, `jq_realpath`, `dirname`, `get_home`,
+///   `default_search_list`, `origin_from_arg0`: helpers shared with the CLI
+///   and tests.
+/// * `load_module_meta(h, relpath, search_list, jq_origin)`:
+///   `builtin.c:load_module_meta` producing the runtime module metadata
+///   object in `h` (or an error string / null for unreadable or unparseable
+///   module files).
+namespace bj.jq.linker
+
+/// Search paths and origins matching jq's `jq_state` attributes.
+pub struct LinkOptions {
+    /// Raw `JQ_LIBRARY_PATH` entries (defaults are shell-side only).
+    pub library_paths: Vec<str>
+    /// `jq_get_jq_origin` (None when the attribute is unset).
+    pub jq_origin: Option<str>
+    /// `jq_get_prog_origin` (None when the attribute is unset).
+    pub prog_origin: Option<str>
+}
+
+pub fn LinkOptions.new() -> LinkOptions {
+    LinkOptions {
+        library_paths: Vec.new<str>(),
+        jq_origin: .None,
+        prog_origin: .None,
+    }
+}
+
+/// jq's default `JQ_LIBRARY_PATH` when no `-L` option was given (`main.c`).
+pub fn default_search_list() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("~/.jq")
+    out.push(r"$ORIGIN/../lib/jq")
+    out.push(r"$ORIGIN/../lib")
+    out
+}
+
+/// Result of `load_program`: linked IR plus every locfile referenced by the
+/// instructions (index 0 = main, `module_locfiles[i]` id = `i + 2`).
+pub struct LinkedProgram {
+    pub arena: bj.jq.ir.IrArena
+    pub consts: bj.jq.ops.ConstPool
+    pub program: bj.jq.ir.Block
+    pub errors: bj.jq.locfile.CompileErrors
+    pub main_locfile: bj.jq.locfile.LocFile
+    pub module_locfiles: Vec<bj.jq.locfile.LocFile>
+}
+
+pub fn LinkedProgram.error_count(l: LinkedProgram) -> u64 {
+    l.errors.count()
+}
+
