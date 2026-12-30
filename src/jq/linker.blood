@@ -701,3 +701,67 @@ priv fn link_block(
         if is_data {
             match load_data_slot(resolved, raw, mut pool) {
                 .Err(dmsg) => {
+                    if !optional {
+                        errors.push("jq: error loading data file ${resolved}: ${dmsg}\n")
+                        frames[fi].nerrors += 1
+                    }
+                }
+                .Ok(slot) => {
+                    let block = bj.jq.ir.gen_const_global(mut arena, slot, as_name)
+                    entries.push(LibEntry { name: resolved.clone(), def: block, loading: false })
+                    if frames[fi].nerrors == 0 {
+                        let bk1 = bj.jq.bind.block_bind_library(
+                            mut arena,
+                            block,
+                            frames[fi].bk,
+                            bj.jq.ir.OP_IS_CALL_PSEUDO,
+                            as_name,
+                        )
+                        let bk2 = bj.jq.bind.block_bind_library(
+                            mut arena,
+                            block,
+                            bk1,
+                            bj.jq.ir.OP_IS_CALL_PSEUDO,
+                            "",
+                        )
+                        frames[fi].bk = bk2
+                    }
+                }
+            }
+            continue
+        }
+        // Code import: look up the canonical resolved path in lib_state.
+        let found: i64 = -1
+        let ei: u64 = 0
+        while ei < entries.len() {
+            if entries[ei].name == resolved {
+                found = ei.to_i64()
+                break
+            }
+            ei += 1
+        }
+        if found >= 0 {
+            let idx = found.to_u64()
+            if entries[idx].loading {
+                errors.push("jq: error: circular import of ${resolved}\n")
+                frames[fi].force_result = 1
+                frames[fi].deps.clear()
+                continue
+            }
+            let def = entries[idx].def
+            let newbk = bj.jq.bind.block_bind_library(
+                mut arena,
+                def,
+                frames[fi].bk,
+                bj.jq.ir.OP_IS_CALL_PSEUDO,
+                as_name,
+            )
+            frames[fi].bk = newbk
+            continue
+        }
+        // New code module: read, parse, register loading, then recurse
+        // iteratively via a fresh frame.
+        match read_raw_bytes(resolved) {
+            .Err(fmsg) => {
+                if !optional {
+                    errors.push("jq: error loading data file ${resolved}: ${fmsg}\n")
