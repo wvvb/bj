@@ -690,3 +690,76 @@ test "parser stream-errors events match jq" {
             _ => assert false,
         }
         match p.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"[\"Expected another array element at line 1, column 4\",[1]]"
+            }
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p.feed(b"[2]\n")
+        p.finish()
+        match p.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"[[0],2]"
+            }
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"[[0]]"
+            }
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+    }
+}
+
+test "parser seq mode values and recovery" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let flags = bj.json.PARSE_SEQ
+        assert pt_run_all(mut h, b"\x1e1 \x1e2 ", flags)?.view_of() == b"1\n2\n"
+        assert pt_run_all(mut h, b"", flags)?.view_of() ==
+            b"ERR:Unfinished abandoned text at EOF at line 1, column 0\n"
+        assert pt_run_all(mut h, b"\x1e", flags)?.view_of() == b""
+        assert pt_run_all(mut h, b"\"foo", flags)?.view_of() ==
+            b"ERR:Unfinished abandoned text at EOF at line 1, column 4\n"
+        assert pt_run_all(mut h, b"\x1e1", flags)?.view_of() ==
+            b"ERR:Potentially truncated top-level numeric value at EOF at line 1, column 2\n"
+        assert pt_run_all(mut h, b"\x1e1 ", flags)?.view_of() == b"1\n"
+        assert pt_run_all(mut h, b"\x1e\"a", flags)?.view_of() ==
+            b"ERR:Unfinished string at EOF at line 1, column 3\n"
+        let shtest = b"1\x1e2 3\n[0,1\x1e[4,5]true\"ab\"{\"c\":4\x1e{}{\"d\":5,\"e\":6\"\x1efalse\n"
+        assert pt_run_all(mut h, shtest, flags)?.view_of() ==
+            b"2\n3\nERR:Truncated value at line 2, column 5\n[4,5]\ntrue\n\"ab\"\nERR:Truncated value at line 2, column 25\n{}\nERR:Truncated value at line 2, column 41\nfalse\n"
+        assert pt_run_all(mut h, b"\x1e[1,]garbage\x1e[2]", flags)?.view_of() ==
+            b"ERR:Expected another array element at line 1, column 5 (need RS to resync)\nERR:Truncated value at line 1, column 13\n[2]\n"
+        assert pt_run_all(mut h, b"\x1e\"\x1e", flags)?.view_of() == b""
+        assert pt_run_all(mut h, b"\x1e\"a\x1e", flags)?.view_of() ==
+            b"ERR:Truncated value at line 1, column 4\n"
+        assert pt_run_all(mut h, b"\xef\xbb\x1e1 ", flags)?.view_of() == b"1\n"
+        assert pt_run_all(mut h, b"\xef\xbb\x1e[1,]\x1e[2]", flags)?.view_of() ==
+            b"ERR:Expected another array element at line 1, column 5 (need RS to resync)\n[2]\n"
+        assert pt_run_all(mut h, b"\x1e   \x1e", flags)?.view_of() == b""
+        assert pt_run_all(mut h, b"\x1e\n\x1e", flags)?.view_of() == b""
+        assert pt_run_all(mut h, b"\x1e\x1e\x1e", flags)?.view_of() == b""
+        assert pt_run_all(mut h, b"\x1e \x1etrue \x1e", flags)?.view_of() == b"true\n"
+        assert pt_run_all(mut h, b"abc\x1e1 ", flags)?.view_of() == b"1\n"
+        assert pt_run_all(mut h, b"\x1eabc", flags)?.view_of() ==
+            b"ERR:Invalid numeric literal at EOF at line 1, column 4\n"
+        assert pt_run_all(mut h, b"\x1e\"abc\"", flags)?.view_of() == b"\"abc\"\n"
+    }
+}
+
