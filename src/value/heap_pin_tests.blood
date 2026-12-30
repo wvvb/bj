@@ -432,3 +432,78 @@ test "pinned chunked objects at chunk and 64-chunk directory boundaries" {
     assert (object_len(h, c34) ?? 0u64) == 34u64
     assert hp_get_num(h, c34, x33) == 34.0
 
+    let xl = string_from_str(mut h, "xl")
+    let l2081 = object_set(mut h, chunk2080, xl, num(2080.0))?
+    assert (object_len(h, chunk2080) ?? 0u64) == 2080u64
+    assert object_get(h, chunk2080, xl).is_none()
+    assert (object_len(h, l2081) ?? 0u64) == 2081u64
+    assert hp_get_num(h, l2081, xl) == 2080.0
+    assert hp_get_num(h, l2081, k2080[0]) == 2000.0
+    assert hp_get_num(h, l2081, k2080[2079]) == 2079.0
+    let xl2 = string_from_str(mut h, "xl2")
+    let l2082 = object_set(mut h, l2081, xl2, num(2082.0))?
+    assert (object_len(h, l2081) ?? 0u64) == 2081u64
+    assert (object_len(h, l2082) ?? 0u64) == 2082u64
+    assert hp_get_num(h, l2082, xl2) == 2082.0
+    assert hp_get_num(h, l2082, xl) == 2080.0
+
+    let cycle: u64 = 0
+    while cycle < 6 {
+        let s = "q"
+        std.text.push_u64(mut s, cycle)
+        let kq = string_from_str(mut h, s)
+        let ce = object_set(mut h, chunk32, kq, num(cycle.to_f64()))?
+        assert (object_len(h, ce) ?? 0u64) == 33u64
+        assert hp_get_num(h, ce, kq) == cycle.to_f64()
+        let le = object_set(mut h, chunk2080, kq, num(3000.0 + cycle.to_f64()))?
+        assert (object_len(h, le) ?? 0u64) == 2081u64
+        assert hp_get_num(h, le, kq) == 3000.0 + cycle.to_f64()
+        Heap.reset_to(mut h, pin)
+        assert Heap.mark(h) == pin
+        assert (object_len(h, chunk32) ?? 0u64) == 32u64
+        assert hp_get_num(h, chunk32, k32[0]) == 1000.0
+        assert (object_len(h, chunk2080) ?? 0u64) == 2080u64
+        assert hp_get_num(h, chunk2080, k2080[0]) == 2000.0
+        assert hp_get_num(h, chunk2080, k2080[2079]) == 2079.0
+        cycle += 1
+    }
+    assert Heap.byte_len(h) == base_len
+}
+
+test "pinned chunked object level-2 directory new group append is copy-on-write" {
+    let h = Heap.with_hash_keys(0xAAAA, 0xBBBB)
+    let pair = hp_build_object(mut h, 4096, "g")?
+    let base = pair.0
+    let keys = pair.1
+    let chunked = object_set(mut h, base, keys[0], num(4000.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+
+    let cycle: u64 = 0
+    while cycle < 4 {
+        let s = "n"
+        std.text.push_u64(mut s, cycle)
+        let nk = string_from_str(mut h, s)
+        let e1 = object_set(mut h, chunked, nk, num(4100.0 + cycle.to_f64()))?
+        assert (object_len(h, chunked) ?? 0u64) == 4096u64
+        assert object_get(h, chunked, nk).is_none()
+        assert (object_len(h, e1) ?? 0u64) == 4097u64
+        assert hp_get_num(h, e1, nk) == 4100.0 + cycle.to_f64()
+        assert hp_get_num(h, e1, keys[0]) == 4000.0
+        assert hp_get_num(h, e1, keys[4095]) == 4095.0
+        let nk2 = "m"
+        std.text.push_u64(mut nk2, cycle)
+        let nk2v = string_from_str(mut h, nk2)
+        let e2 = object_set(mut h, e1, nk2v, num(4200.0 + cycle.to_f64()))?
+        assert (object_len(h, e2) ?? 0u64) == 4098u64
+        assert hp_get_num(h, e2, nk2v) == 4200.0 + cycle.to_f64()
+        Heap.reset_to(mut h, pin)
+        assert Heap.mark(h) == pin
+        assert (object_len(h, chunked) ?? 0u64) == 4096u64
+        assert hp_get_num(h, chunked, keys[0]) == 4000.0
+        assert hp_get_num(h, chunked, keys[4095]) == 4095.0
+        cycle += 1
+    }
+    assert Heap.byte_len(h) == base_len
+}
+
