@@ -199,3 +199,55 @@ test "parser incremental values, chunk splits, and eof" {
     }
 }
 
+test "parser error fields, messages, positions, and offsets" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+
+        let e1 = pt_error_for(mut h, b"1e")
+        assert e1.message == "Invalid numeric literal"
+        assert e1.jq_message() == "Invalid numeric literal at EOF at line 1, column 2"
+        assert e1.line == 1 && e1.column == 2 && e1.offset == 2
+        assert e1.at_eof && e1.has_position
+
+        let e2 = pt_error_for(mut h, b"[1 2]")
+        assert e2.message == "Expected separator between values"
+        assert e2.jq_message() == "Expected separator between values at line 1, column 5"
+        assert e2.line == 1 && e2.column == 5 && e2.offset == 5
+        assert !e2.at_eof && e2.has_position
+
+        let e3 = pt_error_for(mut h, b"1e\n")
+        assert e3.message == "Invalid numeric literal"
+        assert e3.jq_message() == "Invalid numeric literal at line 2, column 0"
+        assert e3.line == 2 && e3.column == 0 && e3.offset == 3 && !e3.at_eof
+
+        let e4 = pt_error_for(mut h, b"\"a\x01b\"")
+        assert e4.message == "Invalid string: control characters from U+0000 through U+001F must be escaped"
+        assert e4.jq_message() == "Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 5"
+        assert e4.line == 1 && e4.column == 5 && e4.offset == 5 && !e4.at_eof
+
+        let e5 = pt_error_for(mut h, b"\"\\uD800\"")
+        assert e5.message == "Invalid \\uXXXX\\uXXXX surrogate pair escape"
+        assert e5.jq_message() == "Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 8"
+        assert e5.line == 1 && e5.column == 8 && e5.offset == 8
+
+        let e6 = pt_error_for(mut h, b"\"abc")
+        assert e6.message == "Unfinished string"
+        assert e6.jq_message() == "Unfinished string at EOF at line 1, column 4"
+        assert e6.at_eof && e6.line == 1 && e6.column == 4 && e6.offset == 4
+
+        let e7 = pt_error_for(mut h, b"[")
+        assert e7.message == "Unfinished JSON term"
+        assert e7.jq_message() == "Unfinished JSON term at EOF at line 1, column 1"
+        assert e7.at_eof && e7.offset == 1
+
+        let e8 = pt_error_for(mut h, b"\xef\xbb1")
+        assert e8.message == "Malformed BOM"
+        assert e8.jq_message() == "Malformed BOM"
+        assert !e8.has_position && !e8.at_eof
+        assert e8.line == 1 && e8.column == 0 && e8.offset == 2
+
+        let e9 = pt_error_for(mut h, b"tru")
+        assert e9.message == "Invalid literal"
+        assert e9.jq_message() == "Invalid literal at EOF at line 1, column 3"
+        assert e9.at_eof && e9.column == 3 && e9.offset == 3
+
