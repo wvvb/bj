@@ -3240,3 +3240,55 @@ priv fn eval_keyed(
             .Zero => return .Fallback,
             .One(kv) => {
                 // jq's sort_by(f) collects `[f]` per element; keep the same
+                // one-element array key so comparison depth matches exactly.
+                let one = bj.value.ArrayBuilder.new()
+                bj.value.ArrayBuilder.push(mut one, kv)
+                let pair_val = bj.value.array_finish(mut heap, one)
+                bj.value.ArrayBuilder.push(mut keys_ob, pair_val)
+            }
+        }
+        i += 1
+    }
+    let keys = bj.value.array_finish(mut heap, keys_ob)
+    match kind {
+        .SortBy => match bj.jq.sortlib.sort_by_impl(mut heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .GroupBy => match bj.jq.sortlib.group_by_impl(mut heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .UniqueBy => match bj.jq.sortlib.unique_by_impl(mut heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .MinBy => match bj.jq.sortlib.min_by_impl(heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .MaxBy => match bj.jq.sortlib.max_by_impl(heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+    }
+}
+
+priv fn out_to_next(mut s: FastState, mut heap: bj.value.Heap, out: Out) -> FastNext {
+    match out {
+        .One(v) => {
+            s.emitted = true
+            .Value(v)
+        }
+        .Zero => .Done,
+        .Err(e) => .Error(e),
+        .Fallback => {
+            if s.emitted {
+                .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
+            } else {
+                .Fallback
+            }
+        }
+    }
+}
+
