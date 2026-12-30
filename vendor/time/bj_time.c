@@ -243,9 +243,11 @@ int64_t bj_time_format_local(const int32_t *fields, size_t nfields,
   if (memchr(fmt, '\0', fmt_len) == NULL) return -1;
   struct tm tm;
   bj_fill_tm(fields, nfields, &tm);
+  pthread_mutex_lock(&bj_time_lock);
   tm.tm_isdst = -1;
   (void)mktime(&tm);
   size_t n = strftime(out, out_len, fmt, &tm);
+  pthread_mutex_unlock(&bj_time_lock);
   if (n > (size_t)INT64_MAX) return -1;
   return (int64_t)n;
 }
