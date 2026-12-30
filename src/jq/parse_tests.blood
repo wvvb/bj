@@ -384,3 +384,66 @@ test "parser IR code generation: folding, constants, locations and metadata" {
     }
 }
 
+test "parser deep nesting is iterative" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let p = std.bytes.Bytes.with_capacity(2001)
+        let i: u64 = 0
+        while i < 1000 {
+            p.push_byte('(')
+            i += 1
+        }
+        p.push_byte('.')
+        i = 0
+        while i < 1000 {
+            p.push_byte(')')
+            i += 1
+        }
+        let r = parse(p.view_of(), "<deep>")
+        assert r.is_ok()
+        assert r.program.first == r.program.last
+        assert bj.jq.ir.inst_op(r.arena, r.program.first) == .Top
+        let a = std.bytes.Bytes.with_capacity(2001)
+        i = 0
+        while i < 1000 {
+            a.push_byte('[')
+            i += 1
+        }
+        a.push_byte('1')
+        i = 0
+        while i < 1000 {
+            a.push_byte(']')
+            i += 1
+        }
+        let r2 = parse(a.view_of(), "<deep>")
+        assert r2.is_ok()
+        let second = bj.jq.ir.inst_next(r2.arena, r2.program.first)
+        assert bj.jq.ir.inst_op(r2.arena, second) == .Loadk
+    }
+}
+
+test "parser grammar corner probes" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let ok_cases: [str; 34] = [
+            r#".foo?"#,
+            r#"(.foo)?"#,
+            r#".foo.bar"#,
+            r#"(.foo).bar"#,
+            r#".[1:2]"#,
+            r#".[]?"#,
+            r#"[1,2][0:1]"#,
+            r#"empty"#,
+            r#""a\(1+2)b""#,
+            r#"@uri "x\(.)""#,
+            r#"@base64 "x\(.)""#,
+            r#"{if: 1, then: 2}"#,
+            r#"{a}"#,
+            r#"{$x}"#,
+            r#"{("a"): .}"#,
+            r#"{(.k): .v}"#,
+            r#"{a: 1,}"#,
+            r#"{}"#,
+            r#"[]"#,
+            r#"def f($x; $y): $x + $y; f(1; 2)"#,
+            r#"def f(a; b): a | b; f(1; 2)"#,
+            r#"reduce .[] as $x (0; . + $x)"#,
+            r#"reduce .[] as [$a, $b] (0; . + $a + $b)"#,
