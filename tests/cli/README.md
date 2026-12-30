@@ -138,3 +138,75 @@ CLI filters do not write files, and the comparison covers the isolated cwd.
 
 ### `check_only`
 
+`check_only: true` is for deterministic-exit cases with nondeterministic or
+path-dependent output (for example `now`, or `get_search_list` with `-L` whose
+result contains the temp cwd path). It still compares:
+
+- exact exit status
+- exact stderr bytes
+- stdout emptiness parity (both empty or both non-empty; stdout bytes may
+  differ)
+- the final cwd file tree
+
+It does not validate the shape or value of stdout. Cases that are byte-stable
+should stay byte-compared; this is not a regex-normalization mechanism.
+
+## Corpus
+
+Current counts (199 cases, 2 `check_only`):
+
+| category | cases | coverage |
+| --- | ---: | --- |
+| `basic` | 26 | identity/pretty/compact, scalar/array/object outputs, whitespace and multiple JSON docs, empty stdin, file args, multiple files, `-`, `--`, positional args/`$ARGS`, `--args`/`--jsonargs`, Unicode, numeric formatting (big literals, `-0`, exponents, NaN/Inf input) |
+| `flags` | 76 | `-r`, `-j`, `--raw-output0` including NUL error exit 5, `-a`, `-S`, `-C`/`-M` ordering, `NO_COLOR`, `JQ_COLORS` custom/empty/invalid warning, `--tab`, `--indent 0..7/-1`, indent/tab/compact order, `--unbuffered`, `-s`, `-R`/`-Rs` (CRLF, blank lines, trailing newline, NUL, invalid UTF-8), `-n`/`input`/`inputs`, `-e` truthiness/no-output, `-b`, `--arg`/`--argjson`/`--rawfile`/`--slurpfile` (missing/bad/duplicate), `-f` (missing, NUL, empty, no-main, defs, arg) |
+| `errors` | 28 | unknown short/long options, no args, malformed JSON (UTF-8/NUL/trailing comma/partial output), runtime errors (string/non-string/location), `halt`/`halt_error` statuses and stderr, compile errors, missing input files, file parse errors |
+| `stream` | 24 | `--stream` nested/empty/scalars/multiple docs/errors, `--stream-errors` with `-s`, `--seq` valid/invalid/RS framing/parse-error recovery, `--seq` with stream, stream-errors, slurp, raw output |
+| `integration` | 29 | regex test/match/gsub/invalid, dates with `TZ` overrides, `$ENV` set/unset/baseline, `input`/`inputs` stdin/multi-file/EOF, modules with `-L` (import/include/missing/missing dir), `get_search_list` (exact and check-only `-L`), `debug`, `--debug-dump-disasm` including constant folding |
+| `meta` | 16 | `--version`, `-V`, `--help`, `-h`, `-hV`, `-Vh`, `--build-configuration`, custom `--run-tests` pass/fail/`%%FAIL`/`%%FAIL IGNORE MSG`/multiple files, `--skip`/`--take` quirks, missing `--skip` arg, run-tests disassembly, missing `-L` arg |
+
+Fixtures under `tests/cli/fixtures/` are small reusable JSON, raw binary, filter,
+module, and jq-test files. Binary/UTF-8 edge bytes are kept in fixture files or
+inline base64; case stdin/files never require shell escaping.
+
+### Adding a case
+
+1. Put reusable inputs under `tests/cli/fixtures/` or inline them with
+   `text`/`base64`.
+2. Append one JSON object per line to the appropriate
+   `tests/cli/cases/<category>.jsonl` (or add a new `<category>.jsonl`; the
+   stem becomes the category).
+3. Run the case against the reference twice and against the candidate:
+
+```sh
+scripts/diff-cli.sh --ours .ref/jq-1.8.2 --ref .ref/jq-1.8.2 --filter <name> --verbose
+scripts/diff-cli.sh --filter <name> --verbose
+```
+
+Avoid outputs that expose the per-engine cwd or binary path (the two runs use
+different cwd paths by design). If such a path is unavoidable, keep the case
+deterministic in exit/stderr and mark `check_only`, or omit it. Plain
+`get_search_list` is safe because it emits literal `$ORIGIN`/`~` entries, while
+`get_search_list` with `-L mods` is marked `check_only`.
+
+## Assumptions and limitations
+
+- Requires the reference binary at `.ref/jq-1.8.2` (or `--ref`). If either
+  binary is absent/non-executable, the harness reports an error and exits 2.
+- `--build-configuration` is included intentionally and compares the exact
+  reference build string; a candidate with different compile flags will fail
+  that case until it matches (or the case is skipped for that build).
+- Date tests depend on the host's `TZ` database for `America/New_York` and
+  `Asia/Tokyo`; both binaries run on the same host with the same database.
+  `LC_ALL=C` is the default locale.
+- `--run-tests` runs that complete normally include the reference
+  `jq_test.c` built-in self-test lines appended after the custom test file;
+  candidate output must match the complete stream. `--run-tests` reads test
+  input from stdin when no file arguments are given.
+- Module-compile errors that include resolved absolute paths are deliberately
+  not part of the exact corpus, because each engine runs in a separate temp
+  cwd. Module success, missing-module errors, missing library dirs, and module
+  search-list behavior are covered.
+- The harness compares processes running on one host; signals, exact strings,
+  and timezone/locale behavior are host-dependent in the same way jq is.
+- Check-only cases still fail on exit/stderr/emptiness or file-tree mismatch;
+  they only waive exact stdout content.
