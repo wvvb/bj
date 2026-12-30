@@ -616,3 +616,64 @@ priv fn emit_value(
                     push_reset(mut out)
                 }
                 return
+            }
+            out.push_byte('{')
+            let base = scratch.pairs.len()
+            let sorted = opts.sort_keys
+            if sorted {
+                let i: u64 = 0
+                while i < len {
+                    let kv = bj.value.object_entry_at(h, v, i) ?? (bj.value.Val.Null, bj.value.Val.Null)
+                    scratch.pairs.push(SortPair { key: kv.0, value: kv.1 })
+                    i += 1
+                }
+                if len > 1 {
+                    let all = scratch.pairs.view_of_mut()
+                    sort_pairs(h, mut all[base..base + len])
+                }
+            }
+            scratch.frames.push(DumpFrame {
+                kind: .Object,
+                val: v,
+                len,
+                idx: 0,
+                depth,
+                sorted,
+                key_base: base,
+            })
+        }
+    }
+}
+
+priv fn dump_impl(
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    opts: PrintOptions,
+    color: bool,
+    palette: ColorPalette,
+    mut scratch: DumpScratch,
+    mut out: std.bytes.Bytes,
+) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    // Clear unconditionally so a previous failed call cannot leak frames or
+    // pairs into this one; capacity is retained.
+    scratch.frames.clear()
+    scratch.pairs.clear()
+    emit_value(h, v, opts, color, palette, 0, mut out, mut scratch)?
+    while scratch.frames.len() > 0 {
+        let top = scratch.frames.len() - 1
+        let f_idx = scratch.frames[top].idx
+        let f_len = scratch.frames[top].len
+        if f_idx >= f_len {
+            let f = scratch.frames[top]
+            scratch.frames.truncate(top)
+            if opts.pretty {
+                out.push_byte('\n')
+                push_indent(opts, f.depth, mut out)
+            }
+            if color {
+                push_container_color(f.kind, palette, mut out)
+            }
+            match f.kind {
+                .Array => out.push_byte(']'),
+                .Object => {
+                    out.push_byte('}')
