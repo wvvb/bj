@@ -388,3 +388,55 @@ test "heap reset clears literal raw and blob storage" {
     }
 }
 
+test "fast literal helpers and monotonic pre-compare" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let neg_zero = num_literal(mut h, b"-0")?
+        match fast_num_f64(h, neg_zero) {
+            .Some(x) => assert std.f64.to_bits(x) == 0x8000000000000000,
+            .None => assert false,
+        }
+        let pos_zero = num_literal(mut h, b"0")?
+        match fast_num_f64(h, pos_zero) {
+            .Some(x) => assert std.f64.to_bits(x) == 0,
+            .None => assert false,
+        }
+        let dec = num_literal(mut h, b"1.50")?
+        match fast_num_f64(h, dec) {
+            .Some(x) => assert x == 1.5,
+            .None => assert false,
+        }
+        let neg_dec = num_literal(mut h, b"-1.2300")?
+        match fast_num_f64(h, neg_dec) {
+            .Some(x) => assert x == -1.23,
+            .None => assert false,
+        }
+        // Exponent/long literals are blob-backed; no cached f64.
+        let blob_only = num_literal(mut h, b"1.5E-7")?
+        assert fast_num_f64(h, blob_only).is_none()
+        let long_plain = num_literal(mut h, b"123456789012345678901234567890.1234567890")?
+        assert fast_num_f64(h, long_plain).is_none()
+        assert fast_num_f64(h, null()).is_none()
+
+        // Nonnegative fast literal abs produces a fresh literal handle (jq
+        // decNumberAbs allocates, observable via path(length)); negative and
+        // blob literals fall back to num_abs.
+        match fast_num_abs_copy(mut h, dec) {
+            .Some(v) => {
+                assert !identical(h, v, dec)
+                assert fmt_number_value(h, v)? == "1.50"
+            }
+            .None => assert false,
+        }
+        match fast_num_abs_copy(mut h, pos_zero) {
+            .Some(v) => {
+                assert !identical(h, v, pos_zero)
+                assert fmt_number_value(h, v)? == "0"
+            }
+            .None => assert false,
+        }
+        assert fast_num_abs_copy(mut h, neg_dec).is_none()
+        let neg_nz = num_literal(mut h, b"-0.0")?
+        assert fast_num_abs_copy(mut h, neg_nz).is_none()
+        assert fast_num_abs_copy(mut h, blob_only).is_none()
+
