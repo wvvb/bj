@@ -420,3 +420,83 @@ test "options parameter arity errors" {
     }
 }
 
+test "options immediate help version and build-configuration modes" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Fs.Empty } {
+        let h = ot_ok(["-h"])
+        assert h.mode == .Help
+        let hl = ot_ok(["--help"])
+        assert hl.mode == .Help
+        let hz = ot_ok(["-h", "--bad"])
+        assert hz.mode == .Help
+        let hlz = ot_ok(["--help", "--bad"])
+        assert hlz.mode == .Help
+        let hV = ot_ok(["-hV"])
+        assert hV.mode == .Help
+        let Vh = ot_ok(["-Vh"])
+        assert Vh.mode == .Version
+        let v = ot_ok(["-V"])
+        assert v.mode == .Version
+        let vl = ot_ok(["--version"])
+        assert vl.mode == .Version
+        let vz = ot_ok(["-V", "--bad"])
+        assert vz.mode == .Version
+        let vlz = ot_ok(["--version", "--bad"])
+        assert vlz.mode == .Version
+        let rv = ot_ok(["-rV", "-n"])
+        assert rv.mode == .Version
+        assert rv.raw_output
+        assert !rv.null_input
+        let nh = ot_ok(["-nh"])
+        assert nh.mode == .Help
+        assert nh.null_input
+        let hn = ot_ok(["-hn"])
+        assert hn.mode == .Help
+        assert !hn.null_input
+        let bc = ot_ok(["--build-configuration", "--bad"])
+        assert bc.mode == .BuildConfiguration
+        let nbc = ot_ok(["-n", "--build-configuration"])
+        assert nbc.mode == .BuildConfiguration
+        assert nbc.null_input
+        let dt = ot_ok(["--debug-trace=all", "-h"])
+        assert dt.mode == .Help
+        assert dt.debug_trace
+        assert dt.debug_trace_all
+    }
+}
+
+test "options program files and delimiter" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Fs.Empty } {
+        let o = ot_ok(["-n", ".", "a.json", "b.json"])
+        assert ot_program(o) == "."
+        assert o.null_input
+        assert o.files.len() == 2
+        assert (o.files.get_cloned(0) ?? "") == "a.json"
+        assert (o.files.get_cloned(1) ?? "") == "b.json"
+        assert o.positional.len() == 0
+
+        let o2 = ot_ok([".", "-n", "a.json"])
+        assert ot_program(o2) == "."
+        assert o2.null_input
+        assert o2.files.len() == 1
+        assert (o2.files.get_cloned(0) ?? "") == "a.json"
+
+        let f = ot_ok(["-f", "prog.jq", "data1", "data2"])
+        assert f.from_file
+        assert ot_program(f) == "prog.jq"
+        assert f.files.len() == 2
+        assert (f.files.get_cloned(0) ?? "") == "data1"
+        assert (f.files.get_cloned(1) ?? "") == "data2"
+
+        let f2 = ot_ok(["prog.jq", "-f", "data"])
+        assert f2.from_file
+        assert ot_program(f2) == "prog.jq"
+        assert f2.files.len() == 1
+
+        let d = ot_ok([".", "--", "-n", "-c"])
+        assert ot_program(d) == "."
+        assert !d.null_input
+        assert d.pretty
+        assert d.files.len() == 2
+        assert (d.files.get_cloned(0) ?? "") == "-n"
+        assert (d.files.get_cloned(1) ?? "") == "-c"
+
