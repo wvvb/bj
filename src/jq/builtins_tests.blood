@@ -364,3 +364,53 @@ priv fn bt_find_call(
     .None
 }
 
+priv fn bt_names_has(names: Vec<str>, key: str) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        if (names.get_cloned(i) ?? "") == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+test "builtins_bind lazily skips prelude for native and bytecoded calls" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        // No unbound calls: no prelude parse, no binders synthesized.
+        let r0 = bj.jq.parse.parse_str("1", "<top-level>")
+        let a0 = r0.arena
+        let c0 = r0.consts
+        let e0 = r0.errors
+        let p0first = r0.program.first
+        let p0last = r0.program.last
+        let arena_before = bj.jq.ir.IrArena.len(a0)
+        let out0 = builtins_bind_outcome(mut a0, mut c0, mut e0, r0.program)
+        assert e0.is_empty()
+        assert !out0.prelude_loaded
+        assert !out0.builtins_list_built
+        assert match out0.locfile { .Some(_) => false, .None => true }
+        assert out0.program.first == p0first
+        assert out0.program.last == p0last
+        assert bj.jq.ir.IrArena.len(a0) == arena_before
+
+        // Native C builtin only: skip prelude, bind to CLOSURE_CREATE_C.
+        let r1 = bj.jq.parse.parse_str("length", "<top-level>")
+        let a1 = r1.arena
+        let c1 = r1.consts
+        let e1 = r1.errors
+        let out1 = builtins_bind_outcome(mut a1, mut c1, mut e1, r1.program)
+        assert e1.is_empty()
+        assert !out1.prelude_loaded
+        assert !out1.builtins_list_built
+        assert match out1.locfile { .Some(_) => false, .None => true }
+        let call1 = bt_find_call(a1, out1.program, "length")
+        assert match call1 {
+            .Some(id) => {
+                let binder = bj.jq.ir.inst_bound_by(a1, id)
+                binder != bj.jq.ir.NONE && bj.jq.ir.inst_op(a1, binder) == .ClosureCreateC
+            }
+            .None => false,
+        }
+        assert !bt_names_has(bj.jq.bind.block_list_funcs(a1, out1.program, false), "map/1")
+
