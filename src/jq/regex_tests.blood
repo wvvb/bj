@@ -57,3 +57,68 @@ priv fn rxt_run(src: str, input_json: str) -> str needs { bj.ffi.decnumber.DecNu
             }
             .Done => {
                 done = "DONE"
+                running = false
+            }
+            .Error(e) => {
+                done = "ERR"
+                err_text = rxt_err_text(heap, e)
+                err_wrap = e.wrap
+                running = false
+            }
+            .Halted => {
+                done = "HALT"
+                running = false
+            }
+        }
+    }
+    if done == "ERR" {
+        return "V:${outs}|ERR:${err_text}:${err_wrap}"
+    }
+    if done == "HALT" {
+        return "V:${outs}|HALT"
+    }
+    "V:${outs}|DONE"
+}
+
+priv fn rxt_direct_error(
+    input_json: str,
+    regex_json: str,
+    mods_json: str,
+    test_json: str,
+) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let heap = bj.value.Heap.new()
+    let input = rxt_parse(mut heap, input_json)
+    let regex = rxt_parse(mut heap, regex_json)
+    let mods = rxt_parse(mut heap, mods_json)
+    let tv = rxt_parse(mut heap, test_json)
+    match match_impl(mut heap, input, regex, mods, tv) {
+        .Ok(v) => bj.jq.ops.dump_compact(heap, v),
+        .Err(e) => "ERR:${e}",
+    }
+}
+
+test "regex match result shape, named and duplicate captures" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert rxt_run("[match(\"(?<a>.)(?<a>.)\")]", "\"ab\"")
+            == "V:[{\"offset\":0,\"length\":2,\"string\":\"ab\",\"captures\":[{\"offset\":0,\"length\":1,\"string\":\"a\",\"name\":\"a\"},{\"offset\":1,\"length\":1,\"string\":\"b\",\"name\":\"a\"}]}]|DONE"
+        assert rxt_run("\"b\" | [match(\"(?<x>a)?b\")]", "null")
+            == "V:[{\"offset\":0,\"length\":1,\"string\":\"b\",\"captures\":[{\"offset\":-1,\"string\":null,\"length\":0,\"name\":\"x\"}]}]|DONE"
+        assert rxt_run("\"a\" | [match(\"(?=(a))\")]", "null")
+            == "V:[{\"offset\":0,\"length\":0,\"string\":\"\",\"captures\":[{\"offset\":0,\"string\":\"\",\"length\":0,\"name\":null}]}]|DONE"
+        assert rxt_run("\"a\" | [match(\"(?=(?<x>a))\")]", "null")
+            == "V:[{\"offset\":0,\"length\":0,\"string\":\"\",\"captures\":[{\"offset\":0,\"string\":\"\",\"length\":0,\"name\":\"x\"}]}]|DONE"
+        assert rxt_run("\"a\" | [match(\"(a)(b?)\")]", "null")
+            == "V:[{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[{\"offset\":0,\"length\":1,\"string\":\"a\",\"name\":null},{\"offset\":1,\"string\":\"\",\"length\":0,\"name\":null}]}]|DONE"
+        assert rxt_run("\"a\" | [match(\"(a)(?<y>b?)\")]", "null")
+            == "V:[{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[{\"offset\":0,\"length\":1,\"string\":\"a\",\"name\":null},{\"offset\":1,\"string\":\"\",\"length\":0,\"name\":\"y\"}]}]|DONE"
+        assert rxt_run("\"ba\" | [match(\"(?<=(b))\")]", "null")
+            == "V:[{\"offset\":1,\"length\":0,\"string\":\"\",\"captures\":[{\"offset\":1,\"string\":\"\",\"length\":0,\"name\":null}]}]|DONE"
+        assert rxt_run("\"ab\" | [capture(\"(?<a>.)(?<a>.)\")]", "null")
+            == "V:[{\"a\":\"b\"}]|DONE"
+        assert rxt_run("\"xyzzy-14\" | capture(\"(?<a>[a-z]+)-(?<n>[0-9]+)\")", "null")
+            == "V:{\"a\":\"xyzzy\",\"n\":\"14\"}|DONE"
+        assert rxt_run("\"b\" | capture(\"(?<x>a)?b?\")", "null")
+            == "V:{\"x\":null}|DONE"
+    }
+}
+
