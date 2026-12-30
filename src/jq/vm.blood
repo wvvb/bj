@@ -1410,3 +1410,67 @@ priv fn fast_builtin_result(
         match id {
             .Has => {
                 let tk = bj.value.kind(input)
+                if tk == .Null {
+                    return .Some(bj.value.Val.False)
+                }
+                if tk == .Object && bj.value.kind(a0) == .String {
+                    let present = match bj.value.object_get(heap, input, a0) {
+                        .Some(_) => true,
+                        .None => false,
+                    }
+                    return .Some(fast_bool_val(present))
+                }
+            }
+            _ => {}
+        }
+        return .None
+    }
+    if nargs == 3 {
+        match id {
+            .Plus => {
+                if bj.value.kind(a0) == .Null {
+                    return .Some(a1)
+                }
+                if bj.value.kind(a1) == .Null {
+                    return .Some(a0)
+                }
+                match (a0, a1) {
+                    (.Str(_), .Str(_)) => {
+                        let ab = bj.value.string_bytes(heap, a0) ?? b""
+                        let bb = bj.value.string_bytes(heap, a1) ?? b""
+                        let alen = ab.len()
+                        let blen = bb.len()
+                        if alen <= FAST_STRING_LIMIT && blen <= FAST_STRING_LIMIT - alen {
+                            let out = std.bytes.Bytes.with_capacity(alen + blen)
+                            out.push_bytes(ab)
+                            out.push_bytes(bb)
+                            // Concatenating two valid UTF-8 heap strings is valid.
+                            let v = bj.value.string_from_valid_utf8(mut heap, out.view_of())
+                            return .Some(v)
+                        }
+                        return .None
+                    }
+                    _ => {}
+                }
+                match fast_num_pair(heap, a0, a1) {
+                    .Some(xy) => return .Some(bj.value.Val.Num(xy.0 + xy.1)),
+                    .None => {}
+                }
+            }
+            .Minus => match fast_num_pair(heap, a0, a1) {
+                .Some(xy) => return .Some(bj.value.Val.Num(xy.0 - xy.1)),
+                .None => {}
+            },
+            .Multiply => match fast_num_pair(heap, a0, a1) {
+                .Some(xy) => return .Some(bj.value.Val.Num(xy.0 * xy.1)),
+                .None => {}
+            },
+            .Divide => match fast_num_pair(heap, a0, a1) {
+                .Some(xy) => {
+                    if xy.1 == 0.0 {
+                        return .None
+                    }
+                    return .Some(bj.value.Val.Num(xy.0 / xy.1))
+                }
+                .None => {}
+            },
