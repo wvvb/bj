@@ -1074,3 +1074,74 @@ test "persistent object branching from shared chunked base" {
         assert vt_string(h, object_key_at(h, aa, 32) ?? null()) == "newA"
         assert vt_string(h, object_key_at(h, bb, 32) ?? null()) == "newB"
 
+        let nx = string_from_str(mut h, "newX")
+        let ny = string_from_str(mut h, "newY")
+        let aa_x = object_set(mut h, aa, nx, num(3.0))?
+        let aa_y = object_set(mut h, aa, ny, num(4.0))?
+        assert (object_len(h, aa) ?? 0u64) == 33u64
+        assert (object_len(h, aa_x) ?? 0u64) == 34u64
+        assert (object_len(h, aa_y) ?? 0u64) == 34u64
+        assert vt_token(h, object_get(h, aa_x, na) ?? null())? == "1"
+        assert vt_token(h, object_get(h, aa_x, nx) ?? null())? == "3"
+        assert object_get(h, aa_x, ny).is_none()
+        assert vt_token(h, object_get(h, aa_y, na) ?? null())? == "1"
+        assert vt_token(h, object_get(h, aa_y, ny) ?? null())? == "4"
+        assert object_get(h, aa_y, nx).is_none()
+        assert object_get(h, aa, nx).is_none()
+        assert object_get(h, aa, ny).is_none()
+        assert vt_string(h, object_key_at(h, aa_y, 32) ?? null()) == "newA"
+        assert vt_string(h, object_key_at(h, aa_y, 33) ?? null()) == "newY"
+
+        let same = string_from_str(mut h, "same")
+        let sa = object_set(mut h, base, same, num(11.0))?
+        let sb = object_set(mut h, base, same, num(22.0))?
+        assert vt_token(h, object_get(h, sa, same) ?? null())? == "11"
+        assert vt_token(h, object_get(h, sb, same) ?? null())? == "22"
+        assert vt_token(h, object_get(h, flat, k5) ?? null())? == "5"
+        assert vt_token(h, object_get(h, base, k0) ?? null())? == "0"
+    }
+}
+
+test "persistent object level2 directory updates and appends" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let pair = vt_build_object(mut h, 4096, "v")?
+        let o = pair.0
+        let keys = pair.1
+        let k3500 = string_from_str(mut h, "v3500")
+        let o2 = object_set(mut h, o, k3500, num(99999.0))?
+        assert !identical(h, o, o2)
+        assert (object_len(h, o) ?? 0u64) == 4096u64
+        assert (object_len(h, o2) ?? 0u64) == 4096u64
+        assert vt_token(h, object_get(h, o, k3500) ?? null())? == "3500"
+        assert vt_token(h, object_get(h, o2, k3500) ?? null())? == "99999"
+
+        let probes: [u64; 9] = [0, 31, 32, 63, 64, 2047, 2048, 3500, 4095]
+        let pi: u64 = 0
+        while pi < probes.len() {
+            let p = probes[pi]
+            let got = object_get(h, o2, keys[p]) ?? null()
+            if p == 3500 {
+                assert vt_token(h, got)? == "99999"
+            } else {
+                assert vt_token(h, got)? == vt_token(h, num(p.to_f64()))?
+            }
+            pi += 1
+        }
+
+        let k4096 = string_from_str(mut h, "v4096")
+        let o3 = object_set(mut h, o2, k4096, num(4096.0))?
+        assert (object_len(h, o2) ?? 0u64) == 4096u64
+        assert (object_len(h, o3) ?? 0u64) == 4097u64
+        assert vt_token(h, object_get(h, o3, k4096) ?? null())? == "4096"
+        assert object_get(h, o2, k4096).is_none()
+        assert vt_token(h, object_get(h, o3, k3500) ?? null())? == "99999"
+        assert vt_string(h, object_key_at(h, o3, 4096) ?? null()) == "v4096"
+
+        let k4097 = string_from_str(mut h, "v4097")
+        let o4 = object_set(mut h, o3, k4097, num(4097.0))?
+        assert (object_len(h, o4) ?? 0u64) == 4098u64
+        assert vt_token(h, object_get(h, o4, k4096) ?? null())? == "4096"
+        assert vt_token(h, object_get(h, o4, k4097) ?? null())? == "4097"
+        assert object_get(h, o3, k4097).is_none()
+
