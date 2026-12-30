@@ -572,3 +572,72 @@ runtime builtin bodies, or module linker):
 
 Implemented under `src/jq/` and `src/value/`:
 
+- `src/value/arena.blood` additions (`bj.value`): `clone_into(src, v,
+  dst) -> Val` deep-copies values between heaps iteratively (explicit task
+  stack; handles 10000+ depth) preserving exact kinds/bits: native f64 bits
+  (NaN payloads, -0), literal decNumber blobs byte-for-byte, string bytes
+  including NUL, array contents and insertion-ordered object entries.
+  `array_offset(h, v)` exposes the jq array-handle slice offset used by
+  `jv_set`'s size-limit check. `src/value/clone_tests.blood` covers scalars,
+  literals, slices, deep arrays/objects and cross-heap cloning.
+- `src/jq/vops.blood` (`bj.jq.vops`): ports `jv_aux.c` with exact jq
+  semantics/error strings: `jv_get` (object/array indexes with NaN and float
+  truncation, negative and out-of-range nulls, `parse_slice` start floor/end
+  ceil rounding, string codepoint slices, array subsequence indexes, null
+  passthrough, `Cannot index` errors), `jv_set` (null auto-vivification,
+  negative/NaN/too-large indexes, array slice splice assignment with array
+  replacement check, string-slice and field-update errors), `jv_has`,
+  iterative `jv_getpath`/`jv_setpath`/`jv_delpaths` (10000 path depth limit,
+  sorted stable path deletion, `delpaths([[]]) -> null`, array negative/
+  slice/NaN deletion keys, object/array/scalar delete errors), and `jv_dels`
+  (including `(int)` truncation for fractional keys). `vops_tests.blood`
+  covers the probed edge cases and exact error messages.
+- `src/jq/native.blood` (`bj.jq.native`): minimal C-builtin dispatch with
+  `IoState`, `NativeCtx`, `PathUpdate`, `NativeResult` (`Value`, `Empty`,
+  `Error(payload)`, `Halt`) and `NativeOutcome`. Implemented: all internal
+  binops (`_plus`..`_greatereq`, `_negate`), `error/0`, `type/0`, `length/0`
+  (array/object/string/number literal abs/null), `utf8bytelength/0`,
+  `tostring/0`, `tojson/0`, `fromjson/0` (`jv_parse_sized` error suffix
+  `(while parsing '...')`), `tonumber/0` (literal-preserving, NUL/whitespace
+  rules), `toboolean/0`, `keys/0`, `keys_unsorted/0`, `has/1`, `contains/1`,
+  `getpath/1` (with `_jq_path_append` identity/path tracking), `setpath/2`,
+  `delpaths/1`, `infinite/0`, `nan/0`, `isinfinite/0`, `isnan/0`,
+  `isnormal/0` (C `isnormal` via f64, so huge literals count as non-normal),
+  `have_decnum/0`, `have_literal_numbers/0`, `halt/0`, `halt_error/1`,
+  `input/0` (no callback -> error `"break"`), `debug/0` and `stderr/0`
+  (silent pass-through), and `format/1` for `"text"`/`"json"` (needed for
+  string interpolation and `@text`/`@json`). Other native ids return
+  `"<name>/<arity> not implemented"`; known formats (`base64`, `uri`, `csv`,
+  etc.) are left unimplemented for M2b2b. `native_tests.blood` covers the
+  implemented batch and error formatting.
+- `src/jq/vm.blood` (`bj.jq.vm`): jq 1.8.2 backtracking VM modeled on
+  `execute.c`/`exec_stack.h`. `Program` constants stay in `Program.consts`
+  and are lazily cloned into the document heap per constant slot
+  (`Vec<ConstSlot>` cache keyed by pool slot); `Vm.start` clears the cache
+  (per-document invalidation), resets execution state and pushes the root
+  frame + initial fork. The stack is a unified cactus forest in one
+  `Vec<StackSlot>` (`Data`/`Frame`/`Fork` with `prev` indices and `NONE`
+  sentinel) plus frame var/closure side pools; `stack_restore` pops data/
+  frames newer than the top fork, restores data/frame/path length/
+  `value_at_path`/`subexp_nest`, and returns the fork PC. PC indices are
+  16-bit code-unit offsets within the current frame's function.
+  Implemented all executable opcodes (TOP, LOADK, DUP, DUPN, DUP2,
+  PUSHK_UNDER, POP, LOADV, LOADVN, STOREV, STOREVN, STORE_GLOBAL, APPEND,
+  INSERT, INDEX/INDEX_OPT, EACH/EACH_OPT, RANGE, SUBEXP_BEGIN/END,
+  PATH_BEGIN/END, JUMP/JUMP_F, FORK, TRY_BEGIN/TRY_END, DESTRUCTURE_ALT,
+  BACKTRACK, ERRORK, GENLABEL, CALL_BUILTIN, CALL_JQ, TAIL_CALL_JQ, RET) and
+  all ON_BACKTRACK handlers, with error wrap-depth tracking emulating jq's
+  nested-invalid `TRY_END`/`TRY_BEGIN` #1859 behaviour, `TRY_BEGIN` unwrap vs
+  catch, `DESTRUCTURE_ALT` alternates, tail-call frame reuse only when stack
+  permits, path tracking (`path_intact`, `path_append`, `getpath` path
+  extend), `GENLABEL` `{"__jq": N}` objects and lazy const identity per
+  document. Public API: `Vm.new(program)`, `Vm.start(input)`,
+  `Vm.next(mut vm, mut heap, mut io) -> Next` (`Value|Done|Error(VmError{
+  payload, wrap })|Halted`), `is_halted`, `exit_code`, `error_message`,
+  `program_disassembly`, `set_debug_trace`. `vm_tests.blood` covers
+  generators/backtracking, pipes/comma, index/each/slices/optional, try/catch
+  including downstream wrapping and `error(null)`, reduce/foreach with
+  empty/multi updates, path/paths/update assignments (`=`, `|=`, `+=`, `del`,
+  `?//`), labels/break, closures/higher-order/value params, recursion/TCO
+  with and without forkpoints, halt/halt_error, constant materialization and
+  reset across documents, deep values, and native builtins.
