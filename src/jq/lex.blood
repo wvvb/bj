@@ -696,3 +696,35 @@ priv fn decode_escape_chunk(mut scratch: bj.value.Heap, chunk: [u8]) -> DecodeOu
     }
 }
 
+/// Numeric tokens go through `jv_parse_sized(raw)` for validation; invalid
+/// literals produce the same wrapped message as jq.
+priv fn validate_numeric_literal(mut scratch: bj.value.Heap, raw: [u8]) -> Option<str> needs { bj.ffi.decnumber.DecNumber } {
+    bj.value.Heap.reset(mut scratch)
+    let parser = bj.json.Parser.new()
+    parser.feed(raw)
+    parser.finish()
+    match parser.next(mut scratch) {
+        .Value(_) => {
+            bj.value.Heap.reset(mut scratch)
+            .None
+        }
+        .Error(e) => {
+            let msg = e.jq_message()
+            let context = std.text.from_utf8_lossy(raw)
+            let full = "${msg} (while parsing '${context}')"
+            bj.value.Heap.reset(mut scratch)
+            .Some(full)
+        }
+        _ => {
+            let context = std.text.from_utf8_lossy(raw)
+            let full = "Expected JSON value (while parsing '${context}')"
+            bj.value.Heap.reset(mut scratch)
+            .Some(full)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanner
+// ---------------------------------------------------------------------------
+
