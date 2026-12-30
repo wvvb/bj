@@ -1,0 +1,47 @@
+/// Number layer for bj.values: literal-preserving decNumber values, native
+/// f64 values, comparisons, conversions and jq 1.8.2 JSON number formatting.
+///
+/// Canonical plain integers (<=17 digits) and plain decimals (<=17
+/// coefficient digits, layout identical to decNumberToString) stay entirely
+/// in arena text with a cached magnitude/f64, so parsing, formatting,
+/// comparison, negation and conversion take no decNumber FFI call. Everything
+/// else (exponents, >17 digits, leading zeros, NaN/Infinity, non-canonical
+/// forms) falls back to the exact decNumber path; canonical plain long tokens
+/// still keep their raw text for formatting.
+///
+/// Functions that touch decNumber require `needs { bj.ffi.decnumber.DecNumber }`
+/// and are meant to be called under a normal `provide` at the CLI root/test.
+namespace bj.value
+
+priv const DECNEG: u8 = 0x80
+priv const DECINF: u8 = 0x40
+priv const DECNAN: u8 = 0x20
+priv const DECSNAN: u8 = 0x10
+priv const DECSPECIAL: u8 = DECINF | DECNAN | DECSNAN
+
+priv fn dec_meta_at(h: Heap, idx: u64) -> Option<DecMeta> {
+    match h.dec_meta.get_view(idx) {
+        .Some(m) => .Some(DecMeta {
+            off: m.off,
+            raw_off: m.raw_off,
+            val: m.val,
+            raw_len: m.raw_len,
+            words: m.words,
+            bits: m.bits,
+            flags: m.flags,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@derive(Copy)
+priv struct PlainScan {
+    kind: u8,
+    neg: bool,
+    mag: u64,
+}
+
