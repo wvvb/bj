@@ -1934,3 +1934,81 @@ pub fn object_set(mut h: Heap, obj: Val, key: Val, value: Val) -> Val fails { Va
                 index_len: idx_len,
                 chunked: true,
                 dir_off: new_dir,
+            })
+            return Val.Obj(new_node)
+        }
+        let hash = if indexed { lookup_hash } else { 0 }
+        return object_flat_copy_set(mut h, node, true, rel, key, value, hash)
+    }
+    let new_len = node.len + 1
+    if node.len >= PROMOTE_LEN && new_len <= MAX_CHUNKED_ENTRIES {
+        let hash = if indexed { lookup_hash } else { hash_bytes(h, kb) }
+        let built = object_flat_to_chunked(
+            mut h, node, false, 0, Val.Null, true, key, value,
+        )
+        let new_dir = built.0
+        let pre = ObjectNode {
+            entry_off: 0,
+            len: new_len,
+            index_off: node.index_off,
+            index_len: node.index_len,
+            chunked: true,
+            dir_off: new_dir,
+        }
+        let idx = if flat_index_reusable(node) {
+            object_index_insert(mut h, pre, hash, node.index_off, node.index_len)
+        } else {
+            build_chunked_object_index(mut h, pre)
+        }
+        let new_node = h.obj_nodes.len()
+        h.obj_nodes.push(ObjectNode {
+            entry_off: 0,
+            len: new_len,
+            index_off: idx.0,
+            index_len: idx.1,
+            chunked: true,
+            dir_off: new_dir,
+        })
+        return Val.Obj(new_node)
+    }
+    let hash = if indexed { lookup_hash } else { 0 }
+    object_flat_copy_set(mut h, node, false, 0, key, value, hash)
+}
+
+pub fn object_delete(mut h: Heap, obj: Val, key: Val) -> Val fails { ValueError } {
+    let node = match obj {
+        .Obj(idx) => object_node_at(h, idx) ?? fail ValueError.NotObject,
+        _ => fail ValueError.NotObject,
+    }
+    let kb = match string_bytes(h, key) {
+        .Some(x) => x,
+        .None => fail ValueError.NotString,
+    }
+    // Indexless small objects resolve by key bytes without hashing.
+    let hash: u64 = if node.index_len > 0 { hash_bytes(h, kb) } else { 0 }
+    let rel_opt = object_lookup_rel(h, node, kb, hash)
+    let rel = match rel_opt {
+        .Some(r) => r,
+        .None => return obj,
+    }
+    let new_off = h.obj_entries.len()
+    let i: u64 = 0
+    while i < node.len {
+        if i != rel {
+            let e = object_entry_rel(h, node, i)
+            h.obj_entries.push(e)
+        }
+        i += 1
+    }
+    let new_len = node.len - 1
+    if new_len > HASH_THRESHOLD && node.index_len == 0 && !node.chunked {
+        hash_flat_entries(mut h, new_off, new_len)
+    }
+    let (index_off, index_len) = build_object_index(mut h, new_off, new_len)
+    let new_node = h.obj_nodes.len()
+    h.obj_nodes.push(ObjectNode {
+        entry_off: new_off, len: new_len, index_off, index_len, chunked: false, dir_off: 0,
+    })
+    Val.Obj(new_node)
+}
+
