@@ -1,0 +1,47 @@
+/// jq 1.8.2 backtracking bytecode VM (`execute.c` / `exec_stack.h`).
+///
+/// Public API (namespace `bj.jq.vm`):
+/// * `Vm.new(program)`: owns the compiled program (and its constant heap).
+/// * `Vm.start(input)`: resets execution state and begins a document with
+///   `input` (a value from the caller's document heap). Clears the lazy
+///   per-document constant materialization cache; call after `Heap.reset`
+///   or when switching to a new document heap.
+/// * `Vm.next(mut vm, mut heap, mut io) -> Next`: runs until the next output
+///   value (`Value`), exhaustion (`Done`), error (`Error(VmError{payload,
+///   wrap})`), or halt (`Halted`).
+/// * `Vm.is_halted`, `Vm.exit_code`, `Vm.error_message`,
+///   `Vm.program_disassembly`, `Vm.set_debug_trace`.
+/// * `IoState` (re-exported alias of `bj.jq.native.IoState`): runtime I/O
+///   and attr context; default `IoState.none()` makes `input` raise `"break"`
+///   and `debug`/`stderr` pass through silently. `Vm.next` needs
+///   `std.sys.Env` because `env/0` reads the process environment, and
+///   `std.sys.Fs` because native dispatch includes `modulemeta/0`; also
+///   `bj.ffi.time.Time` for the date/time builtins.
+///
+/// The stack is a cactus forest split into compact typed pools (data slots,
+/// call frames, forkpoints) plus frame local/closure side pools. Every block
+/// carries a monotonic physical allocation sequence (`seq` / `phys_count`)
+/// that reproduces jq's `stack_pop_will_free` / `stack_popn` / `stack_restore`
+/// block reuse exactly while keeping data slots small (no 80-byte unified
+/// enum copies). Fork-point payloads preserve path length, `value_at_path`,
+/// `subexp_nest`, and return PC. `Vm.new` flattens program code, constants,
+/// subfunctions and cfunc native ids into an immutable cache so dispatch does
+/// not chase `Vec<Bytecode>` views; opcodes dispatch directly on the raw u16
+/// with separate forward and backtracking handlers.
+/// Programs use constant-pool values living in `Program.consts.heap`; the
+/// first use of a slot clones it into the document heap via
+/// `bj.value.clone_into` and caches the document-heap handle for the rest of
+/// the document (so load/store of constants is identity-stable within a doc
+/// and never mixes heaps). Null/boolean/native-number constants are cached
+/// without cloning because they carry no heap identity.
+namespace bj.jq.vm
+
+priv const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+priv const NONE32: u32 = 0xFFFFFFFF
+/// Explicit safe stack cap (jq's only cap is the process stack limit).
+priv const MAX_STACK_SLOTS_U32: u32 = 4000000
+/// jq STRING_LIMIT for fast string concatenation (`jv_string_sized` ceiling).
+priv const FAST_STRING_LIMIT: u64 = 2147483639
+priv const ARG_NEWCLOSURE_U32: u32 = 4096
+priv const ARG_NEWCLOSURE_MASK: u32 = 0xEFFF
+
