@@ -330,3 +330,72 @@ priv fn tc_result_errors(r: CompileResult) -> str {
     out
 }
 
+test "compile corpus: exact disassembly parity" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let count: u64 = 0
+        for line in TC_DISASM.split("\\n") {
+            if line.len() > 0 {
+                let parts = line.split(" ")
+                let src = tc_unhex(parts[0])
+                let expb = tc_unhex(parts[1])
+                let expected = std.text.from_utf8_lossy(expb.view_of())
+                let r = bj.jq.parse.parse(src.view_of(), "<top-level>")
+                let args = CompileArgs.new()
+                args.use_process_env(false)
+                let cr = jq_compile(move r, args)
+                assert cr.is_ok()
+                let got = bj.jq.bytecode.dump_disassembly(cr.program, 0)
+                assert got == expected
+                count += 1
+            }
+        }
+        assert count == TC_DISASM_COUNT
+    }
+}
+
+test "compile corpus: module-free programs compile" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let count: u64 = 0
+        for line in TC_OK_EXTRA.split("\\n") {
+            if line.len() > 0 {
+                let src = tc_unhex(line)
+                let r = bj.jq.parse.parse(src.view_of(), "<top-level>")
+                let args = CompileArgs.new()
+                args.use_process_env(false)
+                let cr = jq_compile(move r, args)
+                assert cr.is_ok()
+                count += 1
+            }
+        }
+        assert count == TC_OK_EXTRA_COUNT
+    }
+}
+
+test "compile corpus: compile-phase error messages match reference" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let count: u64 = 0
+        for line in TC_COMPILE_FAIL.split("\\n") {
+            if line.len() > 0 {
+                let parts = line.split(" ")
+                let src = tc_unhex(parts[0])
+                let expb = tc_unhex(parts[1])
+                let expected = std.text.from_utf8_lossy(expb.view_of())
+                let r = bj.jq.parse.parse(src.view_of(), "<top-level>")
+                let args = CompileArgs.new()
+                args.use_process_env(false)
+                let cr = jq_compile(move r, args)
+                assert !cr.is_ok()
+                assert tc_result_errors(cr) == expected
+                count += 1
+            }
+        }
+        assert count == TC_COMPILE_FAIL_COUNT
+    }
+}
+''')
+Path("src/jq/compile_corpus_tests.blood").write_text("\n".join(out))
+print(
+    f"disasm={len(disasm)} ok_extra={len(ok_extra)} "
+    f"compile_fail={len(compile_errors)}"
+)
+PY
