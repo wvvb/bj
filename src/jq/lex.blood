@@ -246,3 +246,63 @@ pub fn Lexer.from_locfile(lf: bj.jq.locfile.LocFile) -> Lexer {
 // Byte predicates and regex matchers
 // ---------------------------------------------------------------------------
 
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alnum_ascii(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit(b)
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\r' || b == '\n' || b == '\t'
+}
+
+priv fn bytes_at(src: [u8], pos: u64, lit: [u8]) -> bool {
+    if pos + lit.len() > src.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lit.len() {
+        if src[pos + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Longest match of `([A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*`.
+priv fn match_qualified_ident(src: [u8], pos: u64) -> u64 {
+    let len = src.len()
+    if pos >= len || !is_ident_start(src[pos]) {
+        return 0
+    }
+    let i = pos + 1
+    while i < len && is_ident_cont(src[i]) {
+        i += 1
+    }
+    let running = true
+    while running {
+        if i + 2 < len && src[i] == ':' && src[i + 1] == ':' && is_ident_start(src[i + 2]) {
+            let j = i + 3
+            while j < len && is_ident_cont(src[j]) {
+                j += 1
+            }
+            i = j
+        } else {
+            // No further `::segment` chain.
+            return i - pos
+        }
+    }
+    i - pos
+}
+
