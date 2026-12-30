@@ -123,3 +123,74 @@ pub fn ConstPool.add_string(mut p: ConstPool, bytes: [u8]) -> u64 {
     p.add(v)
 }
 
+/// Literal-preserving number constant (`jv_number_with_literal`).
+pub fn ConstPool.add_literal(mut p: ConstPool, bytes: [u8]) -> Result<u64, bj.value.ValueError> needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.value.num_literal(mut p.heap, bytes)) {
+        .Ok(v) => .Ok(p.add(v)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Parses exactly one JSON value into this pool with jq's parser.
+pub fn ConstPool.add_json(mut p: ConstPool, bytes: [u8]) -> Result<u64, str> needs { bj.ffi.decnumber.DecNumber } {
+    let parser = bj.json.Parser.new()
+    parser.feed(bytes)
+    parser.finish()
+    match parser.next(mut p.heap) {
+        .Value(v) => {
+            let id = p.add(v)
+            match parser.next(mut p.heap) {
+                .Eof => .Ok(id),
+                .Value(_) => .Err("Unexpected extra JSON values"),
+                .Error(e) => .Err(e.jq_message()),
+                .NeedMore => .Ok(id),
+            }
+        }
+        .Error(e) => .Err(e.jq_message()),
+        .NeedMore => .Err("Expected JSON value"),
+        .Eof => .Err("Expected JSON value"),
+    }
+}
+
+/// Builds an array constant from slot ids (preserving order).
+pub fn ConstPool.add_array_ids(mut p: ConstPool, ids: [u64]) -> Result<u64, str> {
+    let vals = Vec.with_capacity<bj.value.Val>(ids.len())
+    let i: u64 = 0
+    while i < ids.len() {
+        let id = ids[i]
+        match p.const_val(id) {
+            .Some(v) => vals.push(v),
+            .None => return .Err("Invalid constant id"),
+        }
+        i += 1
+    }
+    let arr = bj.value.array_from_slice(mut p.heap, vals.view_of())
+    .Ok(p.add(arr))
+}
+
+/// Builds an object constant from parallel key/id arrays. Later duplicate
+/// keys update the value in place, preserving first insertion order (jq
+/// object construction semantics).
+pub fn ConstPool.add_object_ids(mut p: ConstPool, keys: [str], ids: [u64]) -> Result<u64, str> {
+    if keys.len() != ids.len() {
+        return .Err("Invalid constant id")
+    }
+    let ob = bj.value.ObjectBuilder.new()
+    let i: u64 = 0
+    while i < keys.len() {
+        let id = ids[i]
+        let v = match p.const_val(id) {
+            .Some(x) => x,
+            .None => return .Err("Invalid constant id"),
+        }
+        let k = bj.value.string_from_str(mut p.heap, keys[i])
+        match (try bj.value.object_builder_set(mut ob, p.heap, k, v)) {
+            .Ok(_) => {}
+            .Err(_) => return .Err("Object too big"),
+        }
+        i += 1
+    }
+    let obj = bj.value.object_finish(mut p.heap, ob)
+    .Ok(p.add(obj))
+}
+
