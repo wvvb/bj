@@ -801,3 +801,57 @@ Implemented under `src/jq/` plus CLI/runner wiring:
     optional `~/.jq` include (`optional:true`, `search:[home]`, `relpath:""`),
     then resolve dependencies iteratively (explicit frame stack, no Blood
     recursion): reverse import order, `search` metadata default `["."] +
+    library_paths` or single/array string values only, candidate order
+    `${spath}/${relpath}${suffix}`, `${spath}/${relpath}/jq/main${suffix}`,
+    `${spath}/${relpath}/${basename}${suffix}` with `.jq`/`.json` suffixes,
+    ENOENT-only candidate advance, non-ENOENT stat errors moving to the next
+    search dir, search chain expansion for `~/`, `.`, `$ORIGIN/` and relative
+    entries against `lib_origin` (`dirname(resolved)` for modules,
+    `prog_origin` for main). Data imports produce `STORE_GLOBAL` const
+    binders (raw sanitized string or all JSON values parsed into an array)
+    bound as both `<as>` and `<as>::<as>`; code imports dedup by canonical
+    resolved path with `loading` cycle detection (`circular import of
+    <path>`), parse via library parse with module locfile id `2+i`, recurse
+    deps with module dirname origin, `block_bind_self`, bind via
+    `block_bind_library` (empty namespace for include), and append loaded
+    library blocks in `lib_state` entry order before the program; final
+    `block_drop_unreferenced(block_join(libs, program))`. Errors use jq's
+    exact text/newlines (`module not found: ...`, `jq: error: ...\n`,
+    `jq: error loading data file <path>: <reason>\n`, optional imports
+    silently skipped except module syntax errors which still report).
+  - `LinkedProgram { arena, consts, program, errors, main_locfile,
+    module_locfiles }` exposes the linked IR and module locfiles (ids `2+i`).
+  - `load_module_meta(h, relpath, search_list, jq_origin) -> ModuleMetaResult`:
+    validates path, searches only the passed library dirs (no "."), reads
+    raw/sanitized source, parses as library, clones module metadata into `h`
+    (empty object when absent), appends `deps` (`block_take_imports`) and
+    `defs` (`block_list_funcs(..., false)`), preserving key order; validation,
+    missing-module and non-string errors match jq; unreadable/unparseable
+    files yield null (see deviation below).
+- `src/jq/compile.blood`: `report_at`/`expand_block`/`compile_tree` now take
+  the full locfile list (indexed by IR locfile id, main 0, `<builtin>` 1,
+  modules 2..) so unbound/break diagnostics inside module functions report
+  the module file/line/column. Added `jq_compile_linked(linked, args)`
+  (skips legacy re-prune/has-main because `load_program` already ran
+  `block_drop_unreferenced`; runs `builtins_bind` after linking, bytecode
+  compile and TCO optimize). Existing `jq_compile(ParseResult, args)` API is
+  unchanged for module-free tests.
+- `src/jq/native.blood`: `call` now declares `std.sys.Fs` and implements
+  `modulemeta/0` (string input -> `load_module_meta` using
+  `IoState.search_list` and optional `IoState.jq_origin`; non-string error
+  `modulemeta input module name must be a string`; result value/error/null).
+  `get_search_list`, `get_prog_origin`, `get_jq_origin` use the existing
+  `IoState` fields. `src/jq/vm.blood`: `Vm.next` declares `std.sys.Fs` for
+  native dispatch.
+- `src/jq/testrunner.blood`: `run_tests_text` compiles through
+  `load_program_str` + `jq_compile_linked` with `LinkOptions` carrying
+  `opts.lib_dirs` as search paths and origins unset (matching `jq_test.c`);
+  `IoState.search_list` gets the same dirs. Requires `std.sys.Fs` via
+  `Vm.next`/modulemeta. `src/main.blood`: `-L` arguments are converted with
+  `bj.jq.linker.jq_realpath` before entering `TestOptions.lib_dirs` (missing
+  paths keep the original string like reference); no-`-L` run-tests has an
+  empty search list like reference (defaults remain `default_search_list()`
+  for normal CLI M3). `--version`/`--run-tests` scope unchanged.
+- Tests: `src/jq/linker_tests.blood` (6 tests, MemFs/Env.Test/DecNumber,
+  no host IO or reference binary): exact `validate_relpath` errors,
+  `dirname`/defaults/`jq_realpath` (symlink + missing), module import/include
