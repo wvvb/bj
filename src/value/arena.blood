@@ -1485,3 +1485,70 @@ priv fn object_index_insert(
     build_chunked_object_index(mut h, node)
 }
 
+// Copies the flat object's entries into persistent chunks, optionally updating
+// one existing position and/or appending one entry at the end. Hashes are
+// materialized for previously hashless flat entries (and the appended key) so
+// every chunked entry obeys the indexed-object hash invariant.
+priv fn object_flat_to_chunked(
+    mut h: Heap,
+    flat: ObjectNode,
+    has_update: bool,
+    update_rel: u64,
+    update_val: Val,
+    has_append: bool,
+    append_key: Val,
+    append_val: Val,
+) -> (u64, u64) {
+    let old_hashed = flat.index_len > 0
+    let new_len = if has_append { flat.len + 1 } else { flat.len }
+    let chunks = (new_len + CHUNK_SIZE - 1) / CHUNK_SIZE
+    let root = obj_alloc_dir(mut h)
+    let c: u64 = 0
+    while c < chunks {
+        let cid = obj_alloc_chunk(mut h)
+        let base = c * CHUNK_SIZE
+        let s: u64 = 0
+        while s < CHUNK_SIZE {
+            let pos = base + s
+            if pos < new_len {
+                let e = if pos < flat.len {
+                    let orig = entry_at(h, flat.entry_off + pos)
+                    let oh = if old_hashed {
+                        orig.hash
+                    } else {
+                        hash_bytes(h, str_bytes_or_empty(h, orig.key))
+                    }
+                    if has_update && pos == update_rel {
+                        Entry { key: orig.key, value: update_val, hash: oh }
+                    } else {
+                        Entry { key: orig.key, value: orig.value, hash: oh }
+                    }
+                } else if has_append && pos == flat.len {
+                    let ah = hash_bytes(h, str_bytes_or_empty(h, append_key))
+                    Entry { key: append_key, value: append_val, hash: ah }
+                } else {
+                    Entry { key: Val.Null, value: Val.Null, hash: 0 }
+                }
+                h.obj_chunks[cid * CHUNK_SIZE + s] = e
+            }
+            s += 1
+        }
+        if chunks <= DIR_FANOUT {
+            h.obj_dirs[root + c] = cid
+        } else {
+            let group = c / DIR_FANOUT
+            let leaf_slot = c % DIR_FANOUT
+            if leaf_slot == 0 {
+                let leaf = obj_alloc_dir(mut h)
+                h.obj_dirs[root + group] = leaf
+            }
+            let leaf = h.obj_dirs.get_cloned(root + group) ?? DIR_EMPTY
+            if leaf != DIR_EMPTY {
+                h.obj_dirs[leaf + leaf_slot] = cid
+            }
+        }
+        c += 1
+    }
+    (root, new_len)
+}
+
