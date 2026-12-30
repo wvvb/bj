@@ -251,3 +251,61 @@ priv fn pr_palette_is_default(p: ColorPalette) -> bool {
         p.field_code == "1;34"
 }
 
+test "color palette defaults and parse_jq_colors" {
+    let def = default_palette()
+    assert pr_palette_is_default(def)
+
+    let r_none = parse_jq_colors(Option.None)
+    assert r_none.ok && pr_palette_is_default(r_none.palette)
+
+    let r_empty = parse_jq_colors(Option.Some(""))
+    assert r_empty.ok && pr_palette_is_default(r_empty.palette)
+
+    let r_one = parse_jq_colors(Option.Some("4;31"))
+    assert r_one.ok && r_one.palette.null_code == "4;31"
+    assert r_one.palette.false_code == "0;39" && r_one.palette.true_code == "0;39"
+    assert r_one.palette.number_code == "0;39" && r_one.palette.string_code == "0;32"
+    assert r_one.palette.array_code == "1;39" && r_one.palette.object_code == "1;39"
+    assert r_one.palette.field_code == "1;34"
+
+    let r_colon = parse_jq_colors(Option.Some(":"))
+    assert r_colon.ok && r_colon.palette.null_code == ""
+    assert r_colon.palette.false_code == "0;39" && r_colon.palette.field_code == "1;34"
+
+    let r_two = parse_jq_colors(Option.Some("::"))
+    assert r_two.ok && r_two.palette.null_code == "" && r_two.palette.false_code == ""
+    assert r_two.palette.true_code == "0;39" && r_two.palette.field_code == "1;34"
+
+    let r_zero_colon = parse_jq_colors(Option.Some("0:"))
+    assert r_zero_colon.ok && r_zero_colon.palette.null_code == "0"
+    assert r_zero_colon.palette.false_code == "0;39"
+
+    let r_zero_twocolon = parse_jq_colors(Option.Some("0::"))
+    assert r_zero_twocolon.ok && r_zero_twocolon.palette.null_code == "0"
+    assert r_zero_twocolon.palette.false_code == "" && r_zero_twocolon.palette.true_code == "0;39"
+
+    let r_all = parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8"))
+    assert r_all.ok && r_all.palette.null_code == "1" && r_all.palette.false_code == "2"
+    assert r_all.palette.true_code == "3" && r_all.palette.number_code == "4"
+    assert r_all.palette.string_code == "5" && r_all.palette.array_code == "6"
+    assert r_all.palette.object_code == "7" && r_all.palette.field_code == "8"
+
+    let r_mid_empty = parse_jq_colors(Option.Some("1:2:3:4:5:6::8"))
+    assert r_mid_empty.ok && r_mid_empty.palette.object_code == "" && r_mid_empty.palette.field_code == "8"
+
+    let r_7cols = parse_jq_colors(Option.Some(":::::::"))
+    assert r_7cols.ok && r_7cols.palette.field_code == "1;34"
+    assert r_7cols.palette.object_code == "" && r_7cols.palette.null_code == ""
+
+    let r_8cols = parse_jq_colors(Option.Some("::::::::"))
+    assert r_8cols.ok && r_8cols.palette.field_code == "1;34"
+    assert r_8cols.palette.object_code == "" && r_8cols.palette.null_code == ""
+
+    // Trailing empty slot is ignored (slot 7 stays default).
+    let r_trail = parse_jq_colors(Option.Some("1:2:3:4:5:6:7:"))
+    assert r_trail.ok && r_trail.palette.object_code == "7" && r_trail.palette.field_code == "1;34"
+    let r_trail2 = parse_jq_colors(Option.Some("1:2:3:4:5:6:7::"))
+    assert r_trail2.ok && r_trail2.palette.field_code == "1;34"
+    let r_trail3 = parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8:"))
+    assert r_trail3.ok && r_trail3.palette.field_code == "8"
+
