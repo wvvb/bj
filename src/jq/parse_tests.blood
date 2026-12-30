@@ -122,3 +122,67 @@ test "parser public API and result helpers" {
     }
 }
 
+test "parser parse_into reuses arena, constant pool and errors" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let arena = bj.jq.ir.IrArena.new()
+        let pool = bj.jq.ops.ConstPool.new()
+        let errors = bj.jq.locfile.CompileErrors.new()
+        let lf1 = bj.jq.locfile.LocFile.from_str("<a>", "$$x")
+        let p1 = parse_into(mut arena, mut pool, mut errors, lf1, false, 7)
+        assert errors.count() == 0
+        assert p1.first != bj.jq.ir.NONE
+        let load = bj.jq.ir.inst_next(arena, p1.first)
+        assert bj.jq.ir.inst_op(arena, load) == .Loadv
+        assert bj.jq.ir.inst_locfile_id(arena, load) == 7
+        let lloc = bj.jq.ir.inst_location(arena, load)
+        assert lloc.start == 0 && lloc.end == 2
+        let arena_len1 = bj.jq.ir.IrArena.len(arena)
+        let pool_len1 = bj.jq.ops.ConstPool.len(pool)
+        let lf2 = bj.jq.locfile.LocFile.from_str("<b>", "1+2")
+        let p2 = parse_into(mut arena, mut pool, mut errors, lf2, false, 8)
+        assert errors.count() == 0
+        assert bj.jq.ir.IrArena.len(arena) > arena_len1
+        assert bj.jq.ops.ConstPool.len(pool) > pool_len1
+        let load2 = bj.jq.ir.inst_next(arena, p2.first)
+        let slot = bj.jq.ir.inst_constant(arena, load2) ?? 0
+        assert (pool.dump_compact(slot) ?? "") == "3"
+        let lf3 = bj.jq.locfile.LocFile.from_str("<c>", "{")
+        let p3 = parse_into(mut arena, mut pool, mut errors, lf3, false, 9)
+        assert errors.count() == 1
+        assert p3.first == bj.jq.ir.NONE
+    }
+}
+
+test "parser binding: parameters, closures, shadowing and self reference" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        // def f(x): x; f(1)
+        let r = parse_str("def f(x): x; f(1)", "<top-level>")
+        assert r.is_ok()
+        let a = r.arena
+        let top = r.program.first
+        assert bj.jq.ir.inst_op(a, top) == .Top
+        let fcl = bj.jq.ir.inst_next(a, top)
+        let fcall = bj.jq.ir.inst_next(a, fcl)
+        assert bj.jq.ir.inst_op(a, fcl) == .ClosureCreate
+        assert bj.jq.ir.inst_symbol(a, fcl) == "f"
+        assert bj.jq.ir.inst_nformals(a, fcl) == 1
+        assert bj.jq.ir.inst_any_unbound(a, fcl) == 0
+        assert bj.jq.ir.inst_bound_by(a, fcl) == fcl
+        let param = bj.jq.ir.inst_arglist(a, fcl).first
+        assert bj.jq.ir.inst_op(a, param) == .ClosureParam
+        assert bj.jq.ir.inst_symbol(a, param) == "x"
+        assert bj.jq.ir.inst_bound_by(a, param) == param
+        let body = bj.jq.ir.inst_subfn(a, fcl).first
+        assert bj.jq.ir.inst_op(a, body) == .CallJq
+        assert bj.jq.ir.inst_symbol(a, body) == "x"
+        assert bj.jq.ir.inst_nactuals(a, body) == 0
+        assert bj.jq.ir.inst_bound_by(a, body) == param
+        assert bj.jq.ir.inst_op(a, fcall) == .CallJq
+        assert bj.jq.ir.inst_symbol(a, fcall) == "f"
+        assert bj.jq.ir.inst_nactuals(a, fcall) == 1
+        assert bj.jq.ir.inst_bound_by(a, fcall) == fcl
+        let lam = bj.jq.ir.inst_arglist(a, fcall).first
+        assert bj.jq.ir.inst_op(a, lam) == .ClosureCreate
+        assert bj.jq.ir.inst_symbol(a, lam) == "@lambda"
+        assert bj.jq.ir.inst_op(a, bj.jq.ir.inst_subfn(a, lam).first) == .Loadk
+
