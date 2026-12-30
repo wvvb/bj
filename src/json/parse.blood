@@ -633,3 +633,67 @@ priv fn top_is_array(p: Parser) -> bool {
     f.kind == FrameKind.Array
 }
 
+/// Saves object `key: next_val` into the top object builder.
+@inline
+priv fn attach_object_value(mut p: Parser, h: bj.value.Heap, key: bj.value.Val, value: bj.value.Val) -> bool {
+    let idx = p.obj_builders.len() - 1
+    match (try bj.value.object_builder_set(mut p.obj_builders[idx], h, key, value)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Mirrors `parse_token` for the six JSON structural characters.
+@overflow(wrap)
+priv fn parse_token(mut p: Parser, mut h: bj.value.Heap, ch: u8) -> Option<ParseError> {
+    if ch == ',' {
+        if !p.have_next {
+            return .Some(parse_error(p, "Expected value before ','", false))
+        }
+        if p.frames.len() == 0 && p.key_entries == 0 {
+            return .Some(parse_error(p, "',' not as part of an object or array", false))
+        }
+        let fi = p.frames.len() - 1
+        let f = p.frames[fi]
+        if f.kind == FrameKind.Array {
+            p.arr_stage.push(p.next_val)
+            p.have_next = false
+            return .None
+        }
+        if f.kind == FrameKind.Object && f.has_key {
+            if !attach_object_value(mut p, h, f.key, p.next_val) {
+                return .Some(parse_error(p, "Objects must consist of key:value pairs", false))
+            }
+            p.frames[fi].has_key = false
+            p.frames[fi].key = bj.value.Val.Null
+            if p.key_entries > 0 {
+                p.key_entries -= 1
+            }
+            p.have_next = false
+            return .None
+        }
+        return .Some(parse_error(p, "Objects must consist of key:value pairs", false))
+    }
+    if ch == ':' {
+        if !p.have_next {
+            return .Some(parse_error(p, "Expected string key before ':'", false))
+        }
+        let top_obj = false
+        if p.frames.len() > 0 {
+            let fi = p.frames.len() - 1
+            let f = p.frames[fi]
+            if f.kind == FrameKind.Object && !f.has_key {
+                top_obj = true
+            }
+        }
+        if !top_obj {
+            return .Some(parse_error(p, "':' not as part of an object", false))
+        }
+        let is_str = match p.next_val {
+            .Str(_) => true,
+            _ => false,
+        }
+        if !is_str {
+            return .Some(parse_error(p, "Object keys must be strings", false))
+        }
+        let fi = p.frames.len() - 1
