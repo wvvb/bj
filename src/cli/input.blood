@@ -59,3 +59,62 @@
 /// heap between complete top-level values is safe.
 namespace bj.cli.input
 
+/// Parsing modes selected by CLI flags (jq `--raw-input`, `-s`, `--seq`,
+/// `--stream`, `--stream-errors`). Raw input ignores the parser flags like
+/// main.c's `jq_util_input_set_parser(input_state, NULL, ...)`.
+@derive(Copy, Eq)
+pub struct InputConfig {
+    pub raw_input: bool
+    pub slurp: bool
+    pub seq: bool
+    pub stream: bool
+    pub stream_errors: bool
+}
+
+pub fn InputConfig.new() -> InputConfig {
+    InputConfig {
+        raw_input: false,
+        slurp: false,
+        seq: false,
+        stream: false,
+        stream_errors: false,
+    }
+}
+
+/// `jv_parser_new` flags for this config (`--stream-errors` implies stream).
+pub fn InputConfig.parser_flags(c: InputConfig) -> u64 {
+    let f: u64 = 0
+    if c.seq {
+        f = f | bj.json.PARSE_SEQ
+    }
+    if c.stream || c.stream_errors {
+        f = f | bj.json.PARSE_STREAMING
+    }
+    if c.stream_errors {
+        f = f | bj.json.PARSE_STREAM_ERRORS
+    }
+    f
+}
+
+/// One pull from the input pipeline. See the module docs for error ownership.
+pub enum InputOutcome {
+    Value(bj.value.Val)
+    /// Fatal parser error text (after `jq: parse error: `).
+    ParseError(str)
+    /// Recoverable `--seq` parser error text (after `jq: ignoring parse error: `).
+    IgnoredParseError(str)
+    Eof
+}
+
+priv const SRC_NONE: u8 = 0
+priv const SRC_STDIN: u8 = 1
+priv const SRC_FILE: u8 = 2
+
+/// jq `util.c` fgets buffer: `sizeof(buf) = 4096`, `max_gets_len = 4092`,
+/// so `fgets` reads at most `max_gets_len - 1 = 4091` bytes per call.
+priv const READ_CHUNK_MAX: u64 = 4091
+
+/// Buffered source read size. Logical input chunks still follow fgets
+/// semantics (4091 bytes or through the first newline).
+priv const READ_BUF_SIZE: u64 = 262144
+
