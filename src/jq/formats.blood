@@ -308,3 +308,59 @@ priv fn sh_escape_one(
     }
 }
 
+priv fn format_sh(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let out = std.bytes.Bytes.new()
+    if bj.value.kind(input) == .Array {
+        let n = bj.value.array_len(h, input) ?? 0
+        let i: u64 = 0
+        while i < n {
+            if i > 0 {
+                out.push_byte(' ')
+            }
+            let x = bj.value.array_get(h, input, i) ?? bj.value.Val.Null
+            match sh_escape_one(mut out, mut h, x) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e),
+            }
+            i += 1
+        }
+    } else {
+        match sh_escape_one(mut out, mut h, input) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(bj.value.string_from_bytes(mut h, out.view_of()))
+}
+
+priv fn format_base64(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let tv = bj.jq.native_util.tostring_val(mut h, input)
+    let raw = bj.jq.native_util.copy_string_bytes(h, tv)
+    let bytes = raw.view_of()
+    let out = std.bytes.Bytes.new()
+    let len = bytes.len()
+    let i: u64 = 0
+    while i < len {
+        let n = if len - i >= 3 { 3u64 } else { len - i }
+        let code: u64 = (bytes[i].to_u64() << 16) |
+            (if n > 1 { bytes[i + 1].to_u64() << 8 } else { 0 }) |
+            (if n > 2 { bytes[i + 2].to_u64() } else { 0 })
+        let c0 = B64_ENCODE[(code >> 18) & 0x3F]
+        let c1 = B64_ENCODE[(code >> 12) & 0x3F]
+        let c2 = if n >= 2 { B64_ENCODE[(code >> 6) & 0x3F] } else { '=' }
+        let c3 = if n >= 3 { B64_ENCODE[code & 0x3F] } else { '=' }
+        out.push_byte(c0)
+        out.push_byte(c1)
+        out.push_byte(c2)
+        out.push_byte(c3)
+        i += 3
+    }
+    .Ok(bj.value.string_from_bytes(mut h, out.view_of()))
+}
+
