@@ -515,3 +515,21 @@ test "vm pinned constants reset_to and copy-on-write across documents" {
             .Err(_) => {}
         }
         let c2 = bj.jq.compile.jq_compile(move parsed, args)
+        assert c2.is_ok()
+        let vm = Vm.new(move c2.program)
+        let heap = bj.value.Heap.new()
+        let mark = vm.pin_constants(mut heap)
+        assert bj.value.Heap.pin_mark(heap) == mark
+        let pinned_bytes = bj.value.Heap.byte_len(heap)
+        let expected = "[[99,98,7,1],0,39,-1,1,77,1,4,\"abc\",\"abc!\",1.2300,1.0000000000000000000000000001]"
+        let i: u64 = 0
+        while i < 3 {
+            let input = vmt_parse(mut heap, "null")
+            vm.start(input)
+            let out = vmt_collect_outs(mut vm, mut heap)
+            assert out == expected
+            bj.value.Heap.reset_to(mut heap, mark)
+            assert bj.value.Heap.mark(heap) == mark
+            assert bj.value.Heap.byte_len(heap) == pinned_bytes
+            i += 1
+        }
