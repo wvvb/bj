@@ -62,3 +62,62 @@ priv fn lt_all_msgs(cr: bj.jq.compile.CompileResult) -> str {
     out
 }
 
+priv fn lt_parse_json(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let bytes = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(bytes.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn lt_value_text(h: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(v) == .String {
+        match (try bj.value.string_to_str(h, v)) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    } else {
+        bj.jq.ops.dump_compact(h, v)
+    }
+}
+
+priv fn lt_eval(src: str, input_json: str, opts: LinkOptions) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cr = lt_compile(src, opts)
+    if !cr.is_ok() {
+        return "C:${lt_all_msgs(cr)}"
+    }
+    let heap = bj.value.Heap.new()
+    let input = lt_parse_json(mut heap, input_json)
+    let vm = bj.jq.vm.Vm.new(move cr.program)
+    vm.start(input)
+    let io = bj.jq.native.IoState.none()
+    let outs = ""
+    let running = true
+    while running {
+        match vm.next(mut heap, mut io) {
+            .Value(v) => {
+                if outs.len() > 0 {
+                    outs.push(";")
+                }
+                outs.push(bj.jq.ops.dump_compact(heap, v))
+            }
+            .Done => {
+                running = false
+                return "V:${outs}|DONE"
+            }
+            .Error(e) => {
+                running = false
+                return "V:${outs}|ERR:${lt_value_text(heap, e.payload)}"
+            }
+            .Halted => {
+                running = false
+                return "V:${outs}|HALT"
+            }
+        }
+    }
+    "V:${outs}|DONE"
+}
+
