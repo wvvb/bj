@@ -1195,3 +1195,70 @@ test "parser literal fast path semantics and delimiter splits" {
         assert pt_assert_chunks(mut h, b"true\x00z", 0, chunks)?.view_of() ==
             b"ERR:Invalid literal at EOF at line 1, column 6\n"
 
+        // Trailing literals/numbers at EOF.
+        let eof_cases: Vec<[u8]> = [
+            b"42", b"true", b"false", b"null", b"-1.5", b"tru", b"1e",
+        ]
+        for inp in eof_cases {
+            let out = pt_assert_chunks(mut h, inp, 0, chunks)?
+            assert out.view_of().len() > 0
+        }
+        let e_tru = pt_error_for(mut h, b"tru")
+        assert e_tru.jq_message() == "Invalid literal at EOF at line 1, column 3"
+
+        // Invalid literal/number diagnostics stay at the same position when
+        // the delimiter is in-slice (fallback path) or at EOF.
+        assert pt_assert_chunks(mut h, b"[tru ]", 0, chunks)?.view_of() ==
+            b"ERR:Invalid literal at line 1, column 5\n"
+        let e_num = pt_error_for(mut h, b"[1,\n2e ]")
+        assert e_num.message == "Invalid numeric literal"
+        assert e_num.jq_message() == "Invalid numeric literal at line 2, column 3"
+        assert pt_assert_chunks(mut h, b"[1,\n2e ]", 0, chunks)?.view_of() ==
+            b"ERR:Invalid numeric literal at line 2, column 3\n"
+
+        // Duplicate-value separator error position, including adjacent tokens.
+        assert pt_assert_chunks(mut h, b"[1 2]", 0, chunks)?.view_of() ==
+            b"ERR:Expected separator between values at line 1, column 5\n"
+        let adjacent: Vec<[u8]> = [
+            b"[1\"x\"]",
+            b"[true false]",
+            b"[1[2]]",
+            b"1[2]",
+            b"1{\"a\":2}",
+            b"{\"a\":1:2}",
+            b"{\"a\":1,}",
+            b"[1,2",
+            b"{\"a\":true",
+            b"[null,true,false]",
+            b"[1,2,3]",
+            b"{\"a\":1,\"b\":2}",
+        ]
+        for inp in adjacent {
+            let out = pt_assert_chunks(mut h, inp, 0, chunks)?
+            assert out.view_of().len() > 0
+        }
+
+        // Long literal runs around SIMD/chunk edges.
+        let longlit = std.bytes.Bytes.with_capacity(64)
+        longlit.push_byte('[')
+        let j: u64 = 0
+        while j < 40 {
+            longlit.push_byte('1')
+            j += 1
+        }
+        longlit.push_bytes(b",2]")
+        let long_full = pt_assert_chunks(mut h, longlit.view_of(), 0, chunks)?
+        assert long_full.view_of().len() > 0
+        let badlong = std.bytes.Bytes.with_capacity(64)
+        badlong.push_byte('[')
+        j = 0
+        while j < 40 {
+            badlong.push_byte('t')
+            j += 1
+        }
+        badlong.push_byte(']')
+        let bad_full = pt_assert_chunks(mut h, badlong.view_of(), 0, chunks)?
+        assert bad_full.view_of().len() > 0
+    }
+}
+
