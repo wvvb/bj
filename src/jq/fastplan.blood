@@ -1794,3 +1794,60 @@ priv fn scan_range(
                 x_seen = true
                 pc += 3
             }
+            .Loadvn => {
+                return .None
+            }
+            .Storev => {
+                return .None
+            }
+            .Index => {
+                if pc + 1 > end || stack.len() < 2 {
+                    return .None
+                }
+                let target = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                let key = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                let base_id = match tok_expr(p, mut b, target) { .Some(x) => x, .None => return .None }
+                let base_opt = tok_opt(b, target)
+                match key {
+                    .Raw(slot) => {
+                        let kv = match p.consts.const_val(slot) { .Some(v) => v, .None => return .None }
+                        if bj.value.kind(kv) == .String {
+                            let id = b_add(mut b, .FieldStr { base: base_id, slot: slot, opt: false }, base_opt)
+                            stack.push(.E(id))
+                        } else {
+                            let cid = b_add(mut b, .Const { slot: slot }, false)
+                            let id = b_add(mut b, .FieldIdx { base: base_id, idx: cid, opt: false }, base_opt)
+                            stack.push(.E(id))
+                        }
+                    }
+                    .E(kid) => {
+                        if b_opt(b, kid) {
+                            return .None
+                        }
+                        let id = b_add(mut b, .FieldIdx { base: base_id, idx: kid, opt: false }, base_opt)
+                        stack.push(.E(id))
+                    }
+                }
+                pc += 1
+            }
+            .IndexOpt => {
+                if pc + 1 > end || stack.len() < 2 {
+                    return .None
+                }
+                let target = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                let key = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                let base_id = match tok_expr(p, mut b, target) { .Some(x) => x, .None => return .None }
+                let res_opt = true
+                match key {
+                    .Raw(slot) => {
+                        let kv = match p.consts.const_val(slot) { .Some(v) => v, .None => return .None }
+                        if bj.value.kind(kv) == .String {
+                            let id = b_add(mut b, .FieldStr { base: base_id, slot: slot, opt: true }, res_opt)
+                            stack.push(.E(id))
+                        } else {
+                            let cid = b_add(mut b, .Const { slot: slot }, false)
+                            let id = b_add(mut b, .FieldIdx { base: base_id, idx: cid, opt: true }, res_opt)
+                            stack.push(.E(id))
+                        }
+                    }
+                    .E(kid) => {
