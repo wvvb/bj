@@ -246,3 +246,64 @@ priv fn cache_find(cache: RegexCache, pat: [u8], options: u32) -> Option<u64> {
     .None
 }
 
+/// Looks up or compiles `regex` under the cache key `(pattern bytes, options)`
+/// and refreshes its LRU stamp. Returns the slot index.
+priv fn ensure_regex(
+    mut cache: RegexCache,
+    h: bj.value.Heap,
+    regex: bj.value.Val,
+    options: u32,
+) -> Result<u64, str> needs { bj.ffi.onig.Onig } {
+    let pat = bj.value.string_bytes(h, regex) ?? b""
+    match cache_find(cache, pat, options) {
+        .Some(slot) => {
+            if cache.clock < 0xFFFFFFFFFFFFFFFF {
+                cache.clock += 1
+            }
+            let stamp = cache.clock
+            cache.entries[slot].stamp = stamp
+            return .Ok(slot)
+        }
+        .None => {}
+    }
+    let regex_ptr = match compile_pattern(pat, options) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let cap_i = bj.ffi.onig.Onig.bj_onig_num_captures(regex_ptr)
+    let group_slots: u64 = if cap_i > 0 { cap_i.to_u64() + 1 } else { 1 }
+    let names = Vec.with_capacity<str>(group_slots)
+    let i: u64 = 0
+    while i < group_slots {
+        names.push("")
+        i += 1
+    }
+    let mut_names = names
+    let has_names = false
+    let total = bj.ffi.onig.Onig.bj_onig_names_size(regex_ptr)
+    if total > 0 {
+        let buf = std.Vec.zeroed_u8(total)
+        let nslice = buf.slice_mut(0, total)
+        let got = bj.ffi.onig.Onig.bj_onig_names_fill(regex_ptr, mut nslice)
+        if got == total {
+            let pos: u64 = 0
+            let scanning = true
+            while scanning && pos + 8 <= total {
+                let g = read_u32_le(nslice, pos)
+                let l = read_u32_le(nslice, pos + 4)
+                let payload = pos + 8
+                if l > total - payload {
+                    scanning = false
+                } else {
+                    if g >= 1 && g < group_slots {
+                        let nm = std.text.from_utf8_lossy(nslice[payload..payload + l])
+                        mut_names[g] = nm
+                        has_names = true
+                    }
+                    pos = payload + l
+                }
+            }
+        }
+    }
+    let pat_str = std.text.from_utf8_lossy(pat)
+    if cache.clock < 0xFFFFFFFFFFFFFFFF {
