@@ -1,0 +1,62 @@
+/// jq 1.8.2 compatible incremental strict JSON parser.
+///
+/// Mirrors the byte-level state machine in `src/jv_parse.c`: default,
+/// streaming (`JV_PARSE_STREAMING`), streaming error events
+/// (`JV_PARSE_STREAM_ERRORS`), and JSON text sequence (`JV_PARSE_SEQ`).
+/// BOM stripping at stream start, JSON whitespace set, string
+/// escape/surrogate rules with jq's UTF-8 sanitization, decNumber-backed
+/// numeric literal acceptance (including jq's NUL-truncated C-string quirk),
+/// exact error messages and line/column positions, the 10000-entry parse
+/// stack limit (counting pending object key entries, like jq), streaming
+/// `[path, value]` / `[path]` events, `--stream-errors` error events, and
+/// `--seq` RS framing/error recovery all follow jq.
+///
+/// Public API (namespace `bj.json`):
+/// * `Parser.new() -> Parser` (flags 0) and
+///   `Parser.new_with_flags(flags: u64) -> Parser`.
+///   Flag bits: `PARSE_SEQ = 1`, `PARSE_STREAMING = 2`,
+///   `PARSE_STREAM_ERRORS = 4` (`STREAM_ERRORS` is ignored unless
+///   `STREAMING` is set, like `jv_parse.c`).
+/// * `Parser.feed(bytes: [u8])` appends input; `Parser.finish()` marks EOF.
+/// * `Parser.remaining(p) -> u64`: unread buffered bytes (for the CLI's
+///   `jv_parser_remaining`-style chunk feeding).
+/// * `Parser.next(h) -> ParseOutcome`: parses one complete top-level JSON
+///   value (or streaming event) from the buffered stream, leaving remaining
+///   bytes for later calls. Returns `.NeedMore` while incomplete, `.Eof` when
+///   no further values remain (after `finish`), or `.Error(ParseError)`.
+///   With `PARSE_STREAM_ERRORS`, scan/EOF parse errors are returned as
+///   `.Value` arrays `[message_with_position, path]` and parsing may continue
+///   on the next chunk, matching jq. Without streaming, `.Error` is terminal;
+///   in `--seq` mode errors are recoverable and `next` continues from the
+///   parser's remaining bytes after returning `.Error`.
+/// * `ParseError` fields: `message` (jq message without location suffix),
+///   `line`, `column` (jq's 1-based line, 0-at-newline/byte-counted column),
+///   `offset` (0-based input bytes consumed, including a stripped BOM),
+///   `at_eof` (jq appends ` at EOF`), `has_position` (`Malformed BOM` has no
+///   location suffix), `resync` (jq's ` (need RS to resync)` suffix in
+///   `--seq` mode). `ParseError.jq_message()` renders the exact string jq
+///   puts after `jq: parse error: ` / `jq: ignoring parse error: `.
+///
+/// The parser keeps partial token bytes, an explicit container/key frame
+/// stack plus arena builders, and the unread suffix of the input buffer, so
+/// resuming after `.NeedMore` never reparses earlier bytes and no recursion
+/// on JSON depth is used. Values/events are built in the supplied `Heap`;
+/// callers may reset that heap between complete top-level values/events, but
+/// not while a single value is incomplete. Streaming paths are stored as
+/// owned strings and indices, not heap handles, so repeated events are safe.
+namespace bj.json
+
+pub const PARSE_SEQ: u64 = 1
+pub const PARSE_STREAMING: u64 = 2
+pub const PARSE_STREAM_ERRORS: u64 = 4
+pub const JV_PARSE_SEQ: u64 = 1
+pub const JV_PARSE_STREAMING: u64 = 2
+pub const JV_PARSE_STREAM_ERRORS: u64 = 4
+/// Internal CLI recovery mode (not a jq flag bit): after a non-seq scan
+/// error, discard the remainder of the fed chunk and reset parser state like
+/// jq's parser while keeping line/column, so repeated `next` calls continue
+/// on subsequent chunks (needed for `input` builtin retries after an error).
+/// `Parser.new()` does not set this bit, preserving the poison-on-error
+/// contract of the existing default parser API.
+pub const PARSE_RECOVER: u64 = 8
+
