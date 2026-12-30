@@ -1095,3 +1095,68 @@ pub fn array_concat(mut h: Heap, a: Val, b: Val) -> Val fails { ValueError } {
         while j < blen {
             let x = array_get(h, b, j) ?? fail ValueError.NotArray
             h.array_grow[ba.off + alen + j] = x
+            j += 1
+        }
+        h.array_backings[na.backing].len = total
+        let new_node = h.array_nodes.len()
+        h.array_nodes.push(ArrayNode { backing: na.backing, start: 0, len: total })
+        return Val.Arr(new_node)
+    }
+    let cap = array_grow_cap_for(total)
+    let off = array_alloc_grow(mut h, cap)
+    let i: u64 = 0
+    while i < alen {
+        let x = array_get(h, a, i) ?? fail ValueError.NotArray
+        h.array_grow[off + i] = x
+        i += 1
+    }
+    let j: u64 = 0
+    while j < blen {
+        let x = array_get(h, b, j) ?? fail ValueError.NotArray
+        h.array_grow[off + alen + j] = x
+        j += 1
+    }
+    let new_backing = h.array_backings.len()
+    h.array_backings.push(ArrayBacking { off, len: total, cap, layout: ArrayLayout.Grow })
+    let new_node = h.array_nodes.len()
+    h.array_nodes.push(ArrayNode { backing: new_backing, start: 0, len: total })
+    Val.Arr(new_node)
+}
+
+pub fn array_set(mut h: Heap, arr: Val, index: i64, val: Val) -> Val fails { ValueError } {
+    let node = match arr {
+        .Arr(idx) => array_node_at(h, idx) ?? fail ValueError.NotArray,
+        _ => fail ValueError.NotArray,
+    }
+    if node.len > 9223372036854775807 {
+        fail ValueError.ArrayIndexTooLarge
+    }
+    let len_i = node.len.to_i64()
+    let idx = index
+    if idx < 0 {
+        if index < -len_i {
+            fail ValueError.ArrayIndexOutOfBounds
+        }
+        idx = len_i + index
+    }
+    if idx > MAX_ARRAY_INDEX.to_i64() {
+        fail ValueError.ArrayIndexTooLarge
+    }
+    let idx_u = idx.to_u64()
+    if idx_u < node.len {
+        if node.len >= PROMOTE_LEN {
+            let backing = backing_at(h, node.backing)
+            if node.start == 0 && backing.layout == .Chunked {
+                let new_root = array_chunked_update(mut h, backing, idx_u, val)
+                let new_backing = h.array_backings.len()
+                h.array_backings.push(ArrayBacking { off: new_root, len: backing.len, cap: 0, layout: ArrayLayout.Chunked })
+                let new_node = h.array_nodes.len()
+                h.array_nodes.push(ArrayNode { backing: new_backing, start: 0, len: node.len })
+                return Val.Arr(new_node)
+            }
+            if node.len <= MAX_CHUNKED_ENTRIES {
+                let new_root = array_build_with_update(mut h, arr, node, idx_u, val)
+                let new_backing = h.array_backings.len()
+                h.array_backings.push(ArrayBacking { off: new_root, len: node.len, cap: 0, layout: ArrayLayout.Chunked })
+                let new_node = h.array_nodes.len()
+                h.array_nodes.push(ArrayNode { backing: new_backing, start: 0, len: node.len })
