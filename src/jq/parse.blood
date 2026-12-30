@@ -2572,3 +2572,83 @@ priv fn apply_action(
     act_pattern_dict(rule, base, blocks, texts, nulls, locs, yyloc, mut arena, mut pool, mut errors, lf, locfile_id)
 }
 
+priv fn run_parser(
+    mut arena: bj.jq.ir.IrArena,
+    mut consts: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    lf: bj.jq.locfile.LocFile,
+    locfile_id: i64,
+) -> bj.jq.ir.Block needs { bj.ffi.decnumber.DecNumber } {
+    let lx = bj.jq.lex.Lexer.from_locfile(lf)
+    let states = Vec.new<i32>()
+    let blocks = Vec.new<bj.jq.ir.Block>()
+    let texts = Vec.new<str>()
+    let nulls = Vec.new<bool>()
+    let locs = Vec.new<bj.jq.locfile.Location>()
+    states.push(0)
+    blocks.push(bj.jq.ir.gen_noop())
+    texts.push("")
+    nulls.push(false)
+    locs.push(bj.jq.locfile.Location { start: 0, end: 0 })
+    let state: i32 = 0
+    let yychar: i32 = -2
+    let look_blk = bj.jq.ir.gen_noop()
+    let look_text = ""
+    let look_null = false
+    let look_loc = bj.jq.locfile.Location { start: 0, end: 0 }
+    let errstatus: i32 = 0
+    let erange1 = bj.jq.locfile.Location { start: 0, end: 0 }
+    let answer = bj.jq.ir.gen_noop()
+    let running = true
+    while running {
+        if state == YYFINAL {
+            running = false
+            continue
+        }
+        let rule: i32 = 0
+        let do_err = false
+        let yyp = tget(TBL_YYPACT, state.to_u64())
+        if yyp != YYPACT_NINF {
+            if yychar == -2 {
+                let t = lex_next_token(mut lx, mut errors, lf)
+                yychar = t.sym
+                look_blk = bj.jq.ir.gen_noop()
+                look_text = t.text
+                look_null = t.is_null
+                look_loc = t.loc
+            }
+            let yytoken = if yychar <= 0 { 0 } else { yychar }
+            let idx = yyp + yytoken
+            if idx < 0 || idx > YYLAST || tget(TBL_YYCHECK, idx.to_u64()) != yytoken {
+                let d = tget(TBL_YYDEFACT, state.to_u64())
+                if d == 0 {
+                    do_err = true
+                } else {
+                    rule = d
+                }
+            } else {
+                let act = tget(TBL_YYTABLE, idx.to_u64())
+                if act > 0 {
+                    if errstatus != 0 {
+                        errstatus -= 1
+                    }
+                    state = act
+                    blocks.push(look_blk)
+                    texts.push(look_text)
+                    nulls.push(look_null)
+                    locs.push(look_loc)
+                    states.push(act)
+                    yychar = -2
+                    look_blk = bj.jq.ir.gen_noop()
+                    look_text = ""
+                    look_null = false
+                    continue
+                }
+                if act == YYTABLE_NINF {
+                    do_err = true
+                } else {
+                    rule = 0 - act
+                }
+            }
+        } else {
+            let d = tget(TBL_YYDEFACT, state.to_u64())
