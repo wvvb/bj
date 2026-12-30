@@ -259,3 +259,51 @@ test "vm constant materialization, identity and reset across documents" {
             i += 1
         }
 
+    }
+}
+
+test "vm deep values through recursion and pipes" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let src = "def depth: if type == \"array\" then (.[0] | depth) + 1 else 0 end; depth"
+        let nested = ""
+        let i: u64 = 0
+        while i < 300 {
+            nested.push("[")
+            i += 1
+        }
+        nested.push("1")
+        i = 0
+        while i < 300 {
+            nested.push("]")
+            i += 1
+        }
+        assert vmt_run(src, nested) == "V:300|DONE"
+    }
+}
+
+test "vm persistent aliasing, slices, concat and backtracking collect" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run(". as $$x | ($$x | .[0] = 9), $$x", "[1,2]") == "V:[9,2];[1,2]|DONE"
+        assert vmt_run(". as $$x | ($$x | .a = 9), $$x", "{\"a\":1,\"b\":2}") ==
+            "V:{\"a\":9,\"b\":2};{\"a\":1,\"b\":2}|DONE"
+        assert vmt_run(". as $$x | ($$x | .a.b = 9), $$x", "{\"a\":{\"b\":1}}") ==
+            "V:{\"a\":{\"b\":9}};{\"a\":{\"b\":1}}|DONE"
+        assert vmt_run("[1,2,3] as $$x | ($$x + [4]), $$x", "null") == "V:[1,2,3,4];[1,2,3]|DONE"
+        assert vmt_run("[1,2,3] as $$x | ($$x[1:3] | .[0] = 9), $$x", "null") == "V:[9,3];[1,2,3]|DONE"
+        assert vmt_run("[1,2,3] as $$x | ($$x[1:3] + [9]), $$x", "null") == "V:[2,3,9];[1,2,3]|DONE"
+        assert vmt_run("[range(30)] as $$x | ($$x[10:20] | .[3] = 99) as $$s | [$$s[3], $$x[13], ($$x|length)]", "null") ==
+            "V:[99,13,30]|DONE"
+        assert vmt_run("reduce range(40) as $$i ({}; .[\"k\\($$i)\"] = $$i) as $$o | ($$o | .k0 = 99) as $$m | [$$m.k0, $$o.k0, ($$m|length), ($$o|length)]", "null") ==
+            "V:[99,0,40,40]|DONE"
+        assert vmt_run("reduce range(40) as $$i ({}; .[\"k\\($$i)\"] = $$i) as $$o | ($$o | .z = 99) as $$m | [$$m.z, ($$m|keys_unsorted|.[-1]), ($$m|keys_unsorted|.[0]), ($$m|length), ($$o|length)]", "null") ==
+            "V:[99,\"z\",\"k0\",41,40]|DONE"
+        assert vmt_run("[range(40)] as $$a | ($$a | .[5] = 99) as $$b | [$$b[5], $$a[5], ($$a|length), ($$b|length)]", "null") ==
+            "V:[99,5,40,40]|DONE"
+        assert vmt_run("[(1,2,3)]", "null") == "V:[1,2,3]|DONE"
+        assert vmt_run("[range(4)]", "null") == "V:[0,1,2,3]|DONE"
+        assert vmt_run("[range(3) | . * 2]", "null") == "V:[0,2,4]|DONE"
+        assert vmt_run("[.[] | select(. > 1)]", "[1,2,3]") == "V:[2,3]|DONE"
+        assert vmt_run("map(.+1)", "[1,2]") == "V:[2,3]|DONE"
+    }
+}
+
