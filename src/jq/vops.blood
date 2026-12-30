@@ -321,3 +321,73 @@ pub fn jv_set(
         let start = if s.start < 0 {
             0u64
         } else if s.start > ilen {
+            len
+        } else {
+            s.start.to_u64()
+        }
+        let end = if s.end < 0 {
+            0u64
+        } else if s.end > ilen {
+            len
+        } else {
+            s.end.to_u64()
+        }
+        let vlen = bj.value.array_len(h, v) ?? 0
+        let ob = bj.value.ArrayBuilder.new()
+        let i: u64 = 0
+        while i < start {
+            bj.value.ArrayBuilder.push(mut ob, bj.value.array_get(h, base, i) ?? bj.value.Val.Null)
+            i += 1
+        }
+        let j: u64 = 0
+        while j < vlen {
+            bj.value.ArrayBuilder.push(mut ob, bj.value.array_get(h, v, j) ?? bj.value.Val.Null)
+            j += 1
+        }
+        let k2: u64 = end
+        while k2 < len {
+            bj.value.ArrayBuilder.push(mut ob, bj.value.array_get(h, base, k2) ?? bj.value.Val.Null)
+            k2 += 1
+        }
+        return .Ok(bj.value.array_finish(mut h, ob))
+    }
+    if kk == .Object && tk == .String {
+        return .Err("Cannot update string slices")
+    }
+    let kname = bj.value.type_name(k)
+    let tname = bj.value.type_name(t)
+    .Err("Cannot update field at ${kname} index of ${tname}")
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+/// Iterative `jv_getpath`.
+pub fn jv_getpath(
+    mut h: bj.value.Heap,
+    root0: bj.value.Val,
+    path: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(path) != .Array {
+        return .Err("Path must be specified as an array")
+    }
+    let n = bj.value.array_len(h, path) ?? 0
+    if n > MAX_PATH_DEPTH {
+        return .Err("Path too deep")
+    }
+    let cur = root0
+    let i: u64 = 0
+    while i < n {
+        let k = bj.value.array_get(h, path, i) ?? bj.value.Val.Null
+        match jv_get(mut h, cur, k) {
+            .Ok(v) => {
+                cur = v
+            }
+            .Err(e) => return .Err(e),
+        }
+        i += 1
+    }
+    .Ok(cur)
+}
+
