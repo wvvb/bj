@@ -67,3 +67,60 @@ priv fn lt_tok_at(src: [u8], index: u64) -> Token needs { bj.ffi.decnumber.DecNu
     found
 }
 
+test "token display names match bison yytname spellings" {
+    assert token_display_name(.Eof) == "end of file"
+    assert token_display_name(.InvalidCharacter) == "INVALID_CHARACTER"
+    assert token_display_name(.Ident) == "IDENT"
+    assert token_display_name(.Field) == "FIELD"
+    assert token_display_name(.Binding) == "BINDING"
+    assert token_display_name(.Literal) == "LITERAL"
+    assert token_display_name(.Format) == "FORMAT"
+    assert token_display_name(.Rec) == ".."
+    assert token_display_name(.Catch) == "catch"
+    assert token_display_name(.End) == "end"
+    assert token_display_name(.Loc) == "$$__loc__"
+    assert token_display_name(.Alternation) == "?//"
+    assert token_display_name(.SetDefinedOr) == "//="
+    assert token_display_name(.Pipe) == "'|'"
+    assert token_display_name(.Comma) == "','"
+    assert token_display_name(.RBracket) == "']'"
+    assert token_display_name(.LBracket) == "'['"
+    assert token_display_name(.LBrace) == "'{'"
+    assert token_display_name(.Percent) == "'%'"
+    assert token_display_name(.Colon) == "':'"
+    assert token_display_name(.Dollar) == "'$$'"
+    assert token_display_name(.QqStringInterpStart) == "QQSTRING_INTERP_START"
+}
+
+test "keywords, identifiers, bindings, fields and formats" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let sig = lt_sig(b"if ifx as asx def module import include then else elif end and or reduce foreach try catch label break true null $__loc__ $__loc__x $a::b a::b::c .foo_bar9 @base64 @1 @a_b")
+        assert sig ==
+            "if IDENT(ifx) as IDENT(asx) def module import include then else elif end and or reduce foreach try catch label break IDENT(true) IDENT(null) $$__loc__ BINDING(__loc__x) BINDING(a::b) IDENT(a::b::c) FIELD(foo_bar9) FORMAT(base64) FORMAT(1) FORMAT(a_b) end of file"
+        assert lt_sig(b"$ $1 $a:: a::") ==
+            "'$$' '$$' LITERAL(1) BINDING(a) ':' ':' IDENT(a) ':' ':' end of file"
+        assert lt_sig(b".foo?") == "FIELD(foo) '?' end of file"
+        assert lt_sig(b"@") == "INVALID_CHARACTER end of file"
+        // Keywords only win ties; a longer identifier stays IDENT.
+        assert lt_sig(b"if0 include5 reduce_") == "IDENT(if0) IDENT(include5) IDENT(reduce_) end of file"
+    }
+}
+
+test "operators and punctuation tokenization and locations" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let sig = lt_sig(b"!= == <= >= |= += -= *= /= %= //= // ?// .. | , = < > + - * / % . ? ; : ( ) [ ] { }")
+        assert sig ==
+            "!= == <= >= |= += -= *= /= %= //= // ?// .. '|' ',' '=' '<' '>' '+' '-' '*' '/' '%' '.' '?' ';' ':' '(' ')' '[' ']' '{' '}' end of file"
+        let t0 = lt_tok_at(b".foo? |", 0)
+        assert t0.kind == .Field && t0.text == "foo" && t0.loc.start == 0 && t0.loc.end == 4
+        let t1 = lt_tok_at(b".foo? |", 1)
+        assert t1.kind == .Question && t1.loc.start == 4 && t1.loc.end == 5
+        let t2 = lt_tok_at(b".foo? |", 2)
+        assert t2.kind == .Pipe && t2.loc.start == 6 && t2.loc.end == 7
+        let b0 = lt_tok_at(b"$a::b", 0)
+        assert b0.kind == .Binding && b0.text == "a::b" && b0.loc.start == 0 && b0.loc.end == 5
+        let q0 = lt_tok_at(b"..foo", 0)
+        assert q0.kind == .Rec && q0.loc.start == 0 && q0.loc.end == 2
+    }
+}
+
