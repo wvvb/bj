@@ -1,0 +1,65 @@
+/// jq 1.8.2 command-line option parser (port of `main.c` option scanning).
+///
+/// Public API (namespace `bj.cli.options`):
+/// * `ColorMode { Auto, Always, Never }`: `-C` sets Always unless `-M` was
+///   seen; `-M` sets Never and wins over `-C` in any order. Auto is resolved
+///   by the CLI from tty/`NO_COLOR`.
+/// * `NamedKind { Str, Json, RawFile, SlurpFile }` and
+///   `NamedArg { name, kind, value }`:
+///   - `Str`: `--arg` value (raw string).
+///   - `Json`: `--argjson` original JSON text (validated as one JSON value).
+///   - `RawFile`: `--rawfile` file contents, loaded and sanitized at parse
+///     time like jq's `jv_load_file(raw=1)` (invalid UTF-8 becomes U+FFFD).
+///   - `SlurpFile`: `--slurpfile` compact JSON array text of every JSON value
+///     in the file, parsed at parse time (e.g. `[1,2]`). The integrator can
+///     parse this text as one JSON value to obtain the bound array.
+///   Named options are validated/loaded at option scan time (except duplicate
+///   names, which jq ignores before validation). Order is first-seen order and
+///   the first binding of a duplicate name wins.
+/// * `PositionalKind { Str, Json }` and `PositionalArg { kind, value }`:
+///   `--args` stores raw strings, `--jsonargs` stores original JSON text
+///   (validated as one JSON value at scan time as jq's `jv_parse` does).
+/// * `Mode { Run, Help, Version, BuildConfiguration, RunTests }`.
+/// * `CliOptions`: all parsed state. Print style fields `pretty`, `indent`,
+///   `tab` mirror `main.c`'s `dumpopts`: initial `pretty=true, indent=2,
+///   tab=false`; `-c` -> compact (`pretty=false, tab=false, indent=0`);
+///   `--tab` or `--indent -1` -> `pretty=true, tab=true, indent=0`;
+///   `--indent n` (0..7) -> `pretty=true, tab=false, indent=n`. `sort_keys`
+///   and `ascii_output` are `-S`/`-a`.
+///   `raw_output` is `-r`; `join_output` is jq's `RAW_NO_LF` bit (`-j` or
+///   `--raw-output0`); `raw_output0` is the extra `--raw-output0` flag.
+///   `stream_errors` implies `stream`; `binary` records accepted `-b`.
+///   `debug_trace=all` implies `debug_trace` (matching jq's flag bitmask);
+///   `debug_trace_all` records the `--debug-trace=all` detail flag.
+///   `program` is the first non-option (`-f` just sets `from_file`); `files`
+///   are later non-options when neither `--args` nor `--jsonargs` mode is
+///   active; `positional` holds the latter. `library_paths` holds `-L`
+///   values after `bj.jq.linker.jq_realpath` at scan time (empty means the
+///   CLI should use `bj.jq.linker.default_search_list()`).
+///   `run_tests_args` holds every argv token after `--run-tests` verbatim;
+///   option scanning stops at that token. `CliOptions.run_tests_verbose(o)`
+///   mirrors jq's `DUMP_DISASM || JQ_DEBUG_TRACE` argument to jq_test.c.
+/// * `CliError { message, exit_code }`: `message` is the exact stderr text,
+///   including its trailing newline. For jq `die()` errors it also includes
+///   the two-line `Use jq --help ...` hint block; for
+///   `--rawfile`/`--slurpfile` load errors it does not (matching main.c).
+///   `exit_code` is always 2 for parser errors.
+/// * `ParseResult { Options(CliOptions), Error(CliError) }`.
+/// * `parse_options(args: [str]) -> ParseResult needs { DecNumber, Fs }`:
+///   `args` excludes argv[0] (same as `std.os.args()`). Only the option parser
+///   runs; it performs no I/O except `-L` realpath and loading/validating
+///   `--rawfile`/`--slurpfile` files. It returns `Mode.Help`/`Version`/
+///   `BuildConfiguration`/`RunTests` at the moment jq would exit; output text
+///   helpers are below. If no program is present, `program` is None; the CLI
+///   applies main.c's non-tty default `"."` or prints `short_usage_text()` to
+///   stderr with exit 2.
+/// * Exact stdout/stderr text constants and helpers:
+///   `HELP_TEXT`/`help_text()`, `VERSION_LINE`/`version_line()`,
+///   `JQ_CONFIG`/`build_configuration_line()`, `SHORT_USAGE_TEXT`/
+///   `short_usage_text()`, `DIE_HINT`.
+/// * `$ARGS` and `$JQ_BUILD_CONFIGURATION` injection is intentionally left to
+///   the integrator: `$ARGS = {positional, named}` replaces any user binding
+///   named `ARGS`, while `JQ_BUILD_CONFIGURATION` is added only when no
+///   named argument already bound that name (matching main.c).
+namespace bj.cli.options
+
