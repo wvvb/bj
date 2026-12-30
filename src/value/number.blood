@@ -696,3 +696,64 @@ priv fn raw_decimal_cmp(ab: [u8], bb: [u8]) -> Ordering {
     }
 }
 
+priv fn cmp_fast_int(ma: DecMeta, mb: DecMeta) -> Ordering {
+    let an = (ma.bits & DECNEG) != 0
+    let bn = (mb.bits & DECNEG) != 0
+    let az = ma.val == 0
+    let bz = mb.val == 0
+    if az && bz {
+        return .Equal
+    }
+    if az {
+        if bn {
+            return .Greater
+        }
+        return .Less
+    }
+    if bz {
+        if an {
+            return .Less
+        }
+        return .Greater
+    }
+    if an != bn {
+        if an {
+            return .Less
+        }
+        return .Greater
+    }
+    let mag: Ordering = if ma.val < mb.val {
+        .Less
+    } else if ma.val > mb.val {
+        .Greater
+    } else {
+        .Equal
+    }
+    if an {
+        reverse_ordering(mag)
+    } else {
+        mag
+    }
+}
+
+priv fn parse_temp_blob(bytes: [u8]) -> Vec<u32> needs { bj.ffi.decnumber.DecNumber } {
+    let len = bytes.len()
+    let max_units = (len + 2) / 3
+    let need_bytes = 10 + 2 * max_units
+    let need_words = (need_bytes + 3) / 4
+    let v = Vec.new<u32>()
+    let i: u64 = 0
+    while i < need_words {
+        v.push(0)
+        i += 1
+    }
+    let out = v.slice_mut(0, need_words)
+    let rc = bj.ffi.decnumber.parse_literal(bytes, mut out)
+    if rc > 0 {
+        v.truncate(rc.to_u64())
+    } else {
+        v.clear()
+    }
+    v
+}
+
