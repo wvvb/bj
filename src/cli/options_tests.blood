@@ -879,3 +879,60 @@ test "options run-tests stops scanning immediately" {
         assert !r2.null_input
         assert r2.mode != .Version
 
+        let r3 = ot_ok(["--debug-trace", "--run-tests", "f"])
+        assert r3.mode == .RunTests
+        assert r3.debug_trace
+        assert !r3.debug_trace_all
+        assert r3.run_tests_verbose()
+        assert r3.run_tests_args.len() == 1
+        assert (r3.run_tests_args.get_cloned(0) ?? "") == "f"
+
+        let r4 = ot_ok(["--debug-trace=all", "--run-tests", "f"])
+        assert r4.mode == .RunTests
+        assert r4.debug_trace
+        assert r4.debug_trace_all
+        assert r4.run_tests_verbose()
+
+        let r5 = ot_ok(["-f", "p", "--run-tests"])
+        assert r5.mode == .RunTests
+        assert r5.from_file
+        assert ot_program(r5) == "p"
+        assert r5.run_tests_args.len() == 0
+
+        let r6 = ot_ok(["--", "--run-tests"])
+        assert r6.mode == .Run
+        assert ot_program(r6) == "--run-tests"
+        assert r6.run_tests_args.len() == 0
+
+        let r7 = ot_ok(["--run-tests", "-L", "/bad"])
+        assert r7.mode == .RunTests
+        assert r7.library_paths.len() == 0
+        assert r7.run_tests_args.len() == 2
+        assert (r7.run_tests_args.get_cloned(0) ?? "") == "-L"
+        assert (r7.run_tests_args.get_cloned(1) ?? "") == "/bad"
+
+        let r8 = ot_ok(["-n", ".", "--run-tests", "--skip", "2"])
+        assert r8.mode == .RunTests
+        assert r8.null_input
+        assert ot_program(r8) == "."
+        assert r8.run_tests_args.len() == 2
+        assert (r8.run_tests_args.get_cloned(0) ?? "") == "--skip"
+        assert (r8.run_tests_args.get_cloned(1) ?? "") == "2"
+    }
+}
+
+test "options run-tests keeps library paths and disasm flags from before" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs } {
+        ot_dir("/rt")?
+        let r = ot_ok(["-L", "/rt", "-n", "--debug-dump-disasm", "--run-tests", "--skip", "2"])
+        assert r.mode == .RunTests
+        assert r.null_input
+        assert r.debug_dump_disasm
+        assert r.run_tests_verbose()
+        assert r.library_paths.len() == 1
+        assert (r.library_paths.get_cloned(0) ?? "") == "/rt"
+        assert r.run_tests_args.len() == 2
+        assert (r.run_tests_args.get_cloned(0) ?? "") == "--skip"
+        assert (r.run_tests_args.get_cloned(1) ?? "") == "2"
+    }
+}
