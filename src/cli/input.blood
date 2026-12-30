@@ -605,3 +605,81 @@ priv fn read_more(mut s: InputState) -> bool needs { std.sys.Stdio, std.sys.Fs }
 // Pull API
 // ---------------------------------------------------------------------------
 
+/// Pulls the next input value/error. See module docs.
+pub fn InputState.next(
+    mut s: InputState,
+    mut h: bj.value.Heap,
+) -> InputOutcome needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio, std.sys.Fs } {
+    if s.all_done {
+        return .Eof
+    }
+    if s.config.raw_input {
+        return next_raw(mut s, mut h)
+    }
+    next_json(mut s, mut h)
+}
+
+priv fn next_raw(
+    mut s: InputState,
+    mut h: bj.value.Heap,
+) -> InputOutcome needs { std.sys.Stdio, std.sys.Fs } {
+    s.raw_acc.clear()
+    let have_acc = false
+    let running = true
+    while running {
+        let is_last = read_more(mut s)
+        let clen = s.chunk.len()
+        if clen > 0 {
+            let cv = s.chunk.view_of()
+            if s.config.slurp {
+                // jq sanitizes each read chunk separately (jv_string_sized
+                // before concatenation), so invalid UTF-8 split across files
+                // becomes separate U+FFFD replacements.
+                if bj.value.utf8.is_valid(cv) {
+                    s.raw_acc.push_bytes(cv)
+                } else {
+                    bj.value.utf8.sanitize_into(cv, mut s.raw_acc)
+                }
+            } else {
+                let last = cv[clen - 1]
+                if last == '\n' {
+                    let part = cv[0..clen - 1]
+                    if !have_acc {
+                        // Single-chunk line: string_from_bytes performs the
+                        // same UTF-8 validation/sanitization and copy.
+                        let v = bj.value.string_from_bytes(mut h, part)
+                        return .Value(v)
+                    }
+                    if bj.value.utf8.is_valid(part) {
+                        s.raw_acc.push_bytes(part)
+                    } else {
+                        bj.value.utf8.sanitize_into(part, mut s.raw_acc)
+                    }
+                    let v = bj.value.string_from_bytes(mut h, s.raw_acc.view_of())
+                    return .Value(v)
+                }
+                if bj.value.utf8.is_valid(cv) {
+                    s.raw_acc.push_bytes(cv)
+                } else {
+                    bj.value.utf8.sanitize_into(cv, mut s.raw_acc)
+                }
+                have_acc = true
+            }
+        }
+        if is_last {
+            running = false
+        }
+    }
+    if s.config.slurp {
+        s.all_done = true
+        let v = bj.value.string_from_bytes(mut h, s.raw_acc.view_of())
+        return .Value(v)
+    }
+    if have_acc {
+        let v = bj.value.string_from_bytes(mut h, s.raw_acc.view_of())
+        return .Value(v)
+    }
+    s.all_done = true
+    .Eof
+}
+
