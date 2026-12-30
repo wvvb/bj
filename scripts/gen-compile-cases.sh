@@ -66,3 +66,72 @@ def extract_tests(text):
         out.append((prog, "normal", False, []))
     return out
 
+
+normal = []
+fails = []
+for fn in TEST_FILES:
+    for prog, kind, ignore, exp in extract_tests(Path("tests/upstream", fn).read_text()):
+        if kind == "normal":
+            normal.append(prog)
+        else:
+            fails.append((prog, ignore, exp))
+
+
+def is_module_program(prog):
+    return bool(re.search(r"(^|[;\s])(import|include|module)\s", prog))
+
+
+# Capture disassembly from the reference using a pty (stdout is line-buffered
+# so the first blank line marks the end of the disassembly even for programs
+# that loop or take long at runtime).
+def ref_disasm(prog, timeout=2.0):
+    master, slave = pty_open()
+    p = subprocess.Popen(
+        [ref, "-n", "--debug-dump-disasm", prog],
+        stdin=subprocess.DEVNULL, stdout=slave, stderr=subprocess.PIPE,
+    )
+    os.close(slave)
+    data = b""
+    end = time.time() + timeout
+    try:
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.02)
+            if r:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+                if b"\r\n\r\n" in data or b"\n\n" in data:
+                    break
+            if p.poll() is not None:
+                while True:
+                    r, _, _ = select.select([master], [], [], 0)
+                    if not r:
+                        break
+                    try:
+                        c = os.read(master, 65536)
+                    except OSError:
+                        break
+                    if not c:
+                        break
+                    data += c
+                break
+    finally:
+        os.close(master)
+        try:
+            p.terminate()
+        except Exception:
+            pass
+        try:
+            _, err = p.communicate(timeout=1)
+        except Exception:
+            p.kill()
+            _, err = p.communicate()
+    s = data.decode("utf-8", "replace").replace("\r\n", "\n")
+    if "\n\n" in s:
+        return s.split("\n\n", 1)[0] + "\n", None
+    return None, err.decode("utf-8", "replace")
+
