@@ -184,3 +184,75 @@ pub fn block_bind(
     bj.jq.ir.block_join(mut arena, binder, body)
 }
 
+/// Port of `block_bind_referenced`: binds binders from last to first, throws
+/// away unreferenced binders, and prepends the bound ones to `body`.
+pub fn block_bind_referenced(
+    mut arena: bj.jq.ir.IrArena,
+    binder: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+    bindflags: i32,
+) -> bj.jq.ir.Block {
+    let flags = bindflags | bj.jq.ir.OP_HAS_BINDING
+    let binder_work = binder
+    let body_work = body
+    let running = true
+    while running {
+        let curr = bj.jq.ir.block_take_last(mut arena, mut binder_work)
+        if curr == bj.jq.ir.NONE {
+            running = false
+        } else {
+            let b = bj.jq.ir.inst_block(curr)
+            if block_bind_subblock(mut arena, b, body_work, flags, 0) == 0 {
+                // Unreferenced definition: drop it (orphaned in the arena).
+            } else {
+                body_work = bj.jq.ir.block_join(mut arena, b, body_work)
+            }
+        }
+    }
+    body_work
+}
+
+/// Port of `block_bind_self` (used by the linker; provided for M2b/M2c).
+pub fn block_bind_self(
+    mut arena: bj.jq.ir.IrArena,
+    binder: bj.jq.ir.Block,
+    bindflags: i32,
+) -> bj.jq.ir.Block {
+    let flags = bindflags | bj.jq.ir.OP_HAS_BINDING
+    let binder_work = binder
+    let body = bj.jq.ir.gen_noop()
+    let running = true
+    while running {
+        let curr = bj.jq.ir.block_take_last(mut arena, mut binder_work)
+        if curr == bj.jq.ir.NONE {
+            running = false
+        } else {
+            let b = bj.jq.ir.inst_block(curr)
+            let _ = block_bind_subblock(mut arena, b, body, flags, 0)
+            body = bj.jq.ir.block_join(mut arena, b, body)
+        }
+    }
+    body
+}
+
+/// True when every instruction in `binders` is a binder for `bindflags`
+/// (port of `block_has_only_binders`; `OP_BIND_WILDCARD` excluded from the
+/// required flag mask like jq).
+pub fn block_has_only_binders(
+    arena: bj.jq.ir.IrArena,
+    binders: bj.jq.ir.Block,
+    bindflags: i32,
+) -> bool {
+    let flags = (bindflags | bj.jq.ir.OP_HAS_BINDING) & ~bj.jq.ir.OP_BIND_WILDCARD
+    let cur = binders.first
+    while cur != bj.jq.ir.NONE {
+        let op = bj.jq.ir.inst_op(arena, cur)
+        let f = bj.jq.ir.op_flags(op)
+        if (f & flags) != flags && op != .Modulemeta {
+            return false
+        }
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+    true
+}
+
