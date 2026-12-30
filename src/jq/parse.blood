@@ -1283,3 +1283,74 @@ priv fn gen_param(mut arena: bj.jq.ir.IrArena, name: str) -> bj.jq.ir.Block {
     bj.jq.ir.gen_op_unbound(mut arena, .ClosureParam, name)
 }
 
+priv fn gen_lambda(mut arena: bj.jq.ir.IrArena, body: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    // gen_function("@lambda", gen_noop(), body); no constants created here.
+    let closure = bj.jq.ir.new_inst(mut arena, .ClosureCreate)
+    bj.jq.ir.set_inst_subfn(mut arena, closure, body)
+    bj.jq.ir.set_inst_symbol(mut arena, closure, "@lambda")
+    bj.jq.ir.set_inst_any_unbound(mut arena, closure, -1)
+    bj.jq.ir.set_inst_nformals(mut arena, closure, 0)
+    let b = bj.jq.ir.inst_block(closure)
+    let _ = bj.jq.bind.block_bind_subblock(
+        mut arena,
+        b,
+        b,
+        bj.jq.ir.OP_IS_CALL_PSEUDO | bj.jq.ir.OP_HAS_BINDING,
+        0,
+    )
+    b
+}
+
+priv fn gen_call(mut arena: bj.jq.ir.IrArena, name: str, args: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    let b = bj.jq.ir.gen_op_unbound(mut arena, .CallJq, name)
+    bj.jq.ir.set_inst_arglist(mut arena, b.first, args)
+    let nactuals: i32 = 0
+    let cur = args.first
+    while cur != bj.jq.ir.NONE {
+        let op = bj.jq.ir.inst_op(arena, cur)
+        if op == .ClosureCreate || op == .ClosureParam || op == .ClosureCreateC {
+            nactuals += 1
+        }
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+    bj.jq.ir.set_inst_nactuals(mut arena, b.first, nactuals)
+    b
+}
+
+priv fn gen_definedor(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    a: bj.jq.ir.Block,
+    b: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let found_var = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "found")
+    let dup0 = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let false_slot = pool.add_bool(false)
+    let falseb = bj.jq.ir.gen_const(mut arena, false_slot)
+    let init = bj.jq.ir.block_join(mut arena, dup0, falseb)
+    init = bj.jq.ir.block_join(mut arena, init, found_var)
+
+    let backtrack = bj.jq.ir.gen_op_simple(mut arena, .Backtrack)
+    let tail = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    tail = bj.jq.ir.block_join(mut arena, tail, bj.jq.ir.gen_op_bound(mut arena, .Loadv, found_var))
+    tail = bj.jq.ir.block_join(mut arena, tail, bj.jq.ir.gen_op_target(mut arena, .JumpF, backtrack))
+    tail = bj.jq.ir.block_join(mut arena, tail, backtrack)
+    tail = bj.jq.ir.block_join(mut arena, tail, bj.jq.ir.gen_op_simple(mut arena, .Pop))
+    tail = bj.jq.ir.block_join(mut arena, tail, b)
+
+    let if_notfound = bj.jq.ir.gen_op_simple(mut arena, .Backtrack)
+    let true_slot = pool.add_bool(true)
+    let trueb = bj.jq.ir.gen_const(mut arena, true_slot)
+    let if_found = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    if_found = bj.jq.ir.block_join(mut arena, if_found, trueb)
+    if_found = bj.jq.ir.block_join(mut arena, if_found, bj.jq.ir.gen_op_bound(mut arena, .Storev, found_var))
+    if_found = bj.jq.ir.block_join(mut arena, if_found, bj.jq.ir.gen_op_target(mut arena, .Jump, tail))
+
+    let r = bj.jq.ir.block_join(mut arena, init, bj.jq.ir.gen_op_target(mut arena, .Fork, if_notfound))
+    r = bj.jq.ir.block_join(mut arena, r, a)
+    r = bj.jq.ir.block_join(mut arena, r, bj.jq.ir.gen_op_target(mut arena, .JumpF, if_found))
+    r = bj.jq.ir.block_join(mut arena, r, if_found)
+    r = bj.jq.ir.block_join(mut arena, r, if_notfound)
+    bj.jq.ir.block_join(mut arena, r, tail)
+}
+
