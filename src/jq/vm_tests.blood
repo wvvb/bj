@@ -533,3 +533,24 @@ test "vm pinned constants reset_to and copy-on-write across documents" {
             assert bj.value.Heap.byte_len(heap) == pinned_bytes
             i += 1
         }
+
+        // Recognized fast-plan path also keeps pinned constants and resets
+        // its FastState constant cache across documents via reset_to.
+        let cf = vmt_compile("map(.a + 1)")
+        assert cf.is_ok()
+        let vmf = Vm.new(move cf.program)
+        assert vmf.has_fast_plan()
+        let heapf = bj.value.Heap.new()
+        let markf = vmf.pin_constants(mut heapf)
+        let pinned_f = bj.value.Heap.byte_len(heapf)
+        let k: u64 = 0
+        while k < 3 {
+            let input = vmt_parse(mut heapf, "[{\"a\":1},{\"a\":2}]")
+            vmf.start(input)
+            assert vmf.fast_plan_active()
+            assert vmt_collect_outs(mut vmf, mut heapf) == "[2,3]"
+            bj.value.Heap.reset_to(mut heapf, markf)
+            assert bj.value.Heap.mark(heapf) == markf
+            assert bj.value.Heap.byte_len(heapf) == pinned_f
+            k += 1
+        }
