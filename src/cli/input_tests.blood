@@ -708,3 +708,59 @@ test "input lazy open, file errors, add_input, and loaders" {
     }
 }
 
+priv fn it_fill_repeat(mut b: std.bytes.Bytes, byte: u8, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        b.push_byte(byte)
+        i += 1
+    }
+}
+
+test "input JSON 4091-byte chunk recovery boundaries" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+        // First logical chunk is exactly 4091 bytes: an invalid literal at
+        // byte 0 followed by valid numbers. PARSE_RECOVER discards only the
+        // remainder of that chunk.
+        let bad = std.bytes.Bytes.with_capacity(4091)
+        bad.push_str("x ")
+        let ri: u64 = 0
+        while ri < 2044 {
+            bad.push_str("7 ")
+            ri += 1
+        }
+        bad.push_byte(' ')
+        assert bad.len() == 4091
+        bad.push_str("42\n43\n")
+        it_write_bytes("/chunk_recover", bad.view_of())?
+        let cfg = it_json_config()
+        let s = InputState.new(cfg, ["/chunk_recover"])
+        match s.next(mut h) {
+            .ParseError(msg) => assert msg == "Invalid numeric literal at line 1, column 2",
+            _ => assert false,
+        }
+        assert s.current_line() == Option.Some(0)
+        match s.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"42"
+            }
+            _ => assert false,
+        }
+        assert s.current_line() == Option.Some(1)
+        match s.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"43"
+            }
+            _ => assert false,
+        }
+        assert s.current_line() == Option.Some(2)
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s.close()
+
