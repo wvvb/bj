@@ -494,3 +494,71 @@ priv fn process_value(
     while running {
         let next = vm.next(mut heap, mut io)
         let trace = vm.take_trace()
+        if trace.len() > 0 {
+            out.push_str(trace)
+        }
+        drain_side_effects(mut vm, heap, cfg)
+        match next {
+            .Value(v) => {
+                match append_result_with_scratch(mut out, heap, v, cfg) {
+                    .Ok(falsy) => {
+                        if raw && bj.value.kind(v) == .String {
+                            ret = JQ_OK
+                        } else if falsy {
+                            ret = JQ_OK_NULL_KIND
+                        } else {
+                            ret = JQ_OK
+                        }
+                        out.maybe_flush(unbuffered)
+                    }
+                    .Err(_) => {
+                        let pos = vm.input_position()
+                        let msg = bj.value.string_from_str(
+                            mut heap,
+                            "Cannot dump a string containing NUL with --raw-output0 option",
+                        )
+                        let line = format_runtime_error(heap, pos, msg)
+                        write_stderr_bytes(line.view_of())
+                        ret = JQ_ERROR_UNKNOWN
+                        running = false
+                    }
+                }
+            }
+            .Done => {
+                running = false
+            }
+            .Error(e) => {
+                let pos = vm.input_position()
+                let line = format_runtime_error(heap, pos, e.payload)
+                write_stderr_bytes(line.view_of())
+                ret = JQ_ERROR_UNKNOWN
+                running = false
+            }
+            .Halted => {
+                match vm.exit_code() {
+                    .None => ret = JQ_OK,
+                    .Some(code) => {
+                        if bj.value.kind(code) == .Number {
+                            ret = halt_number_to_i32(heap, code)
+                        } else {
+                            ret = JQ_ERROR_UNKNOWN
+                        }
+                    }
+                }
+                match vm.error_message() {
+                    .Some(msg) => {
+                        let ebuf = std.bytes.Bytes.new()
+                        bj.cli.output.append_halt_error(mut ebuf, heap, msg)
+                        if ebuf.len() > 0 {
+                            write_stderr_bytes(ebuf.view_of())
+                        }
+                    }
+                    .None => {}
+                }
+                running = false
+            }
+        }
+    }
+    ret
+}
+
