@@ -454,3 +454,55 @@ priv fn clamp_mark(m: HeapMark, floor: HeapMark, ceil: HeapMark) -> HeapMark {
     }
 }
 
+priv fn shrink_decision(cap_bytes: u64, doc_bytes: u64, streak: u32, pol: ShrinkPolicy) -> (bool, u32) {
+    if cap_bytes > pol.immediate_cap && doc_bytes < pol.immediate_doc {
+        return (true, 0)
+    }
+    if cap_bytes > pol.gradual_cap && doc_bytes < cap_bytes / 4 {
+        let next = std.u32.saturating_add(streak, 1)
+        if next >= pol.streak_limit {
+            return (true, 0)
+        }
+        return (false, next)
+    }
+    (false, 0)
+}
+
+priv fn shrink_target_cap(mark: u64, pol: ShrinkPolicy) -> u64 {
+    let doubled = std.u64.saturating_mul(mark, 2)
+    if doubled > pol.min_capacity { doubled } else { pol.min_capacity }
+}
+
+priv fn shrink_vec_if<T: Clone>(v: Vec<T>, mark: u64, pol: ShrinkPolicy) -> Option<Vec<T>> {
+    let cap = v.cap()
+    let elem = std.mem.size_of<T>()
+    let cap_bytes = std.u64.saturating_mul(cap, elem)
+    let new_cap = shrink_target_cap(mark, pol)
+    if cap_bytes > pol.min_container_bytes && cap > new_cap {
+        let out = Vec.with_capacity<T>(new_cap)
+        let i: u64 = 0
+        while i < mark {
+            match v.get_cloned(i) {
+                .Some(x) => out.push(x),
+                .None => {},
+            }
+            i += 1
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+priv fn shrink_bytes_if(v: Vec<u8>, mark: u64, pol: ShrinkPolicy) -> Option<Vec<u8>> {
+    let cap = v.cap()
+    let new_cap = shrink_target_cap(mark, pol)
+    if cap > pol.min_container_bytes && cap > new_cap {
+        let out = Vec.with_capacity<u8>(new_cap)
+        out.push_bytes(v.view_of()[0..mark])
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
