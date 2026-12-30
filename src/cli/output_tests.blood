@@ -317,3 +317,68 @@ test "append_result seq framing and -e falsiness matrix" {
         assert ot_matches(s8, false)
         assert out.view_of() == b"\"a\\u0000b\"\x00"
 
+        // -e truthiness: return true only for null/false in JSON branch.
+        let cfg = ot_cfg(compact, false, false, false, false, false)
+        let cases: [([u8], bool); 7] = [
+            (b"null", true),
+            (b"false", true),
+            (b"true", false),
+            (b"0", false),
+            (b"\"\"", false),
+            (b"[]", false),
+            (b"{}", false),
+        ]
+        for c in cases {
+            out.clear()
+            let r = ot_append_json(mut out, mut h, c.0, cfg)
+            assert ot_matches(r, c.1)
+        }
+    }
+}
+
+test "append_debug, stderr and halt_error formatting" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let out = std.bytes.Bytes.new()
+        let def_print = bj.json.PrintOptions.new()
+        let def_pal = bj.json.default_palette()
+
+        // debug: compact JSON array, newline, default no color.
+        append_debug(mut out, h, bj.value.Val.Null, def_print, false, def_pal)
+        assert out.view_of() == b"[\"DEBUG:\",null]\n"
+
+        out.clear()
+        append_debug(mut out, h, bj.value.Val.Null, def_print, true, def_pal)
+        assert out.view_of() == b"\x1b[1;39m[\x1b[0m\x1b[0;32m\"DEBUG:\"\x1b[0m\x1b[1;39m,\x1b[0m\x1b[0;90mnull\x1b[0m\x1b[1;39m]\x1b[0m\n"
+
+        out.clear()
+        let custom = bj.json.parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8")).palette
+        append_debug(mut out, h, bj.value.Val.Null, def_print, true, custom)
+        assert out.view_of() == b"\x1b[6m[\x1b[0m\x1b[5m\"DEBUG:\"\x1b[0m\x1b[6m,\x1b[0m\x1b[1mnull\x1b[0m\x1b[6m]\x1b[0m\n"
+
+        // debug clears pretty but keeps sort.
+        let obj = ot_parse_one(mut h, b"{\"b\":1,\"a\":2}")
+        out.clear()
+        let sort_opts = bj.json.PrintOptions {
+            pretty: true,
+            indent: 2,
+            tab: false,
+            sort_keys: true,
+            ascii_only: false,
+        }
+        append_debug(mut out, h, obj, sort_opts, false, def_pal)
+        assert out.view_of() == b"[\"DEBUG:\",{\"a\":2,\"b\":1}]\n"
+
+        // debug keeps ascii and color.
+        let uni = ot_parse_one(mut h, b"\"\xc3\xa9\"")
+        let ascii_color_opts = bj.json.PrintOptions {
+            pretty: true,
+            indent: 2,
+            tab: false,
+            sort_keys: true,
+            ascii_only: true,
+        }
+        out.clear()
+        append_debug(mut out, h, uni, ascii_color_opts, true, def_pal)
+        assert out.view_of() == b"\x1b[1;39m[\x1b[0m\x1b[0;32m\"DEBUG:\"\x1b[0m\x1b[1;39m,\x1b[0m\x1b[0;32m\"\\u00e9\"\x1b[0m\x1b[1;39m]\x1b[0m\n"
+
