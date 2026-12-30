@@ -676,3 +676,64 @@ priv fn compile_tree(
                 }
             }
             if pos > 65535 {
+                let lf_main = loc_at(locfiles, 0)
+                errors.report_unknown(
+                    lf_main,
+                    "function compiled to ${pos} bytes which is too long",
+                )
+                errs += 1
+            }
+            if funcs[func_id].nsubfunctions > 0 && errs == 0 {
+                frames[fi].phase = 1
+                frames[fi].scan = frame.b.first
+                frames[fi].errors = errs
+                frames[fi].pos = pos
+                frames[fi].var_idx = var_idx
+            } else {
+                funcs[func_id].nsubfunctions = 0
+                funcs[func_id].subfunctions.clear()
+                frames[fi].phase = 2
+                frames[fi].errors = errs
+            }
+            continue
+        }
+        if frame.phase == 1 {
+            let parent_id = frame.func_id
+            let scan = frame.scan
+            let errs = frame.errors
+            let launched = false
+            while !launched && scan != bj.jq.ir.NONE {
+                let cur = scan
+                scan = bj.jq.ir.inst_next(arena, cur)
+                if bj.jq.ir.inst_op(arena, cur) == .ClosureCreate {
+                    let child_name = bj.jq.ir.inst_symbol(arena, cur)
+                    let child_id = funcs.len()
+                    funcs.push(bj.jq.bytecode.Bytecode {
+                        code: Vec.new<u16>(),
+                        constants: Vec.new<u64>(),
+                        nlocals: 0,
+                        nclosures: 0,
+                        params: Vec.new<str>(),
+                        locals: Vec.new<str>(),
+                        name: child_name,
+                        parent: parent_id.to_i64(),
+                        nsubfunctions: 0,
+                        subfunctions: Vec.new<u64>(),
+                    })
+                    funcs[parent_id].subfunctions.push(child_id)
+                    // Bind closure parameters to the new subfunction frame.
+                    let pcur = bj.jq.ir.inst_arglist(arena, cur).first
+                    let p_run = true
+                    while p_run && pcur != bj.jq.ir.NONE {
+                        if funcs[child_id].nclosures >= 4096 {
+                            let loc = bj.jq.ir.inst_location(arena, cur)
+                            let lf_main = loc_at(locfiles, 0)
+                            errors.push_located(
+                                lf_main,
+                                loc,
+                                "function has too many parameters (max 4095)",
+                            )
+                            errs += 1
+                            p_run = false
+                        } else {
+                            let cidx = funcs[child_id].nclosures
