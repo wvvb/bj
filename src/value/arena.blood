@@ -1817,3 +1817,55 @@ priv fn object_flat_copy_set(
     Val.Obj(new_node)
 }
 
+// Source chunked entries have valid hashes; `hash` is the valid hash of the
+// appended key.
+priv fn object_node_to_flat_append(
+    mut h: Heap,
+    node: ObjectNode,
+    key: Val,
+    value: Val,
+    hash: u64,
+) -> Val {
+    let new_off = h.obj_entries.len()
+    let i: u64 = 0
+    while i < node.len {
+        let e = object_entry_rel(h, node, i)
+        h.obj_entries.push(e)
+        i += 1
+    }
+    h.obj_entries.push(Entry { key, value, hash })
+    let new_len = node.len + 1
+    let (index_off, index_len) = build_object_index(mut h, new_off, new_len)
+    let new_node = h.obj_nodes.len()
+    h.obj_nodes.push(ObjectNode {
+        entry_off: new_off, len: new_len, index_off, index_len, chunked: false, dir_off: 0,
+    })
+    Val.Obj(new_node)
+}
+
+pub fn object_set(mut h: Heap, obj: Val, key: Val, value: Val) -> Val fails { ValueError } {
+    let node = match obj {
+        .Obj(idx) => object_node_at(h, idx) ?? fail ValueError.NotObject,
+        _ => fail ValueError.NotObject,
+    }
+    let kb = match string_bytes(h, key) {
+        .Some(x) => x,
+        .None => fail ValueError.NotString,
+    }
+    // Small indexless flat objects skip SipHash for lookup; only indexed
+    // objects need a query hash.
+    let indexed = node.index_len > 0
+    let lookup_hash: u64 = if indexed { hash_bytes(h, kb) } else { 0 }
+    let rel_opt = object_lookup_rel(h, node, kb, lookup_hash)
+    let has_rel = rel_opt.is_some()
+    let rel = rel_opt ?? 0
+    if !has_rel && node.len > MAX_ARRAY_INDEX {
+        fail ValueError.ArrayIndexTooLarge
+    }
+    if node.chunked {
+        if has_rel {
+            let new_dir = object_chunked_update(mut h, node, rel, value)
+            let new_node = h.obj_nodes.len()
+            h.obj_nodes.push(ObjectNode {
+                entry_off: 0,
+                len: node.len,
