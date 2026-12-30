@@ -1137,3 +1137,83 @@ priv fn each_step(
 // Start / next
 // ---------------------------------------------------------------------------
 
+pub fn Vm.start(mut vm: Vm, input: bj.value.Val) {
+    vm.data_stack.clear()
+    vm.frames.clear()
+    vm.forks.clear()
+    vm.phys_count = 0
+    vm.frame_vars.clear()
+    vm.frame_closures.clear()
+    vm.data_top = NONE32
+    vm.curr_frame = NONE32
+    vm.fork_top = NONE32
+    vm.path.clear()
+    vm.path_is_array = false
+    vm.value_at_path = bj.value.Val.Null
+    vm.subexp_nest = 0
+    vm.has_error = false
+    vm.err_value = bj.value.Val.Null
+    vm.err_wrap = 0
+    vm.halted = false
+    vm.has_exit_code = false
+    vm.exit_code = bj.value.Val.Null
+    vm.has_error_message = false
+    vm.error_message = bj.value.Val.Null
+    vm.initial_execution = true
+    vm.const_cache.clear()
+    if !vm.program.is_valid() {
+        return
+    }
+    let root_func = vm.program.root
+    let nlocals = cache_nlocals(vm.cache, root_func)
+    let closures_off = vm.frame_closures.len().to_u32()
+    let vars_off = vm.frame_vars.len().to_u32()
+    let i: u64 = 0
+    while i < nlocals {
+        vm.frame_vars.push(bj.value.Val.Null)
+        i += 1
+    }
+    vm.frames.push(FrameSlot {
+        seq: 0,
+        prev: NONE32,
+        env: NONE32,
+        retdata: NONE32,
+        retaddr: NONE32,
+        func: root_func.to_u32(),
+        nclosures: 0,
+        nlocals: nlocals.to_u32(),
+        closures_off,
+        vars_off,
+    })
+    vm.phys_count = 1
+    vm.curr_frame = 0
+    stack_push(mut vm, input)
+    let sp_data = vm.data_top
+    let sp_frame = vm.curr_frame
+    stack_save(mut vm, 0, sp_data, sp_frame)
+}
+
+priv fn trace_line(
+    vm: Vm,
+    heap: bj.value.Heap,
+    func: u64,
+    op_index: u64,
+    is_bt: bool,
+) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let line = bj.jq.bytecode.dump_operation(vm.program, func, op_index)
+    line.push("\t")
+    if is_bt {
+        line.push("\t<backtracking>")
+    } else {
+        let raw = cache_code(vm.cache, func, op_index)
+        match bj.jq.bytecode.code_op(raw) {
+            .Some(op) => {
+                let info = bj.jq.ir.op_info(op)
+                let sin = info.stack_in
+                let count: u64 = if sin < 0 {
+                    cache_code(vm.cache, func, op_index + 1).to_u64()
+                } else {
+                    sin.to_u64()
+                }
+                let cur = vm.data_top
+                let i: u64 = 0
