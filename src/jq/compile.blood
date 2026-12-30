@@ -614,3 +614,65 @@ priv fn compile_tree(
                 pos: 0,
                 var_idx: 0,
             },
+        }
+        if frame.phase == 0 {
+            let func_id = frame.func_id
+            let scan = frame.scan
+            let pos = frame.pos
+            let var_idx = frame.var_idx
+            let errs = frame.errors
+            let pass1_running = true
+            while pass1_running && scan != bj.jq.ir.NONE {
+                let cur = scan
+                scan = bj.jq.ir.inst_next(arena, cur)
+                let op = bj.jq.ir.inst_op(arena, cur)
+                let info = bj.jq.ir.op_info(op)
+                let length: i64 = info.length.to_i64()
+                if op == .CallJq {
+                    let arg = bj.jq.ir.inst_arglist(arena, cur).first
+                    while arg != bj.jq.ir.NONE {
+                        length += 2
+                        arg = bj.jq.ir.inst_next(arena, arg)
+                    }
+                }
+                pos += length
+                bj.jq.ir.set_inst_bytecode_pos(mut arena, cur, clamp_i32(pos))
+                bj.jq.ir.set_inst_compiled(mut arena, cur, func_id + 1)
+
+                if (info.flags & bj.jq.ir.OP_HAS_VARIABLE) != 0 &&
+                    bj.jq.ir.inst_bound_by(arena, cur) == cur {
+                    bj.jq.ir.set_inst_intval(mut arena, cur, var_idx)
+                    var_idx += 1
+                    let sym = bj.jq.ir.inst_symbol(arena, cur)
+                    funcs[func_id].locals.push(sym)
+                }
+                if op == .ClosureCreate {
+                    let nsub = funcs[func_id].nsubfunctions
+                    if nsub >= 4096 {
+                        let loc = bj.jq.ir.inst_location(arena, cur)
+                        let lf_main = loc_at(locfiles, 0)
+                        errors.push_located(
+                            lf_main,
+                            loc,
+                            "too many function parameters or local function definitions (max 4095)",
+                        )
+                        errs += 1
+                        pass1_running = false
+                    } else {
+                        bj.jq.ir.set_inst_intval(mut arena, cur, nsub.to_i32())
+                        funcs[func_id].nsubfunctions = nsub + 1
+                    }
+                } else if op == .ClosureCreateC {
+                    let sym = bj.jq.ir.inst_symbol(arena, cur)
+                    let nargs = bj.jq.ir.inst_nformals(arena, cur) + 1
+                    let native = bj.jq.builtins.native_by_name(sym)
+                    let cidx = cfuncs.len()
+                    cfuncs.push(bj.jq.bytecode.CFunc {
+                        name: sym,
+                        nargs,
+                        native,
+                    })
+                    bj.jq.ir.set_inst_intval(mut arena, cur, clamp_i32(cidx.to_i64()))
+                }
+            }
+            if pos > 65535 {
