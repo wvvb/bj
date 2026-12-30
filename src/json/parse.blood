@@ -1392,3 +1392,49 @@ priv fn scan_str_stop(data: [u8], from: u64, end: u64) -> StrStop {
     StrStop { stop: end, non_ascii }
 }
 
+/// First byte in `data[from..end]` that ends a raw JSON string scan (control,
+/// quote, or backslash), or `end`. Exact stop positions only; callers needing
+/// the ASCII proof use `scan_str_stop`.
+@inline
+@overflow(wrap)
+priv fn find_str_stop(data: [u8], from: u64, end: u64) -> u64 {
+    scan_str_stop(data, from, end).stop
+}
+
+@inline
+@overflow(wrap)
+priv fn advance_char(mut p: Parser, ch: u8) {
+    p.head += 1
+    p.offset += 1
+    if ch == '\n' {
+        p.line += 1
+        p.column = 0
+    } else {
+        p.column += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn advance_flat(mut p: Parser, n: u64) {
+    p.head += n
+    p.offset += n
+    p.column += n
+}
+
+@inline
+@overflow(wrap)
+priv fn check_done_plain(mut p: Parser) -> Option<bj.value.Val> {
+    if p.frames.len() == 0 && p.have_next {
+        let v = p.next_val
+        p.have_next = false
+        p.next_val = bj.value.Val.Null
+        return .Some(v)
+    }
+    .None
+}
+
+/// Fast scanner for the default parser (neither `--seq` nor `--stream`).
+/// Batches raw strings, literal runs, and whitespace while preserving the
+/// byte-exact state machine of the reference parser.
+@overflow(wrap)
