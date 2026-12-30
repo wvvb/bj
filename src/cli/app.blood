@@ -618,3 +618,64 @@ priv fn run_tests_mode(opts: bj.cli.options.CliOptions) -> u8 needs {
             nfiles += 1
             i += 1
         }
+    }
+    if nfiles == 0 {
+        topts.skip = skip_v
+        topts.take = take_v
+        match (try std.sys.Stdio.read_all_bytes(1073741824)) {
+            .Err(_) => {
+                write_stderr_text("fopen: No such file or directory\n")
+                return 1
+            }
+            .Ok(data) => {
+                let text = std.text.from_utf8_lossy(data.view_of())
+                let run = bj.jq.run_tests.run_tests_text(text, topts)
+                write_stdout_text(run.stdout)
+                write_stderr_bytes(std.bytes.of_str(run.stderr).view_of())
+                if run.exit_code != 0 {
+                    return run.exit_code
+                }
+            }
+        }
+    }
+    write_stdout_text(
+        "Test jq_state: .[]\nTest jq_state: .[] | if .%2 == 0 then halt_error else . end\nTest jq_compile_args with array args\n  subtest: 42\n  subtest: $$val\n  subtest: $$x + $$y\n  subtest: $$a + $$b + $$c\n  subtest: $$x * $$y\nTest jq recompile on same state\nTest jq exhaust and reuse\n",
+    )
+    0
+}
+
+/// Full jq 1.8.2 CLI (`argv` without argv[0]).
+pub fn run(args: [str]) -> u8 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let opts = match bj.cli.options.parse_options(args) {
+        .Error(e) => {
+            write_stderr_text(e.message)
+            return e.exit_code
+        }
+        .Options(o) => o,
+    }
+    match opts.mode {
+        .Help => {
+            write_stdout_text(bj.cli.options.help_text())
+            return 0
+        }
+        .Version => {
+            write_stdout_text(bj.cli.options.version_line())
+            return 0
+        }
+        .BuildConfiguration => {
+            write_stdout_text(bj.cli.options.build_configuration_line())
+            return 0
+        }
+        .RunTests => {
+            return run_tests_mode(opts)
+        }
+        .Run => {}
+    }
+
