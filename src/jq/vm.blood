@@ -902,3 +902,64 @@ priv fn frame_push(
     true
 }
 
+// ---------------------------------------------------------------------------
+// Constants, errors, paths
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn materialize(
+    mut vm: Vm,
+    mut heap: bj.value.Heap,
+    func: u64,
+    index: u64,
+) -> Option<bj.value.Val> {
+    let slot = cache_const_slot(vm.cache, func, index) ?? return .None
+    if slot < vm.const_cache.len() {
+        let cs = vm.const_cache[slot]
+        if cs.ready {
+            return .Some(cs.val)
+        }
+    }
+    materialize_slow(mut vm, mut heap, slot)
+}
+
+@cold
+@overflow(wrap)
+priv fn materialize_slow(
+    mut vm: Vm,
+    mut heap: bj.value.Heap,
+    slot: u64,
+) -> Option<bj.value.Val> {
+    if slot >= vm.cache.const_vals.len() {
+        return .None
+    }
+    let raw = vm.cache.const_vals[slot]
+    let v = match raw {
+        .Null | .False | .True | .Num(_) => raw,
+        _ => bj.value.clone_into(vm.program.consts.heap, raw, mut heap),
+    }
+    let need = slot + 1
+    let extra = if need > vm.const_cache.len() { need - vm.const_cache.len() } else { 0 }
+    vm.const_cache.reserve(extra)
+    while vm.const_cache.len() < need {
+        vm.const_cache.push(ConstSlot { ready: false, val: bj.value.Val.Null })
+    }
+    vm.const_cache[slot] = ConstSlot { ready: true, val: v }
+    .Some(v)
+}
+
+@inline(always)
+priv fn set_error(mut vm: Vm, payload: bj.value.Val) {
+    vm.has_error = true
+    vm.err_value = payload
+    vm.err_wrap = 1
+}
+
+@inline(always)
+priv fn clear_error(mut vm: Vm) {
+    vm.has_error = false
+    vm.err_value = bj.value.Val.Null
+    vm.err_wrap = 0
+}
+
