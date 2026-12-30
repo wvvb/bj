@@ -984,3 +984,64 @@ pub fn jq_compile(
         locfiles,
         args,
         bound,
+        mut funcs,
+        mut cfuncs,
+    )
+    let ok = added == 0 && errors.is_empty()
+    if ok {
+        let prog = bj.jq.bytecode.Program {
+            funcs,
+            root: 0,
+            cfuncs,
+            consts,
+        }
+        let optimized = prog
+        optimize_program(mut optimized)
+        CompileResult { program: optimized, errors, locfile }
+    } else {
+        let funcs_clear = funcs
+        funcs_clear.clear()
+        let prog = bj.jq.bytecode.Program {
+            funcs: funcs_clear,
+            root: bj.jq.ir.NONE,
+            cfuncs,
+            consts,
+        }
+        CompileResult { program: prog, errors, locfile }
+    }
+}
+
+/// Linked-program variant of `jq_compile`: the linker has already produced
+/// the module-bound, unreferenced-pruned program and its module locfiles
+/// (locfile ids 2..). Runs `builtins_bind`, bytecode compile and TCO optimize
+/// exactly like `jq_compile` / `jq_compile_args`.
+pub fn jq_compile_linked(
+    move linked: bj.jq.linker.LinkedProgram,
+    args: CompileArgs,
+) -> CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let bj.jq.linker.LinkedProgram {
+        arena,
+        consts,
+        program,
+        errors,
+        main_locfile,
+        module_locfiles,
+    } = move linked
+    if errors.count() > 0 {
+        let prog = bj.jq.bytecode.Program {
+            funcs: Vec.new<bj.jq.bytecode.Bytecode>(),
+            root: bj.jq.ir.NONE,
+            cfuncs: Vec.new<bj.jq.bytecode.CFunc>(),
+            consts,
+        }
+        return CompileResult { program: prog, errors, locfile: main_locfile }
+    }
+    let bj.jq.builtins.BuiltinsBind {
+        program: bound,
+        locfile: builtin_lf,
+        prelude_loaded: _,
+        builtins_list_built: _,
+    } = bj.jq.builtins.builtins_bind_outcome(mut arena, mut consts, mut errors, program)
+    if errors.count() > 0 {
+        let prog = bj.jq.bytecode.Program {
+            funcs: Vec.new<bj.jq.bytecode.Bytecode>(),
