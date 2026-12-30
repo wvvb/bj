@@ -619,3 +619,80 @@ priv fn slice_str(src: [u8], start: u64, n: u64) -> str {
     std.text.from_utf8_lossy(src[start..start + n])
 }
 
+priv fn set_loc(mut lx: Lexer, start: u64, n: u64) {
+    lx.pos = start + n
+    lx.last_start = start.to_i64()
+    lx.last_end = (start + n).to_i64()
+}
+
+priv fn stack_pop(mut lx: Lexer) -> LexState {
+    match lx.stack.try_pop() {
+        .Some(s) => s,
+        .None => LexState.Initial,
+    }
+}
+
+priv fn push_named(mut lx: Lexer, target: LexState) {
+    lx.stack.push(lx.state)
+    lx.state = target
+}
+
+/// `jv_string_sized`: sanitize raw QQSTRING bytes exactly like jq.
+priv fn sanitize_raw_chunk(mut scratch: bj.value.Heap, raw: [u8]) -> str {
+    bj.value.Heap.reset(mut scratch)
+    let v = bj.value.string_from_bytes(mut scratch, raw)
+    let text = match (try bj.value.string_to_str(scratch, v)) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    bj.value.Heap.reset(mut scratch)
+    text
+}
+
+/// Escape chunks go through `jv_parse_sized("\"" + chunk + "\"")`; errors
+/// include the synthetic quoted token in `(while parsing '...')`.
+priv fn decode_escape_chunk(mut scratch: bj.value.Heap, chunk: [u8]) -> DecodeOutcome needs { bj.ffi.decnumber.DecNumber } {
+    bj.value.Heap.reset(mut scratch)
+    let synth = std.bytes.Bytes.with_capacity(chunk.len() + 2)
+    synth.push_byte('"')
+    // jv_string_fmt uses %.*s, which stops at an embedded NUL.
+    let n = chunk.len()
+    let i: u64 = 0
+    let stopped = false
+    while i < n && !stopped {
+        if chunk[i] == 0 {
+            stopped = true
+        } else {
+            synth.push_byte(chunk[i])
+            i += 1
+        }
+    }
+    synth.push_byte('"')
+    let parser = bj.json.Parser.new()
+    parser.feed(synth.view_of())
+    parser.finish()
+    match parser.next(mut scratch) {
+        .Value(v) => {
+            let text = match (try bj.value.string_to_str(scratch, v)) {
+                .Ok(s) => s,
+                .Err(_) => "",
+            }
+            bj.value.Heap.reset(mut scratch)
+            .Text(text)
+        }
+        .Error(e) => {
+            let msg = e.jq_message()
+            let context = std.text.from_utf8_lossy(synth.view_of())
+            let full = "${msg} (while parsing '${context}')"
+            bj.value.Heap.reset(mut scratch)
+            .Error(full)
+        }
+        _ => {
+            let context = std.text.from_utf8_lossy(synth.view_of())
+            let full = "Expected JSON value (while parsing '${context}')"
+            bj.value.Heap.reset(mut scratch)
+            .Error(full)
+        }
+    }
+}
+
