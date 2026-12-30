@@ -1,0 +1,59 @@
+namespace bj.jq.native
+
+priv fn nt_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let bytes = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(bytes.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn nt_dump(h: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    bj.jq.ops.dump_compact(h, v)
+}
+
+priv fn nt_ctx() -> NativeCtx {
+    NativeCtx { path_active: false, value_at_path: bj.value.Val.Null, input_available: false }
+}
+
+priv fn nt_str_of(h: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(v) == .String {
+        match (try bj.value.string_to_str(h, v)) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    } else {
+        nt_dump(h, v)
+    }
+}
+
+priv fn nt_result_str(h: bj.value.Heap, out: NativeOutcome) -> str needs { bj.ffi.decnumber.DecNumber } {
+    match out.result {
+        .Value(v) => nt_dump(h, v),
+        .Empty => "EMPTY",
+        .Error(v) => "ERR:${nt_str_of(h, v)}",
+        .Halt { code, has_code, msg, has_msg } => {
+            let cs = if has_code { nt_dump(h, code) } else { "-" }
+            let ms = if has_msg { nt_str_of(h, msg) } else { "-" }
+            "HALT:${cs}:${ms}"
+        }
+    }
+}
+
+priv fn nt_eval(id: bj.jq.builtins.NativeBuiltin, input_json: str, args_json: [str], ctx: NativeCtx) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs } {
+    let h = bj.value.Heap.new()
+    let input = nt_parse(mut h, input_json)
+    let args = Vec.with_capacity<bj.value.Val>(args_json.len())
+    let i: u64 = 0
+    while i < args_json.len() {
+        args.push(nt_parse(mut h, args_json[i]))
+        i += 1
+    }
+    let io = IoState.none()
+    let out = call(mut h, id, input, args.view_of(), ctx, io)
+    nt_result_str(h, out)
+}
+
