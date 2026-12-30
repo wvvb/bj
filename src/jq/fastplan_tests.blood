@@ -62,3 +62,44 @@ priv fn fpt_vm_collect(
     }
 }
 
+priv fn fpt_fast_collect(
+    plan: FastPlan,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    input: bj.value.Val,
+) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let state = FastState.start(input)
+    let outs = ""
+    let is_err = false
+    let err = ""
+    let running = true
+    while running {
+        match state.next(plan, mut heap, consts) {
+            .Value(v) => {
+                if outs.len() > 0 {
+                    outs.push(";")
+                }
+                outs.push(bj.jq.ops.dump_compact(heap, v))
+            }
+            .Done => {
+                running = false
+            }
+            .Error(e) => {
+                is_err = true
+                err = fpt_err_text(heap, e)
+                running = false
+            }
+            .Fallback => {
+                is_err = true
+                err = "<FALLBACK>"
+                running = false
+            }
+        }
+    }
+    if is_err {
+        "V:${outs}|ERR:${err}"
+    } else {
+        "V:${outs}|DONE"
+    }
+}
+
