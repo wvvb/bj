@@ -1074,3 +1074,59 @@ test "parser fast-path SIMD edge strings" {
             let full_a = pt_assert_chunks(mut h, ascii.view_of(), 0, chunks)?
             assert full_a.view_of().len() == n + 3
 
+            // Valid multibyte tail at block boundaries (slow path).
+            let utf8 = std.bytes.Bytes.with_capacity(n + 4)
+            utf8.push_byte('"')
+            j = 0
+            while j < n {
+                utf8.push_byte('a')
+                j += 1
+            }
+            utf8.push_bytes(b"\xC3\xA9")
+            utf8.push_byte('"')
+            let full_u = pt_assert_chunks(mut h, utf8.view_of(), 0, chunks)?
+            assert full_u.view_of().len() == n + 5
+
+            // Escape at block boundaries.
+            let esc = std.bytes.Bytes.with_capacity(n + 5)
+            esc.push_byte('"')
+            j = 0
+            while j < n {
+                esc.push_byte('a')
+                j += 1
+            }
+            esc.push_bytes(b"\\nb")
+            esc.push_byte('"')
+            let full_e = pt_assert_chunks(mut h, esc.view_of(), 0, chunks)?
+            assert full_e.view_of().len() == n + 6
+
+            // Raw control byte at block boundaries (diagnostic path).
+            let ctrl = std.bytes.Bytes.with_capacity(n + 4)
+            ctrl.push_byte('"')
+            j = 0
+            while j < n {
+                ctrl.push_byte('a')
+                j += 1
+            }
+            ctrl.push_byte('\n')
+            ctrl.push_bytes(b"b\"")
+            let full_c = pt_assert_chunks(mut h, ctrl.view_of(), 0, chunks)?
+            assert full_c.view_of().len() > 0
+            let e_ctrl = pt_error_for(mut h, ctrl.view_of())
+            assert e_ctrl.message == "Invalid string: control characters from U+0000 through U+001F must be escaped"
+            assert e_ctrl.line == 2 && e_ctrl.column == 2
+
+            // Invalid UTF-8 at block boundaries (sanitization path).
+            let bad = std.bytes.Bytes.with_capacity(n + 4)
+            bad.push_byte('"')
+            j = 0
+            while j < n {
+                bad.push_byte('a')
+                j += 1
+            }
+            bad.push_bytes(b"\xFF\xFE")
+            bad.push_byte('"')
+            let full_b = pt_assert_chunks(mut h, bad.view_of(), 0, chunks)?
+            assert full_b.view_of().len() > 0
+        }
+
