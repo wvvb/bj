@@ -108,3 +108,57 @@ pub fn FastPlan.expr_count(p: FastPlan) -> u64 {
     p.exprs.len()
 }
 
+/// Result of one standalone fast-plan step.
+@derive(Copy)
+pub enum FastNext {
+    Value(bj.value.Val),
+    Done,
+    Error(bj.value.Val),
+    Fallback,
+}
+
+/// Lazy per-document constant cache and stream cursor.
+pub struct FastState {
+    input: bj.value.Val,
+    done: bool,
+    emitted: bool,
+    cursor: u64,
+    const_vals: Vec<bj.value.Val>,
+    const_ready: Vec<bool>,
+}
+
+pub fn FastState.start(input: bj.value.Val) -> FastState {
+    FastState {
+        input,
+        done: false,
+        emitted: false,
+        cursor: 0,
+        const_vals: Vec.new<bj.value.Val>(),
+        const_ready: Vec.new<bool>(),
+    }
+}
+
+pub fn FastState.reset(mut s: FastState, input: bj.value.Val) {
+    s.input = input
+    s.done = false
+    s.emitted = false
+    s.cursor = 0
+    s.const_vals.clear()
+    s.const_ready.clear()
+}
+
+/// Seeds a document-heap constant handle in the lazy cache without cloning.
+/// The VM uses this for constants pre-materialized into a pinned heap prefix.
+pub fn FastState.seed_const(mut s: FastState, slot: u64, v: bj.value.Val) {
+    while s.const_vals.len() <= slot {
+        s.const_vals.push(bj.value.Val.Null)
+        s.const_ready.push(false)
+    }
+    s.const_vals[slot] = v
+    s.const_ready[slot] = true
+}
+
+pub fn fast_start(input: bj.value.Val) -> FastState {
+    FastState.start(input)
+}
+
