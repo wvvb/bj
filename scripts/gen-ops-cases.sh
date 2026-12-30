@@ -61,3 +61,82 @@ for a in nums:
         for op in ["+", "-", "*", "/", "%", "==", "<", "<="]:
             add(a, b, op)
 
+# 3) String pairs for concat, repeat, split, equality and ordering.
+strs = ["\"\"", "\"a\"", "\"ab\"", "\"a,b,\"", "\",\"", "\"é\"", "\"a\\nb\"",
+        "\"\\\"quoted\\\"\"", "\"\\\\\"",
+        "\"abcdefghijklmnopqrstuvwxyz0123456789\"", "\"éééééééééééééééééééé\""]
+for a in strs:
+    for b in strs:
+        for op in ["+", "/", "==", "!=", "<", "<="]:
+            add(a, b, op)
+    for op in ["*", "==", "!="]:
+        add(a, "3", op)
+        add("3", a, op)
+    add(a, "-1", "*")
+    add(a, "true", "+")
+    add(a, "null", "+")
+
+# 4) Arrays and objects: concat, subtraction, recursive merge, equality/order.
+arrs = ["[]", "[1]", "[1,2]", "[1,2,1]", "[[1]]", "[null]",
+        "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]"]
+for a in arrs:
+    for b in arrs:
+        for op in ["+", "-", "==", "!=", "<", "<="]:
+            add(a, b, op)
+for a in ["{}", "{\"a\":1}", "{\"b\":2}", "{\"a\":1,\"b\":2}",
+          "{\"a\":{\"b\":1}}", "{\"a\":{\"c\":2}}",
+          "{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1}"]:
+    for b in ["{}", "{\"a\":1}", "{\"b\":2}", "{\"a\":1,\"b\":2}",
+              "{\"a\":{\"b\":1}}", "{\"a\":{\"c\":2}}"]:
+        for op in ["+", "*", "==", "!=", "<", "<="]:
+            add(a, b, op)
+    add(a, "true", "+")
+    add(a, "null", "*")
+
+# 5) Cross-kind representative ordering/equality and error pairs for every
+#    special value against boolean/array/object.
+for a in values:
+    for b in ["true", "[]", "{}"]:
+        add(a, b, "==")
+        add(a, b, "+")
+        add(a, b, "*")
+
+# Evaluate all cases in one reference jq process using --argjson operands so
+# literal numbers keep jq's decNumber representation.
+with tempfile.TemporaryDirectory() as td:
+    prog = os.path.join(td, "corpus.jq")
+    program = r'''
+def apply($x; $y; $op):
+  if $op == "+" then $x + $y
+  elif $op == "-" then $x - $y
+  elif $op == "*" then $x * $y
+  elif $op == "/" then $x / $y
+  elif $op == "%" then $x % $y
+  elif $op == "==" then $x == $y
+  elif $op == "!=" then $x != $y
+  elif $op == "<" then $x < $y
+  elif $op == ">" then $x > $y
+  elif $op == "<=" then $x <= $y
+  else $x >= $y
+  end;
+$cases[] | . as $c | ($vals[$c[0]]) as $x | ($vals[$c[1]]) as $y |
+try ("OK:" + ((apply($x; $y; $c[2])) | tojson)) catch ("ERR:" + .)
+'''
+    with open(prog, "w", encoding="utf-8") as f:
+        f.write(program)
+    vals_json = "[" + ",".join(values) + "]"
+    cases_json = "[" + ",".join(
+        '[%d,%d,%s]' % (ai, bi, json.dumps(op)) for ai, bi, op in cases
+    ) + "]"
+    p = subprocess.run(
+        [ref, "-rn", "--argjson", "vals", vals_json,
+         "--argjson", "cases", cases_json, "-f", prog],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if p.returncode != 0:
+        sys.stderr.write(p.stderr.decode("utf-8", "replace"))
+        raise SystemExit("reference jq failed")
+    out_lines = p.stdout.decode("utf-8").splitlines(keepends=False)
+    if len(out_lines) != len(cases):
+        raise SystemExit(f"expected {len(cases)} lines, got {len(out_lines)}")
+
