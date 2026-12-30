@@ -1344,3 +1344,59 @@ priv fn parse_tuple_body(
         let out = match parse_expr_region(p, fid, mut b, body_start, body_end) {
             .Some(x) => x,
             .None => return .None,
+        }
+        if out.optional {
+            return .None
+        }
+        let args_start = b.args.len().to_u32()
+        b.args.push(out.expr)
+        let id = b_add(mut b, .ArrayLit { start: args_start, len: 1 }, false)
+        return .Some(id)
+    }
+    let k = targets.len()
+    let n = k + 1
+    // Validate leading FORK targets and sort copies ascending.
+    let sorted = Vec.with_capacity<u64>(k)
+    let i: u64 = 0
+    while i < k {
+        let t = targets.get_cloned(i) ?? return .None
+        if t <= q || t > body_end {
+            return .None
+        }
+        sorted.push(t)
+        i += 1
+    }
+    sorted.sort()
+    let s: u64 = 1
+    while s < k {
+        let a = sorted.get_cloned(s - 1) ?? return .None
+        let c = sorted.get_cloned(s) ?? return .None
+        if c <= a {
+            return .None
+        }
+        s += 1
+    }
+    // starts[0] = q, starts[1..] = sorted targets.
+    let starts = Vec.with_capacity<u64>(n)
+    starts.push(q)
+    let si: u64 = 0
+    while si < k {
+        starts.push(sorted.get_cloned(si) ?? return .None)
+        si += 1
+    }
+    // Leading FORK targets must be the starts in reverse (e_{n-1}..e_1).
+    let fi: u64 = 0
+    while fi < k {
+        let actual = targets.get_cloned(fi) ?? return .None
+        let want = starts.get_cloned(k - fi) ?? return .None
+        if actual != want {
+            return .None
+        }
+        fi += 1
+    }
+    let args_start = b.args.len().to_u32()
+    let ei: u64 = 0
+    while ei < n {
+        let st = starts.get_cloned(ei) ?? return .None
+        let en = if ei + 1 < n {
+            let nxt = starts.get_cloned(ei + 1) ?? return .None
