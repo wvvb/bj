@@ -690,3 +690,87 @@ priv struct DpFrame {
     pending_key: bj.value.Val,
 }
 
+/// Iterative `jv_delpaths`: sorts paths by jq ordering, validates shapes,
+/// then walks groups deleting keys depth-first. `delpaths([[]])` -> null.
+pub fn jv_delpaths(
+    mut h: bj.value.Heap,
+    object: bj.value.Val,
+    paths_val: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(paths_val) != .Array {
+        return .Err("Paths must be specified as an array")
+    }
+    let count = bj.value.array_len(h, paths_val) ?? 0
+    let items = Vec.with_capacity<SortEntry>(count)
+    let i: u64 = 0
+    while i < count {
+        let p = bj.value.array_get(h, paths_val, i) ?? bj.value.Val.Null
+        items.push(SortEntry { val: p, idx: i })
+        i += 1
+    }
+    let sorted = match sort_paths(h, move items) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let vi: u64 = 0
+    while vi < sorted.len() {
+        let p = sorted[vi].val
+        if bj.value.kind(p) != .Array {
+            let pname = bj.value.type_name(p)
+            return .Err("Path must be specified as array, not ${pname}")
+        }
+        let plen = bj.value.array_len(h, p) ?? 0
+        if plen > MAX_PATH_DEPTH {
+            return .Err("Path too deep")
+        }
+        vi += 1
+    }
+    if sorted.len() == 0 {
+        return .Ok(object)
+    }
+    let first = sorted[0].val
+    if (bj.value.array_len(h, first) ?? 0) == 0 {
+        return .Ok(bj.value.Val.Null)
+    }
+    let frames = Vec.new<DpFrame>()
+    frames.push(DpFrame {
+        object,
+        start: 0,
+        next_i: 0,
+        hi: sorted.len(),
+        delkeys_base: 0,
+        pending_key: bj.value.Val.Null,
+    })
+    let delkeys = Vec.new<bj.value.Val>()
+    let have_child = false
+    let child_val = bj.value.Val.Null
+    let running = true
+    while running {
+        if have_child {
+            have_child = false
+            let fi = frames.len() - 1
+            let fr = frames.get_cloned(fi) ?? DpFrame {
+                object: bj.value.Val.Null,
+                start: 0,
+                next_i: 0,
+                hi: 0,
+                delkeys_base: 0,
+                pending_key: bj.value.Val.Null,
+            }
+            match jv_set(mut h, fr.object, fr.pending_key, child_val) {
+                .Ok(nobj) => {
+                    frames[fi].object = nobj
+                }
+                .Err(e) => return .Err(e),
+            }
+            continue
+        }
+        let fi = frames.len() - 1
+        let fr = frames.get_cloned(fi) ?? DpFrame {
+            object: bj.value.Val.Null,
+            start: 0,
+            next_i: 0,
+            hi: 0,
+            delkeys_base: 0,
+            pending_key: bj.value.Val.Null,
+        }
