@@ -1175,3 +1175,50 @@ priv fn if_layout(
     if truthy_pop >= clen || code_at(p, fid, truthy_pop) != OP_POP {
         return .None
     }
+    let then_start = truthy_pop + 1
+    let else_pop_m2 = else_pop - 2
+    if else_pop_m2 < then_start || else_pop_m2 + 2 > clen {
+        return .None
+    }
+    if code_at(p, fid, else_pop_m2) != OP_JUMP {
+        return .None
+    }
+    let end_pc = else_pop_m2 + 2 + code_at(p, fid, else_pop_m2 + 1).to_u64()
+    if end_pc <= else_pop || end_pc > clen {
+        return .None
+    }
+    .Some(IfLayout {
+        cond_kind,
+        cond_imm,
+        cond_start,
+        cond_end,
+        then_start,
+        then_end: else_pop_m2,
+        else_start: else_pop + 1,
+        else_end: end_pc,
+        end_pc,
+    })
+}
+
+priv fn region_is_empty_call(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    if end <= start || end - start != 4 {
+        return false
+    }
+    let raw = code_at(p, fid, start)
+    if raw != OP_CALL_JQ && raw != OP_TAIL_CALL_JQ {
+        return false
+    }
+    if code_at(p, fid, start + 1) != 0 {
+        return false
+    }
+    match resolve_target(p, fid, code_at(p, fid, start + 2), code_at(p, fid, start + 3)) {
+        .Some(.Func(empty_fid)) => validate_empty_func(p, empty_fid),
+        _ => false,
+    }
+}
+
