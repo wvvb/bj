@@ -2934,3 +2934,46 @@ priv fn eval_expr(
                         },
                         .Null => .One(bj.value.num(0.0)),
                         .Boolean => {
+                            let msg = bj.jq.native_util.type_error(heap, v, "has no length")
+                            error_from_str(mut heap, msg)
+                        }
+                    }
+                }
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            // jq compiles binary operands right-first; preserve that error order.
+            let rout = eval_expr(plan, mut s, mut heap, consts, rhs, input)
+            match rout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(rv) => {
+                    let lout = eval_expr(plan, mut s, mut heap, consts, lhs, input)
+                    match lout {
+                        .Fallback => .Fallback,
+                        .Err(x) => .Err(x),
+                        .Zero => .Zero,
+                        .One(lv) => match bj.jq.ops.apply_binop(mut heap, binop_to_ops(op), lv, rv) {
+                            .Ok(v) => .One(v),
+                            .Err(msg) => error_from_str(mut heap, msg),
+                        }
+                    }
+                }
+            }
+        }
+        .ArrayLit { start, len } => {
+            let ob = bj.value.ArrayBuilder.new()
+            let i: u64 = 0
+            while i < len.to_u64() {
+                let eid = match plan.arg_exprs.get_cloned(start.to_u64() + i) {
+                    .Some(x) => x,
+                    .None => return .Fallback,
+                }
+                let out = eval_expr(plan, mut s, mut heap, consts, eid, input)
+                match out {
+                    .Fallback => return .Fallback,
+                    .Err(x) => return .Err(x),
+                    .Zero => return .Fallback,
+                    .One(v) => bj.value.ArrayBuilder.push(mut ob, v),
+                }
