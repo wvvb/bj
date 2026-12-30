@@ -41,3 +41,43 @@ for entry in "$ROOT"/tests/upstream/*; do
     ln -s "$entry" "$stage/tests/$(basename "$entry")"
 done
 
+ALL_SUITES="jq:jqtest man:mantest onig:onigtest manonig:manonigtest base64:base64test uri:uritest optional:optionaltest utf8:utf8test shell:shtest"
+
+if [ "$#" -gt 0 ]; then
+    wanted=" $* "
+else
+    wanted=""
+fi
+
+passed=0
+failed=0
+failed_names=""
+
+for spec in $ALL_SUITES; do
+    name=${spec%%:*}
+    runner=${spec#*:}
+    if [ -n "$wanted" ]; then
+        case "$wanted" in
+            *" $name "*) ;;
+            *) continue ;;
+        esac
+    fi
+    log="$LOGDIR/$name.log"
+    ( cd "$stage" && JQ="$JQ" "./tests/$runner" ) >"$log" 2>&1
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "PASS $name ($runner)"
+        passed=$((passed + 1))
+    else
+        echo "FAIL $name ($runner) exit=$rc log=$log"
+        failed=$((failed + 1))
+        failed_names="$failed_names $name"
+    fi
+done
+
+echo "upstream suites: $passed passed, $failed failed"
+if [ "$failed" -ne 0 ]; then
+    echo "failed:$failed_names"
+    exit 1
+fi
+exit 0
