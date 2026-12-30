@@ -763,3 +763,35 @@ test "fastplan state reset and fallback" {
 }
 
 
+test "fastplan extra edge cases" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        fpt_check_same("select(. > 1) | .a", ["{\"a\":1}", "{\"a\":2}", "1", "null"])
+        fpt_check_same("select(. > 1) | select(. < 5)", ["0", "1", "2", "4", "5", "\"x\""])
+        fpt_check_same(".[] | select(. > 1) | select(. < 4)", ["[0,1,2,3,4,5]", "[]", "1"])
+        fpt_check_same(".[] | .a? | select(. > 0)", ["[{\"a\":1},2,{\"a\":-1},{\"a\":3}]"])
+        fpt_check_same("map(.a? | select(. > 0))", ["[{\"a\":1},2,{\"a\":-1},{\"a\":3}]"])
+        fpt_check_same("map(.a | select(. > 0))", ["[{\"a\":1},{\"a\":-1},{\"a\":3}]"])
+        fpt_check_same(".[].a?", ["[{\"a\":1},2,{\"a\":3}]", "1"])
+        fpt_check_same(".[] | if . then .a else .b end", ["[{\"a\":1},1,{\"b\":2},{\"a\":3}]"])
+        fpt_check_same("if . then if .a then 1 else 2 end else 3 end", ["{\"a\":1}", "{\"a\":0}", "false", "1"])
+        fpt_check_same("if . then select(. > 1) else . end", ["0", "1", "2", "\"x\""])
+        fpt_check_same("select(length > 0) | @csv", ["[]", "[1,2]", "[1,\"a,b\"]", "1"])
+        fpt_check_same("select(. > 1) | @text", ["0", "1", "2", "\"x\""])
+        fpt_check_same("reduce .[] as $$x ([]; . + $$x)", ["[]", "[[1],[2]]", "[[1],2]"])
+        fpt_check_same("reduce .[] as $$x (0; . == $$x)", ["[]", "[0,1]", "[1,1]", "[1,2]"])
+        fpt_check_same("reduce .[] as $$x ({}; . + $$x)", ["[]", "[{\"a\":1},{\"b\":2}]"])
+        assert fpt_plan_tag("def min_by(f): 1; min_by(.a)") == "none"
+        assert fpt_plan_tag("if . then .a, .b else .c end") == "none"
+        // Inline conditional select forms.
+        assert fpt_plan_tag("if . > 1 then . else empty end") == "single"
+        assert fpt_plan_tag("if . > 1 then empty else . end") == "single"
+        assert fpt_plan_tag(".[] | if . > 1 then . else empty end") == "each"
+        assert fpt_plan_tag("[.[] | if . > 1 then . else empty end] | length") == "count"
+        fpt_check_same("if . > 1 then . else empty end", ["0", "1", "2", "\"x\"", "null"])
+        fpt_check_same("if . > 1 then empty else . end", ["0", "1", "2", "\"x\"", "null"])
+        fpt_check_same(".[] | if . > 1 then . else empty end", ["[0,1,2,3]", "[]", "1"])
+        fpt_check_same("[.[] | if . > 1 then . else empty end] | length", ["[0,1,2,3]", "[]", "1"])
+        fpt_check_same("map(if . > 1 then . else empty end)", ["[0,1,2,3]", "[]", "1"])
+    }
+}
+
