@@ -44,3 +44,66 @@ test "block_bind_library prefixes calls and restores binder symbols" {
     assert bj.jq.ir.inst_symbol(arena, lib.first) == "f"
     assert bj.jq.ir.inst_symbol(arena, call_id) == "m::f"
 
+    // Empty library name binds the unprefixed symbol and still returns only body.
+    let arena2 = bj.jq.ir.IrArena.new()
+    let lib2 = bt_closure(mut arena2, "f", 0)
+    let call2 = bj.jq.ir.gen_op_unbound(mut arena2, .CallJq, "f")
+    let _out2 = block_bind_library(
+        mut arena2,
+        lib2,
+        bj.jq.ir.inst_block(call2.first),
+        bj.jq.ir.OP_IS_CALL_PSEUDO,
+        "",
+    )
+    assert _out2.first == call2.first
+    assert bj.jq.ir.inst_bound_by(arena2, call2.first) == lib2.first
+}
+
+test "block_bind_library handles STORE_GLOBAL variable binding override" {
+    let arena = bj.jq.ir.IrArena.new()
+    let consts = bj.jq.ops.ConstPool.new()
+    let slot = consts.add_null()
+    let store = bj.jq.ir.gen_const_global(mut arena, slot, "d")
+    let store_id = store.first
+    let load_prefixed = bj.jq.ir.gen_op_unbound(mut arena, .Loadv, "d::d")
+    let load_plain = bj.jq.ir.gen_op_unbound(mut arena, .Loadv, "d")
+    let body = bj.jq.ir.block_join(mut arena, load_prefixed, load_plain)
+
+    let out1 = block_bind_library(mut arena, store, body, bj.jq.ir.OP_IS_CALL_PSEUDO, "d")
+    assert bj.jq.ir.inst_bound_by(arena, load_prefixed.first) == store_id
+    assert bj.jq.ir.inst_bound_by(arena, load_plain.first) == bj.jq.ir.NONE
+    assert bj.jq.ir.inst_symbol(arena, store_id) == "d"
+
+    let _out2 = block_bind_library(mut arena, store, out1, bj.jq.ir.OP_IS_CALL_PSEUDO, "")
+    assert bj.jq.ir.inst_bound_by(arena, load_plain.first) == store_id
+    assert bj.jq.ir.inst_bound_by(arena, load_prefixed.first) == store_id
+    assert bj.jq.ir.inst_symbol(arena, store_id) == "d"
+}
+
+test "block_take_imports consumes leading MODULEMETA and DEPS" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let r = bj.jq.parse.parse_str(
+            "module {a:1}; import \"x\" as y; include \"z\"; .",
+            "<top-level>",
+        )
+        assert r.is_ok()
+        let arena = r.arena
+        let consts = r.consts
+        let body = r.program
+        let slot = match block_take_imports(mut arena, mut body, mut consts) {
+            .Ok(s) => s,
+            .Err(_) => bj.jq.ir.NONE,
+        }
+        assert slot != bj.jq.ir.NONE
+        assert body.first != bj.jq.ir.NONE
+        assert bj.jq.ir.inst_op(arena, body.first) == .Top
+        let arr = consts.const_val(slot) ?? bj.value.Val.Null
+        assert bj.value.kind(arr) == .Array
+        assert (bj.value.array_len(consts.heap, arr) ?? 0) == 2
+        let e0 = bj.value.array_get(consts.heap, arr, 0) ?? bj.value.Val.Null
+        let e1 = bj.value.array_get(consts.heap, arr, 1) ?? bj.value.Val.Null
+        assert bj.jq.ops.dump_compact(consts.heap, e0) ==
+            "{\"as\":\"y\",\"is_data\":false,\"relpath\":\"x\"}"
+        assert bj.jq.ops.dump_compact(consts.heap, e1) ==
+            "{\"is_data\":false,\"relpath\":\"z\"}"
+
