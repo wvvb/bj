@@ -633,3 +633,38 @@ test "heap reset_to gradual shrink streak and reset behavior" {
     assert Heap.byte_cap(h) == big_cap
     assert Heap.byte_len(h) == base_len
 
+    // Small docs increment the streak; exactly two resets do not shrink yet.
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+
+    // A medium document resets the streak before it can trigger shrink.
+    i = 0
+    while i < 600 {
+        let _s = string_from_str(mut h, body)
+        i += 1
+    }
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    assert Heap.byte_len(h) == base_len
+
+    // Now the streak restarts: two small resets still no shrink, third shrinks.
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    reset_to_with_policy(mut h, pin, pol)
+    let shrunk_cap = Heap.byte_cap(h)
+    assert shrunk_cap < big_cap
+    assert Heap.byte_cap(h) < big_cap / 2u64
+    assert Heap.byte_len(h) == base_len
+    assert hp_str(h, s0) == "prefix"
+    assert hp_arr_num(h, a0, 1) == 2.0
+    assert hp_get_num(h, o0, k0) == 9.0
+
+    // Repeated small resets after shrink do not thrash capacities.
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == shrunk_cap
+}
+
