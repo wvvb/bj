@@ -18,3 +18,45 @@ priv fn fpdt_json(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.d
 priv fn fpdt_dump(h: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi.decnumber.DecNumber } {
     bj.jq.ops.dump_compact(h, v)
 }
+
+priv fn fpdt_run(
+    mut vm: bj.jq.vm.Vm,
+    input_json: str,
+    fast: bool,
+) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let heap = bj.value.Heap.new()
+    let input = fpdt_json(mut heap, input_json)
+    vm.set_fast_plan_enabled(fast)
+    vm.start(input)
+    let out = ""
+    let io = bj.jq.native.IoState.none()
+    io.has_debug = true
+    io.has_stderr = true
+    let steps: u64 = 0
+    let running = true
+    while running && steps < 4000 {
+        steps += 1
+        let next = vm.next(mut heap, mut io)
+        let side = vm.take_side_effect()
+        match side {
+            .Some(se) => {
+                out.push("SE")
+                out.push(bj.jq.ops.dump_compact(heap, se.value))
+                out.push("|")
+            }
+            .None => {}
+        }
+        match next {
+            .Value(v) => {
+                out.push("V:")
+                out.push(fpdt_dump(heap, v))
+                out.push("|")
+            }
+            .Done => {
