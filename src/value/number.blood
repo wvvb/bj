@@ -973,3 +973,68 @@ priv fn format_shortest_bytes(bytes: [u8], mut out: std.bytes.Bytes) {
             j += 1
         } else if j < slen && bytes[j] == '+' {
             j += 1
+        }
+        while j < slen {
+            let d = bytes[j]
+            if d >= '0' && d <= '9' {
+                exp = exp * 10 + (d - '0').to_i64()
+            }
+            j += 1
+        }
+        if eneg {
+            exp = -exp
+        }
+    }
+    if first_nz < 0 {
+        if neg {
+            out.push_byte('-')
+        }
+        out.push_byte('0')
+        return
+    }
+    let decpt = before_dec - first_nz + exp
+    // Trailing zeros are place value, not significant digits (Gay's dtoa
+    // strips them before jvp_dtoa_fmt applies its layout rule).
+    while sig_len > 0 && digits[sig_len - 1] == '0' {
+        sig_len -= 1
+    }
+    if decpt <= -4 || decpt > sig_len.to_i64() + 15 {
+        if neg {
+            out.push_byte('-')
+        }
+        out.push_byte(digits[0])
+        if sig_len > 1 {
+            out.push_byte('.')
+            let d: u64 = 1
+            while d < sig_len {
+                out.push_byte(digits[d])
+                d += 1
+            }
+        }
+        out.push_byte('e')
+        let e = decpt - 1
+        let abs_e: u64 = if e < 0 {
+            out.push_byte('-')
+            (0 - e).to_u64()
+        } else {
+            out.push_byte('+')
+            e.to_u64()
+        }
+        if abs_e < 10 {
+            out.push_byte('0')
+        }
+        out.push_u64(abs_e)
+    } else if decpt <= 0 {
+        if neg {
+            out.push_byte('-')
+        }
+        out.push_byte('0')
+        out.push_byte('.')
+        let z: i64 = 0
+        while z < -decpt {
+            out.push_byte('0')
+            z += 1
+        }
+        let d: u64 = 0
+        while d < sig_len {
+            out.push_byte(digits[d])
