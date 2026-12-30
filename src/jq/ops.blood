@@ -1,0 +1,63 @@
+/// jq 1.8.2 constant pool, dump/truncation helpers and binary operators.
+///
+/// Mirrors `builtin.c`'s `binop_*`, `type_error`, `type_error2`,
+/// `jv_string_repeat`, `jv_string_split`, `jv_array_concat`, object merges and
+/// `jv_print.c`'s `jv_dump_string_trunc`.
+///
+/// Public API (namespace `bj.jq.ops`):
+/// * `ConstPool`: owns a `bj.value.Heap` (`pub heap`) and an ordered list of
+///   constant slots. `ConstPool.new`, `add`, `const_val(id)` (returns
+///   `Option<Val>`), `len`, plus constructors for JSON/JSON-literal values:
+///   `add_null`, `add_bool`, `add_number`, `add_string`, `add_literal`,
+///   `add_json`, `add_array_ids`, `add_object_ids`. Values returned by `add*`
+///   live in the pool's heap; M2b can materialize them into a document heap by
+///   dumping and reparsing or by copying handles in a later milestone.
+/// * `dump_compact(h, v)`: compact jq JSON text (full, for results/messages).
+/// * `dump_trunc(h, v, bufsize)`: `jv_dump_string_trunc` with a caller-sized
+///   buffer (type errors use 30).
+/// * `BinOp` plus `binop_plus/minus/multiply/divide/mod/equal/notequal/less/
+///   greater/lesseq/greatereq(h, a, b) -> Result<Val, str>` and
+///   `apply_binop(h, op, a, b)`. Error strings are exact jq values (without
+///   the `jq: error (at ...): ` prefix). Inputs/results live in `h`.
+/// * `negate(h, v) -> Result<Val, str>` (`f_negate` message exact).
+namespace bj.jq.ops
+
+priv const TYPE_ERR_BUF: u64 = 30
+/// jq's `INT_MAX - sizeof(jvp_string) / 2`, the string length ceiling.
+priv const STRING_LIMIT: u64 = 2147483639
+priv const MAX_ARRAY_LEN: u64 = 536870911
+priv const MAX_OBJECT_MERGE_DEPTH: u64 = 10000
+
+/// Which binary operator to apply.
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Plus,
+    Minus,
+    Multiply,
+    Divide,
+    Mod,
+    Equal,
+    NotEqual,
+    Less,
+    Greater,
+    LessEq,
+    GreaterEq,
+}
+
+/// jq's operator symbol for the error path / tests.
+pub fn BinOp.symbol(op: BinOp) -> str {
+    match op {
+        .Plus => "+",
+        .Minus => "-",
+        .Multiply => "*",
+        .Divide => "/",
+        .Mod => "%",
+        .Equal => "==",
+        .NotEqual => "!=",
+        .Less => "<",
+        .Greater => ">",
+        .LessEq => "<=",
+        .GreaterEq => ">=",
+    }
+}
+
