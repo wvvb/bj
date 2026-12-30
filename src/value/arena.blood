@@ -1593,3 +1593,102 @@ priv fn obj_dir_set_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64) -
     }
 }
 
+// Appends a new entry in a chunked object, reusing an empty slot beyond the
+// old snapshot boundary when possible and copying the chunk/directory path
+// when a sibling branch already filled it.
+priv fn object_chunked_append(
+    mut h: Heap,
+    node: ObjectNode,
+    key: Val,
+    value: Val,
+    hash: u64,
+) -> (u64, u64) {
+    let new_len = node.len + 1
+    let c = node.len / CHUNK_SIZE
+    let slot = node.len % CHUNK_SIZE
+    let new_entry = Entry { key, value, hash }
+    if slot != 0 {
+        let old_cid = obj_chunk_id(h, node, c)
+        let existing = obj_chunk_entry(h, old_cid, slot)
+        let can_reuse = match existing.key {
+            .Null => old_cid != DIR_EMPTY && old_cid * CHUNK_SIZE + slot >= h.pin.obj_chunks,
+            _ => false,
+        }
+        if can_reuse {
+            h.obj_chunks[old_cid * CHUNK_SIZE + slot] = new_entry
+            return (node.dir_off, new_len)
+        }
+        let new_cid = obj_alloc_chunk(mut h)
+        let s: u64 = 0
+        while s < slot {
+            let e = obj_chunk_entry(h, old_cid, s)
+            h.obj_chunks[new_cid * CHUNK_SIZE + s] = e
+            s += 1
+        }
+        h.obj_chunks[new_cid * CHUNK_SIZE + slot] = new_entry
+        let new_dir = obj_dir_set_chunk(mut h, node, c, new_cid)
+        return (new_dir, new_len)
+    }
+    let new_cid = obj_alloc_chunk(mut h)
+    h.obj_chunks[new_cid * CHUNK_SIZE] = new_entry
+    let new_dir = obj_dir_append_chunk(mut h, node, c, new_cid)
+    (new_dir, new_len)
+}
+
+priv fn obj_dir_append_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64) -> u64 {
+    let old_chunks = (node.len + CHUNK_SIZE - 1) / CHUNK_SIZE
+    let new_chunks = old_chunks + 1
+    if new_chunks <= DIR_FANOUT {
+        let existing = h.obj_dirs.get_cloned(node.dir_off + c) ?? DIR_EMPTY
+        if existing == DIR_EMPTY && node.dir_off + c >= h.pin.obj_dirs {
+            h.obj_dirs[node.dir_off + c] = new_cid
+            node.dir_off
+        } else {
+            let new_root = obj_copy_dir(mut h, node.dir_off)
+            h.obj_dirs[new_root + c] = new_cid
+            new_root
+        }
+    } else if old_chunks == DIR_FANOUT {
+        // Level transition 64 -> 65 chunks: old root becomes leaf 0.
+        let new_root = obj_alloc_dir(mut h)
+        h.obj_dirs[new_root] = node.dir_off
+        let leaf1 = obj_alloc_dir(mut h)
+        h.obj_dirs[leaf1] = new_cid
+        h.obj_dirs[new_root + 1] = leaf1
+        new_root
+    } else {
+        let group = c / DIR_FANOUT
+        let slot = c % DIR_FANOUT
+        if slot == 0 {
+            let new_leaf = obj_alloc_dir(mut h)
+            h.obj_dirs[new_leaf] = new_cid
+            let existing = h.obj_dirs.get_cloned(node.dir_off + group) ?? DIR_EMPTY
+            if existing == DIR_EMPTY && node.dir_off + group >= h.pin.obj_dirs {
+                h.obj_dirs[node.dir_off + group] = new_leaf
+                node.dir_off
+            } else {
+                let new_root = obj_copy_dir(mut h, node.dir_off)
+                h.obj_dirs[new_root + group] = new_leaf
+                new_root
+            }
+        } else {
+            let old_leaf = h.obj_dirs.get_cloned(node.dir_off + group) ?? DIR_EMPTY
+            let existing = if old_leaf == DIR_EMPTY {
+                DIR_EMPTY
+            } else {
+                h.obj_dirs.get_cloned(old_leaf + slot) ?? DIR_EMPTY
+            }
+            if existing == DIR_EMPTY && old_leaf != DIR_EMPTY && old_leaf + slot >= h.pin.obj_dirs {
+                h.obj_dirs[old_leaf + slot] = new_cid
+                node.dir_off
+            } else {
+                let new_leaf = obj_copy_dir(mut h, old_leaf)
+                h.obj_dirs[new_leaf + slot] = new_cid
+                let new_root = obj_copy_dir(mut h, node.dir_off)
+                h.obj_dirs[new_root + group] = new_leaf
+                new_root
+            }
+        }
+    }
+}
+
