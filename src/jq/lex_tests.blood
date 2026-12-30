@@ -316,3 +316,67 @@ test "string escape errors match jq and locate with reference positions" {
             .None => "",
         }) == "Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 8 (while parsing '\"\\uD800\"')"
 
+        let u4 = lt_tok_at(b"\"\\uD83D\\u0041\"", 1)
+        assert u4.loc.start == 1 && u4.loc.end == 13
+        assert (match u4.error {
+            .Some(x) => x.clone(),
+            .None => "",
+        }) == "Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 14 (while parsing '\"\\uD83D\\u0041\"')"
+
+        let x1 = lt_tok_at(b"\"\\x41\"", 1)
+        assert x1.loc.start == 1 && x1.loc.end == 3
+        assert (match x1.error {
+            .Some(x) => x.clone(),
+            .None => "",
+        }) == "Invalid escape at line 1, column 4 (while parsing '\"\\x\"')"
+
+        let un1 = lt_tok_at(b"\"\\u123_\"", 1)
+        assert un1.loc.start == 1 && un1.loc.end == 6
+        assert (match un1.error {
+            .Some(x) => x.clone(),
+            .None => "",
+        }) == "Invalid \\uXXXX escape at line 1, column 7 (while parsing '\"\\u123\"')"
+
+        let nl = lt_tok_at(b"\"a\\\nb\"", 2)
+        assert nl.loc.start == 2 && nl.loc.end == 4
+        assert (match nl.error {
+            .Some(x) => x.clone(),
+            .None => "",
+        }) == "Invalid escape at line 2, column 1 (while parsing '\"\\\n\"')"
+    }
+}
+
+test "representative token stream snapshots" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert lt_sig(b".foo? .[\"x\"]") ==
+            "FIELD(foo) '?' '.' '[' QQSTRING_START QQSTRING_TEXT(x) QQSTRING_END ']' end of file"
+        assert lt_sig(b"$x $a::b @base64") ==
+            "BINDING(x) BINDING(a::b) FORMAT(base64) end of file"
+        assert lt_sig(b"\"a\\(.b)c\"") ==
+            "QQSTRING_START QQSTRING_TEXT(a) QQSTRING_INTERP_START FIELD(b) QQSTRING_INTERP_END QQSTRING_TEXT(c) QQSTRING_END end of file"
+        assert lt_sig(b"1e+2 01 0x -- nan infinite") ==
+            "LITERAL(1e+2) LITERAL(01) LITERAL(0) IDENT(x) '-' '-' IDENT(nan) IDENT(infinite) end of file"
+        // An invalid escape reports an error on that QQSTRING_TEXT token but
+        // lexing continues with the remaining string tokens.
+        let bad = lt_tokens(b"\"a\\v\"")
+        assert bad.len() == 5
+        assert bad[2].kind == .QqStringText
+        assert bad[2].error is .Some(_)
+        assert bad[3].kind == .QqStringEnd
+        assert bad[4].kind == .Eof
+    }
+}
+
+test "bracket state stack and mismatched closers" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert lt_sig(b"(]") == "'(' INVALID_CHARACTER end of file"
+        assert lt_sig(b"([)]") == "'(' '[' INVALID_CHARACTER ']' end of file"
+        assert lt_sig(b")]}") == "INVALID_CHARACTER INVALID_CHARACTER INVALID_CHARACTER end of file"
+        assert lt_sig(b"{(a)}") == "'{' '(' IDENT(a) ')' '}' end of file"
+        assert lt_sig(b"\"a\\(((1)))b\"") ==
+            "QQSTRING_START QQSTRING_TEXT(a) QQSTRING_INTERP_START '(' '(' LITERAL(1) ')' ')' QQSTRING_INTERP_END QQSTRING_TEXT(b) QQSTRING_END end of file"
+        let empty = lt_tokens(b"")
+        assert empty.len() == 1
+        assert empty[0].kind == .Eof && empty[0].loc.start == 1 && empty[0].loc.end == 1
+    }
+}
