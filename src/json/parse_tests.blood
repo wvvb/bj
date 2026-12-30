@@ -1011,3 +1011,66 @@ test "parser fast-path long strings, literals, and compaction" {
         let e_lit = pt_error_for(mut h, b"[true,\n fals]")
         assert e_lit.jq_message() == "Invalid literal at line 2, column 6"
 
+        // `feed` on an unfinished fast-path string drains the buffer into the
+        // parser (`remaining` stays zero so CLI-style chunk feeds proceed).
+        let p = Parser.new()
+        p.feed(b"\"abc")
+        match p.next(mut h) {
+            .NeedMore => {
+                assert Parser.remaining(p) == 0
+            }
+            _ => assert false,
+        }
+        p.feed(b"def\"")
+        match p.next(mut h) {
+            .Value(v) => {
+                assert (bj.value.string_bytes(h, v) ?? b"").len() == 6
+            }
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .NeedMore => assert Parser.remaining(p) == 0,
+            _ => assert false,
+        }
+        p.finish()
+        match p.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+    }
+}
+
+priv fn pt_assert_chunks(
+    mut h: bj.value.Heap,
+    input: [u8],
+    flags: u64,
+    chunks: Vec<u64>,
+) -> std.bytes.Bytes needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    let full = pt_run_all(mut h, input, flags)?
+    let ci: u64 = 0
+    while ci < chunks.len() {
+        let got = pt_chunked_run(mut h, input, flags, chunks[ci])?
+        assert got.view_of() == full.view_of()
+        ci += 1
+    }
+    full
+}
+
+test "parser fast-path SIMD edge strings" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let chunks: Vec<u64> = [1, 2, 3, 5, 16, 17, 31, 32, 33, 64]
+        let lens: Vec<u64> = [0, 1, 15, 16, 17, 30, 31, 32, 33, 47, 48, 49, 63, 64, 65]
+        for n in lens {
+            // Pure ASCII: valid fast path with quotes near SIMD block edges.
+            let ascii = std.bytes.Bytes.with_capacity(n + 2)
+            ascii.push_byte('"')
+            let j: u64 = 0
+            while j < n {
+                ascii.push_byte('a')
+                j += 1
+            }
+            ascii.push_byte('"')
+            let full_a = pt_assert_chunks(mut h, ascii.view_of(), 0, chunks)?
+            assert full_a.view_of().len() == n + 3
+
