@@ -339,3 +339,66 @@ test "recursive object merge depth limit matches jq" {
     }
 }
 
+test "binary operator dispatch and ordering/equality" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let one = bj.value.num(1.0)
+        let two = bj.value.num(2.0)
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .Plus, one, two))) == "3"
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .Minus, one, two))) == "-1"
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .Multiply, one, two))) == "2"
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .Divide, one, two))) == "0.5"
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .Mod, one, two))) == "1"
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .Equal, one, two))) == "false"
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .NotEqual, one, two))) == "true"
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .Less, one, two))) == "true"
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .Greater, one, two))) == "false"
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .LessEq, one, one))) == "true"
+        assert dump_compact(h, ot_ok(apply_binop(mut h, .GreaterEq, one, two))) == "false"
+        let nan = bj.value.num(std.f64.NAN)
+        assert dump_compact(h, ot_ok(binop_equal(h, nan, nan))) == "false"
+        assert dump_compact(h, ot_ok(binop_less(h, nan, one))) == "true"
+        assert dump_compact(h, ot_ok(binop_less(h, one, nan))) == "false"
+        assert dump_compact(h, ot_ok(binop_lesseq(h, nan, nan))) == "true"
+        assert dump_compact(h, ot_ok(binop_greatereq(h, nan, nan))) == "false"
+        assert bj.jq.ops.BinOp.symbol(.Plus) == "+"
+        assert bj.jq.ops.BinOp.symbol(.GreaterEq) == ">="
+    }
+}
+
+test "array concat binop snapshots, empties and chains" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let a = bj.value.array_from_slice(mut h, [bj.value.num(1.0), bj.value.num(2.0)])
+        let b = bj.value.array_from_slice(mut h, [bj.value.num(3.0), bj.value.num(4.0)])
+        let r = ot_ok(binop_plus(mut h, a, b))
+        assert dump_compact(h, r) == "[1,2,3,4]"
+        assert dump_compact(h, a) == "[1,2]"
+        assert dump_compact(h, b) == "[3,4]"
+
+        let empty = bj.value.array_new(mut h)
+        assert dump_compact(h, ot_ok(binop_plus(mut h, a, empty))) == "[1,2]"
+        assert dump_compact(h, ot_ok(binop_plus(mut h, empty, a))) == "[1,2]"
+        assert dump_compact(h, ot_ok(binop_plus(mut h, empty, empty))) == "[]"
+        assert dump_compact(h, a) == "[1,2]"
+        assert dump_compact(h, b) == "[3,4]"
+
+        assert dump_compact(h, ot_ok(binop_plus(mut h, a, a))) == "[1,2,1,2]"
+        assert dump_compact(h, a) == "[1,2]"
+
+        let cur = a
+        let i: u64 = 0
+        while i < 25 {
+            let one = bj.value.array_from_slice(mut h, [bj.value.num(i.to_f64())])
+            cur = ot_ok(binop_plus(mut h, cur, one))
+            i += 1
+        }
+        assert (bj.value.array_len(h, cur) ?? 0u64) == 27u64
+        assert dump_compact(h, bj.value.array_get(h, cur, 0) ?? bj.value.Val.Null) == "1"
+        assert dump_compact(h, bj.value.array_get(h, cur, 1) ?? bj.value.Val.Null) == "2"
+        assert dump_compact(h, bj.value.array_get(h, cur, 2) ?? bj.value.Val.Null) == "0"
+        assert dump_compact(h, bj.value.array_get(h, cur, 26) ?? bj.value.Val.Null) == "24"
+        assert dump_compact(h, a) == "[1,2]"
+        assert dump_compact(h, b) == "[3,4]"
+    }
+}
