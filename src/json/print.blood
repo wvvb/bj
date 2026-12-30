@@ -677,3 +677,67 @@ priv fn dump_impl(
                 .Array => out.push_byte(']'),
                 .Object => {
                     out.push_byte('}')
+                    if f.sorted {
+                        scratch.pairs.truncate(f.key_base)
+                    }
+                }
+            }
+            if color {
+                push_reset(mut out)
+            }
+        } else {
+            let f_kind = scratch.frames[top].kind
+            let f_val = scratch.frames[top].val
+            let f_depth = scratch.frames[top].depth
+            let f_sorted = scratch.frames[top].sorted
+            let f_key_base = scratch.frames[top].key_base
+            scratch.frames[top].idx = f_idx + 1
+            if f_idx != 0 {
+                if color {
+                    push_container_color(f_kind, palette, mut out)
+                }
+                out.push_byte(',')
+            }
+            if color {
+                push_reset(mut out)
+            }
+            if opts.pretty {
+                out.push_byte('\n')
+                push_indent(opts, f_depth + 1, mut out)
+            }
+            match f_kind {
+                .Array => {
+                    let child = bj.value.array_get(h, f_val, f_idx) ?? bj.value.Val.Null
+                    emit_value(h, child, opts, color, palette, f_depth + 1, mut out, mut scratch)?
+                }
+                .Object => {
+                    let pair: (bj.value.Val, bj.value.Val) = if f_sorted {
+                        let sp = scratch.pairs[f_key_base + f_idx]
+                        (sp.key, sp.value)
+                    } else {
+                        bj.value.object_entry_at(h, f_val, f_idx) ?? (bj.value.Val.Null, bj.value.Val.Null)
+                    }
+                    if color {
+                        push_sgr(palette.field_code, mut out)
+                    }
+                    dump_string_value(h, pair.0, opts.ascii_only, mut out)
+                    if color {
+                        push_reset(mut out)
+                    }
+                    if color {
+                        push_container_color(f_kind, palette, mut out)
+                    }
+                    out.push_byte(':')
+                    if color {
+                        push_reset(mut out)
+                    }
+                    if opts.pretty {
+                        out.push_byte(' ')
+                    }
+                    emit_value(h, pair.1, opts, color, palette, f_depth + 1, mut out, mut scratch)?
+                }
+            }
+        }
+    }
+}
+
