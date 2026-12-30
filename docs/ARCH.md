@@ -224,3 +224,38 @@ manifest (`package.blood`):
 - No other C/Objective-C or system library dependencies. Blood `std` host
   services (stdio, fs, env, process, clock) are the only platform interface.
 
+## Testing and verification strategy
+
+1. **Upstream suites unchanged**: `scripts/run-upstream-tests.sh` stages
+   `tests/upstream/` so `setup`/`shtest` see the expected root layout and
+   `jq` on PATH; runs all 9 runners; per-suite logs in `target/upstream-logs/`;
+   exit nonzero on any failure. The reference binary run validates harness
+   wiring (all 9 pass with `.ref/jq-1.8.2`).
+2. **Differential testing**: helper harness compares our `./jq` against
+   `.ref/jq-1.8.2` on stdout, stderr, exit code, and file outputs across
+   generated/curated cases (JSON parse/serialize fuzz corpus, filter corpus,
+   CLI flag combinations, error cases). Run before/alongside upstream
+   conversions; never "fix" tests to match us.
+3. **Blood unit/integration tests**: `blood test` covers FFI smoke tests and
+   module-level tests; `blood check` and `blood lint` are finish gates.
+4. **Benchmark harness (M4)**: compare `.ref/jq-1.8.2` vs `./jq` on startup,
+   parse+serialize throughput, representative filters (`.[]`, `map`,
+   `reduce`, `sort`, string/regex, big numbers), memory peak and arena reuse;
+   record baselines before optimization and gate on no semantic regressions.
+5. **Reference assets**: `.ref/jq-1.8.2` (official jq 1.8.2 macOS arm64
+   release binary, SHA-256
+   `2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e`);
+   `/tmp/jq-1.8.2` (read-only tag checkout, commit
+   `34f7186b86743a083a589741b6cea95293524108`).
+
+## Non-goals
+
+- `libjq` C ABI / embeddable library exports.
+- jq versions other than 1.8.2 behavior (extensions only opt-in after parity).
+- System-library regex/decimal/timezone implementations outside vendored
+  Oniguruma/decNumber or Blood.
+
+## Concrete value layer (M1a)
+
+Implemented under `src/value/`:
+
