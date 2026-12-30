@@ -1081,3 +1081,85 @@ test "input stdin large streams across read buffer boundaries" {
     provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
         let h = bj.value.Heap.new()
 
+        let raw_in = std.bytes.Bytes.with_capacity(270020)
+        it_fill_repeat(mut raw_in, 'a', 270000)
+        raw_in.push_byte('\n')
+        raw_in.push_str("tail\n")
+        std.sys.Stdio.Capture.feed(raw_in.view_of())
+        let s = InputState.new(it_raw_config(), [])
+        match s.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 270000
+                        assert bs[0] == 'a'
+                        assert bs[269999] == 'a'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s.current_filename() == Option.Some("<stdin>")
+        assert s.current_line() == Option.Some(1)
+        match s.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => assert bs == b"tail",
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s.current_line() == Option.Some(2)
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s.close()
+
+        let jstr = std.bytes.Bytes.with_capacity(270010)
+        jstr.push_byte('"')
+        it_fill_repeat(mut jstr, 'z', 270000)
+        jstr.push_byte('"')
+        jstr.push_byte('\n')
+        std.sys.Stdio.Capture.feed(jstr.view_of())
+        let sj = InputState.new(it_json_config(), [])
+        match sj.next(mut h) {
+            .Value(v) => {
+                assert bj.value.string_len(h, v) == Option.Some(270000)
+            }
+            _ => assert false,
+        }
+        assert sj.current_line() == Option.Some(1)
+        match sj.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        sj.close()
+
+        let many = std.bytes.Bytes.with_capacity(6000)
+        let mi: u64 = 0
+        while mi < 3000 {
+            many.push_str("1 ")
+            mi += 1
+        }
+        std.sys.Stdio.Capture.feed(many.view_of())
+        let sm = InputState.new(it_json_config(), [])
+        let count: u64 = 0
+        let running = true
+        while running {
+            match sm.next(mut h) {
+                .Value(v) => {
+                    assert bj.value.kind(v) == .Number
+                    count += 1
+                }
+                .Eof => running = false,
+                _ => assert false,
+            }
+        }
+        assert count == 3000
+        sm.close()
+    }
+}
+
