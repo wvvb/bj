@@ -263,10 +263,11 @@ int64_t bj_time_strptime(const char *input, size_t input_len, const char *fmt,
   memset(&tm, 0, sizeof(tm));
   tm.tm_wday = 8;  /* jq sentinel */
   tm.tm_yday = 367;
+  pthread_mutex_lock(&bj_time_lock);
   const char *end = strptime(input, fmt, &tm);
-  if (end == NULL || (*end != '\0' && !isspace((unsigned char)*end))) {
-    return -1;
-  }
+  int bad = end == NULL || (*end != '\0' && !isspace((unsigned char)*end));
+  pthread_mutex_unlock(&bj_time_lock);
+  if (bad) return -1;
 #if defined(__APPLE__)
   /* jq always recomputes wday/yday on macOS. */
   bj_set_tm_wday(&tm);
