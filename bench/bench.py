@@ -618,3 +618,77 @@ def main(argv: Optional[list[str]] = None) -> int:
                         )
         notes.append("Output check passed (--check)")
 
+    sample_ms: dict[tuple[str, str], list[float]] = {
+        (eng, w.name): [] for eng in active for w in workloads
+    }
+    sample_rss: dict[tuple[str, str], list[int]] = {
+        (eng, w.name): [] for eng in active for w in workloads
+    }
+
+    if active:
+        for w in workloads:
+            if args.warmup > 0:
+                for idx, eng in enumerate(active):
+                    for _ in range(args.warmup):
+                        try:
+                            measure_workload(
+                                w, engine_paths[eng], args.startup_n, args.rss
+                            )
+                        except RunError as exc:
+                            raise RunError(
+                                f"warmup failed: engine={eng} workload={w.name} "
+                                f"cmd={w.display_command(display_path(engine_paths[eng]), args.startup_n)}: {exc}"
+                            ) from exc
+            for run_i in range(args.runs):
+                order = active if run_i % 2 == 0 else list(reversed(active))
+                for eng in order:
+                    try:
+                        ms, rss = measure_workload(
+                            w, engine_paths[eng], args.startup_n, args.rss
+                        )
+                    except RunError as exc:
+                        raise RunError(
+                            f"engine={eng} workload={w.name} "
+                            f"cmd={w.display_command(display_path(engine_paths[eng]), args.startup_n)}: {exc}"
+                        ) from exc
+                    sample_ms[(eng, w.name)].append(ms)
+                    if rss is not None:
+                        sample_rss[(eng, w.name)].append(rss)
+
+    results: list[dict] = []
+    for eng in active:
+        for w in workloads:
+            samples = sample_ms[(eng, w.name)]
+            st = stats_from_ms(samples)
+            if w.is_startup:
+                mb_per_s = None
+                iterations = args.startup_n
+            else:
+                size_bytes = w.data_path().stat().st_size
+                seconds = st["median_ms"] / 1000.0
+                mb_per_s = (size_bytes / 1_000_000.0) / seconds if seconds > 0 else None
+                iterations = 1
+            rss_values = sample_rss[(eng, w.name)]
+            rss_bytes = max(rss_values) if rss_values else None
+            results.append(
+                {
+                    "engine": eng,
+                    "workload": w.name,
+                    "category": w.category,
+                    "dataset": w.dataset,
+                    "args": list(w.args),
+                    "command": w.display_command(
+                        display_path(engine_paths[eng]), args.startup_n
+                    ),
+                    "iterations": iterations,
+                    "runs_ms": samples,
+                    "median_ms": st["median_ms"],
+                    "min_ms": st["min_ms"],
+                    "max_ms": st["max_ms"],
+                    "mad_ms": st["mad_ms"],
+                    "stdev_ms": st["stdev_ms"],
+                    "mb_per_s": mb_per_s,
+                    "rss_bytes": rss_bytes,
+                }
+            )
+
