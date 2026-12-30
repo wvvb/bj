@@ -263,3 +263,63 @@ pub fn num_is_nan(h: Heap, v: Val) -> bool {
     }
 }
 
+pub fn num_is_infinite(h: Heap, v: Val) -> bool {
+    match v {
+        .Num(x) => std.f64.is_infinite(x),
+        .Dec(idx) => match dec_meta_at(h, idx) {
+            .Some(m) => (m.bits & DECINF) != 0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Finite: neither NaN nor infinite (zero and subnormals count as normal).
+pub fn num_is_normal(h: Heap, v: Val) -> bool {
+    match v {
+        .Num(x) => std.f64.is_finite(x),
+        .Dec(idx) => match dec_meta_at(h, idx) {
+            .Some(m) => (m.bits & DECSPECIAL) == 0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Converts a number value to f64. Fast literals use the exact cached
+/// magnitude/decimal value; decNumber blobs use jq's decNumberReduce
+/// (17 significant digits, decimal64 bounds) + correctly-rounded strtod path.
+pub fn num_to_f64(h: Heap, v: Val) -> f64 needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    match v {
+        .Num(x) => x,
+        .Dec(idx) => {
+            let m = match dec_meta_at(h, idx) {
+                .Some(x) => x,
+                .None => fail ValueError.NotNumber,
+            }
+            if (m.flags & DF_FAST_INT) != 0 {
+                if m.val == 0 {
+                    if (m.bits & DECNEG) != 0 {
+                        return -0.0
+                    }
+                    return 0.0
+                }
+                let mag_f = m.val.to_f64()
+                if (m.bits & DECNEG) != 0 {
+                    return -mag_f
+                }
+                return mag_f
+            }
+            if (m.flags & DF_HAS_F64) != 0 {
+                return std.f64.from_bits(m.val)
+            }
+            if (m.flags & DF_BLOB) == 0 {
+                fail ValueError.NotNumber
+            }
+            let blob = h.dec_words.view_of()[m.off..m.off + m.words.to_u64()]
+            bj.ffi.decnumber.to_f64(blob)
+        }
+        _ => fail ValueError.NotNumber,
+    }
+}
+
