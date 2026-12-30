@@ -121,3 +121,61 @@ test "optimize_program handles shallow tails, jump chains and level-0 blocks" {
     optimize_program(mut p2)
     assert ct_first_code(p2) == tail0
 
+    // Level-0 callee blocks TCO.
+    let c3 = Vec.new<u16>()
+    c3.push(call0)
+    c3.push(0)
+    c3.push(0)
+    c3.push(4096)
+    c3.push(ret0)
+    let p3 = ct_prog_with_code(move c3)
+    optimize_program(mut p3)
+    assert ct_first_code(p3) == call0
+
+    // Level-0 argument closure blocks TCO.
+    let c4 = Vec.new<u16>()
+    c4.push(call0)
+    c4.push(1)
+    c4.push(1)
+    c4.push(4096)
+    c4.push(0)
+    c4.push(4097)
+    c4.push(ret0)
+    let p4 = ct_prog_with_code(move c4)
+    optimize_program(mut p4)
+    assert ct_first_code(p4) == call0
+
+    // Not followed by RET/JUMP-to-RET blocks TCO.
+    let c5 = Vec.new<u16>()
+    c5.push(call0)
+    c5.push(0)
+    c5.push(1)
+    c5.push(4096)
+    c5.push(pop0)
+    c5.push(ret0)
+    let p5 = ct_prog_with_code(move c5)
+    optimize_program(mut p5)
+    assert ct_first_code(p5) == call0
+}
+
+test "constant folding keeps constant-expression disassembly line count" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let base = ct_newlines(ct_disasm("\"foo\""))
+        assert base == 3
+        let exps: [str; 13] = [
+            "1+1", "1-1", "2*3", "9/3", "9%3", "9==3", "9!=3",
+            "9<3", "9>3", "9<=3", "9>=3", "1+2*3-4/5%6",
+            "\"foo\" + \"bar\"",
+        ]
+        let i: u64 = 0
+        while i < exps.len() {
+            let exp = exps[i]
+            let r = ct_compile(exp)
+            assert r.is_ok()
+            let d = bj.jq.bytecode.dump_disassembly(r.program, 0)
+            assert ct_newlines(d) == base
+            i += 1
+        }
+    }
+}
+
