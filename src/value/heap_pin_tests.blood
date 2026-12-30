@@ -67,3 +67,60 @@ test "heap mark and reset_to preserve prefix identity across nested cycles" {
     assert base_len > 0u64
     assert base_cap >= base_len
 
+    let s1 = string_from_str(mut h, "one")
+    let a1 = array_push(mut h, a0, num(4.0))?
+    let m1 = Heap.mark(h)
+    let k2 = string_from_str(mut h, "two")
+    let o2 = object_set(mut h, o0, k2, num(5.0))?
+    let m2 = Heap.mark(h)
+    let s3 = string_from_str(mut h, "three")
+    assert (string_len(h, s3) ?? 0u64) == 5u64
+
+    Heap.reset_to(mut h, m2)
+    assert Heap.mark(h) == m2
+    assert Heap.pin_mark(h) == pin
+    assert string_len(h, s3).is_none()
+    assert hp_str(h, s0) == "root"
+    assert hp_str(h, s1) == "one"
+    assert hp_str(h, k2) == "two"
+    assert hp_arr_num(h, a0, 1) == 2.0
+    assert hp_arr_num(h, a1, 2) == 4.0
+    assert hp_get_num(h, o0, k0) == 3.0
+    assert hp_get_num(h, o2, k2) == 5.0
+    assert identical(h, a0, a0_full)
+    assert identical(h, o0, o0)
+    assert identical(h, s0, s0)
+
+    Heap.reset_to(mut h, m1)
+    assert Heap.mark(h) == m1
+    assert string_len(h, k2).is_none()
+    assert object_len(h, o2).is_none()
+    assert hp_str(h, s1) == "one"
+    assert hp_arr_num(h, a1, 2) == 4.0
+    assert hp_get_num(h, o0, k0) == 3.0
+
+    Heap.reset_to(mut h, pin)
+    assert Heap.mark(h) == pin
+    assert string_len(h, s1).is_none()
+    assert array_len(h, a1).is_none()
+    assert hp_str(h, s0) == "root"
+    assert hp_arr_num(h, a0, 0) == 1.0
+    assert hp_arr_num(h, a0, 1) == 2.0
+    assert hp_get_num(h, o0, k0) == 3.0
+    assert Heap.byte_len(h) == base_len
+
+    // A mark below the pin is clamped to the pin: pinned constants survive.
+    Heap.reset_to(mut h, zero_mark())
+    assert Heap.mark(h) == pin
+    assert hp_str(h, s0) == "root"
+    assert hp_get_num(h, o0, k0) == 3.0
+
+    // Ephemeral allocation resumes beyond the pinned prefix.
+    let s_after = string_from_str(mut h, "after")
+    assert hp_str(h, s_after) == "after"
+    assert h.str_meta.len() == pin.str_meta + 1u64
+    assert hp_str(h, s0) == "root"
+    Heap.reset_to(mut h, pin)
+    assert Heap.mark(h) == pin
+    assert Heap.byte_cap(h) >= base_cap
+
