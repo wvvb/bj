@@ -2135,3 +2135,44 @@ priv struct CallDecoded {
     next: u64,
 }
 
+priv fn decode_call_at(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    pc: u64,
+) -> Option<CallDecoded> {
+    let clen = code_len(p, fid)
+    if pc + 4 > clen {
+        return .None
+    }
+    let nargs = code_at(p, fid, pc + 1).to_u64()
+    let total = 2 + 2 * (1 + nargs)
+    if pc + total > clen {
+        return .None
+    }
+    let callee = resolve_target(p, fid, code_at(p, fid, pc + 2), code_at(p, fid, pc + 3))
+    let callee_t = match callee {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let arg0: Option<CTarget> = .None
+    let arg0_raw: u16 = 0
+    if nargs >= 1 {
+        let araw = code_at(p, fid, pc + 5)
+        let at = resolve_target(p, fid, code_at(p, fid, pc + 4), araw)
+        match at {
+            .Some(x) => {
+                arg0 = .Some(x)
+                arg0_raw = araw
+            }
+            .None => return .None,
+        }
+    }
+    .Some(CallDecoded {
+        nargs,
+        callee: callee_t,
+        arg0,
+        arg0_raw,
+        next: pc + total,
+    })
+}
+
