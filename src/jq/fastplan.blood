@@ -3292,3 +3292,38 @@ priv fn out_to_next(mut s: FastState, mut heap: bj.value.Heap, out: Out) -> Fast
     }
 }
 
+pub fn FastState.next(
+    mut s: FastState,
+    plan: FastPlan,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+) -> FastNext needs { bj.ffi.decnumber.DecNumber } {
+    match plan.kind {
+        .None => .Fallback,
+        .Single { expr } => {
+            if s.done {
+                return .Done
+            }
+            let inp = s.input
+            let out = eval_expr(plan, mut s, mut heap, consts, expr, inp)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .MapCollect { opt, has_select, pred, body } => {
+            if s.done {
+                return .Done
+            }
+            let out = eval_map_collect(plan, mut s, mut heap, consts, opt, has_select, pred, body)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .CountWhere { opt, pred } => {
+            if s.done {
+                return .Done
+            }
+            let out = eval_count_where(plan, mut s, mut heap, consts, opt, pred)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .ReduceEach { opt, init_slot, op, elem_expr, defer_binop_err } => {
+            if s.done {
