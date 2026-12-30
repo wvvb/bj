@@ -1222,3 +1222,78 @@ priv fn region_is_empty_call(
     }
 }
 
+priv fn parse_if_expr_at(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    mut b: Build,
+    layout: IfLayout,
+) -> Option<ExprAt> {
+    let cond_id: u32 = 0
+    if layout.cond_kind == 0 {
+        cond_id = 0
+    } else if layout.cond_kind == 1 {
+        let slot = match const_slot_at(p, fid, layout.cond_imm) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        cond_id = b_add(mut b, .Const { slot }, false)
+    } else {
+        let opts = ScanOpts { allow_each: false, x_var: .None }
+        let co = match scan_range(p, fid, mut b, layout.cond_start, layout.cond_end, opts) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if co.optional {
+            return .None
+        }
+        cond_id = co.expr
+    }
+    // Inline select forms: `if pred then . else empty end` compiles the
+    // then-branch as an empty region and the else-branch as a call to empty;
+    // the reversed form is select(not pred).
+    let then_empty_region = layout.then_start == layout.then_end
+    let else_empty_region = layout.else_start == layout.else_end
+    let then_is_empty_call = region_is_empty_call(p, fid, layout.then_start, layout.then_end)
+    let else_is_empty_call = region_is_empty_call(p, fid, layout.else_start, layout.else_end)
+    if then_empty_region && else_is_empty_call {
+        let id = b_add(mut b, .Select { pred: cond_id, base: 0 }, true)
+        return .Some(ExprAt { expr: id, next: layout.end_pc, optional: true })
+    }
+    if then_is_empty_call && else_empty_region {
+        let not_id = b_add(mut b, .Unary { op: FastUnOp.Not, arg: cond_id }, false)
+        let id = b_add(mut b, .Select { pred: not_id, base: 0 }, true)
+        return .Some(ExprAt { expr: id, next: layout.end_pc, optional: true })
+    }
+    let then_id: u32 = 0
+    let then_opt: bool = false
+    if layout.then_start == layout.then_end {
+        then_id = 0
+        then_opt = false
+    } else {
+        let opts = ScanOpts { allow_each: false, x_var: .None }
+        let to = match scan_range(p, fid, mut b, layout.then_start, layout.then_end, opts) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        then_id = to.expr
+        then_opt = to.optional
+    }
+    let else_id: u32 = 0
+    let else_opt: bool = false
+    if layout.else_start == layout.else_end {
+        else_id = 0
+        else_opt = false
+    } else {
+        let opts = ScanOpts { allow_each: false, x_var: .None }
+        let eo = match scan_range(p, fid, mut b, layout.else_start, layout.else_end, opts) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        else_id = eo.expr
+        else_opt = eo.optional
+    }
+    let opt = then_opt || else_opt
+    let id = b_add(mut b, .IfElse { cond: cond_id, then: then_id, alt: else_id }, opt)
+    .Some(ExprAt { expr: id, next: layout.end_pc, optional: opt })
+}
+
