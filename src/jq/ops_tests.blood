@@ -110,3 +110,70 @@ test "dump_trunc matches jq truncation and utf8 backtracking" {
         let obj = bj.value.object_finish(mut h, ob)
         assert dump_trunc(h, obj, 30) == "{\"aaaaaaaaaaaaaaaaaaaaaaa...}"
 
+        let short = bj.value.string_from_str(mut h, "abc")
+        assert dump_trunc(h, short, 30) == "\"abc\""
+        let n = bj.value.num(1.25)
+        assert dump_trunc(h, n, 30) == "1.25"
+        assert dump_trunc(h, bj.value.null(), 30) == "null"
+    }
+}
+
+test "binop type errors use exact kind, truncated dump and message" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let long = bj.value.string_from_bytes(mut h, b"abcdefghijklmnopqrstuvwxyz0123456789")
+        let t = bj.value.Val.True
+        let plus_err = ot_err(binop_plus(mut h, long, t))
+        assert plus_err == "string (\"abcdefghijklmnopqrstuvwx...\") and boolean (true) cannot be added"
+        assert ot_err(binop_plus(mut h, bj.value.num(1.0), bj.value.num(2.0))) == ""
+        assert ot_err(binop_minus(mut h, bj.value.null(), bj.value.num(1.0))) ==
+            "null (null) and number (1) cannot be subtracted"
+        assert ot_err(binop_minus(mut h, bj.value.Val.False, bj.value.Val.True)) ==
+            "boolean (false) and boolean (true) cannot be subtracted"
+        assert ot_err(binop_multiply(mut h, bj.value.num(1.0), bj.value.Val.True)) ==
+            "number (1) and boolean (true) cannot be multiplied"
+        assert ot_err(binop_divide(mut h, bj.value.Val.True, bj.value.num(1.0))) ==
+            "boolean (true) and number (1) cannot be divided"
+        assert ot_err(binop_mod(mut h, bj.value.Val.True, bj.value.num(1.0))) ==
+            "boolean (true) and number (1) cannot be divided (remainder)"
+        assert ot_err(negate(mut h, bj.value.Val.True)) == "boolean (true) cannot be negated"
+        let arr = bj.value.array_from_slice(mut h, [bj.value.num(1.0)])
+        assert ot_err(negate(mut h, arr)) == "array ([1]) cannot be negated"
+        assert negate(mut h, arr) is .Err(_)
+        assert negate(mut h, bj.value.num(3.0)) is .Ok(_)
+    }
+}
+
+test "division and remainder edge cases and repeat limits" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let one = bj.value.num(1.0)
+        let zero = bj.value.num(0.0)
+        let nzero = bj.value.num(-0.0)
+        assert ot_err(binop_divide(mut h, one, zero)) ==
+            "number (1) and number (0) cannot be divided because the divisor is zero"
+        assert ot_err(binop_divide(mut h, one, nzero)) ==
+            "number (1) and number (-0) cannot be divided because the divisor is zero"
+        assert ot_err(binop_mod(mut h, one, zero)) ==
+            "number (1) and number (0) cannot be divided (remainder) because the divisor is zero"
+        assert ot_err(binop_mod(mut h, one, bj.value.num(0.5))) ==
+            "number (1) and number (0.5) cannot be divided (remainder) because the divisor is zero"
+        // f64 -> i64 saturating dtoi behaviour.
+        assert dump_compact(h, ot_ok(binop_mod(mut h, bj.value.num(-5.0), bj.value.num(2.0)))) == "-1"
+        assert dump_compact(h, ot_ok(binop_mod(mut h, bj.value.num(5.0), bj.value.num(-2.0)))) == "1"
+        assert dump_compact(h, ot_ok(binop_mod(mut h, bj.value.num(-5.0), bj.value.num(-2.0)))) == "-1"
+        assert dump_compact(h, ot_ok(binop_mod(mut h, bj.value.num(std.f64.INFINITY), bj.value.num(2.0)))) == "1"
+        assert dump_compact(h, ot_ok(binop_mod(mut h, bj.value.num(1.0), bj.value.num(std.f64.INFINITY)))) == "1"
+        assert dump_compact(h, ot_ok(binop_mod(mut h, bj.value.num(std.f64.NAN), bj.value.num(2.0)))) == "null"
+        assert dump_compact(h, ot_ok(binop_mod(mut h, bj.value.num(9223372036854775807.0), bj.value.num(-1.0)))) == "0"
+        let x = bj.value.string_from_str(mut h, "x")
+        assert dump_compact(h, ot_ok(binop_multiply(mut h, x, bj.value.num(3.9)))) == "\"xxx\""
+        assert dump_compact(h, ot_ok(binop_multiply(mut h, bj.value.num(2.0), x))) == "\"xx\""
+        assert dump_compact(h, ot_ok(binop_multiply(mut h, x, bj.value.num(-0.0)))) == "\"\""
+        assert dump_compact(h, ot_ok(binop_multiply(mut h, x, bj.value.num(-1.0)))) == "null"
+        assert dump_compact(h, ot_ok(binop_multiply(mut h, x, bj.value.num(std.f64.NAN)))) == "null"
+        assert ot_err(binop_multiply(mut h, x, bj.value.num(1e20))) == "Repeat string result too long"
+        assert ot_err(binop_multiply(mut h, x, bj.value.num(std.f64.INFINITY))) == "Repeat string result too long"
+    }
+}
+
