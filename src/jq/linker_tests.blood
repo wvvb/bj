@@ -1,0 +1,64 @@
+namespace bj.jq.linker
+
+priv fn lt_err_text(s: str) -> str {
+    match validate_relpath(s) {
+        .Err(e) => e,
+        .Ok(_) => "",
+    }
+}
+
+priv fn lt_opts(paths: [str]) -> LinkOptions {
+    let v = Vec.new<str>()
+    let i: u64 = 0
+    while i < paths.len() {
+        v.push(paths[i].clone())
+        i += 1
+    }
+    LinkOptions {
+        library_paths: v,
+        jq_origin: .None,
+        prog_origin: .None,
+    }
+}
+
+priv fn lt_no_opts() -> LinkOptions {
+    LinkOptions.new()
+}
+
+priv fn lt_write(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn lt_dir(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+priv fn lt_compile(src: str, opts: LinkOptions) -> bj.jq.compile.CompileResult needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, std.sys.Env, std.sys.Fs } {
+    let linked = load_program_str(src, "<top-level>", opts)
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile_linked(move linked, args)
+}
+
+priv fn lt_first_msg(cr: bj.jq.compile.CompileResult) -> str {
+    let msgs = cr.messages()
+    if msgs.len() > 0 {
+        return msgs[0].clone()
+    }
+    ""
+}
+
+priv fn lt_all_msgs(cr: bj.jq.compile.CompileResult) -> str {
+    let out = ""
+    let msgs = cr.messages()
+    let i: u64 = 0
+    while i < msgs.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(msgs[i])
+        i += 1
+    }
+    out
+}
+
