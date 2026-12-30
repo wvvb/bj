@@ -123,3 +123,66 @@ test "array builder, push, set, and slice semantics" {
     assert (vt_token(h, array_get(h, a_neg, 2) ?? null())?) == "8"
     assert (vt_token(h, array_get(h, a_neg, 0) ?? null())?) == "1"
 
+    let bad1 = try array_set(mut h, a, -4, num(0.0))
+    assert match bad1 { .Err(e) => e == ValueError.ArrayIndexOutOfBounds, .Ok(_) => false }
+    let bad2 = try array_set(mut h, a, 600000000, num(0.0))
+    assert match bad2 { .Err(e) => e == ValueError.ArrayIndexTooLarge, .Ok(_) => false }
+    let bad3 = try array_push(mut h, null(), num(0.0))
+    assert match bad3 { .Err(e) => e == ValueError.NotArray, .Ok(_) => false }
+
+    let s0 = array_slice(mut h, a, 0, 2)?
+    assert (array_len(h, s0) ?? 0u64) == 2u64
+    assert (vt_token(h, array_get(h, s0, 1) ?? null())?) == "2"
+    let s1 = array_slice(mut h, a, 1, 99)?
+    assert (array_len(h, s1) ?? 0u64) == 2u64
+    assert (vt_token(h, array_get(h, s1, 0) ?? null())?) == "2"
+    let sneg = array_slice(mut h, a, -2, -1)?
+    assert (array_len(h, sneg) ?? 0u64) == 1u64
+    assert (vt_token(h, array_get(h, sneg, 0) ?? null())?) == "2"
+    let sempty = array_slice(mut h, a, 2, 1)?
+    assert (array_len(h, sempty) ?? 0u64) == 0u64
+    let bad4 = try array_slice(mut h, num(1.0), 0, 1)
+    assert match bad4 { .Err(e) => e == ValueError.NotArray, .Ok(_) => false }
+
+    ArrayBuilder.push(mut b, num(5.0))
+    ArrayBuilder.clear(mut b)
+    assert ArrayBuilder.len(b) == 0
+    }
+}
+
+test "object builder order, update, tombstone delete, reinsert" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let h = Heap.new()
+    let b = ObjectBuilder.new()
+    let ka = string_from_str(mut h, "a")
+    let kb = string_from_str(mut h, "b")
+    let kc = string_from_str(mut h, "c")
+    object_builder_set(mut b, h, ka, num(1.0))?
+    object_builder_set(mut b, h, kb, num(2.0))?
+    object_builder_set(mut b, h, kc, num(3.0))?
+    assert ObjectBuilder.len(b) == 3
+    assert (vt_token(h, object_builder_get(b, h, kb)? ?? null())?) == "2"
+    object_builder_set(mut b, h, kb, num(20.0))?
+    assert (vt_token(h, object_builder_get(b, h, kb)? ?? null())?) == "20"
+
+    let o1 = object_finish(mut h, b)
+    assert (object_len(h, o1) ?? 0u64) == 3u64
+    assert (vt_string(h, object_key_at(h, o1, 0) ?? null())) == "a"
+    assert (vt_string(h, object_key_at(h, o1, 1) ?? null())) == "b"
+    assert (vt_string(h, object_key_at(h, o1, 2) ?? null())) == "c"
+    assert (vt_token(h, object_value_at(h, o1, 1) ?? null())?) == "20"
+    let e0 = object_entry_at(h, o1, 0) ?? (null(), null())
+    assert vt_string(h, e0.0) == "a"
+    assert vt_token(h, e0.1)? == "1"
+    assert object_entry_at(h, o1, 3).is_none()
+
+    assert object_builder_delete(mut b, h, kb)?
+    assert !object_builder_delete(mut b, h, kb)?
+    assert ObjectBuilder.len(b) == 2
+    let o2 = object_finish(mut h, b)
+    let k2 = object_keys_unsorted(h, o2) ?? Vec.new<Val>()
+    assert k2.len() == 2
+    assert vt_string(h, k2[0]) == "a"
+    assert vt_string(h, k2[1]) == "c"
+    assert object_get(h, o2, kb).is_none()
+
