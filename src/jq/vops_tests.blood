@@ -179,3 +179,77 @@ test "jv_set auto-vivification, indexes and slices" {
     }
 }
 
+test "jv_has behavior" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert vt_has("[1,2,3]", "-1") == "false"
+        assert vt_has("[1,2,3]", "1.5") == "true"
+        assert vt_has("[1,2,3]", "3") == "false"
+        assert vt_has("[1,2,3]", "\"a\"") == "ERR:Cannot check whether array has a string key"
+        assert vt_has("{\"a\":1}", "\"a\"") == "true"
+        assert vt_has("{\"a\":1}", "\"b\"") == "false"
+        assert vt_has("null", "\"a\"") == "false"
+        assert vt_has("1", "\"a\"") == "ERR:Cannot check whether number has a string key"
+    }
+}
+
+test "getpath and setpath" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert vt_getpath("null", "[\"a\",\"b\"]") == "null"
+        assert vt_getpath("{\"a\":{\"b\":1}}", "[\"a\",\"b\"]") == "1"
+        assert vt_getpath("1", "\"x\"") == "ERR:Path must be specified as an array"
+        assert vt_getpath("1", "[]") == "1"
+        assert vt_setpath("null", "[\"a\",\"b\"]", "1") == "{\"a\":{\"b\":1}}"
+        assert vt_setpath("{}", "[\"a\",\"b\"]", "1") == "{\"a\":{\"b\":1}}"
+        assert vt_setpath("[1]", "[-1]", "9") == "[9]"
+        assert vt_setpath("[1]", "[-2]", "9") == "ERR:Out of bounds negative array index"
+        assert vt_setpath("[1,2,3]", "[{\"start\":1,\"end\":2}]", "[9,8]") == "[1,9,8,3]"
+        assert vt_setpath("[1,2,3]", "[1]", "9") == "[1,9,3]"
+        assert vt_setpath("1", "[\"a\"]", "2") == "ERR:Cannot index number with string (\"a\")"
+        assert vt_setpath("null", "[{\"start\":0,\"end\":0}]", "[1,2]") == "[1,2]"
+    }
+}
+
+test "getpath and setpath depth limits" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let vals = Vec.with_capacity<bj.value.Val>(10001)
+        let i: u64 = 0
+        while i < 10001 {
+            vals.push(bj.value.num(0.0))
+            i += 1
+        }
+        let deep = bj.value.array_from_slice(mut h, vals.view_of())
+        assert vt_result(jv_getpath(mut h, bj.value.Val.Null, deep), h) == "ERR:Path too deep"
+        let one = bj.value.array_from_slice(mut h, [deep])
+        assert vt_result(jv_setpath(mut h, bj.value.Val.Null, deep, bj.value.num(1.0)), h) == "ERR:Path too deep"
+        assert vt_result(jv_delpaths(mut h, bj.value.Val.Null, one), h) == "ERR:Path too deep"
+    }
+}
+
+test "delpaths sorted deletion and errors" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert vt_delpaths("{\"a\":1}", "[[]]") == "null"
+        assert vt_delpaths("{\"a\":1}", "[]") == "{\"a\":1}"
+        assert vt_delpaths("[1,2,3]", "[[1],[1]]") == "[1,3]"
+        assert vt_delpaths("{\"a\":1,\"b\":2}", "[[\"a\"],[\"a\",\"b\"]]") == "{\"b\":2}"
+        assert vt_delpaths("[1,2,3]", "[[-200]]") == "[1,2,3]"
+        assert vt_delpaths("[1,2,3]", "[[-1]]") == "[1,2]"
+        assert vt_delpaths("[1,2,3]", "[[1.5]]") == "[1,3]"
+        assert vt_delpaths("[1,2,3]", "[[3]]") == "[1,2,3]"
+        assert vt_delpaths("[1,2,3]", "[[{\"start\":0,\"end\":2}]]") == "[3]"
+        assert vt_delpaths("{\"a\":1}", "[[\"a\"],[\"b\"]]") == "{}"
+        assert vt_delpaths("{\"a\":1}", "[[\"b\",\"c\"]]") == "{\"a\":1}"
+        assert vt_delpaths("null", "[[\"a\"]]") == "null"
+        assert vt_delpaths("null", "0") == "ERR:Paths must be specified as an array"
+        assert vt_delpaths("[1,2,3]", "[[true]]") == "ERR:Cannot delete boolean element of array"
+        assert vt_delpaths("{\"a\":1}", "[[\"a\"],[1]]") == "ERR:Cannot delete number field of object"
+        assert vt_delpaths("{\"a\":1}", "[[1]]") == "ERR:Cannot delete number field of object"
+        assert vt_delpaths("[1]", "[[\"a\"]]") == "ERR:Cannot delete string element of array"
+        assert vt_delpaths("1", "[[\"a\"]]") == "ERR:Cannot delete fields from number"
+        assert vt_delpaths("{\"a\":1,\"b\":2}", "[[\"a\",\"x\"]]") == "ERR:Cannot delete fields from number"
+        assert vt_delpaths("[1,2]", "[[\"a\"], true]") == "ERR:Path must be specified as array, not boolean"
+        assert vt_delpaths("[1,2]", "[[\"a\"], 1]") == "ERR:Path must be specified as array, not number"
+        assert vt_delpaths("[1,2,3]", "[\"x\"]") == "ERR:Path must be specified as array, not string"
+    }
+}
+
