@@ -1795,3 +1795,67 @@ pub fn Vm.next(
                         if stack_top_physical(vm) {
                             let v = vm.data_stack[vm.data_stack.len() - 1].val
                             stack_push(mut vm, v)
+                        } else {
+                            let v = stack_pop(mut vm)
+                            stack_push(mut vm, v)
+                            stack_push(mut vm, v)
+                        }
+                        if vm.subexp_nest < 0xFFFFFFFF {
+                            vm.subexp_nest += 1
+                        }
+                        Flow.Continue
+                    }
+                    OP_SUBEXP_END => {
+                        if vm.subexp_nest > 0 {
+                            vm.subexp_nest -= 1
+                        }
+                        if stack_top2_physical(vm) {
+                            let li = vm.data_stack.len() - 1
+                            let a = vm.data_stack[li].val
+                            let b = vm.data_stack[li - 1].val
+                            vm.data_stack[li].val = b
+                            vm.data_stack[li - 1].val = a
+                        } else {
+                            let a = stack_pop(mut vm)
+                            let b = stack_pop(mut vm)
+                            stack_push(mut vm, a)
+                            stack_push(mut vm, b)
+                        }
+                        Flow.Continue
+                    }
+                    OP_PUSHK_UNDER => {
+                        let imm = code_at(vm.cache, base, flen, pc).to_u64()
+                        pc += 1
+                        let v = materialize(mut vm, mut heap, op_func, imm) ?? bj.value.Val.Null
+                        if stack_top_physical(vm) {
+                            let li = vm.data_stack.len() - 1
+                            let v2 = vm.data_stack[li].val
+                            vm.data_stack[li].val = v
+                            stack_push(mut vm, v2)
+                        } else {
+                            let v2 = stack_pop(mut vm)
+                            stack_push(mut vm, v)
+                            stack_push(mut vm, v2)
+                        }
+                        Flow.Continue
+                    }
+                    OP_POP => {
+                        let _ = stack_pop(mut vm)
+                        Flow.Continue
+                    }
+                    OP_APPEND => {
+                        let lraw = code_at(vm.cache, base, flen, pc).to_u32()
+                        let vraw = code_at(vm.cache, base, flen, pc + 1).to_u32()
+                        pc += 2
+                        let v = stack_pop(mut vm)
+                        let idx = local_index(vm, lraw, vraw)
+                        let arr = if idx != NONE && idx < vm.frame_vars.len() {
+                            vm.frame_vars[idx]
+                        } else {
+                            bj.value.Val.Null
+                        }
+                        match (try bj.value.array_push(mut heap, arr, v)) {
+                            .Ok(na) => {
+                                if idx != NONE && idx < vm.frame_vars.len() {
+                                    vm.frame_vars[idx] = na
+                                }
