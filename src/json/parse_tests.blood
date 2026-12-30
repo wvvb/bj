@@ -894,3 +894,54 @@ test "parser fast-path chunk boundaries match whole-input scan" {
     }
 }
 
+test "parser fast-path long strings, literals, and compaction" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let chunks: Vec<u64> = [17, 64, 1000, 4091, 4092]
+
+        // Long string with an escape right after a chunk boundary.
+        let long_esc = std.bytes.Bytes.with_capacity(6000)
+        long_esc.push_byte('"')
+        let i: u64 = 0
+        while i < 4089 {
+            long_esc.push_byte('a')
+            i += 1
+        }
+        long_esc.push_bytes(b"\\n")
+        i = 0
+        while i < 1200 {
+            long_esc.push_byte('b')
+            i += 1
+        }
+        long_esc.push_byte('"')
+
+        // Long valid multibyte string and invalid UTF-8 spanning boundaries.
+        let long_utf8 = std.bytes.Bytes.with_capacity(8000)
+        long_utf8.push_byte('"')
+        i = 0
+        while i < 2500 {
+            long_utf8.push_bytes(b"\xC3\xA9")
+            i += 1
+        }
+        long_utf8.push_byte('"')
+        let bad_utf8 = std.bytes.Bytes.with_capacity(6000)
+        bad_utf8.push_byte('"')
+        i = 0
+        while i < 4090 {
+            bad_utf8.push_byte('x')
+            i += 1
+        }
+        bad_utf8.push_bytes(b"\xFF\xFE")
+        bad_utf8.push_byte('"')
+
+        // Control newline inside a string after a long prefix.
+        let ctrl_nl = std.bytes.Bytes.with_capacity(6000)
+        ctrl_nl.push_byte('"')
+        i = 0
+        while i < 4090 {
+            ctrl_nl.push_byte('a')
+            i += 1
+        }
+        ctrl_nl.push_byte('\n')
+        ctrl_nl.push_bytes(b"b\"")
+
