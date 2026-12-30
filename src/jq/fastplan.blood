@@ -3327,3 +3327,47 @@ pub fn FastState.next(
         }
         .ReduceEach { opt, init_slot, op, elem_expr, defer_binop_err } => {
             if s.done {
+                return .Done
+            }
+            let out = eval_reduce_each(plan, mut s, mut heap, consts, opt, init_slot, op, elem_expr, defer_binop_err)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .KeyedArrayOp { kind, key_expr } => {
+            if s.done {
+                return .Done
+            }
+            let out = eval_keyed(plan, mut s, mut heap, consts, kind, key_expr)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .EachStream { opt, has_select, pred, body } => {
+            if s.done {
+                return .Done
+            }
+            let container = s.input
+            let ck = bj.value.kind(container)
+            if ck != .Array && ck != .Object {
+                s.done = true
+                if opt {
+                    return .Done
+                }
+                return .Error(cannot_iterate_val(mut heap, container))
+            }
+            let looping = true
+            while looping {
+                let len = container_len(heap, container, ck)
+                if s.cursor >= len {
+                    s.done = true
+                    looping = false
+                } else {
+                    let idx = s.cursor
+                    s.cursor = idx + 1
+                    let elem = container_value(heap, container, ck, idx)
+                    let bout = eval_expr(plan, mut s, mut heap, consts, body, elem)
+                    match bout {
+                        .Fallback => {
+                            if !s.emitted {
+                                s.done = true
+                                return .Fallback
+                            }
