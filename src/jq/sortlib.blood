@@ -1,0 +1,65 @@
+/// jq 1.8.2 sorting/grouping/uniqueness/min-max/bsearch (`jv_aux.c`).
+namespace bj.jq.sortlib
+
+struct Sorted {
+    objs: Vec<bj.value.Val>,
+    keys: Vec<bj.value.Val>,
+}
+
+priv fn validate_pair(
+    h: bj.value.Heap,
+    input: bj.value.Val,
+    keys: bj.value.Val,
+) -> Result<(), str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(input) != .Array || bj.value.kind(keys) != .Array {
+        return .Err(bj.jq.native_util.type_error2(
+            h,
+            input,
+            keys,
+            "cannot be sorted, as they are not both arrays",
+        ))
+    }
+    let n = bj.value.array_len(h, input) ?? 0
+    let k = bj.value.array_len(h, keys) ?? 0
+    if n != k {
+        return .Err(bj.jq.native_util.type_error2(
+            h,
+            input,
+            keys,
+            "cannot be sorted, as they are not both arrays",
+        ))
+    }
+    .Ok(())
+}
+
+/// Stable iterative merge sort of entries by key (ties keep input order,
+/// matching jq's `index` tie-break). Fails with "Comparison too deep".
+priv fn sorted_entries(
+    h: bj.value.Heap,
+    input: bj.value.Val,
+    keys: bj.value.Val,
+) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
+    let n = bj.value.array_len(h, input) ?? 0
+    let objs = Vec.with_capacity<bj.value.Val>(n)
+    let kvals = Vec.with_capacity<bj.value.Val>(n)
+    let order = Vec.with_capacity<u64>(n)
+    let tmp = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    while i < n {
+        objs.push(bj.value.array_get(h, input, i) ?? bj.value.Val.Null)
+        kvals.push(bj.value.array_get(h, keys, i) ?? bj.value.Val.Null)
+        order.push(i)
+        tmp.push(0)
+        i += 1
+    }
+    let width: u64 = 1
+    let too_deep = false
+    while width < n && !too_deep {
+        let left: u64 = 0
+        while left < n && !too_deep {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + 2 * width < n { left + 2 * width } else { n }
+            let li = left
+            let ri = mid
+            let k = left
+            while li < mid && ri < right && !too_deep {
