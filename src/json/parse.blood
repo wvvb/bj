@@ -833,3 +833,57 @@ priv fn materialize_path(mut h: bj.value.Heap, path: Vec<PathElem>) -> bj.value.
     bj.value.array_finish(mut h, b)
 }
 
+priv fn emit_path_value(mut h: bj.value.Heap, path: Vec<PathElem>, val: bj.value.Val) -> bj.value.Val {
+    let pv = materialize_path(mut h, path)
+    let b = bj.value.ArrayBuilder.new()
+    bj.value.ArrayBuilder.push(mut b, pv)
+    bj.value.ArrayBuilder.push(mut b, val)
+    bj.value.array_finish(mut h, b)
+}
+
+priv fn emit_path_only(mut h: bj.value.Heap, path: Vec<PathElem>) -> bj.value.Val {
+    let pv = materialize_path(mut h, path)
+    let b = bj.value.ArrayBuilder.new()
+    bj.value.ArrayBuilder.push(mut b, pv)
+    bj.value.array_finish(mut h, b)
+}
+
+priv fn emit_error_event(mut h: bj.value.Heap, msg: str, path: Vec<PathElem>) -> bj.value.Val {
+    let pv = materialize_path(mut h, path)
+    let ms = bj.value.string_from_str(mut h, msg)
+    let b = bj.value.ArrayBuilder.new()
+    bj.value.ArrayBuilder.push(mut b, ms)
+    bj.value.ArrayBuilder.push(mut b, pv)
+    bj.value.array_finish(mut h, b)
+}
+
+/// Mirrors `parser_reset`: clears value/stack/token/streaming path/state.
+/// Preserves line/column/bom/offset/flags and last_ch_was_ws.
+priv fn reset_runtime(mut p: Parser) {
+    p.in_string = false
+    p.escaped = false
+    p.token.clear()
+    p.frames.clear()
+    p.arr_stage.clear()
+    p.arr_starts.clear()
+    let oi: u64 = 0
+    while oi < p.obj_builders.len() {
+        let b = p.obj_builders.get_cloned(oi) ?? bj.value.ObjectBuilder.new()
+        bj.value.ObjectBuilder.clear(mut b)
+        if bj.value.ObjectBuilder.poolable(b) && p.obj_pool.len() < OBJ_POOL_MAX {
+            p.obj_pool.push(b)
+        }
+        oi += 1
+    }
+    p.obj_builders.clear()
+    p.key_entries = 0
+    p.have_next = false
+    p.next_val = bj.value.Val.Null
+    p.last_seen = LastSeen.None
+    p.path.clear()
+    p.out_kind = 0
+    p.out_path.clear()
+    p.out_val = bj.value.Val.Null
+    p.waiting_rs = false
+}
+
