@@ -581,3 +581,83 @@ priv struct RawParts {
     frac_end: u64,
 }
 
+priv fn raw_parts(bytes: [u8]) -> RawParts {
+    let len = bytes.len()
+    let neg = len > 0 && bytes[0] == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    let dot = len
+    let i = start
+    while i < len {
+        if bytes[i] == '.' {
+            dot = i
+            break
+        }
+        i += 1
+    }
+    let frac_start = if dot < len { dot + 1 } else { len }
+    let zero = true
+    let j = start
+    while j < len {
+        let b = bytes[j]
+        if b >= '1' && b <= '9' {
+            zero = false
+        }
+        j += 1
+    }
+    RawParts {
+        neg,
+        zero,
+        int_start: start,
+        int_end: dot,
+        frac_start,
+        frac_end: len,
+    }
+}
+
+priv fn raw_mag_cmp(ab: [u8], a: RawParts, bb: [u8], b: RawParts) -> Ordering {
+    let ai = a.int_start
+    while ai < a.int_end && ab[ai] == '0' {
+        ai += 1
+    }
+    let bi = b.int_start
+    while bi < b.int_end && bb[bi] == '0' {
+        bi += 1
+    }
+    let alen = a.int_end - ai
+    let blen = b.int_end - bi
+    if alen != blen {
+        if alen < blen {
+            return .Less
+        }
+        return .Greater
+    }
+    let k: u64 = 0
+    while k < alen {
+        let da = ab[ai + k]
+        let db = bb[bi + k]
+        if da != db {
+            if da < db {
+                return .Less
+            }
+            return .Greater
+        }
+        k += 1
+    }
+    let aflen = a.frac_end - a.frac_start
+    let bflen = b.frac_end - b.frac_start
+    let maxf = if aflen > bflen { aflen } else { bflen }
+    k = 0
+    while k < maxf {
+        let da: u8 = if k < aflen { ab[a.frac_start + k] } else { '0' }
+        let db: u8 = if k < bflen { bb[b.frac_start + k] } else { '0' }
+        if da != db {
+            if da < db {
+                return .Less
+            }
+            return .Greater
+        }
+        k += 1
+    }
+    .Equal
+}
+
