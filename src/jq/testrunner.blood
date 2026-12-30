@@ -311,3 +311,75 @@ pub fn run_tests_text(
         let test_num: i64 = tests.to_i64() + tests_to_skip
         stdout.push("Test #${test_num}: '${prog}' at line number ${lineno}\n")
 
+        let linked = bj.jq.linker.load_program_str(prog, "<top-level>", link_opts)
+        let cargs = bj.jq.compile.CompileArgs.new()
+        let cres = bj.jq.compile.jq_compile_linked(move linked, cargs)
+        let compiled = cres.is_ok()
+
+        if must_fail {
+            if compiled {
+                stdout.push(
+                    "*** Test program compiled successfully, but should fail at line number ${lineno}: ${prog}\n",
+                )
+                invalid += 1
+                pending_next = true
+                continue
+            }
+            let msgs = cres.messages()
+            let mi: u64 = 0
+            while mi < msgs.len() {
+                let m: str = msgs[mi].clone()
+                if rt_starts_with(m, "jq: error") {
+                    err_msg = m
+                }
+                mi += 1
+            }
+            let ebuf = err_msg
+            let check_failed = false
+            let reading = true
+            while reading && idx < line_count {
+                let l = lines.get_cloned(idx) ?? ""
+                idx += 1
+                lineno += 1
+                if is_skipline(l) {
+                    reading = false
+                } else if check_msg {
+                    let e = strip_trailing_nl(l)
+                    if !rt_starts_with(ebuf, e) {
+                        let first = rt_first_line(ebuf)
+                        stdout.push(
+                            "*** Erroneous program failed with '${first}', but expected '${e}' at line number ${lineno}: ${prog}\n",
+                        )
+                        check_failed = true
+                        reading = false
+                    } else {
+                        let advance: u64 = e.len()
+                        if advance < ebuf.len() && ebuf.byte(advance) == '\n' {
+                            advance += 1
+                        }
+                        ebuf = rt_slice_from(ebuf, advance)
+                    }
+                }
+            }
+            if check_failed {
+                invalid += 1
+                pending_next = true
+                continue
+            }
+            if check_msg && ebuf.len() > 0 {
+                let first = rt_first_line(ebuf)
+                stdout.push(
+                    "*** Erroneous program failed with extra message '${first}' at line ${lineno}: ${prog}\n",
+                )
+                invalid += 1
+                pass = false
+            }
+            must_fail = false
+            check_msg = false
+            err_msg = ""
+            if pass {
+                passed += 1
+            }
+            continue
+        }
+
