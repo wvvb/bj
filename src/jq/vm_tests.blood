@@ -611,3 +611,17 @@ test "vm pinned constants reset_to and copy-on-write across documents" {
         vmf.clear_regex_cache()
     }
 }
+
+test "vm fast state cache clears across heap reset and new heap" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = vmt_compile(".[] | .a")
+        assert c.is_ok()
+        let vm = Vm.new(move c.program)
+        assert vm.has_fast_plan()
+        let io = bj.jq.native.IoState.none()
+        let h1 = bj.value.Heap.new()
+        let in1 = vmt_parse(mut h1, "[{\"a\":1}]")
+        vm.start(in1)
+        assert vm.fast_plan_active()
+        match vm.next(mut h1, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(h1, v) == "1",
