@@ -122,3 +122,72 @@ pub fn get_line(lf: LocFile, pos: i64) -> u64 {
     idx
 }
 
+/// Formats a compile error exactly like jq's `locfile_locate(l, loc, fmt...)`
+/// where `msg` is the already-v-formatted first line. Unknown locations
+/// (`start == -1`) yield `jq: error: <msg>`; known locations yield
+/// `<msg> at <fname>, line <L>, column <C>:\n    <line>\n    <caret line>`.
+pub fn locate(lf: LocFile, loc: Location, msg: str) -> str {
+    if loc.start == -1 {
+        return "jq: error: ${msg}"
+    }
+    let startline = get_line(lf, loc.start)
+    let offset = lf.line_starts.get_cloned(startline) ?? 0
+    let next_start = lf.line_starts.get_cloned(startline + 1) ?? lf.source.len() + 1
+    // jq: end = MIN(loc.end, MAX(linemap[startline+1] - 1, loc.start + 1))
+    let min_end: i64 = if next_start > 0 {
+        (next_start - 1).to_i64()
+    } else {
+        0
+    }
+    let start_plus_one = loc.start + 1
+    let floor_end = if min_end > start_plus_one { min_end } else { start_plus_one }
+    let end = if loc.end < floor_end { loc.end } else { floor_end }
+    let line_len = if next_start > offset + 1 { next_start - offset - 1 } else { 0 }
+    let line_text = line_str(lf, offset, line_len)
+    let width = if end > offset.to_i64() { (end - offset.to_i64()).to_u64() } else { 0 }
+    let under_len = if end > loc.start { (end - loc.start).to_u64() } else { 0 }
+    let pad_len = if width > under_len { width - under_len } else { 0 }
+    let line_no = startline + 1
+    let col = if loc.start >= offset.to_i64() {
+        (loc.start - offset.to_i64() + 1).to_u64()
+    } else {
+        1
+    }
+    let caret = caret_line(pad_len, under_len)
+    "${msg} at ${lf.fname}, line ${line_no}, column ${col}:\n    ${line_text}\n    ${caret}"
+}
+
+/// Formats an error message whose raw text does not include the
+/// `jq: error: ` prefix, for both known and unknown locations.
+pub fn locate_error(lf: LocFile, loc: Location, msg: str) -> str {
+    if loc.start == -1 {
+        "jq: error: ${msg}"
+    } else {
+        locate(lf, loc, "jq: error: ${msg}")
+    }
+}
+
+priv fn line_str(lf: LocFile, offset: u64, len: u64) -> str {
+    let src = lf.source.view_of()
+    let end = offset + len
+    if offset >= src.len() || end > src.len() {
+        return ""
+    }
+    std.text.from_utf8_lossy(src[offset..end])
+}
+
+priv fn caret_line(pad_len: u64, under_len: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < pad_len {
+        s.push(" ")
+        i += 1
+    }
+    i = 0
+    while i < under_len {
+        s.push("^")
+        i += 1
+    }
+    s
+}
+
