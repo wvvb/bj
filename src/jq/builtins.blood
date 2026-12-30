@@ -885,3 +885,70 @@ pub fn native_table() -> Vec<BuiltinInfo> {
     table
 }
 
+/// Looks up a C builtin by its registered symbol name.
+pub fn native_by_name(name: str) -> Option<NativeBuiltin> {
+    let i: u64 = 0
+    while i < native_count() {
+        match native_from_index(i) {
+            .Some(id) => {
+                if native_name(id) == name {
+                    return .Some(id)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn bytecoded_count() -> u64 {
+    5
+}
+
+/// Metadata for a bytecoded jq builtin (`name`, number of formals).
+pub fn bytecoded_info(id: BytecodedBuiltin) -> BytecodedInfo {
+    match id {
+        .Empty => BytecodedInfo { id, name: "empty", nformals: 0 },
+        .Not => BytecodedInfo { id, name: "not", nformals: 0 },
+        .Path => BytecodedInfo { id, name: "path", nformals: 1 },
+        .Last => BytecodedInfo { id, name: "last", nformals: 1 },
+        .Range => BytecodedInfo { id, name: "range", nformals: 2 },
+    }
+}
+
+/// The five bytecoded builtins in registration order.
+pub fn bytecoded_table() -> Vec<BytecodedInfo> {
+    let out = Vec.new<BytecodedInfo>()
+    out.push(bytecoded_info(.Empty))
+    out.push(bytecoded_info(.Not))
+    out.push(bytecoded_info(.Path))
+    out.push(bytecoded_info(.Last))
+    out.push(bytecoded_info(.Range))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bytecoded builtins (ported from builtin.c bind_bytecoded_builtins)
+// ---------------------------------------------------------------------------
+
+priv fn bc_gen_param(mut arena: bj.jq.ir.IrArena, name: str) -> bj.jq.ir.Block {
+    bj.jq.ir.gen_op_unbound(mut arena, .ClosureParam, name)
+}
+
+priv fn bc_gen_call(mut arena: bj.jq.ir.IrArena, name: str, args: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    let b = bj.jq.ir.gen_op_unbound(mut arena, .CallJq, name)
+    bj.jq.ir.set_inst_arglist(mut arena, b.first, args)
+    let nactuals: i32 = 0
+    let cur = args.first
+    while cur != bj.jq.ir.NONE {
+        let op = bj.jq.ir.inst_op(arena, cur)
+        if op == .ClosureCreate || op == .ClosureParam || op == .ClosureCreateC {
+            nactuals += 1
+        }
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+    bj.jq.ir.set_inst_nactuals(mut arena, b.first, nactuals)
+    b
+}
+
