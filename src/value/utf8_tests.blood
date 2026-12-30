@@ -116,3 +116,55 @@ test "whitespace set is jq's White_Space" {
     assert !is_whitespace(0x3001)
 }
 
+test "encode_codepoint replaces invalid scalars" {
+    let out = Vec.new<u8>()
+    assert encode_codepoint(0x41, mut out) == 1
+    assert encode_codepoint(0xE9, mut out) == 2
+    assert encode_codepoint(0x20AC, mut out) == 3
+    assert encode_codepoint(0x1F4A9, mut out) == 4
+    assert encode_codepoint(0xD800, mut out) == 3
+    assert encode_codepoint(0x110000, mut out) == 3
+    assert out.view_of() == b"A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x92\xA9\xEF\xBF\xBD\xEF\xBF\xBD"
+}
+
+test "valid_utf8_codepoint_len matches reference on SIMD boundaries" {
+    let pieces: Vec<str> = ["a", "é", "€", "𝄞", "日", "😀"]
+    let out = ""
+    let step: u64 = 0
+    let total: u64 = 0
+    while total < 140 {
+        let idx = step % pieces.len()
+        let piece = pieces.get_cloned(idx) ?? ""
+        out.push(piece)
+        total += piece.len()
+        let bytes = std.bytes.of_str(out)
+        assert valid_utf8_codepoint_len(bytes) == codepoint_len(bytes)
+        step += 1
+    }
+    // Explicit ASCII/SIMD boundary lengths.
+    let ascii = std.text.repeat("a", 96)
+    let ascii_b = std.bytes.of_str(ascii)
+    assert valid_utf8_codepoint_len(ascii_b) == 96
+    assert valid_utf8_codepoint_len(b"") == 0
+    assert valid_utf8_codepoint_len(b"a") == 1
+    let s15 = std.text.repeat("a", 15)
+    let s16 = std.text.repeat("a", 16)
+    let s31 = std.text.repeat("a", 31)
+    let s32 = std.text.repeat("a", 32)
+    let s33 = std.text.repeat("a", 33)
+    assert valid_utf8_codepoint_len(std.bytes.of_str(s15)) == 15
+    assert valid_utf8_codepoint_len(std.bytes.of_str(s16)) == 16
+    assert valid_utf8_codepoint_len(std.bytes.of_str(s31)) == 31
+    assert valid_utf8_codepoint_len(std.bytes.of_str(s32)) == 32
+    assert valid_utf8_codepoint_len(std.bytes.of_str(s33)) == 33
+    // Multi-byte characters spanning each vector boundary.
+    let mix = std.text.repeat("aé😀日", 11)
+    let mix_b = std.bytes.of_str(mix)
+    assert valid_utf8_codepoint_len(mix_b) == 44
+    assert valid_utf8_codepoint_len(mix_b) == codepoint_len(mix_b)
+    let uni = std.text.repeat("日", 17)
+    let uni_b = std.bytes.of_str(uni)
+    assert uni_b.len() == 51
+    assert valid_utf8_codepoint_len(uni_b) == 17
+    assert valid_utf8_codepoint_len(uni_b) == codepoint_len(uni_b)
+}
