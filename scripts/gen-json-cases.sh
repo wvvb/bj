@@ -150,3 +150,76 @@ invalid = [
     b"1e\n", b"[\n1 2]", b"1e\r", b"1e\t", b"\n\n  x",
     b'"\xc3\xa9" x',
 ]
+# Some entries above may actually be valid; classify automatically and keep
+# only real parse-error cases (e.g. exactly-paired surrogate).
+valid_extra = []
+invalid_clean = []
+for inp in invalid:
+    if inp in seen:
+        continue
+    rc, out, err = run_ref(["-c", "."], inp)
+    if rc == 0 and not err:
+        seen.add(inp)
+        valid_extra.append(inp)
+    else:
+        invalid_clean.append(inp)
+# Deduplicate invalid_clean preserving order
+seen_inv = set()
+invalid_dedup = []
+for inp in invalid_clean:
+    if inp not in seen_inv:
+        seen_inv.add(inp)
+        invalid_dedup.append(inp)
+invalid = invalid_dedup
+
+# Append any accidentally-valid cases to valid corpus and regenerate their lines.
+for inp in valid_extra:
+    outs = []
+    for name, args, _ in modes:
+        rc, out, err = run_ref(args, inp)
+        if rc != 0 or err:
+            raise SystemExit(f"valid input {inp!r} failed mode {name}: rc={rc} err={err!r}")
+        outs.append(hx(out))
+    valid.append(inp)
+    valid_lines.append(hx(inp) + " " + " ".join(outs))
+
+err_re = re.compile(r'^jq: parse error: (.*)$')
+pos_eof_re = re.compile(r'^(.*) at EOF at line (\d+), column (\d+)$')
+pos_re = re.compile(r'^(.*) at line (\d+), column (\d+)$')
+
+invalid_lines = []
+for inp in invalid:
+    rc, out, err = run_ref(["-c", "."], inp)
+    if rc == 0 or not err.startswith(b"jq: parse error: "):
+        raise SystemExit(f"invalid input {inp!r} did not produce parse error: rc={rc} out={out!r} err={err!r}")
+    stderr_text = err.decode('utf-8')
+    lines = stderr_text.splitlines()
+    if len(lines) != 1:
+        raise SystemExit(f"unexpected stderr for {inp!r}: {stderr_text!r}")
+    m = err_re.match(lines[0])
+    if not m:
+        raise SystemExit(f"bad stderr format for {inp!r}: {lines[0]!r}")
+    full = m.group(1)
+    if full == "Malformed BOM":
+        base, line, col, has_pos, at_eof = full, 1, 0, False, False
+    else:
+        me = pos_eof_re.match(full)
+        if me:
+            base, line, col, has_pos, at_eof = me.group(1), int(me.group(2)), int(me.group(3)), True, True
+        else:
+            mp = pos_re.match(full)
+            if not mp:
+                raise SystemExit(f"cannot parse error location {full!r} for {inp!r}")
+            base, line, col, has_pos, at_eof = mp.group(1), int(mp.group(2)), int(mp.group(3)), True, False
+    record = " ".join([
+        hx(inp),
+        hx(out),
+        hx(base.encode('utf-8')),
+        hx(full.encode('utf-8')),
+        format(line, 'x'),
+        format(col, 'x'),
+        '1' if has_pos else '0',
+        '1' if at_eof else '0',
+    ])
+    invalid_lines.append(record)
+
