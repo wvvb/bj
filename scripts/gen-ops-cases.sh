@@ -195,3 +195,80 @@ priv fn oc_unhex(s: str) -> std.bytes.Bytes {
     out
 }
 
+priv fn oc_parse_op(s: str) -> BinOp {
+    if s == "+" {
+        .Plus
+    } else if s == "-" {
+        .Minus
+    } else if s == "*" {
+        .Multiply
+    } else if s == "/" {
+        .Divide
+    } else if s == "%" {
+        .Mod
+    } else if s == "==" {
+        .Equal
+    } else if s == "!=" {
+        .NotEqual
+    } else if s == "<" {
+        .Less
+    } else if s == ">" {
+        .Greater
+    } else if s == "<=" {
+        .LessEq
+    } else {
+        .GreaterEq
+    }
+}
+
+test "operator differential corpus from reference jq 1.8.2" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let pool = ConstPool.new()
+        let ids = Vec.new<u64>()
+        let vlines = OC_VALUES.split("\n")
+        for vline in vlines {
+            if vline.len() > 0 {
+                let raw = oc_unhex(vline)
+                match pool.add_json(raw.view_of()) {
+                    .Ok(id) => ids.push(id),
+                    .Err(e) => {
+                        assert false
+                    }
+                }
+            }
+        }
+        assert ids.len() == ''' + str(len(values)) + '''u64
+        let count: u64 = 0
+        let clines = OC_CASES.split("\n")
+        for cline in clines {
+            if cline.len() > 0 {
+                let parts = cline.split(" ")
+                let ai = std.num.parse_u64(parts[0]) ?? 999999u64
+                let bi = std.num.parse_u64(parts[1]) ?? 999999u64
+                let op = oc_parse_op(parts[2])
+                let want_ok = parts[3] == "ok"
+                let expected_bytes = oc_unhex(parts[4])
+                let expected = std.text.from_utf8_lossy(expected_bytes.view_of())
+                let av = pool.const_val(ids[ai]) ?? bj.value.Val.Null
+                let bv = pool.const_val(ids[bi]) ?? bj.value.Val.Null
+                match apply_binop(mut pool.heap, op, av, bv) {
+                    .Ok(v) => {
+                        assert want_ok
+                        let got = dump_compact(pool.heap, v)
+                        assert got == expected
+                    }
+                    .Err(msg) => {
+                        assert !want_ok
+                        assert msg == expected
+                    }
+                }
+                count += 1
+            }
+        }
+        assert count == ''' + str(len(records)) + '''u64
+    }
+}
+''')
+Path("src/jq/ops_corpus_tests.blood").write_text("\n".join(out) + "\n", encoding="utf-8")
+print(f"wrote src/jq/ops_corpus_tests.blood: {len(values)} values, {len(records)} cases")
+PY
