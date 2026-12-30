@@ -219,3 +219,70 @@ def parse_case(data: Any, category: str, where: str) -> Case:
             if prefix in files:
                 raise HarnessError(f"{where}: file path {path!r} is under file {prefix!r}")
 
+    env: dict[str, str | None] = {}
+    raw_env = data.get("env", {})
+    if not isinstance(raw_env, dict):
+        raise HarnessError(f"{where}: env must be an object")
+    for key, value in raw_env.items():
+        if not isinstance(key, str) or not key or "=" in key or "\x00" in key:
+            raise HarnessError(f"{where}: invalid env variable name {key!r}")
+        if value is not None and not isinstance(value, str):
+            raise HarnessError(f"{where}: env[{key!r}] must be a string or null")
+        if value is not None and "\x00" in value:
+            raise HarnessError(f"{where}: env[{key!r}] contains NUL")
+        env[key] = value
+
+    timeout_ms = data.get("timeout_ms")
+    if timeout_ms is not None:
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
+            raise HarnessError(f"{where}: timeout_ms must be a positive integer")
+
+    check_only = data.get("check_only", False)
+    if not isinstance(check_only, bool):
+        raise HarnessError(f"{where}: check_only must be a boolean")
+
+    description = data.get("description")
+    if description is not None and not isinstance(description, str):
+        raise HarnessError(f"{where}: description must be a string")
+
+    return Case(
+        category=category,
+        name=name,
+        args=tuple(args),
+        stdin=stdin,
+        files=files,
+        env=env,
+        timeout_ms=timeout_ms,
+        check_only=check_only,
+        skip_reason=parse_skip(data, where),
+        description=description,
+    )
+
+
+def load_cases() -> list[Case]:
+    if not CASES_DIR.is_dir():
+        raise HarnessError(f"cases directory not found: {CASES_DIR}")
+    cases: list[Case] = []
+    seen: set[str] = set()
+    manifests = sorted(CASES_DIR.glob("*.jsonl"))
+    if not manifests:
+        raise HarnessError(f"no *.jsonl case manifests found in {CASES_DIR}")
+    for manifest in manifests:
+        category = manifest.stem
+        text = manifest.read_text(encoding="utf-8")
+        for lineno, raw_line in enumerate(text.splitlines(), 1):
+            if not raw_line.strip():
+                continue
+            where = f"{manifest.relative_to(REPO_ROOT)}:{lineno}"
+            try:
+                data = json.loads(raw_line)
+            except json.JSONDecodeError as exc:
+                raise HarnessError(f"{where}: invalid JSON: {exc}") from exc
+            case = parse_case(data, category, where)
+            if case.test_id in seen:
+                raise HarnessError(f"{where}: duplicate case {case.test_id!r}")
+            seen.add(case.test_id)
+            cases.append(case)
+    return cases
+
+
