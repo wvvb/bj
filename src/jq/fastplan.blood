@@ -2433,3 +2433,53 @@ priv fn match_map_call_root(
     })
 }
 
+priv fn match_add_call_root(
+    p: bj.jq.bytecode.Program,
+    call: CallDecoded,
+    mut b: Build,
+) -> Option<PlanKind> {
+    if call.nargs != 0 {
+        return .None
+    }
+    let f = match call.callee {
+        .Func(x) => x,
+        .Param { .. } => return .None,
+    }
+    let init_slot = match validate_add_wrapper(p, f) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some(PlanKind.ReduceEach {
+        opt: false,
+        init_slot,
+        op: FastBinOp.Plus,
+        elem_expr: 0,
+        defer_binop_err: false,
+    })
+}
+
+priv fn match_root_call_special(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    start: u64,
+    ret: u64,
+    mut b: Build,
+) -> Option<PlanKind> {
+    if code_at(p, fid, start) != OP_CALL_JQ {
+        return .None
+    }
+    let c1 = match decode_call_at(p, fid, start) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    // Sequence: map(f) | add
+    if c1.next < ret && code_at(p, fid, c1.next) == OP_CALL_JQ {
+        let c2 = match decode_call_at(p, fid, c1.next) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if c2.next == ret && c1.nargs == 1 && c2.nargs == 0 {
+            let map_f = match c1.callee {
+                .Func(x) => x,
+                .Param { .. } => return .None,
+            }
