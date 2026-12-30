@@ -188,3 +188,64 @@ pub fn op_stack_out(op: Op) -> i32 {
     op_info(op).stack_out
 }
 
+pub fn op_has_flag(op: Op, flag: i32) -> bool {
+    (op_info(op).flags & flag) != 0
+}
+
+/// True for `OP_IS_CALL_PSEUDO` opcodes (binders/function pseudo-calls).
+pub fn op_is_call_pseudo(op: Op) -> bool {
+    op_has_flag(op, OP_IS_CALL_PSEUDO)
+}
+
+/// True when the opcode requires/carries binding (`OP_HAS_BINDING`).
+pub fn op_is_binder(op: Op) -> bool {
+    op_has_flag(op, OP_HAS_BINDING)
+}
+
+/// Half-open instruction range in the arena, mirroring jq's `struct block`.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    pub first: u64,
+    pub last: u64,
+}
+
+/// Instruction record mirroring `struct inst` plus M2b placeholders.
+pub struct Inst {
+    pub op: Op,
+    pub prev: u64,
+    pub next: u64,
+    /// Branch target instruction (`imm.target`), or `NONE`.
+    pub target: u64,
+    /// Constant-pool slot (`imm.constant`) or `NONE`.
+    pub constant: u64,
+    /// Small integer immediate / bytecode operand slot.
+    pub intval: i32,
+    /// Symbol name (empty when jq has NULL).
+    pub symbol: str,
+    pub loc: bj.jq.locfile.Location,
+    /// Caller-managed locfile id, `-1` for none.
+    pub locfile: i64,
+    /// Binding instruction for this use (`NONE` when unbound).
+    pub bound_by: u64,
+    /// jq `int any_unbound`: 0, 1, or -1 (function marker).
+    pub any_unbound: i32,
+    pub referenced: bool,
+    pub nformals: i32,
+    pub nactuals: i32,
+    pub subfn: Block,
+    pub arglist: Block,
+    /// M2b bytecode position placeholder (-1 before compilation).
+    pub bytecode_pos: i32,
+    /// M2b compiled-function id placeholder (0 = none).
+    pub compiled: u64,
+}
+
+/// Instruction arena; blocks reference instructions by id.
+pub struct IrArena {
+    insts: Vec<Inst>,
+}
+
+pub fn IrArena.new() -> IrArena {
+    IrArena { insts: Vec.new<Inst>() }
+}
+
