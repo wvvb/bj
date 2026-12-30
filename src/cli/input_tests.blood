@@ -66,3 +66,48 @@ priv fn it_summary(
     out
 }
 
+priv fn it_raw_config() -> InputConfig {
+    let c = InputConfig.new()
+    c.raw_input = true
+    c
+}
+
+priv fn it_raw_slurp_config() -> InputConfig {
+    let c = InputConfig.new()
+    c.raw_input = true
+    c.slurp = true
+    c
+}
+
+priv fn it_json_config() -> InputConfig {
+    InputConfig.new()
+}
+
+test "input raw lines, NUL, CRLF, empty, blank lines" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        it_write_bytes("/raw1", b"a\x00b\nc\x00d\ne")?
+        it_write_bytes("/empty", b"")?
+        it_write_bytes("/blank", b"\n\n")?
+        it_write_bytes("/crlf", b"a\r\nb\r\n")?
+        it_write_bytes("/trailing", b"a\nb\n")?
+        let cfg = it_raw_config()
+        assert it_summary(cfg, ["/raw1"])? ==
+            "V:\"a\\u0000b\"\nV:\"c\\u0000d\"\nV:\"e\"\nFAIL:0\n"
+        assert it_summary(cfg, ["/empty"])? == "FAIL:0\n"
+        assert it_summary(cfg, ["/blank"])? == "V:\"\"\nV:\"\"\nFAIL:0\n"
+        assert it_summary(cfg, ["/crlf"])? == "V:\"a\\r\"\nV:\"b\\r\"\nFAIL:0\n"
+        assert it_summary(cfg, ["/trailing"])? == "V:\"a\"\nV:\"b\"\nFAIL:0\n"
+        // No newline in file 1: the last line continues into file 2.
+        it_write_bytes("/cont1", b"ab")?
+        it_write_bytes("/cont2", b"cd\n")?
+        assert it_summary(cfg, ["/cont1", "/cont2"])? == "V:\"abcd\"\nFAIL:0\n"
+        // -Rs concatenates all bytes, preserves newlines/NULs, "" if empty.
+        let rscfg = it_raw_slurp_config()
+        assert it_summary(rscfg, ["/raw1"])? ==
+            "V:\"a\\u0000b\\nc\\u0000d\\ne\"\nFAIL:0\n"
+        assert it_summary(rscfg, ["/empty"])? == "V:\"\"\nFAIL:0\n"
+        assert it_summary(rscfg, ["/raw1", "/crlf"])? ==
+            "V:\"a\\u0000b\\nc\\u0000d\\nea\\r\\nb\\r\\n\"\nFAIL:0\n"
+    }
+}
+
