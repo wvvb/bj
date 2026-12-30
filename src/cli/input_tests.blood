@@ -822,3 +822,86 @@ test "input raw lines and slurp across 4091 and 256 KiB boundaries" {
         let cfg = it_raw_config()
         let rscfg = it_raw_slurp_config()
 
+        // Invalid byte at the 4091 chunk boundary, CRLF, no trailing newline.
+        let f1 = std.bytes.Bytes.with_capacity(4300)
+        it_fill_repeat(mut f1, 'a', 4090)
+        f1.push_byte(0xff)
+        it_fill_repeat(mut f1, 'b', 100)
+        f1.push_byte('\r')
+        f1.push_byte('\n')
+        f1.push_str("tail")
+        it_write_bytes("/raw_long_mixed", f1.view_of())?
+        let s1 = InputState.new(cfg, ["/raw_long_mixed"])
+        match s1.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4194
+                        assert bs[0] == 'a'
+                        assert bs[4089] == 'a'
+                        assert bs[4090] == 0xEF
+                        assert bs[4091] == 0xBF
+                        assert bs[4092] == 0xBD
+                        assert bs[4093] == 'b'
+                        assert bs[4192] == 'b'
+                        assert bs[4193] == '\r'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s1.current_line() == Option.Some(1)
+        match s1.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => assert bs == b"tail",
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s1.current_line() == Option.Some(1)
+        match s1.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s1.close()
+
+        // Valid multibyte sequence completed by UTF-8 backtrack across the
+        // 4091-byte chunk boundary, followed by CRLF.
+        let f2 = std.bytes.Bytes.with_capacity(4100)
+        it_fill_repeat(mut f2, 'a', 4090)
+        f2.push_bytes(b"\xe2\x82\xac")
+        f2.push_byte('\r')
+        f2.push_byte('\n')
+        f2.push_str("tail")
+        it_write_bytes("/raw_long_euro", f2.view_of())?
+        let s2 = InputState.new(cfg, ["/raw_long_euro"])
+        match s2.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4094
+                        assert bs[4090] == 0xE2
+                        assert bs[4091] == 0x82
+                        assert bs[4092] == 0xAC
+                        assert bs[4093] == '\r'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s2.current_line() == Option.Some(1)
+        match s2.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => assert bs == b"tail",
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        s2.close()
+
