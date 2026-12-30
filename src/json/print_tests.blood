@@ -542,3 +542,77 @@ test "print pretty indentation past 64 columns" {
         }
         assert out.view_of() == exp.view_of()
 
+        // Tab indentation past one 64-byte chunk (66 tabs).
+        out.clear()
+        let tv = pr_nest_arrays(mut h, 66)
+        dump(h, tv, PrintOptions.tabbed(), mut out)?
+        let texp = std.bytes.Bytes.new()
+        texp.push_byte('[')
+        let td: u64 = 1
+        while td <= 65 {
+            texp.push_byte('\n')
+            let k: u64 = 0
+            while k < td {
+                texp.push_byte('\t')
+                k += 1
+            }
+            texp.push_byte('[')
+            td += 1
+        }
+        texp.push_byte('\n')
+        let tleaf: u64 = 0
+        while tleaf < 66 {
+            texp.push_byte('\t')
+            tleaf += 1
+        }
+        texp.push_byte('0')
+        let te: u64 = 66
+        while te > 0 {
+            te -= 1
+            texp.push_byte('\n')
+            let k: u64 = 0
+            while k < te {
+                texp.push_byte('\t')
+                k += 1
+            }
+            texp.push_byte(']')
+        }
+        assert out.view_of() == texp.view_of()
+    }
+}
+
+test "print long mixed string escape spans" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let out = std.bytes.Bytes.new()
+        let s = bj.value.string_from_bytes(
+            mut h,
+            b"0123456789abcdef_X\x00Y\"Z\\W\x7f\xc3\xa9\xe2\x82\xac\xf0\x9f\x92\xa9",
+        )
+        dump(h, s, PrintOptions.compact(), mut out)?
+        assert out.view_of() == b"\x22\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x61\x62\x63\x64\x65\x66\x5f\x58\x5c\x75\x30\x30\x30\x30\x59\x5c\x22\x5a\x5c\x5c\x57\x5c\x75\x30\x30\x37\x66\xc3\xa9\xe2\x82\xac\xf0\x9f\x92\xa9\x22"
+
+        let ascii = PrintOptions {
+            pretty: false,
+            indent: 2,
+            tab: false,
+            sort_keys: false,
+            ascii_only: true,
+        }
+        out.clear()
+        dump(h, s, ascii, mut out)?
+        assert out.view_of() == b"\x22\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x61\x62\x63\x64\x65\x66\x5f\x58\x5c\x75\x30\x30\x30\x30\x59\x5c\x22\x5a\x5c\x5c\x57\x5c\x75\x30\x30\x37\x66\x5c\x75\x30\x30\x65\x39\x5c\x75\x32\x30\x61\x63\x5c\x75\x64\x38\x33\x64\x5c\x75\x64\x63\x61\x39\x22"
+    }
+}
+
+test "print scratch parity across options, colors, and reuse" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let scratch = DumpScratch.new()
+        let out = std.bytes.Bytes.new()
+        let ref_out = std.bytes.Bytes.new()
+
+        let complex = pr_parse_one(mut h, b"[{\"a\":true,\"b\":false},\"abc\",123,null]")
+        let nested = pr_parse_one(mut h, b"{\"b\":{\"z\":1,\"a\":[]},\"a\":{}}")
+        let uni = pr_parse_one(mut h, b"{\"\xc3\xa9\":\"\xe2\x82\xac\"}")
+
