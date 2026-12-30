@@ -2308,3 +2308,57 @@ priv fn match_explicit_reduce_root(
     }
     let pc5 = pc4 + 1
     let sop = code_at(p, fid, pc5)
+    if sop != OP_EACH && sop != OP_EACH_OPT {
+        return .None
+    }
+    let opt = sop == OP_EACH_OPT
+    let pc6 = pc5 + 1
+    if code_at(p, fid, pc6) != OP_STOREV || code_at(p, fid, pc6 + 1) != 0 {
+        return .None
+    }
+    let xvar = code_at(p, fid, pc6 + 2).to_u64()
+    if xvar == rvar {
+        return .None
+    }
+    let pc7 = pc6 + 3
+    if code_at(p, fid, pc7) != OP_LOADVN || code_at(p, fid, pc7 + 1) != 0 || code_at(p, fid, pc7 + 2).to_u64() != rvar {
+        return .None
+    }
+    let update_start = pc7 + 3
+    if ret < 4 {
+        return .None
+    }
+    let exit_loadvn = ret - 3
+    if code_at(p, fid, exit_loadvn) != OP_LOADVN || code_at(p, fid, exit_loadvn + 1) != 0 || code_at(p, fid, exit_loadvn + 2).to_u64() != rvar {
+        return .None
+    }
+    if exit_pc != exit_loadvn {
+        return .None
+    }
+    let bt_pc = exit_loadvn - 1
+    if code_at(p, fid, bt_pc) != OP_BACKTRACK {
+        return .None
+    }
+    if bt_pc < 3 {
+        return .None
+    }
+    let store_pc = bt_pc - 3
+    if code_at(p, fid, store_pc) != OP_STOREV || code_at(p, fid, store_pc + 1) != 0 || code_at(p, fid, store_pc + 2).to_u64() != rvar {
+        return .None
+    }
+    if store_pc <= update_start {
+        return .None
+    }
+    let up = match parse_reduce_update(p, fid, mut b, update_start, store_pc, xvar) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some(PlanKind.ReduceEach {
+        opt,
+        init_slot,
+        op: up.0,
+        elem_expr: up.1,
+        defer_binop_err: false,
+    })
+}
+
