@@ -135,3 +135,78 @@ def ref_disasm(prog, timeout=2.0):
         return s.split("\n\n", 1)[0] + "\n", None
     return None, err.decode("utf-8", "replace")
 
+
+def pty_open():
+    import pty
+    return pty.openpty()
+
+
+def ref_compile_error(prog, timeout=10.0):
+    p = subprocess.run(
+        [ref, "-n", "--debug-dump-disasm", prog],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+    )
+    err = p.stderr.decode("utf-8", "replace")
+    lines = err.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    if lines and lines[-1].startswith("jq: ") and "compile error" in lines[-1]:
+        lines = lines[:-1]
+    if p.returncode != 3 or not lines:
+        raise SystemExit(f"expected compile error for {prog!r}, got rc={p.returncode}, stderr={err!r}")
+    return "\n".join(lines)
+
+
+def hx(s):
+    return s.encode("utf-8").hex()
+
+
+# Module-free upstream normal programs. `$ENV` disassembly embeds the process
+# environment so it is checked for compile success only; the remaining
+# module-free programs get exact byte-for-byte disassembly comparison.
+disasm_programs = []
+ok_extra = []
+for prog in normal:
+    if is_module_program(prog):
+        continue
+    if "$ENV" in prog:
+        ok_extra.append(prog)
+        continue
+    disasm_programs.append(prog)
+
+# Curated extra disassembly programs covering bytecoded builtins, TCO,
+# $__loc__, format strings, nested/local definitions, and path/backtracking.
+extras = [
+    "builtins",
+    "$__loc__",
+    "[1,2,3]",
+    "{a:1,b:2}",
+    "{(\"a\"+\"b\"):1}",
+    "empty",
+    "not",
+    "path(.a)",
+    "last(.[])",
+    "range(0;3)",
+    "[range(0;3)]",
+    "@base64 \"x\\(.)\"",
+    "\"x\\(1+2)\"",
+    "def f: f; f",
+    "def f: if . then f else . end; f",
+    "def f(x): x; def h: f(.); h",
+    "def f: .+1; f",
+    "def f($x): $x; f(1)",
+    "label $out | 1, break $out",
+    "try 1 catch 2",
+    ".a // .b",
+    ". as $x | $x",
+    "reduce .[] as $x (0; .+$x)",
+    "foreach .[] as $x (0; .+$x; .)",
+    "if . then 1 else 2 end",
+]
+for prog in extras:
+    if prog in disasm_programs or prog in ok_extra:
+        continue
+    if is_module_program(prog) or "$ENV" in prog:
+        continue
+    disasm_programs.append(prog)
+
