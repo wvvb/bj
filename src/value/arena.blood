@@ -2379,3 +2379,74 @@ pub fn object_builder_set(mut b: ObjectBuilder, h: Heap, key: Val, value: Val) f
     }
 }
 
+pub fn object_builder_get(b: ObjectBuilder, h: Heap, key: Val) -> Option<Val> fails { ValueError } {
+    let kb = match string_bytes(h, key) {
+        .Some(x) => x,
+        .None => fail ValueError.NotString,
+    }
+    if b.index.len() == 0 {
+        match builder_locate_small(b, h, kb) {
+            .Some(idx) => return .Some(builder_entry_at(b, idx).value),
+            .None => return .None,
+        }
+    }
+    let hash = hash_bytes(h, kb)
+    match builder_locate_indexed(b, h, kb, hash) {
+        .Some((idx, _)) => .Some(builder_entry_at(b, idx).value),
+        .None => .None,
+    }
+}
+
+pub fn object_builder_delete(mut b: ObjectBuilder, h: Heap, key: Val) -> bool fails { ValueError } {
+    let kb = match string_bytes(h, key) {
+        .Some(x) => x,
+        .None => fail ValueError.NotString,
+    }
+    if b.index.len() == 0 {
+        match builder_locate_small(b, h, kb) {
+            .Some(idx) => {
+                b.entries[idx].alive = false
+                if b.live > 0 {
+                    b.live -= 1
+                }
+                return true
+            }
+            .None => return false,
+        }
+    }
+    let hash = hash_bytes(h, kb)
+    match builder_locate_indexed(b, h, kb, hash) {
+        .Some((idx, slot)) => {
+            b.entries[idx].alive = false
+            if b.live > 0 {
+                b.live -= 1
+            }
+            if slot < b.index.len() {
+                b.index[slot] = INDEX_DELETED
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn object_finish(mut h: Heap, b: ObjectBuilder) -> Val {
+    let entry_off = h.obj_entries.len()
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < b.entries.len() {
+        let e = builder_entry_at(b, i)
+        if e.alive {
+            h.obj_entries.push(Entry { key: e.key, value: e.value, hash: e.hash })
+            count += 1
+        }
+        i += 1
+    }
+    let (index_off, index_len) = build_object_index(mut h, entry_off, count)
+    let node = h.obj_nodes.len()
+    h.obj_nodes.push(ObjectNode {
+        entry_off, len: count, index_off, index_len, chunked: false, dir_off: 0,
+    })
+    Val.Obj(node)
+}
+
