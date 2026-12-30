@@ -1,0 +1,64 @@
+/// jq 1.8.2 compile stage: argument expansion, iterative bytecode
+/// compilation, tail-call optimization and compile-time args/ENV resolution.
+///
+/// Public API (namespace `bj.jq.compile`):
+/// * `CompileArgs`: named global constants (name -> `ConstPool` slot, last
+///   wins), optional explicit `$ENV` object slot and process-env switch.
+///   `new()`, `set_named`, `add_named_str`, `add_named_json`, `set_env_slot`,
+///   `use_process_env`. When `$ENV` is unbound during expansion it becomes a
+///   `LOADK` of the explicit env slot, or (when no explicit slot is given and
+///   `process_env` is on) a lazily built object of the process environment
+///   entries containing `=` (split at the first `=`, insertion order, raw
+///   bytes sanitized like jq strings).
+/// * `CompileResult { program, errors, locfile }` with `error_count`,
+///   `is_ok`, `messages`, `summary` (the final `jq: N compile error(s)` line
+///   is not appended to `errors`; `summary()` formats it).
+/// * `jq_compile(parse_result, args)`: `jq_compile` equivalent for
+///   module-free programs. Preserves parse errors, enforces `block_has_main`,
+///   runs `block_drop_unreferenced`, `builtins_bind`, the bytecode compiler
+///   and TCO `optimize`.
+/// * `jq_compile_linked(linked, args)`: module-linked entry point; the linker
+///   already ran `load_program` (including `block_drop_unreferenced`), so
+///   this binds builtins, compiles bytecode and optimizes with the linked
+///   module locfiles.
+///
+/// Error locations from `expand_call_arglist` use the instruction's locfile
+/// id (0 = main program, 1 = `<builtin>`, 2+ = linked modules); compile-pass
+/// diagnostics use the main locfile like jq's `compile.c`.
+namespace bj.jq.compile
+
+/// Compile-time `$name` / `$ARGS` bindings plus the `$ENV` source.
+pub struct CompileArgs {
+    pub names: Vec<str>
+    pub slots: Vec<u64>
+    pub env_slot: Option<u64>
+    pub process_env: bool
+}
+
+pub fn CompileArgs.new() -> CompileArgs {
+    CompileArgs {
+        names: Vec.new<str>(),
+        slots: Vec.new<u64>(),
+        env_slot: .None,
+        process_env: true,
+    }
+}
+
+/// Binds global `name` to an existing constant-pool slot (last wins).
+pub fn CompileArgs.set_named(mut a: CompileArgs, name: str, slot: u64) {
+    a.names.push(name.clone())
+    a.slots.push(slot)
+}
+
+/// Adds a string constant to `pool` and binds `name` to it.
+pub fn CompileArgs.add_named_str(
+    mut a: CompileArgs,
+    mut pool: bj.jq.ops.ConstPool,
+    name: str,
+    value: str,
+) {
+    let bytes = std.bytes.of_str(value)
+    let slot = pool.add_string(bytes.view_of())
+    a.set_named(name, slot)
+}
+
