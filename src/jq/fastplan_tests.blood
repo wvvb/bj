@@ -586,3 +586,44 @@ test "fastplan corpus fields streams and select" {
     }
 }
 
+test "fastplan corpus map collect count" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let inputs = ["[]", "[1,2,3]", "[{\"a\":1},{\"a\":2}]", "[{\"a\":1},2,{\"a\":3}]", "{\"x\":1,\"y\":2}", "null", "1", "\"s\""]
+        for src in ["map(.a)", "map(.a?)", "map(.a + 1)", "map(select(. > 1))", "map(select(.a == 1))", "map(not)", "map(length)", "map(.)", "[.[] | .a]", "[.[]? | .a]", "[.[] | select(. > 2)]", "[.[] | .a | select(. > 0)]", "[.[] | select(.)]", "[.[]]", "map(if . > 1 then .a else .b end)"] {
+            fpt_check_same(src, inputs)
+        }
+        let count_inputs = ["[1,2,3,4]", "[]", "1", "\"s\"", "{\"a\":1,\"b\":3}", "[{\"a\":1},{\"a\":2}]"]
+        for src in ["[.[] | select(. > 1)] | length", "[.[]? | select(. > 1)] | length", "map(select(. > 1)) | length", "[.[] | select(.a == 1)] | length"] {
+            fpt_check_same(src, count_inputs)
+        }
+    }
+}
+
+test "fastplan corpus reduce add and error order" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let inputs = ["[]", "[1,2,3]", "[1.5,2.5]", "[\"a\",\"b\"]", "[[1],[2,3]]", "{\"a\":1,\"b\":2}", "1", "null"]
+        for src in [
+            "reduce .[] as $$x (0; . + $$x)",
+            "reduce .[]? as $$x (0; . + $$x)",
+            "reduce .[] as $$x (0; . - $$x)",
+            "reduce .[] as $$x (1; . * $$x)",
+            "reduce .[] as $$x (\"\"; . + $$x)",
+            "reduce .[] as $$x (null; . + $$x)",
+            "reduce .[] as $$x (0; . + $$x.a)",
+            "reduce .[] as $$x (0; . + ($$x + 1))",
+            "reduce .[] as $$x (0; . + 1)",
+            "reduce .[] as $$x (0; . < $$x)",
+            "add",
+            "map(.a) | add",
+            "map(.a + 1) | add",
+        ] {
+            fpt_check_same(src, inputs)
+        }
+        fpt_check_same("reduce .[] as $$x (0; . + $$x)", ["[\"x\",2]", "[\"x\"]"])
+        fpt_check_same("reduce .[] as $$x (0; . + $$x.a)", ["[{\"a\":1},{\"a\":2}]", "1", "[{\"a\":1},\"x\"]", "[\"x\",2]"])
+        fpt_check_same("map(.a) | add", ["[{\"a\":\"x\"},{\"a\":2},3]", "[{\"a\":\"x\"},{\"a\":2}]", "1", "[{\"a\":[1]},{\"a\":[2]}]"])
+        fpt_check_same("map(.a + 1) | add", ["[{\"a\":1},{\"a\":2}]", "[{\"a\":\"x\"},2]"])
+        fpt_check_same("add", ["[1,\"x\"]", "[\"x\",2]", "[[1],[2]]", "1"])
+    }
+}
+
