@@ -2308,3 +2308,67 @@ pub fn Vm.next(
                                 }
                                 Flow.Continue
                             } else {
+                                let sp_data = vm.data_top
+                                let sp_frame = vm.curr_frame
+                                stack_push(mut vm, bj.value.Val.Null)
+                                stack_save(mut vm, op_index, sp_data, sp_frame)
+                                Flow.Yield(value)
+                            }
+                        } else {
+                            Flow.Yield(value)
+                        }
+                    }
+                    OP_DEPS | OP_MODULEMETA => {
+                        set_error_msg(mut vm, mut heap, "Module instructions not supported")
+                        Flow.Backtrack
+                    }
+                    OP_CLOSURE_PARAM | OP_CLOSURE_REF | OP_CLOSURE_CREATE
+                    | OP_CLOSURE_CREATE_C | OP_CLOSURE_PARAM_REGULAR => {
+                        set_error_msg(mut vm, mut heap, "Invalid bytecode instruction")
+                        Flow.Backtrack
+                    }
+                    _ => Flow.Backtrack,
+                }
+            }
+        };
+        match flow {
+            .Continue => {}
+            .Yield(v) => return .Value(v),
+            .Halted => {
+                if vm.debug_trace {
+                    vm.trace_buf.push_str("\t<halted>\n")
+                }
+                return .Halted
+            }
+            .Backtrack => {
+                let np = stack_restore(mut vm)
+                if np != NONE {
+                    pc = np
+                    backtracking = true
+                    op_func = current_func(vm)
+                    base = if op_func < vm.cache.func_base.len() {
+                        vm.cache.func_base[op_func]
+                    } else {
+                        0
+                    }
+                    flen = if op_func < vm.cache.func_len.len() {
+                        vm.cache.func_len[op_func].to_u64()
+                    } else {
+                        0
+                    }
+                } else {
+                    if vm.has_error {
+                        let e = VmError { payload: vm.err_value, wrap: vm.err_wrap }
+                        clear_error(mut vm)
+                        return .Error(e)
+                    }
+                    if vm.halted {
+                        return .Halted
+                    }
+                    return .Done
+                }
+            }
+        }
+    }
+    .Done
+}
