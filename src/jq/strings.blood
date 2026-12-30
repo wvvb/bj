@@ -179,3 +179,45 @@ pub fn strindices(
     .Ok(bj.value.array_finish(mut h, ob))
 }
 
+/// mode: 0 = trim, 1 = ltrim, 2 = rtrim.
+pub fn trim(mut h: bj.value.Heap, a: bj.value.Val, mode: u8) -> Result<bj.value.Val, str> {
+    if bj.value.kind(a) != .String {
+        return .Err("trim input must be a string")
+    }
+    let bytes = bj.value.string_bytes(h, a) ?? b""
+    let len = bytes.len()
+    let start: u64 = 0
+    let end: u64 = len
+    if mode == 0 || mode == 1 {
+        let scanning = true
+        while scanning && start < len {
+            let d = bj.value.utf8.next(bytes, start) ?? bj.value.utf8.Decoded { codepoint: -1, next: len }
+            if d.codepoint >= 0 && bj.value.utf8.is_whitespace(d.codepoint.to_u32()) {
+                start = d.next
+            } else {
+                scanning = false
+            }
+        }
+    }
+    if (mode == 0 || mode == 2) && end > start {
+        let scanning = true
+        while scanning && end > start {
+            let p = end - 1
+            while p > start && (bytes[p] & 0xC0) == 0x80 {
+                p -= 1
+            }
+            let d = bj.value.utf8.next(bytes, p) ?? bj.value.utf8.Decoded { codepoint: -1, next: end }
+            if d.codepoint >= 0 && bj.value.utf8.is_whitespace(d.codepoint.to_u32()) {
+                end = p
+            } else {
+                scanning = false
+            }
+        }
+    }
+    if start == 0 && end == len {
+        return .Ok(a)
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(bytes[start..end])
+    .Ok(bj.value.string_from_bytes(mut h, out.view_of()))
+}
