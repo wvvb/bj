@@ -175,3 +175,66 @@ pub fn strftime_val(
         "strftime/1: unknown system failure"
     }
 
+    // Number input first runs localtime/gmtime; array inputs defer jv2tm until
+    // after the format-string check (jq checks in that order).
+    let epoch: Option<EpochTm> = if bj.value.kind(input) == .Number {
+        let fsecs = num_f64(h, input)
+        match epoch_tm(fsecs, local) {
+            .Ok(t) => .Some(t),
+            .Err(_) => return .Err("error converting number of seconds since epoch to datetime"),
+        }
+    } else if bj.value.kind(input) == .Array {
+        .None
+    } else {
+        return .Err(parsed_msg)
+    }
+    if bj.value.kind(fmt_val) != .String {
+        return .Err(format_msg)
+    }
+    let fields: Vec<i32> = match epoch {
+        .Some(t) => {
+            let sec_f = t.fields[5].to_f64() + t.frac
+            if std.f64.is_nan(sec_f) {
+                return .Err(parsed_msg)
+            }
+            let out = Vec.with_capacity<i32>(8)
+            let i: u64 = 0
+            while i < 8 {
+                if i == 5 {
+                    out.push(sec_f.to_i32())
+                } else {
+                    out.push(t.fields[i])
+                }
+                i += 1
+            }
+            out
+        }
+        .None => match fields_from_array(h, input) {
+            .Ok(f) => f,
+            .Err(_) => return .Err(parsed_msg),
+        },
+    }
+
+    let (fmt_buf, fmt_len) = cstring_prefix(h, fmt_val)
+    let cap = fmt_len + 100
+    let out_buf = std.Vec.zeroed_u8(cap)
+    let out_slice = out_buf.slice_mut(0, cap)
+    let n = if local {
+        bj.ffi.time.Time.bj_time_format_local(
+            fields.view_of(),
+            fmt_buf.view_of(),
+            mut out_slice,
+        )
+    } else {
+        bj.ffi.time.Time.bj_time_format_utc(
+            fields.view_of(),
+            fmt_buf.view_of(),
+            mut out_slice,
+        )
+    }
+    if n < 0 || (n == 0 && fmt_len > 0) || n > cap.to_i64() {
+        return .Err(failure_msg)
+    }
+    .Ok(bj.value.string_from_bytes(mut h, out_slice[0..n.to_u64()]))
+}
+
