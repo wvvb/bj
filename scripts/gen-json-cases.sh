@@ -359,3 +359,83 @@ priv fn corpus_parse_chunked(
                         stopped = true
                     }}
                 }}
+                .Error(e) => {{
+                    has_error = true
+                    emsg = e.message.clone()
+                    ejq = e.jq_message()
+                    eline = e.line
+                    ecol = e.column
+                    eoff = e.offset
+                    eeof = e.at_eof
+                    ehpos = e.has_position
+                    draining = false
+                    stopped = true
+                }}
+                .Eof => {{
+                    draining = false
+                    stopped = true
+                }}
+            }}
+        }}
+    }}
+    CorpusParseResult {{
+        out,
+        has_error,
+        error_message: emsg,
+        error_jq: ejq,
+        error_line: eline,
+        error_column: ecol,
+        error_offset: eoff,
+        error_at_eof: eeof,
+        error_has_pos: ehpos,
+    }}
+}}
+
+test "json valid parse+serialize differential corpus ({len(valid)} cases x {MODE_COUNT} modes)" {{
+    provide {{ bj.ffi.decnumber.DecNumber }} {{
+        let h = bj.value.Heap.new()
+        let lines = VALID_CORPUS.split("\\n")
+        let count: u64 = 0
+        for line in lines {{
+            if line.len() > 0 {{
+                let parts = line.split(" ")
+                assert parts.len() == {MODE_COUNT + 1}u64
+                let input_b = corpus_unhex(parts[0])
+                let p = Parser.new()
+                p.feed(input_b.view_of())
+                p.finish()
+                let vals = Vec.new<bj.value.Val>()
+                let done = false
+                while !done {{
+                    match p.next(mut h) {{
+                        .Value(v) => vals.push(v),
+                        .Eof => done = true,
+                        .Error(_) => {{
+                            assert false
+                            done = true
+                        }}
+                        .NeedMore => {{
+                            assert false
+                            done = true
+                        }}
+                    }}
+                }}
+                let m: u64 = 0
+                while m < {MODE_COUNT}u64 {{
+                    let opts = corpus_options(m)
+                    let out = std.bytes.Bytes.new()
+                    for v in vals {{
+                        dump(h, v, opts, mut out)?
+                        out.push_byte('\\n')
+                    }}
+                    let exp = corpus_unhex(parts[1 + m])
+                    assert out.view_of() == exp.view_of()
+                    m += 1
+                }}
+                count += 1
+            }}
+        }}
+        assert count == {len(valid)}u64
+    }}
+}}
+
