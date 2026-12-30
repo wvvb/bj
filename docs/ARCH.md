@@ -748,3 +748,56 @@ format, collection and libm semantics on top of the M2b2a VM/runner:
   `get_jq_origin` -> empty (attrs unset). `debug`/`stderr` remain silent
   pass-throughs; `halt`/`halt_error` behavior unchanged and matched the
   reference runner.
+- `src/jq/testrunner.blood`: seeds `io.search_list` from `opts.lib_dirs`.
+  `src/jq/vm.blood`: `Vm.next` needs `std.sys.Env` and passes `io` to
+  `bj.jq.native.call`. No operator/vops fixes were needed.
+- Tests: `src/jq/native_tests.blood` updated its dispatched-builtin
+  assertions; new `src/jq/core_builtins_tests.blood` adds 148 reference-
+  derived assertions (embedded expectations, no reference binary at test
+  time) covering all formats/errors, strings/implode edge cases,
+  sort/group/unique/min/max/bsearch, math, and runtime context.
+- Verification (final): `blood check` ok, `blood lint` 0 findings,
+  `blood test` 166/166 passing, `blood build -o jq` ok, `./jq --version` ->
+  `jq-1.8.2`. Upstream suites: `base64.test` 10/10; `uri.test` 20/20;
+  `jq.test` 523 of 551 passed (11 malformed). Remaining 28 failing entries
+  are all deferred categories: 15 date/time tests (`strftime`, `strflocaltime`,
+  `mktime`, `gmtime`, `strptime`, lines ~1843-1897 and line 2548, plus the
+  line-2551 input-invalid cascade from the deferred `strflocaltime`), 10
+  module linker/import tests (lines 1900-1929, 1982, 1993) and 3 `modulemeta`
+  tests (lines 1969-1977). `optional.test` 0/2 (dates); `man.test` 228/231
+  with the staged runner (remaining 3 are date/strptime tests; direct
+  invocation without `PAGER=less` also misses the 2 `env.PAGER` examples).
+  `scripts/run-upstream-tests.sh base64 uri` passes both suites.
+- Deviations/risks: `std.f64`-backed libm functions can differ from macOS
+  libm by 1 ULP on a few inputs (e.g. `acos`, `asin`, `atan`, `cbrt`,
+  `exp2`, `erf`; upstream jq tests round to 6 decimals and pass). Bessel
+  `j0/j1/y0/y1/jn/yn` use Numerical Recipes approximations (~1e-8) and
+  gamma/lgamma use Lanczos (~1e-15), not bit-identical to libm; `lgamma_r`
+  at poles returns sign `1` where the C reference leaves an indeterminate
+  sign. Oniguruma regex (`_match_impl`), date/time builtins, module
+  linker/`modulemeta`, and full CLI remain deferred to their milestones;
+  origin attrs and `-L` realpath handling are placeholders until M2c.
+
+## Module linker (M2c1)
+
+Implemented under `src/jq/` plus CLI/runner wiring:
+
+- `src/jq/linker.blood` (`bj.jq.linker`): port of jq 1.8.2
+  `linker.c` + `main.c` search-origin plumbing.
+  - `LinkOptions { library_paths, jq_origin, prog_origin }` holds the raw
+    `JQ_LIBRARY_PATH` list (strings) and optional origin attrs (None when
+    unset, matching `jq_get_attr` invalid); `default_search_list()` returns
+    `~/.jq`, `$ORIGIN/../lib/jq`, `$ORIGIN/../lib`;
+    `origin_from_arg0()` implements `dirname(argv[0])`.
+  - `validate_relpath` matches jq's exact NUL, backslash, `..` component and
+    equal-consecutive-component errors (`jv_string_split` trailing-empty
+    semantics included); `jq_realpath` mirrors `realpath(3)` (resolve only
+    when the path exists, else return original), implemented with
+    `std.sys.Fs.resolve` + `stat_follow_os`; `dirname`, `get_home`
+    (HOME, then USERPROFILE, then HOMEDRIVE+HOMEPATH), `expand_home`.
+  - `load_program(source, fname, opts)` / `load_program_str(...)` parse the
+    top-level program into a shared arena/const pool/error collector, enforce
+    `block_has_main` (`Top-level program not given (try ".")`), inject the
+    optional `~/.jq` include (`optional:true`, `search:[home]`, `relpath:""`),
+    then resolve dependencies iteratively (explicit frame stack, no Blood
+    recursion): reverse import order, `search` metadata default `["."] +
