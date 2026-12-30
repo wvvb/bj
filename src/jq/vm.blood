@@ -963,3 +963,65 @@ priv fn clear_error(mut vm: Vm) {
     vm.err_wrap = 0
 }
 
+priv fn set_error_msg(mut vm: Vm, mut heap: bj.value.Heap, msg: str) {
+    let v = bj.value.string_from_str(mut heap, msg)
+    set_error(mut vm, v)
+}
+
+@inline(always)
+priv fn path_intact(vm: Vm, heap: bj.value.Heap, curr: bj.value.Val) -> bool {
+    if vm.subexp_nest == 0 && vm.path_is_array {
+        bj.value.identical(heap, curr, vm.value_at_path)
+    } else {
+        true
+    }
+}
+
+@inline(always)
+priv fn path_append(mut vm: Vm, component: bj.value.Val, value_at_path: bj.value.Val) {
+    if vm.subexp_nest == 0 && vm.path_is_array {
+        vm.path.push(component)
+        vm.value_at_path = value_at_path
+    }
+}
+
+priv fn path_as_val(mut heap: bj.value.Heap, vm: Vm) -> bj.value.Val {
+    if vm.path_is_array {
+        bj.value.array_from_slice(mut heap, vm.path.view_of())
+    } else {
+        bj.value.Val.Null
+    }
+}
+
+priv fn restore_path(mut vm: Vm, heap: bj.value.Heap, v: bj.value.Val) {
+    vm.path.clear()
+    match v {
+        .Arr(_) => {
+            vm.path_is_array = true
+            let n = bj.value.array_len(heap, v) ?? 0
+            let i: u64 = 0
+            while i < n {
+                vm.path.push(bj.value.array_get(heap, v, i) ?? bj.value.Val.Null)
+                i += 1
+            }
+        }
+        _ => {
+            vm.path_is_array = false
+        }
+    }
+}
+
+priv fn path_extend(mut vm: Vm, heap: bj.value.Heap, p: bj.value.Val, value: bj.value.Val) {
+    if bj.value.kind(p) == .Array {
+        let n = bj.value.array_len(heap, p) ?? 0
+        let i: u64 = 0
+        while i < n {
+            vm.path.push(bj.value.array_get(heap, p, i) ?? bj.value.Val.Null)
+            i += 1
+        }
+    } else {
+        vm.path.push(p)
+    }
+    vm.value_at_path = value
+}
+
