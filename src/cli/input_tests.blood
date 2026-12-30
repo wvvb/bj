@@ -640,3 +640,71 @@ test "input lazy open, file errors, add_input, and loaders" {
         assert s2.take_error() == Option.Some("jq: error: Could not open file /missing: No such file or directory")
         s2.close()
 
+        // Two missing files then a value: both errors queue.
+        let s3 = InputState.new(cfg, ["/m1", "/m2", "/good"])
+        match s3.next(mut h) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert s3.failure_count() == 2
+        assert s3.take_error() == Option.Some("jq: error: Could not open file /m1: No such file or directory")
+        assert s3.take_error() == Option.Some("jq: error: Could not open file /m2: No such file or directory")
+        assert s3.take_error() == Option.None
+        s3.close()
+
+        // Passing a Vec<str> of files auto-borrows as [str].
+        let fvec = Vec.new<str>()
+        fvec.push("/good")
+        let svec = InputState.new(cfg, fvec)
+        match svec.next(mut h) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert svec.current_filename() == Option.Some("/good")
+        svec.close()
+
+        // add_input replaces the implicit stdin when the list was empty.
+        let s4 = InputState.new(cfg, [])
+        s4.add_input("/good")
+        match s4.next(mut h) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert s4.current_filename() == Option.Some("/good")
+        s4.close()
+
+        // jv_load_file helpers.
+        match read_all_file("/missing") {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == "Could not open /missing: No such file or directory",
+        }
+        it_write_bytes("/raw", b"hi\xff")?
+        match load_raw_string("/raw") {
+            .Ok(s5) => {
+                assert s5.len() == 5
+                assert s5.byte(2) == 0xEF
+            }
+            .Err(_) => assert false,
+        }
+        it_write_text("/vals", "1 2\n{\"a\":3}")?
+        match load_json_array("/vals", mut h) {
+            .Ok(v) => {
+                let b = std.bytes.Bytes.new()
+                bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"[1,2,{\"a\":3}]"
+            }
+            .Err(_) => assert false,
+        }
+        it_write_text("/jbad", "xx")?
+        match load_json_array("/jbad", mut h) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == "Invalid numeric literal at EOF at line 1, column 2",
+        }
+        std.sys.Fs.make_dir_all("/adir")?
+        match read_all_file("/adir") {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == "Could not open /adir: It's a directory",
+        }
+    }
+}
+
