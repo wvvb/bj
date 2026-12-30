@@ -1070,3 +1070,52 @@ priv fn collector_layout(
     })
 }
 
+priv fn if_layout(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    pc: u64,
+) -> Option<IfLayout> {
+    let clen = code_len(p, fid)
+    if pc + 3 >= clen {
+        return .None
+    }
+    if code_at(p, fid, pc) != OP_DUP {
+        return .None
+    }
+    let q = pc + 1
+    let cond_kind: u8 = 0
+    let cond_imm: u64 = 0
+    let cond_start: u64 = 0
+    let cond_end: u64 = 0
+    let jf: u64 = 0
+    let first = code_at(p, fid, q)
+    if first == OP_DUP {
+        if q + 3 > clen {
+            return .None
+        }
+        if code_at(p, fid, q + 1) != OP_POP || code_at(p, fid, q + 2) != OP_JUMP_F {
+            return .None
+        }
+        cond_kind = 0
+        cond_imm = 0
+        cond_start = q
+        cond_end = q
+        jf = q + 2
+    } else if first == OP_PUSHK_UNDER || first == OP_LOADK {
+        if q + 4 > clen {
+            return .None
+        }
+        if code_at(p, fid, q + 2) != OP_POP || code_at(p, fid, q + 3) != OP_JUMP_F {
+            return .None
+        }
+        cond_kind = 1
+        cond_imm = code_at(p, fid, q + 1).to_u64()
+        cond_start = q
+        cond_end = q
+        jf = q + 3
+    } else if first == OP_SUBEXP_BEGIN {
+        // Find the matching SUBEXP_END for the condition wrapper.
+        let mut_depth: u64 = 1
+        let cur = q + 1
+        let e_pc: u64 = 0
+        let found = false
