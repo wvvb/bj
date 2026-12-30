@@ -758,3 +758,85 @@ priv fn validate_key_collector(
     }
     if code_at(p, fid, 3) != OP_STOREV || code_at(p, fid, 4) != 0 {
         return false
+    }
+    let cvar = code_at(p, fid, 5).to_u64()
+    if code_at(p, fid, 6) != OP_FORK {
+        return false
+    }
+    let exit_pc = 6 + 2 + code_at(p, fid, 7).to_u64()
+    if exit_pc != 16 {
+        return false
+    }
+    if code_at(p, fid, 8) != OP_CALL_JQ || code_at(p, fid, 9) != 0 {
+        return false
+    }
+    match resolve_target(p, fid, code_at(p, fid, 10), code_at(p, fid, 11)) {
+        .Some(.Param { owner, idx }) => {
+            if owner != owner_param_owner || idx != 0 {
+                return false
+            }
+        }
+        _ => return false,
+    }
+    if code_at(p, fid, 12) != OP_APPEND || code_at(p, fid, 13) != 0 || code_at(p, fid, 14).to_u64() != cvar {
+        return false
+    }
+    if code_at(p, fid, 15) != OP_BACKTRACK {
+        return false
+    }
+    if code_at(p, fid, 16) != OP_LOADVN || code_at(p, fid, 17) != 0 || code_at(p, fid, 18).to_u64() != cvar {
+        return false
+    }
+    code_at(p, fid, 19) == OP_RET
+}
+
+/// Validates a prelude keyed-array helper function (sort_by / group_by /
+/// unique_by / min_by / max_by) and returns its aggregation kind.
+priv fn validate_keyed_func(p: bj.jq.bytecode.Program, fid: u64) -> Option<KeyAggKind> {
+    if func_params_len(p, fid) != 1 || func_nclosures(p, fid) != 1 {
+        return .None
+    }
+    if code_len(p, fid) != 12 {
+        return .None
+    }
+    if code_at(p, fid, 0) != OP_SUBEXP_BEGIN || code_at(p, fid, 1) != OP_CALL_JQ || code_at(p, fid, 2) != 1 {
+        return .None
+    }
+    let map_func = match resolve_target(p, fid, code_at(p, fid, 3), code_at(p, fid, 4)) {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    if !validate_map_func(p, map_func) {
+        return .None
+    }
+    let collector = match resolve_target(p, fid, code_at(p, fid, 5), code_at(p, fid, 6)) {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    if !validate_key_collector(p, collector, fid) {
+        return .None
+    }
+    if code_at(p, fid, 7) != OP_SUBEXP_END || code_at(p, fid, 8) != OP_CALL_BUILTIN {
+        return .None
+    }
+    let info = match call_builtin_info(p, fid, 8) {
+        .Some((nargs, id)) => (nargs, id),
+        .None => return .None,
+    }
+    if info.0 != 2 {
+        return .None
+    }
+    let kind: KeyAggKind = match info.1 {
+        .SortByImpl => KeyAggKind.SortBy,
+        .GroupByImpl => KeyAggKind.GroupBy,
+        .UniqueByImpl => KeyAggKind.UniqueBy,
+        .MinByImpl => KeyAggKind.MinBy,
+        .MaxByImpl => KeyAggKind.MaxBy,
+        _ => return .None,
+    }
+    if code_at(p, fid, 11) != OP_RET {
+        return .None
+    }
+    .Some(kind)
+}
+
