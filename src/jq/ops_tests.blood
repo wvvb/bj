@@ -222,3 +222,63 @@ test "string split, object merge recursive and array subtraction" {
     }
 }
 
+test "large array subtraction fast path preserves jq equality" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let a = bj.value.ArrayBuilder.new()
+        let i: u64 = 1
+        while i <= 12 {
+            bj.value.ArrayBuilder.push(mut a, bj.value.num(i.to_f64()))
+            i += 1
+        }
+        let nan = bj.value.num(std.f64.NAN)
+        bj.value.ArrayBuilder.push(mut a, nan)
+        bj.value.ArrayBuilder.push(mut a, bj.value.num(-0.0))
+        bj.value.ArrayBuilder.push(mut a, bj.value.num(0.5))
+        bj.value.ArrayBuilder.push(mut a, bj.value.string_from_str(mut h, "x"))
+        let av = bj.value.array_finish(mut h, a)
+
+        let b = bj.value.ArrayBuilder.new()
+        bj.value.ArrayBuilder.push(mut b, bj.value.num(2.0))
+        bj.value.ArrayBuilder.push(mut b, bj.value.num(4.0))
+        bj.value.ArrayBuilder.push(mut b, bj.value.num(6.0))
+        bj.value.ArrayBuilder.push(mut b, bj.value.num(8.0))
+        bj.value.ArrayBuilder.push(mut b, bj.value.num(10.0))
+        bj.value.ArrayBuilder.push(mut b, bj.value.num(12.0))
+        bj.value.ArrayBuilder.push(mut b, bj.value.num(0.0))
+        bj.value.ArrayBuilder.push(mut b, nan)
+        bj.value.ArrayBuilder.push(mut b, bj.value.string_from_str(mut h, "x"))
+        bj.value.ArrayBuilder.push(mut b, bj.value.string_from_str(mut h, "z"))
+        let bv = bj.value.array_finish(mut h, b)
+
+        let res = ot_ok(binop_minus(mut h, av, bv))
+        assert dump_compact(h, res) == "[1,3,5,7,9,11,null,0.5]"
+        let kept_nan = bj.value.array_get(h, res, 6) ?? bj.value.null()
+        assert bj.value.num_is_nan(h, kept_nan)
+
+        // Literal-literal equality is exact decNumberCompare, while a
+        // literal against a native number compares through reduced f64.
+        let dec_big = bj.value.num_literal(mut h, b"1.0000000000000000001")?
+        let dec_one = bj.value.num_literal(mut h, b"1")?
+        let mixed_a = bj.value.ArrayBuilder.new()
+        let k: u64 = 0
+        while k < 8 {
+            if k % 2 == 0 {
+                bj.value.ArrayBuilder.push(mut mixed_a, dec_big)
+            } else {
+                bj.value.ArrayBuilder.push(mut mixed_a, bj.value.num(1.0))
+            }
+            k += 1
+        }
+        let mixed_b = bj.value.ArrayBuilder.new()
+        k = 0
+        while k < 8 {
+            bj.value.ArrayBuilder.push(mut mixed_b, dec_one)
+            k += 1
+        }
+        let ma = bj.value.array_finish(mut h, mixed_a)
+        let mb = bj.value.array_finish(mut h, mixed_b)
+        let res2 = ot_ok(binop_minus(mut h, ma, mb))
+        assert (bj.value.array_len(h, res2) ?? 99u64) == 4u64
+        assert dump_compact(h, res2) == "[1.0000000000000000001,1.0000000000000000001,1.0000000000000000001,1.0000000000000000001]"
+
