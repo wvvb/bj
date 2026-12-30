@@ -106,3 +106,49 @@ Reimplement jq 1.8.2 in Blood as a drop-in native `jq` CLI.
 
 ### M4 — performance
 
+- Specialized/fused execution plans for common filters (path iteration,
+  `.[]`, `map`, `select`, `length`, arithmetic) on top of the generic VM.
+- SIMD JSON scanning/parsing, fast integer/f64 number paths, buffered I/O.
+- Arena reuse/reset per top-level document, allocation reduction, object/array
+  fast paths; benchmark harness vs `.ref/jq-1.8.2` reporting startup,
+  parse+serialize, filter compute, and peak memory.
+
+### M5 — opt-in extensions
+
+- `--parallel[=N]` multi-core document processing with ordered output and
+  jq-compatible semantics; default mode unchanged. Added only after parity.
+
+## Upstream test harness (M0 baseline)
+
+### Inventory (`tests/upstream/`, copied verbatim)
+
+Top-level files (42 total including module/torture fixtures):
+
+| Suite | Runner | Test data |
+|---|---|---|
+| `jq` | `jqtest` | `jq.test` (2635 lines) |
+| `man` | `mantest` | `man.test` (994 lines) |
+| `onig` | `onigtest` | `onig.test` (211 lines) |
+| `manonig` | `manonigtest` | `manonig.test` (89 lines) |
+| `base64` | `base64test` | `base64.test` (47 lines) |
+| `uri` | `uritest` | `uri.test` (92 lines) |
+| `optional` | `optionaltest` | `optional.test` (12 lines) |
+| `utf8` | `utf8test` | shell driver, 24 lines |
+| `shell` | `shtest` | shell script, 936 lines |
+
+Supporting files: `setup` (shared by all runners), `jq-f-test.sh`
+(invoked by `shtest` via PATH), `no-main-program.jq`,
+`yes-main-program.jq`, `onig.supp`, `local.supp`,
+`modules/` (18 fixture files: `a.jq`, `b/b.jq`, `c/c.jq`, `c/d.jq`,
+cycle cases, `data.json`, `home1/.jq`, `home2/.jq/g.jq`,
+`lib/jq/e/e.jq`, `lib/jq/f.jq`, `shadow1.jq`, `shadow2.jq`,
+`syntaxerror/syntaxerror.jq`, `test_bind_order*.jq`), and
+`torture/input0.json`.
+
+Skipped from upstream copy: C fuzz harnesses `jq_fuzz_compile.c`,
+`jq_fuzz_execute.cpp`, `jq_fuzz_fixed.cpp`, `jq_fuzz_load_file.c`,
+`jq_fuzz_parse.c`, `jq_fuzz_parse_extended.c`,
+`jq_fuzz_parse_stream.c`.
+
+### How the runners work
+
