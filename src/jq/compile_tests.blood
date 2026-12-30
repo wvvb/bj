@@ -287,3 +287,65 @@ test "compile-time ENV: explicit env slot, process env and disabled env" {
         assert bj.value.kind(env_val) == .Object
         assert bj.value.object_get_bytes(cr2.program.consts.heap, env_val, b"PATH").is_some()
 
+        // Disabling process env yields an empty object constant.
+        let r3 = bj.jq.parse.parse_str("$$ENV", "<top-level>")
+        let args3 = CompileArgs.new()
+        args3.use_process_env(false)
+        let cr3 = jq_compile(move r3, args3)
+        assert cr3.is_ok()
+        let dis3 = bj.jq.bytecode.dump_disassembly(cr3.program, 0)
+        assert dis3 == "0000 TOP\n0001 LOADK {}\n0003 RET\n"
+    }
+}
+
+test "compile diagnostic: function compiled too long" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let src = "1"
+        let i: u64 = 1
+        while i < 14000 {
+            src.push(",1")
+            i += 1
+        }
+        let r = ct_compile(src)
+        assert !r.is_ok()
+        assert r.error_count() == 1
+        assert (r.errors.message(0) ?? "") ==
+            "jq: error: function compiled to 83998 bytes which is too long"
+        assert !r.program.is_valid()
+    }
+}
+
+priv fn ct_big_params() -> str {
+    let params = ""
+    let args = ""
+    let i: u64 = 0
+    while i < 4097 {
+        if i > 0 {
+            params.push(";")
+            args.push(";")
+        }
+        params.push("a")
+        std.text.push_u64(mut params, i)
+        std.text.push_u64(mut args, i)
+        i += 1
+    }
+    let src = ""
+    src.push("def f(")
+    src.push(params)
+    src.push("): .; f(")
+    src.push(args)
+    src.push(")")
+    src
+}
+
+test "compile limits: 4097 args hits 4095 local function/parameter cap" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let r = ct_compile(ct_big_params())
+        assert !r.is_ok()
+        assert r.error_count() == 1
+        assert (r.errors.message(0) ?? "") ==
+            "jq: error: too many function parameters or local function definitions (max 4095)"
+        assert !r.program.is_valid()
+    }
+}
+
