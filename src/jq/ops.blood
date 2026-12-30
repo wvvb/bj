@@ -255,3 +255,75 @@ priv fn utf8_backtrack(bytes: [u8], l: u64) -> u64 {
     pos
 }
 
+priv fn slice_prefix(bytes: [u8], take: u64) -> str {
+    let n = if take > bytes.len() { bytes.len() } else { take }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dump_sliced_string(bytes: [u8], bufsize: u64) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let cp_len = bj.value.utf8.codepoint_len(bytes)
+    let end = if bufsize < cp_len { bufsize } else { cp_len }
+    let end_i: i64 = if end > 9223372036854775807 { 9223372036854775807 } else { end.to_i64() }
+    let slice = bj.value.utf8.codepoint_slice_clamped(bytes, 0, end_i)
+    let th = bj.value.Heap.new()
+    let sv = bj.value.string_from_bytes(mut th, slice)
+    dump_full(th, sv)
+}
+
+/// Exact port of `jv_dump_string_trunc(x, outbuf, bufsize)` (compact dump,
+/// returns the C string contents). Strings longer than `bufsize` bytes are
+/// first sliced to `bufsize` codepoints like `jv_string_slice`; when the dump
+/// exceeds `bufsize - 1` bytes and `bufsize >= 8`, the output is cut on a
+/// UTF-8 boundary and suffixed with `...` plus the matching closing delimiter
+/// (`"`/`]`/`}`). Smaller buffers copy a plain prefix and may split bytes,
+/// matching jq.
+pub fn dump_trunc(h: bj.value.Heap, v: bj.value.Val, bufsize: u64) -> str needs { bj.ffi.decnumber.DecNumber } {
+    if bufsize == 0 {
+        return ""
+    }
+    let is_str = bj.value.kind(v) == .String
+    let slen = bj.value.string_len(h, v) ?? 0
+    let dumped = if is_str && slen > bufsize {
+        dump_sliced_string(bj.value.string_bytes(h, v) ?? b"", bufsize)
+    } else {
+        dump_full(h, v)
+    }
+    let len = dumped.len()
+    if len > bufsize - 1 && bufsize >= 8 {
+        let raw = std.bytes.of_str(dumped)
+        let bytes = raw.view_of()
+        let first = if len > 0 { bytes[0] } else { 0 }
+        let delim: u8 = if first == '"' {
+            '"'
+        } else if first == '[' {
+            ']'
+        } else if first == '{' {
+            '}'
+        } else {
+            0
+        }
+        let cut = bufsize - (if delim != 0 { 5 } else { 4 })
+        let l = utf8_backtrack(bytes, cut)
+        let out = std.bytes.Bytes.with_capacity(l + 4)
+        let i: u64 = 0
+        while i < l && i < bytes.len() {
+            out.push_byte(bytes[i])
+            i += 1
+        }
+        out.push_bytes(b"...")
+        if delim != 0 {
+            out.push_byte(delim)
+        }
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    let take = if len < bufsize - 1 { len } else { bufsize - 1 }
+    let raw = std.bytes.of_str(dumped)
+    slice_prefix(raw.view_of(), take)
+}
+
