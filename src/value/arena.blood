@@ -2758,3 +2758,82 @@ priv fn cmp_vals_step(
     })
 }
 
+/// jq total ordering (`jv_cmp`) as a `std.Ordering`, including its NaN quirk:
+/// for two numbers, a NaN left side compares like null vs number (Less), and a
+/// NaN right side compares like number vs null (Greater). Objects compare
+/// sorted key lists first, then values in sorted-key order. Fails with
+/// `ComparisonTooDeep` past jq's 10000 depth limit.
+pub fn cmp(h: Heap, a: Val, b: Val) -> Ordering needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    let ra = rank(a)
+    let rb = rank(b)
+    if ra != rb {
+        if ra < rb {
+            return .Less
+        }
+        return .Greater
+    }
+    if ra < 4 {
+        return .Equal
+    }
+    if ra == 4 {
+        if num_is_nan(h, a) {
+            return .Less
+        }
+        if num_is_nan(h, b) {
+            return .Greater
+        }
+        return num_cmp(h, a, b)?
+    }
+    if ra == 5 {
+        return bytes_cmp(str_bytes_or_empty(h, a), str_bytes_or_empty(h, b))
+    }
+    let frames = Vec.new<CmpFrame>()
+    let list_ea = Vec.new<u64>()
+    let list_eb = Vec.new<u64>()
+    let cur_a = a
+    let cur_b = b
+    let cur_d: u64 = 0
+    let have_result = false
+    let result: CmpCode = CmpCode.Equal
+
+    while stack_needed(frames.len(), have_result) {
+        if !have_result {
+            if cur_d > MAX_DEPTH {
+                result = .TooDeep
+                have_result = true
+            } else if rank(cur_a) != rank(cur_b) {
+                if rank(cur_a) < rank(cur_b) {
+                    result = .Less
+                } else {
+                    result = .Greater
+                }
+                have_result = true
+            } else {
+                let r = rank(cur_a)
+                if r == 4 {
+                    if num_is_nan(h, cur_a) {
+                        result = .Less
+                        have_result = true
+                    } else if num_is_nan(h, cur_b) {
+                        result = .Greater
+                        have_result = true
+                    } else {
+                        result = code_of_ordering(num_cmp(h, cur_a, cur_b)?)
+                        have_result = true
+                    }
+                } else if r == 5 {
+                    result = code_of_ordering(bytes_cmp(
+                        str_bytes_or_empty(h, cur_a),
+                        str_bytes_or_empty(h, cur_b),
+                    ))
+                    have_result = true
+                } else if r == 6 {
+                    let step = cmp_array_step(h, cur_a, cur_b, 0, cur_d)
+                    match step {
+                        .Done(code) => {
+                            result = code
+                            have_result = true
+                        }
+                        .Need(ca, cb, cd, frame) => {
+                            frames.push(frame)
+                            cur_a = ca
