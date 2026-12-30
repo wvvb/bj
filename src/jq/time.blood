@@ -1,0 +1,56 @@
+/// jq 1.8.2 date/time builtins (`builtin.c` f_now/f_gmtime/f_localtime/
+/// f_mktime/f_strftime/f_strflocaltime/f_strptime) over `bj.ffi.time`.
+namespace bj.jq.time
+
+priv struct EpochTm {
+    fields: Vec<i32>,
+    frac: f64,
+}
+
+priv fn num_f64(h: bj.value.Heap, v: bj.value.Val) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.value.num_to_f64(h, v)) {
+        .Ok(x) => x,
+        .Err(_) => 0.0,
+    }
+}
+
+/// Converts an epoch double through gmtime_r/localtime_r like jq f_gmtime/
+/// f_localtime: `time_t secs = fsecs` truncates toward zero (saturating on
+/// conversion), while the fractional part uses floor.
+priv fn epoch_tm(fsecs: f64, local: bool) -> Result<EpochTm, ()> needs { bj.ffi.time.Time } {
+    let secs = fsecs.to_i64()
+    let raw = Vec.filled<i32>(8, 0)
+    let slice = raw.slice_mut(0, 8)
+    let ok = if local {
+        bj.ffi.time.Time.bj_time_localtime(secs, mut slice)
+    } else {
+        bj.ffi.time.Time.bj_time_gmtime(secs, mut slice)
+    }
+    if ok == 0 {
+        return .Err(())
+    }
+    let fields = Vec.with_capacity<i32>(8)
+    let i: u64 = 0
+    while i < 8 {
+        fields.push(slice[i])
+        i += 1
+    }
+    let frac = fsecs - std.f64.floor(fsecs)
+    .Ok(EpochTm { fields, frac })
+}
+
+/// jq `tm2jv`: [year, mon, mday, hour, min, sec+frac, wday, yday].
+priv fn epoch_array(mut h: bj.value.Heap, t: EpochTm) -> bj.value.Val {
+    let ob = bj.value.ArrayBuilder.new()
+    let year = (t.fields[0].to_i64() + 1900).to_f64()
+    bj.value.ArrayBuilder.push(mut ob, bj.value.num(year))
+    bj.value.ArrayBuilder.push(mut ob, bj.value.num(t.fields[1].to_f64()))
+    bj.value.ArrayBuilder.push(mut ob, bj.value.num(t.fields[2].to_f64()))
+    bj.value.ArrayBuilder.push(mut ob, bj.value.num(t.fields[3].to_f64()))
+    bj.value.ArrayBuilder.push(mut ob, bj.value.num(t.fields[4].to_f64()))
+    bj.value.ArrayBuilder.push(mut ob, bj.value.num(t.fields[5].to_f64() + t.frac))
+    bj.value.ArrayBuilder.push(mut ob, bj.value.num(t.fields[6].to_f64()))
+    bj.value.ArrayBuilder.push(mut ob, bj.value.num(t.fields[7].to_f64()))
+    bj.value.array_finish(mut h, ob)
+}
+
