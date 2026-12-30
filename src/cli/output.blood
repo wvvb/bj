@@ -238,3 +238,41 @@ pub fn append_debug(
     out.push_byte('\n')
 }
 
+/// Mirrors `stderr_cb`: strings are emitted as raw bytes (no newline);
+/// other values as compact JSON with flags 0 (no color/sort/ascii).
+pub fn append_stderr_value(
+    mut out: std.bytes.Bytes,
+    h: bj.value.Heap,
+    v: bj.value.Val,
+) needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(v) == .String {
+        match bj.value.string_bytes(h, v) {
+            .Some(bytes) => out.push_bytes(bytes),
+            .None => {}
+        }
+    } else {
+        dump_quiet(h, v, bj.json.PrintOptions.compact(), false, bj.json.default_palette(), mut out)
+    }
+}
+
+/// Mirrors main.c's halt_error stderr output: string -> raw bytes, null ->
+/// nothing, any other JSON value -> compact JSON with flags 0 plus newline.
+pub fn append_halt_error(
+    mut out: std.bytes.Bytes,
+    h: bj.value.Heap,
+    msg: bj.value.Val,
+) needs { bj.ffi.decnumber.DecNumber } {
+    match msg {
+        .Str(_) => {
+            match bj.value.string_bytes(h, msg) {
+                .Some(bytes) => out.push_bytes(bytes),
+                .None => {}
+            }
+        }
+        .Null => {}
+        _ => {
+            dump_quiet(h, msg, bj.json.PrintOptions.compact(), false, bj.json.default_palette(), mut out)
+            out.push_byte('\n')
+        }
+    }
+}
