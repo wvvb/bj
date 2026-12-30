@@ -440,3 +440,78 @@ test "fast literal helpers and monotonic pre-compare" {
         assert fast_num_abs_copy(mut h, neg_nz).is_none()
         assert fast_num_abs_copy(mut h, blob_only).is_none()
 
+        // Exact comparisons over fast ints/decimals, mixed, NaN and -0.
+        let big_a = num_literal(mut h, b"13911860366432393")?
+        let big_b = num_literal(mut h, b"13911860366432392")?
+        match fast_num_cmp_inline(h, big_a, big_b) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        match fast_num_cmp_inline(h, big_b, big_a) {
+            .Some(o) => assert o == .Less,
+            .None => assert false,
+        }
+        match fast_num_cmp_inline(h, big_a, num(13911860366432392.0)) {
+            .Some(o) => assert o == .Equal,
+            .None => assert false,
+        }
+        match fast_num_cmp_inline(h, neg_zero, pos_zero) {
+            .Some(o) => assert o == .Equal,
+            .None => assert false,
+        }
+        let nan = std.f64.NAN
+        match fast_num_cmp_inline(h, num(nan), num(1.0)) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        match fast_num_cmp_inline(h, num(1.0), num(nan)) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        match fast_num_cmp_inline(h, num(nan), num(nan)) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        assert fast_num_cmp_inline(h, blob_only, num(1.0)).is_none()
+        let huge1 = num_literal(mut h, b"1e1000")?
+        let huge2 = num_literal(mut h, b"2e1000")?
+        assert fast_num_cmp_inline(h, huge1, huge2).is_none()
+        assert num_cmp(h, huge1, huge2)? == .Less
+        assert num_cmp(h, huge1, num(std.f64.INFINITY))? == .Equal
+
+        // 17-digit fast decimals that round to the same f64 must fall back
+        // to exact raw comparison (monotonic pre-compare tie).
+        let tie_a = num_literal(mut h, b"1.0000000000000001")?
+        let tie_b = num_literal(mut h, b"1.0000000000000000")?
+        let tie_fa = fast_num_f64(h, tie_a) ?? -99.0
+        let tie_fb = fast_num_f64(h, tie_b) ?? -98.0
+        assert tie_fa == tie_fb
+        match fast_num_cmp_inline(h, tie_a, tie_b) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        assert num_cmp(h, tie_a, tie_b)? == .Greater
+        let tie_c = num_literal(mut h, b"0.10000000000000001")?
+        let tie_d = num_literal(mut h, b"0.1")?
+        assert (fast_num_f64(h, tie_c) ?? -99.0) == (fast_num_f64(h, tie_d) ?? -98.0)
+        assert num_cmp(h, tie_c, tie_d)? == .Greater
+
+        // Literal/native non-transitivity (jq mixed compares f64; literal-
+        // literal compares exact).
+        let nearly_one = num_literal(mut h, b"1.0000000000000000001")?
+        let one = num_literal(mut h, b"1")?
+        assert num_cmp(h, nearly_one, one)? == .Greater
+        assert num_cmp(h, nearly_one, num(1.0))? == .Equal
+        assert num_cmp(h, num(1.0), nearly_one)? == .Equal
+        assert num_cmp(h, one, num(1.0))? == .Equal
+        match fast_num_cmp_inline(h, nearly_one, one) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        assert fast_num_cmp_inline(h, nearly_one, num(1.0)).is_none()
+        match fast_num_cmp_inline(h, one, num(1.0)) {
+            .Some(o) => assert o == .Equal,
+            .None => assert false,
+        }
+    }
+}
