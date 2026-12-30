@@ -1050,3 +1050,54 @@ test "fastplan Vm trace disables plan and toggles fall back safely" {
         let canon2 = fpt_vm_mode(mut vm2, "[{\"a\":1},{\"a\":2}]", false, true)
         assert mid == canon2
 
+        // Enabled after one fast output: finish the current document without
+        // duplicating output; the next document starts canonical with trace.
+        let c3 = fpt_compile(".[]")
+        assert c3.is_ok()
+        let vm3 = bj.jq.vm.Vm.new(move c3.program)
+        let h3 = bj.value.Heap.new()
+        let in3 = fpt_json(mut h3, "[1,2]")
+        let io3 = bj.jq.native.IoState.none()
+        vm3.set_debug_trace(false)
+        vm3.start(in3)
+        assert vm3.fast_plan_active()
+        match vm3.next(mut h3, mut io3) {
+            .Value(v) => assert bj.jq.ops.dump_compact(h3, v) == "1",
+            _ => assert false,
+        }
+        vm3.set_debug_trace(true)
+        assert vm3.fast_plan_active()
+        match vm3.next(mut h3, mut io3) {
+            .Value(v) => assert bj.jq.ops.dump_compact(h3, v) == "2",
+            _ => assert false,
+        }
+        match vm3.next(mut h3, mut io3) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        let h4 = bj.value.Heap.new()
+        let in4 = fpt_json(mut h4, "[3]")
+        vm3.start(in4)
+        assert !vm3.fast_plan_active()
+        match vm3.next(mut h4, mut io3) {
+            .Value(v) => assert bj.jq.ops.dump_compact(h4, v) == "3",
+            _ => assert false,
+        }
+        let tr = vm3.take_trace()
+        assert tr.len() > 0
+
+        // Plan toggle honors the documented safe fallback too.
+        let c4 = fpt_compile(".[]")
+        assert c4.is_ok()
+        let vm4 = bj.jq.vm.Vm.new(move c4.program)
+        let h5 = bj.value.Heap.new()
+        let in5 = fpt_json(mut h5, "[4,5]")
+        let io5 = bj.jq.native.IoState.none()
+        vm4.start(in5)
+        assert vm4.fast_plan_active()
+        vm4.set_fast_plan_enabled(false)
+        assert !vm4.fast_plan_active()
+        let seq = fpt_vm_drain(mut vm4, mut h5, mut io5)
+        assert seq == "V:4|V:5|D|"
+    }
+}
