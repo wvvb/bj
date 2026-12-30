@@ -376,3 +376,60 @@ pub fn block_mark_referenced(mut arena: bj.jq.ir.IrArena, body: bj.jq.ir.Block) 
     }
 }
 
+/// Port of `block_drop_unreferenced`: mark references from the program body
+/// and drop top-level self-bound definitions that are never referenced
+/// (removed instructions stay orphaned in the arena).
+///
+pub fn block_drop_unreferenced(mut arena: bj.jq.ir.IrArena, body_in: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    block_mark_referenced(mut arena, body_in)
+    let body = body_in
+    let refd = bj.jq.ir.gen_noop()
+    let running = true
+    while running {
+        let cur = bj.jq.ir.block_take(mut arena, mut body)
+        if cur == bj.jq.ir.NONE {
+            running = false
+        } else if bj.jq.ir.inst_bound_by(arena, cur) == cur && !bj.jq.ir.inst_referenced(arena, cur) {
+            // Drop this definition (orphaned in the arena).
+        } else {
+            bj.jq.ir.block_append(mut arena, mut refd, bj.jq.ir.inst_block(cur))
+        }
+    }
+    refd
+}
+
+/// Port of `block_take_imports`: consumes leading `MODULEMETA` and `DEPS`
+/// instructions from `body`, appending the constant of each `DEPS` to a JSON
+/// array in `pool` (metadata blocks are consumed without being included).
+/// Returns the constant-pool slot of the resulting array (empty when there
+/// were no imports).
+///
+pub fn block_take_imports(
+    mut arena: bj.jq.ir.IrArena,
+    mut body: bj.jq.ir.Block,
+    mut pool: bj.jq.ops.ConstPool,
+) -> Result<u64, str> {
+    let slots = Vec.new<u64>()
+    let running = true
+    while running {
+        let first = body.first
+        if first == bj.jq.ir.NONE {
+            running = false
+        } else {
+            let op = bj.jq.ir.inst_op(arena, first)
+            if op != .Modulemeta && op != .Deps {
+                running = false
+            } else {
+                let dep = bj.jq.ir.block_take(mut arena, mut body)
+                if bj.jq.ir.inst_op(arena, dep) == .Deps {
+                    match bj.jq.ir.inst_constant(arena, dep) {
+                        .Some(slot) => slots.push(slot),
+                        .None => return .Err("Deps constant missing"),
+                    }
+                }
+            }
+        }
+    }
+    pool.add_array_ids(slots.view_of())
+}
+
