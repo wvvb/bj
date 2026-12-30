@@ -329,3 +329,51 @@ test "fastplan recognizes expression shapes" {
     }
 }
 
+test "fastplan recognizes stream map count reduce keyed shapes" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
+        let p = fpt_plan(".[]")
+        match p.kind {
+            .EachStream { opt, has_select, pred: _, body } => {
+                assert !opt
+                assert !has_select
+                match p.exprs.get_cloned(body.to_u64()) {
+                    .Some(.Identity) => assert true,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let p2 = fpt_plan(".[]?")
+        match p2.kind {
+            .EachStream { opt, .. } => assert opt,
+            _ => assert false,
+        }
+        let p3 = fpt_plan(".[].a")
+        match p3.kind {
+            .EachStream { has_select, body, .. } => {
+                assert !has_select
+                match p3.exprs.get_cloned(body.to_u64()) {
+                    .Some(.FieldStr { .. }) => assert true,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let p4 = fpt_plan(".[] | .a + 1")
+        match p4.kind {
+            .EachStream { body, .. } => match p4.exprs.get_cloned(body.to_u64()) {
+                .Some(.Binary { op: .Plus, .. }) => assert true,
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let p5 = fpt_plan(".[] | select(. > 1)")
+        match p5.kind {
+            .EachStream { has_select, pred, body, .. } => {
+                assert has_select
+                match p5.exprs.get_cloned(pred.to_u64()) {
+                    .Some(.Binary { op: .Greater, .. }) => assert true,
+                    _ => assert false,
+                }
+                match p5.exprs.get_cloned(body.to_u64()) {
+                    .Some(.Identity) => assert true,
