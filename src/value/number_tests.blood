@@ -258,3 +258,66 @@ test "numeric abs/neg on native and literal special values" {
     }
 }
 
+test "fast integer literals: signs, bounds, neg/abs, comparisons" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let z = num_literal(mut h, b"0")?
+        let nz = num_literal(mut h, b"-0")?
+        assert num_has_literal(z)
+        assert num_has_literal(nz)
+        assert !identical(h, z, nz)
+        assert fmt_number_value(h, z)? == "0"
+        assert fmt_number_value(h, nz)? == "-0"
+        assert std.f64.to_bits(num_to_f64(h, z)?) == 0x0
+        assert std.f64.to_bits(num_to_f64(h, nz)?) == 0x8000000000000000
+        assert num_cmp(h, z, nz)? == .Equal
+        let neg_nz = num_neg(mut h, nz)?
+        let abs_nz = num_abs(mut h, nz)?
+        assert fmt_number_value(h, neg_nz)? == "0"
+        assert fmt_number_value(h, abs_nz)? == "0"
+        assert std.f64.to_bits(num_to_f64(h, neg_nz)?) == 0x0
+        assert std.f64.to_bits(num_to_f64(h, abs_nz)?) == 0x0
+
+        let big = num_literal(mut h, b"99999999999999999")?
+        let nbig = num_literal(mut h, b"-99999999999999999")?
+        assert fmt_number_value(h, big)? == "99999999999999999"
+        assert fmt_number_value(h, nbig)? == "-99999999999999999"
+        assert num_cmp(h, big, nbig)? == .Greater
+        assert num_cmp(h, nbig, z)? == .Less
+        assert num_cmp(h, z, big)? == .Less
+        assert num_cmp(h, num_neg(mut h, big)?, nbig)? == .Equal
+        assert num_cmp(h, num_abs(mut h, nbig)?, big)? == .Equal
+        // Fast 17-digit integer conversion matches decimal64 reduce + strtod.
+        assert num_to_f64(h, big)? == 100000000000000000.0
+        assert num_to_f64(h, nbig)? == -100000000000000000.0
+        // 18/19-digit integers use the blob fallback but still preserve text.
+        let i64max = num_literal(mut h, b"9223372036854775807")?
+        let i64min = num_literal(mut h, b"-9223372036854775808")?
+        assert num_has_literal(i64max)
+        assert fmt_number_value(h, i64max)? == "9223372036854775807"
+        assert fmt_number_value(h, i64min)? == "-9223372036854775808"
+        assert num_cmp(h, i64max, i64min)? == .Greater
+        assert std.f64.to_bits(num_to_f64(h, i64max)?) == 0x43E0000000000000
+        assert std.f64.to_bits(num_to_f64(h, i64min)?) == 0xC3E0000000000000
+    }
+}
+
+test "fast decimal literals: formats, cached f64, neg/abs, exact compare" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let a = num_literal(mut h, b"1.50")?
+        let b = num_literal(mut h, b"1.5")?
+        assert fmt_number_value(h, a)? == "1.50"
+        assert fmt_number_value(h, b)? == "1.5"
+        assert num_cmp(h, a, b)? == .Equal
+        assert std.f64.to_bits(num_to_f64(h, a)?) == std.f64.to_bits(1.5)
+        assert num_cmp(h, num_neg(mut h, a)?, num_literal(mut h, b"-1.50")?)? == .Equal
+        assert fmt_number_value(h, num_abs(mut h, num_literal(mut h, b"-1.50")?)?)? == "1.50"
+
+        let p1 = num_literal(mut h, b"0.1")?
+        let p2 = num_literal(mut h, b"0.2")?
+        let p3 = num_literal(mut h, b"0.30000000000000004")?
+        assert num_cmp(h, p1, p2)? == .Less
+        assert num_cmp(h, p3, num(num_to_f64(h, p1)? + num_to_f64(h, p2)?))? == .Equal
+        assert std.f64.to_bits(num_to_f64(h, p3)?) == std.f64.to_bits(0.1 + 0.2)
+
