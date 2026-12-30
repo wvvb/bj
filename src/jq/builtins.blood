@@ -1019,3 +1019,70 @@ priv fn gen_last_1(mut arena: bj.jq.ir.IrArena, mut pool: bj.jq.ops.ConstPool) -
     init = bj.jq.ir.block_join(mut arena, init, c_true)
     init = bj.jq.ir.block_join(mut arena, init, is_empty_var)
 
+    let call_arg = bc_gen_call(mut arena, "arg", bj.jq.ir.gen_noop())
+    call_arg = bj.jq.ir.block_join(mut arena, call_arg, bj.jq.ir.gen_op_simple(mut arena, .Dup))
+    let store_last = bj.jq.ir.gen_op_bound(mut arena, .Storev, last_var)
+    call_arg = bj.jq.ir.block_join(mut arena, call_arg, store_last)
+    let c_false = bj.jq.ir.gen_const(mut arena, false_slot)
+    call_arg = bj.jq.ir.block_join(mut arena, call_arg, c_false)
+    let store_empty = bj.jq.ir.gen_op_bound(mut arena, .Storev, is_empty_var)
+    call_arg = bj.jq.ir.block_join(mut arena, call_arg, store_empty)
+    call_arg = bj.jq.ir.block_join(mut arena, call_arg, bj.jq.ir.gen_op_simple(mut arena, .Backtrack))
+
+    let if_empty = bj.jq.ir.gen_op_simple(mut arena, .Backtrack)
+    let fork = bj.jq.ir.gen_op_target(mut arena, .Fork, call_arg)
+    let load_empty = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, is_empty_var)
+    let jf = bj.jq.ir.gen_op_target(mut arena, .JumpF, if_empty)
+    let load_last = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, last_var)
+
+    let out = bj.jq.ir.block_join(mut arena, init, fork)
+    out = bj.jq.ir.block_join(mut arena, out, call_arg)
+    out = bj.jq.ir.block_join(mut arena, out, load_empty)
+    out = bj.jq.ir.block_join(mut arena, out, jf)
+    out = bj.jq.ir.block_join(mut arena, out, if_empty)
+    out = bj.jq.ir.block_join(mut arena, out, load_last)
+    out
+}
+
+priv fn bind_bytecoded_builtins(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    parsed: bj.jq.ir.Block,
+    want_empty: bool,
+    want_not: bool,
+    want_path: bool,
+    want_last: bool,
+    want_range: bool,
+) -> bj.jq.ir.Block {
+    let builtins = bj.jq.ir.gen_noop()
+
+    // empty/0
+    if want_empty {
+        let empty_body = bj.jq.ir.gen_op_simple(mut arena, .Backtrack)
+        let empty_fn = bc_gen_closure(mut arena, "empty", bj.jq.ir.gen_noop(), empty_body)
+        bj.jq.ir.block_append(mut arena, mut builtins, empty_fn)
+    }
+
+    // not/0
+    if want_not {
+        let false_slot = pool.add_bool(false)
+        let true_slot = pool.add_bool(true)
+        let n_false = bj.jq.ir.gen_const(mut arena, false_slot)
+        let n_true = bj.jq.ir.gen_const(mut arena, true_slot)
+        let not_body = bc_gen_condbranch(mut arena, n_false, n_true)
+        let not_fn = bc_gen_closure(mut arena, "not", bj.jq.ir.gen_noop(), not_body)
+        bj.jq.ir.block_append(mut arena, mut builtins, not_fn)
+    }
+
+    // path/1
+    if want_path {
+        let path_formals = bc_gen_param(mut arena, "arg")
+        let pb = bj.jq.ir.gen_op_simple(mut arena, .PathBegin)
+        let arg_call = bc_gen_call(mut arena, "arg", bj.jq.ir.gen_noop())
+        let pe = bj.jq.ir.gen_op_simple(mut arena, .PathEnd)
+        let path_body = bj.jq.ir.block_join(mut arena, pb, arg_call)
+        let path_body2 = bj.jq.ir.block_join(mut arena, path_body, pe)
+        let path_fn = bc_gen_closure(mut arena, "path", path_formals, path_body2)
+        bj.jq.ir.block_append(mut arena, mut builtins, path_fn)
+    }
+
