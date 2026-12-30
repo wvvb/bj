@@ -319,3 +319,48 @@ priv fn resolve_target(
     }
 }
 
+priv fn native_supported(id: bj.jq.builtins.NativeBuiltin) -> bool {
+    match id {
+        .Plus | .Minus | .Multiply | .Divide | .Mod | .Equal | .Notequal | .Less
+        | .Lesseq | .Greater | .Greatereq | .Negate | .Length | .Utf8bytelength
+        | .Type | .Tostring | .Format | .SortByImpl | .GroupByImpl
+        | .UniqueByImpl | .MinByImpl | .MaxByImpl => true,
+        _ => false,
+    }
+}
+
+priv fn op_allowed_global(raw: u16) -> bool {
+    match bj.jq.bytecode.code_op(raw) {
+        .Some(op) => match op {
+            .Top | .Dup | .Dupn | .PushkUnder | .Pop | .Loadk | .Loadv | .Loadvn
+            | .Storev | .Index | .IndexOpt | .Each | .EachOpt | .Fork
+            | .Jump | .JumpF | .Backtrack | .Append | .SubexpBegin
+            | .SubexpEnd | .CallBuiltin | .CallJq | .TailCallJq | .Ret => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Global guard: reject forbidden/non-whitelisted opcodes and native builtins
+/// anywhere in the compiled program, plus malformed instruction streams.
+priv fn program_guard(p: bj.jq.bytecode.Program) -> bool {
+    let nfuncs = p.funcs.len()
+    let fid: u64 = 0
+    while fid < nfuncs {
+        let clen = code_len(p, fid)
+        let pc: u64 = 0
+        while pc < clen {
+            let raw = code_at(p, fid, pc)
+            if !op_allowed_global(raw) {
+                return false
+            }
+            let op = match bj.jq.bytecode.code_op(raw) {
+                .Some(o) => o,
+                .None => return false,
+            }
+            if op == .CallBuiltin {
+                if pc + 2 >= clen {
+                    return false
+                }
+                let cidx = code_at(p, fid, pc + 2).to_u64()
