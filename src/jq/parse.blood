@@ -1097,3 +1097,54 @@ priv fn gen_const_array(
     bj.jq.ir.gen_noop()
 }
 
+priv fn slices_push_val(mut vals: Vec<bj.value.Val>, pool: bj.jq.ops.ConstPool, slot: u64) {
+    vals.push(val_const(pool, slot))
+}
+
+priv fn gen_collect(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    expr: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let ca = gen_const_array(mut arena, mut pool, expr)
+    if ca.first != bj.jq.ir.NONE {
+        return ca
+    }
+    let array_var = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "collect")
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let empty_slot = add_empty_array_const(mut pool)
+    let empty = bj.jq.ir.gen_const(mut arena, empty_slot)
+    let c = bj.jq.ir.block_join(mut arena, dup, empty)
+    c = bj.jq.ir.block_join(mut arena, c, array_var)
+    let tail_append = bj.jq.ir.gen_op_bound(mut arena, .Append, array_var)
+    let backtrack = bj.jq.ir.gen_op_simple(mut arena, .Backtrack)
+    let tail = bj.jq.ir.block_join(mut arena, tail_append, backtrack)
+    let fork = bj.jq.ir.gen_op_target(mut arena, .Fork, tail)
+    let r = bj.jq.ir.block_join(mut arena, c, fork)
+    r = bj.jq.ir.block_join(mut arena, r, expr)
+    r = bj.jq.ir.block_join(mut arena, r, tail)
+    let loadvn = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, array_var)
+    bj.jq.ir.block_join(mut arena, r, loadvn)
+}
+
+priv fn inst_op_at(a: bj.jq.ir.IrArena, id: u64) -> bj.jq.ir.Op {
+    if id == bj.jq.ir.NONE || id >= a.len() {
+        return .Pop
+    }
+    bj.jq.ir.inst_op(a, id)
+}
+
+priv fn inst_next_at(a: bj.jq.ir.IrArena, id: u64) -> u64 {
+    if id == bj.jq.ir.NONE || id >= a.len() {
+        return bj.jq.ir.NONE
+    }
+    bj.jq.ir.inst_next(a, id)
+}
+
+priv fn inst_const_at(a: bj.jq.ir.IrArena, id: u64) -> u64 {
+    if id == bj.jq.ir.NONE || id >= a.len() {
+        return bj.jq.ir.NONE
+    }
+    bj.jq.ir.inst_constant(a, id) ?? bj.jq.ir.NONE
+}
+
