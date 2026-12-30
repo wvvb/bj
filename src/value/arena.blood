@@ -1,0 +1,68 @@
+/// bj value layer: small Copy handles into a reusable per-document arena.
+///
+/// Public API (all in namespace `bj.value`):
+///
+/// * Handles: `Val` (`Null`, `False`, `True`, `Num(f64)`, `Dec`, `Str`,
+///   `Arr`, `Obj`; the four payloads are arena handles), `Kind`.
+/// * Errors: `ValueError` (`NotNumber`, `NotString`, `NotArray`, `NotObject`,
+///   `InvalidNumber`, `EqualityTooDeep`, `ComparisonTooDeep`,
+///   `ContainmentTooDeep`, `ArrayIndexOutOfBounds`, `ArrayIndexTooLarge`).
+/// * Arena: `Heap.new()`, `Heap.with_hash_keys(k0, k1)`, `Heap.reset(h)`.
+///   Untrusted-input callers should supply random SipHash keys via
+///   `with_hash_keys` (the default is deterministic for tests).
+///   Persistent constants use `Heap.mark(h)`, `Heap.pin(mut h)` (pin all
+///   current data as immutable), `Heap.pin_mark(h)`, and
+///   `Heap.reset_to(mut h, mark)` (truncates ephemeral data while keeping
+///   the pinned prefix and applying shrink hysteresis). `Heap.byte_len` and
+///   `Heap.byte_cap` report logical/capacity bytes across all arena vectors.
+/// * Strings (byte arena, always valid UTF-8 after jq sanitization):
+///   `string_from_bytes(mut h, bytes) -> Val` (validates/sanitizes),
+///   `string_from_valid_utf8(mut h, bytes) -> Val` (skips the validation
+///   pass; caller must guarantee valid UTF-8),
+///   `string_from_str(mut h, s) -> Val`,
+///   `string_bytes(h, v) -> Option<[u8]>` (borrowed view),
+///   `string_len(h, v) -> Option<u64>`,
+///   `string_codepoint_len(h, v) -> Option<u64>`,
+///   `string_cmp(h, a, b) -> Ordering fails { ValueError }`,
+///   `string_to_str(h, v) -> str fails { ValueError }` (copy).
+/// * Arrays: `array_new`, `array_from_slice`, `ArrayBuilder` (`new`, `len`,
+///   `push`, `clear`), `array_finish`, `array_len`, `array_get`,
+///   `array_push`, `array_concat(h, a, b)`, `array_set`, `array_slice`.
+///   Storage is persistent: flat (`array_vals`) for builders/parsed values,
+///   growable segments (`array_grow`) for pushes/concat/gap fills, and a
+///   persistent chunked directory layout for large independent-index sets.
+/// * Objects: `object_new`, `object_len`, `object_get`, `object_get_bytes`,
+///   `object_set`, `object_delete`, `object_delete_keys(h, obj, keys)`,
+///   `object_key_at`, `object_value_at`, `object_entry_at`,
+///   `object_keys_unsorted`, `object_keys_sorted`, `ObjectBuilder` (`new`,
+///   `len`, `clear`, `poolable`), `object_builder_set`, `object_builder_delete`,
+///   `object_builder_get`, `object_finish`, `object_finish_reuse`. Objects are
+///   flat for builders and parsed values, and promote lazily to a persistent
+///   32-entry chunk layout with a shared open-addressing index on mutation of
+///   larger objects. Small indexless objects avoid SipHash entirely (linear
+///   byte-compare lookup); hashes are materialized when an index is built.
+/// * All operations are persistent: earlier `Val` handles and slices keep
+///   observing their original snapshot.
+/// * Keys/hash helpers: `bytes_cmp(a, b) -> Ordering`,
+///   `hash_bytes(h, bytes) -> u64`.
+/// * Value operations: `kind`, `type_name`, `is_truthy`, `identical`,
+///   `equal(h, a, b) -> bool fails { ValueError }`,
+///   `cmp(h, a, b) -> Ordering fails { ValueError }`,
+///   `contains(h, a, b) -> bool fails { ValueError }`.
+///   `equal`/`cmp`/`contains` are iterative, use jq's 10000 depth limit, and
+///   additionally require `needs { bj.ffi.decnumber.DecNumber }` because
+///   literal-number comparisons call the vendored decNumber.
+/// * Numbers/formatting live in `src/value/number.blood` (same namespace):
+///   `num_literal`, `num_to_f64`, `num_neg`, `num_abs`, `num_cmp`,
+///   `num_is_nan`, `num_is_infinite`, `num_is_normal`, `num_has_literal`,
+///   `format_native`, `format_number`, `f64_bits_identical`.
+///
+/// Literal numbers live in `dec_meta` with a pool of canonical plain-text
+/// bytes (`dec_raw`) and lazily-used aligned decNumber blobs (`dec_words`);
+/// common canonical integers/decimals stay entirely raw with no FFI blob.
+///
+/// Copying a `Val` is a register copy; strings/arrays/objects/literals live in
+/// `Heap` and are handed out as stable handles. `Heap.reset` clears every
+/// arena in O(1)-ish time while retaining buffer capacity.
+namespace bj.value
+
