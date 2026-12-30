@@ -193,7 +193,10 @@ int32_t bj_time_localtime(int64_t secs, int32_t *out, size_t out_len) {
   time_t t = (time_t)secs;
   struct tm tm;
   memset(&tm, 0, sizeof(tm));
-  if (localtime_r(&t, &tm) == NULL) return 0;
+  pthread_mutex_lock(&bj_time_lock);
+  int ok = localtime_r(&t, &tm) != NULL;
+  pthread_mutex_unlock(&bj_time_lock);
+  if (!ok) return 0;
   bj_write_fields(&tm, out, out_len);
   return 1;
 }
