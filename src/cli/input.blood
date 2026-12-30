@@ -683,3 +683,52 @@ priv fn next_raw(
     .Eof
 }
 
+priv fn next_json(
+    mut s: InputState,
+    mut h: bj.value.Heap,
+) -> InputOutcome needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio, std.sys.Fs } {
+    let is_last = false
+    let running = true
+    while running {
+        if bj.json.Parser.remaining(s.parser) == 0 {
+            is_last = read_more(mut s)
+            if is_last && !s.parser_finished {
+                s.parser_finished = true
+                bj.json.Parser.finish(mut s.parser)
+            }
+            if s.chunk.len() > 0 {
+                bj.json.Parser.feed(mut s.parser, s.chunk.view_of())
+            }
+        }
+        let outcome = bj.json.Parser.next(mut s.parser, mut h)
+        match outcome {
+            .Value(v) => {
+                if s.config.slurp {
+                    bj.value.ArrayBuilder.push(mut s.slurp_builders[0], v)
+                } else {
+                    return .Value(v)
+                }
+            }
+            .Error(e) => {
+                let msg = e.jq_message()
+                if s.config.seq {
+                    return .IgnoredParseError(msg)
+                }
+                return .ParseError(msg)
+            }
+            .NeedMore => {}
+            .Eof => {}
+        }
+        if is_last {
+            running = false
+        }
+    }
+    if s.config.slurp {
+        s.all_done = true
+        let b = s.slurp_builders.try_pop() ?? bj.value.ArrayBuilder.new()
+        let arr = bj.value.array_finish(mut h, b)
+        return .Value(arr)
+    }
+    s.all_done = true
+    .Eof
+}
