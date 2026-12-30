@@ -1015,3 +1015,57 @@ all builtin semantics, field conversion, arrays and errors stay in Blood.
     to `<name>/1: unknown system failure`), exact parsed/format errors.
     Number NaN reaches the parsed-datetime error after format check; infinite
     number yields gmtime/localtime conversion failure first.
+  - `strptime_val`: string-input error, NUL-truncated input/format buffers,
+    consumed-prefix offset, exact `date "<input>" does not match format
+    "<fmt>"`, 8-element result plus 9th trailing-string element when
+    non-whitespace is absent after a valid parse (trailing whitespace allowed
+    and preserved), embedded NUL handling.
+  - `now_val`: numeric epoch seconds.
+- Wiring: `src/jq/native.blood` dispatches `.Strptime/.Strftime/.Strflocaltime/
+  .Mktime/.Gmtime/.Localtime/.Now` to `bj.jq.time`; `needs { Time }`
+  propagates through `native.call`/`Vm.next`/`run_tests_text`/`run_cli`.
+  `src/main.blood` provides `Time` and calls `bj_time_setlocale()` before
+  `run_cli` (so CLI and `--run-tests` honor `LC_ALL` like reference jq).
+  Existing Blood tests updated only to provide `Time` where their helpers
+  reach native dispatch; native_tests' old "strftime not implemented"
+  expectation now checks the real parsed-input error.
+- Tests: new `src/jq/time_tests.blood` (7 tests) with embedded
+  reference-derived expectations covering now type/range, gmtime/localtime
+  arrays, negative/fractional/NaN/huge/errors, mktime partial/normalized/
+  special/errors, strftime UTC normalization/NUL/unknown/long/error-order/
+  infinite/nan, strflocaltime errors and UTC purity within one process,
+  strptime parsing/wday/yday/trailing whitespace+text/embedded NUL/errors,
+  and fromdate/todate/iso8601 prelude wrappers. Tests never invoke reference.
+- Verification (final): `blood check` ok, `blood lint` 0 findings, `blood
+  test` 187/187 (180 prior + 7 time), `blood build -o jq` ok, `./jq --version`
+  -> `jq-1.8.2`, `otool -L jq` only `libSystem.B.dylib`.
+  `scripts/run-upstream-tests.sh jq man optional onig manonig base64 uri`
+  7/7 suites pass: jq.test 550/550 (this checkout contains 550 tests; the
+  reference binary also reports 550/550), man.test 231/231 with `PAGER=less`,
+  optional.test 2/2, onig.test 47/47, manonig.test 19/19, base64.test 10/10,
+  uri.test 20/20.
+  Reference-derived differential probes: 97 core cases matched reference
+  (96/97 pass on both binaries; the lone test #6 `nan | gmtime` is the jq
+  test-runner's `null` JSON expected-value vs NaN runtime equality artifact,
+  with identical `[1970,0,1,0,0,null,4,0]` dumps in both), 17 timezone cases
+  passed 17/17 on both under `TZ=Asia/Tokyo`, `TZ=Europe/Paris` (winter and
+  summer DST), `TZ=Etc/GMT+7`, and `TZ=America/New_York`, and 6 locale cases
+  passed 6/6 on both under `LC_ALL=de_DE.UTF-8`, `fr_FR.UTF-8`, and
+  `en_US.UTF-8`. Explicit shtest TZ probes (`TZ=Asia/Tokyo` JST,
+  `TZ=Europe/Paris` CET/CEST, `TZ=Europe/Paris` UTC-only strftime,
+  `TZ=Etc/GMT+7` strftime/strflocaltime purity) passed 1/1 each for both our
+  binary and reference; `date` outputs matched. German/French month-name
+  `strftime`/`strflocaltime` probes passed 2/2 each for both binaries and
+  matched `date`.
+- Deviations/risks: `bj_time_format_utc` temporarily mutates process-global
+  `TZ` and calls `tzset` (then restores), so it is not thread-safe against
+  concurrent timezone-sensitive calls — same global limitation as jq; document
+  for future `--parallel`. gmtime/localtime error strings use the POSIX
+  `*_r` branch (`gmtime() requires numeric inputs`, no extra parenless
+  variant). `%j`/`%u` follow jq's macOS behavior (wday/yday always recomputed
+  after strptime; no debug asserts in our shim, so mismatched `%j` input does
+  not abort the process unlike an assert-enabled jq build). Non-macOS POSIX
+  timegm fallback is implemented but not exercised on the macOS target.
+  Test-runner NaN-vs-null equality quirk is inherited from jq value equality,
+  not date formatting. Date/time builtins are now live; `modulemeta` stderr
+  diagnostics and full CLI remain deferred as before.
