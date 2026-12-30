@@ -1,0 +1,59 @@
+/// jq 1.8.2 native builtin dispatch (`builtin.c` C functions).
+///
+/// Public API (namespace `bj.jq.native`):
+/// * `IoState`: runtime input/callback switches plus compile/runner attrs
+///   (`search_list`, input filename/line, program/jq origins); `IoState.none()`
+///   has no input callback, so `input/0` raises `"break"` and `debug`/`stderr`
+///   pass through silently.
+/// * `NativeCtx { path_active, value_at_path, input_available }`: per-call
+///   context supplied by the VM (`path_active` means `subexp_nest == 0` and
+///   `path` is an array, for `getpath`'s `_jq_path_append`).
+/// * `PathUpdate`: `getpath` path-tracking side effect returned to the VM.
+/// * `NativeResult`: `Value(Val)`, `Empty` (jq invalid without msg),
+///   `Error(Val)` (jq invalid with msg payload), `Halt {...}`.
+/// * `NativeOutcome { result, path_update }`.
+/// * `call(heap, id, input, args, ctx, io) -> NativeOutcome`.
+///
+/// M2b2a implemented the binary operators, value/type/length/json/keys/
+/// path/has/contains helpers, predicates, halt, input, debug/stderr and
+/// text/json format. M2b2b adds all jq 1.8.2 formats (via `bj.jq.formats`),
+/// string builtins (via `bj.jq.strings`), sorting/grouping/uniqueness/min-max/
+/// bsearch (via `bj.jq.sortlib`), all libm entries (via `bj.jq.mathlib`),
+/// `env/0`, the runtime/IO attrs and `modulemeta/0` (via `bj.jq.linker`).
+/// Regex (`_match_impl`) dispatches to `bj.jq.regex`; date/time builtins
+/// dispatch to `bj.jq.time` over the libc FFI shim.
+namespace bj.jq.native
+
+/// Runtime I/O and compile-attribute context supplied to native builtins.
+pub struct IoState {
+    pub has_input: bool,
+    pub has_debug: bool,
+    pub has_stderr: bool,
+    pub search_list: Vec<str>,
+    pub has_prog_origin: bool,
+    pub prog_origin: str,
+    pub has_jq_origin: bool,
+    pub jq_origin: str,
+    pub has_input_filename: bool,
+    pub input_filename: str,
+    pub has_input_line_number: bool,
+    pub input_line_number: u64,
+}
+
+pub fn IoState.none() -> IoState {
+    IoState {
+        has_input: false,
+        has_debug: false,
+        has_stderr: false,
+        search_list: Vec.new<str>(),
+        has_prog_origin: false,
+        prog_origin: "",
+        has_jq_origin: false,
+        jq_origin: "",
+        has_input_filename: false,
+        input_filename: "",
+        has_input_line_number: false,
+        input_line_number: 0,
+    }
+}
+
