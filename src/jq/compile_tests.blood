@@ -234,3 +234,56 @@ test "compile-time named args, last-wins and parameter shadowing" {
     }
 }
 
+test "compile-time ARGS binding and JSON args helper" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let r = bj.jq.parse.parse_str("$$ARGS.positional[0]", "<top-level>")
+        let args = CompileArgs.new()
+        args.use_process_env(false)
+        let res = args.add_named_json(
+            mut r.consts,
+            "ARGS",
+            "{\"positional\":[\"a\"],\"named\":{\"x\":1}}",
+        )
+        assert match res { .Ok(_) => true, .Err(_) => false }
+        let cr = jq_compile(move r, args)
+        assert cr.is_ok()
+        let dis = bj.jq.bytecode.dump_disassembly(cr.program, 0)
+        assert dis.contains("LOADK {\"positional\":[\"a\"],\"named\":{\"x\":1}}")
+
+        let r2 = bj.jq.parse.parse_str("$$ARGS", "<top-level>")
+        let args2 = CompileArgs.new()
+        args2.use_process_env(false)
+        let bad = args2.add_named_json(mut r2.consts, "ARGS", "{")
+        assert match bad { .Ok(_) => false, .Err(e) => e.len() > 0 }
+    }
+}
+
+test "compile-time ENV: explicit env slot, process env and disabled env" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let r = bj.jq.parse.parse_str("$$ENV.A", "<top-level>")
+        let sa = r.consts.add_string(b"1")
+        let sb = r.consts.add_string(b"2")
+        let keys: [str; 2] = ["A", "B"]
+        let env_slot = match r.consts.add_object_ids(keys, [sa, sb]) {
+            .Ok(s) => s,
+            .Err(_) => 0,
+        }
+        let args = CompileArgs.new()
+        args.use_process_env(false)
+        args.set_env_slot(env_slot)
+        let cr = jq_compile(move r, args)
+        assert cr.is_ok()
+        let dis = bj.jq.bytecode.dump_disassembly(cr.program, 0)
+        assert dis ==
+            "0000 TOP\n0001 PUSHK_UNDER \"A\"\n0003 LOADK {\"A\":\"1\",\"B\":\"2\"}\n0005 INDEX\n0006 RET\n"
+
+        // Process environment builds a sanitized object from entries with '='.
+        let r2 = bj.jq.parse.parse_str("$$ENV", "<top-level>")
+        let args2 = CompileArgs.new()
+        // default process_env is true
+        let cr2 = jq_compile(move r2, args2)
+        assert cr2.is_ok()
+        let env_val = cr2.program.func_constant(0, 0) ?? bj.value.Val.Null
+        assert bj.value.kind(env_val) == .Object
+        assert bj.value.object_get_bytes(cr2.program.consts.heap, env_val, b"PATH").is_some()
+
