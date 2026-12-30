@@ -409,3 +409,92 @@ def render_markdown(report: dict) -> str:
             lines.append(f"| `{d['name']}` | {d['mb']:.2f} | {d['bytes']} |")
         lines.append("")
 
+    lines.append("## Workloads")
+    lines.append("")
+    lines.append("| Workload | Category | Input | Command |")
+    lines.append("|---|---|---|---|")
+    for w in report["workloads"]:
+        cmd = w["command"]
+        lines.append(
+            f"| `{w['name']}` | {w['category']} | `{w['input']}` | `{cmd}` |"
+        )
+    lines.append("")
+
+    lines.append("## Results")
+    lines.append("")
+    results = report["results"]
+    if not results:
+        lines.append("_No engines were benchmarked._")
+        lines.append("")
+    else:
+        lines.append(
+            "| Engine | Workload | Category | Median ms | Min ms | MAD ms | MB/s | Peak RSS (MiB) |"
+        )
+        lines.append("|---|---|---|---:|---:|---:|---:|---:|")
+        for r in results:
+            rss = "-" if r["rss_bytes"] is None else f"{r['rss_bytes'] / (1024**2):.1f}"
+            mbps = "-" if r["mb_per_s"] is None else f"{r['mb_per_s']:.1f}"
+            lines.append(
+                f"| {r['engine']} | `{r['workload']}` | {r['category']} | "
+                f"{r['median_ms']:.2f} | {r['min_ms']:.2f} | {r['mad_ms']:.2f} | "
+                f"{mbps} | {rss} |"
+            )
+        lines.append("")
+        if any(r.get("iterations", 1) > 1 for r in results):
+            lines.append(
+                "- `startup_200`: values are per-invocation averages over "
+                f"{opts['startup_n']} `jq -n 1` runs; RSS is sampled from one invocation."
+            )
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Benchmark bj vs reference jq on deterministic datasets.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--runs", type=int, default=5, help="timed runs per workload")
+    parser.add_argument(
+        "--warmup",
+        nargs="?",
+        const=1,
+        type=int,
+        default=1,
+        help="untimed warmup runs per workload (0 disables)",
+    )
+    parser.add_argument(
+        "--engine",
+        choices=("ref", "ours", "both"),
+        default="both",
+        help="engine(s) to benchmark",
+    )
+    parser.add_argument(
+        "--filter",
+        metavar="SUBSTR",
+        default=None,
+        help="only run workloads whose category or name contains SUBSTR (case-insensitive)",
+    )
+    parser.add_argument("--json", action="store_true", help="emit JSON instead of Markdown")
+    parser.add_argument(
+        "--rss",
+        action="store_true",
+        help="measure peak RSS via /usr/bin/time (-l on macOS, -v elsewhere)",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="hash/compare stdout between ref and ours before timing",
+    )
+    parser.add_argument("--out", metavar="FILE", help="write report to FILE instead of stdout")
+    parser.add_argument(
+        "--startup-n",
+        type=int,
+        default=200,
+        help="number of jq invocations per startup-latency sample",
+    )
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--ref", type=Path, default=DEFAULT_REF)
+    parser.add_argument("--ours", type=Path, default=DEFAULT_OURS)
+    args = parser.parse_args(argv)
+
