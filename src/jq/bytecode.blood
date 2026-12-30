@@ -448,3 +448,77 @@ priv struct DumpTask {
 /// (iterative worklist) each subfunction with its `<name>:<idx>:` header at
 /// the parent's indent and nested contents indented by 2. Returns the text
 /// without the CLI's final blank line.
+pub fn dump_disassembly(p: Program, indent: i32) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let out = ""
+    if !p.is_valid() {
+        return out
+    }
+    let stack = Vec.new<DumpTask>()
+    stack.push(DumpTask { func_id: p.root, indent, header: false, header_index: 0 })
+    while stack.len() > 0 {
+        let fi = stack.len() - 1
+        let task = stack.get_cloned(fi) ?? DumpTask { func_id: bj.jq.ir.NONE, indent: 0, header: false, header_index: 0 }
+        stack.truncate(fi)
+        if task.func_id == bj.jq.ir.NONE || task.func_id >= p.funcs.len() {
+            continue
+        }
+        if task.header {
+            push_spaces(mut out, task.indent - 2)
+            let name = match p.funcs.get_view(task.func_id) {
+                .Some(f) => f.name.clone(),
+                .None => "",
+            }
+            out.push(name)
+            out.push(":")
+            push_u64_dec(mut out, task.header_index)
+            out.push(":\n")
+        }
+        let nclosures: u64 = match p.funcs.get_view(task.func_id) {
+            .Some(f) => f.nclosures,
+            .None => 0,
+        }
+        let nsubs: u64 = match p.funcs.get_view(task.func_id) {
+            .Some(f) => f.nsubfunctions,
+            .None => 0,
+        }
+        let funcs_len: u64 = match p.funcs.get_view(task.func_id) {
+            .Some(f) => f.subfunctions.len(),
+            .None => 0,
+        }
+        if nclosures > 0 {
+            push_spaces(mut out, task.indent)
+            out.push("[params: ")
+            let i: u64 = 0
+            while i < nclosures {
+                if i > 0 {
+                    out.push(", ")
+                }
+                let pname = match p.funcs.get_view(task.func_id) {
+                    .Some(f) => f.params.get_cloned(i) ?? "",
+                    .None => "",
+                }
+                out.push(pname)
+                i += 1
+            }
+            out.push("]\n")
+        }
+        dump_code_into(p, task.func_id, task.indent, mut out)
+        // Push children in reverse so index 0 is processed first.
+        let count = if nsubs < funcs_len { nsubs } else { funcs_len }
+        let j = count
+        while j > 0 {
+            j -= 1
+            let child = match p.funcs.get_view(task.func_id) {
+                .Some(f) => f.subfunctions.get_cloned(j) ?? bj.jq.ir.NONE,
+                .None => bj.jq.ir.NONE,
+            }
+            stack.push(DumpTask {
+                func_id: child,
+                indent: task.indent + 2,
+                header: true,
+                header_index: j,
+            })
+        }
+    }
+    out
+}
