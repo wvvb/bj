@@ -1,0 +1,59 @@
+namespace bj.cli.app
+
+priv fn at_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let b = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(b.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+test "app final exit status mapping" {
+    assert final_exit_code(JQ_OK, false, -1) == 0
+    assert final_exit_code(JQ_OK_NULL_KIND, false, 1) == 0
+    assert final_exit_code(JQ_ERROR_SYSTEM, false, 0) == 2
+    assert final_exit_code(JQ_ERROR_UNKNOWN, false, 0) == 5
+    assert final_exit_code(300, false, 0) == 44
+    assert final_exit_code(-1, false, 0) == 0
+
+    assert final_exit_code(JQ_OK_NO_OUTPUT, true, -1) == 4
+    assert final_exit_code(JQ_OK_NO_OUTPUT, true, 0) == 1
+    assert final_exit_code(JQ_OK_NO_OUTPUT, true, 1) == 0
+    assert final_exit_code(JQ_OK_NULL_KIND, true, 0) == 1
+    assert final_exit_code(JQ_OK, true, 1) == 0
+    assert final_exit_code(JQ_ERROR_UNKNOWN, true, 1) == 5
+    assert final_exit_code(300, true, 0) == 44
+    assert final_exit_code(-1, true, 0) == 1
+}
+
+test "app runtime error and halt number formatting" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let s = bj.value.string_from_str(mut h, "boom")
+        let e1 = format_runtime_error(h, "<unknown>", s)
+        let e1s = std.text.from_utf8_lossy(e1.view_of())
+        assert e1s == "jq: error (at <unknown>): boom\n"
+
+        let sn = bj.value.string_from_str(mut h, "a\u{0}b")
+        let e2 = format_runtime_error(h, "f:2", sn)
+        let e2s = std.text.from_utf8_lossy(e2.view_of())
+        assert e2s == "jq: error (at f:2): a\n"
+
+        let empty = bj.value.string_from_str(mut h, "")
+        let e3 = format_runtime_error(h, "<stdin>:0", empty)
+        let e3s = std.text.from_utf8_lossy(e3.view_of())
+        assert e3s == "jq: error (at <stdin>:0): \n"
+
+        let n = at_parse(mut h, "42")
+        let e4 = format_runtime_error(h, "<stdin>:1", n)
+        let e4s = std.text.from_utf8_lossy(e4.view_of())
+        assert e4s == "jq: error (at <stdin>:1) (not a string): 42\n"
+
+        let obj = at_parse(mut h, "{\"a\":1}")
+        let e5 = format_runtime_error(h, "<stdin>:3", obj)
+        let e5s = std.text.from_utf8_lossy(e5.view_of())
+        assert e5s == "jq: error (at <stdin>:3) (not a string): {\"a\":1}\n"
+
