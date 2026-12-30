@@ -120,3 +120,89 @@ priv fn fmt_number_value(h: Heap, v: Val) -> str needs { bj.ffi.decnumber.DecNum
     out.to_str()?
 }
 
+test "literal parse/format edge cases and long literal" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        // 1000-digit literal keeps every digit through decNumberToString.
+        let lit = std.text.concat("1", std.text.repeat("2345678901", 99))
+        let lit = std.text.concat(lit, "234567891")
+        assert lit.len() == 1000
+        let bytes = std.bytes.of_str(lit)
+        let v = num_literal(mut h, bytes)?
+        assert fmt_number_value(h, v)? == lit
+        let negv = num_neg(mut h, v)?
+        let negstr = fmt_number_value(h, negv)?
+        assert negstr.len() == 1001
+        assert negstr.byte(0) == '-'
+        assert fmt_number_value(h, num_abs(mut h, negv)?)? == lit
+        // Upstream jq.test literal-preservation cases.
+        assert fmt_literal(mut h, b"9E999999999")? == "9E+999999999"
+        assert fmt_literal(mut h, b"9999999999E999999990")? == "9.999999999E+999999999"
+        assert fmt_literal(mut h, b"1E-999999999")? == "1E-999999999"
+        assert fmt_literal(mut h, b"0.000000001E-999999990")? == "1E-999999999"
+        assert fmt_literal(mut h, b"5E500000000")? == "5E+500000000"
+        assert fmt_literal(mut h, b"5E-5000000000")? == "0E-1147483646"
+        assert fmt_literal(mut h, b"10000E500000000")? == "1.0000E+500000004"
+        assert fmt_literal(mut h, b"10000E-5000000000")? == "0E-1147483646"
+        assert fmt_literal(mut h, b"123456789012345678901234567890")? == "123456789012345678901234567890"
+        assert fmt_literal(mut h, b"1.2345678901234567890123456789")? == "1.2345678901234567890123456789"
+        assert fmt_literal(mut h, b"-0.12345678901234567890123456789")? == "-0.12345678901234567890123456789"
+        assert fmt_literal(mut h, b"0.0001")? == "0.0001"
+        assert fmt_literal(mut h, b"0.00001")? == "0.00001"
+        assert fmt_literal(mut h, b"100.00")? == "100.00"
+    }
+}
+
+test "native arithmetic results format like jq" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let p01 = num_to_f64(h, num_literal(mut h, b"0.1")?)?
+        let p02 = num_to_f64(h, num_literal(mut h, b"0.2")?)?
+        assert fmt_native_value(p01 + p02)? == "0.30000000000000004"
+        let p11 = num_to_f64(h, num_literal(mut h, b"1.1")?)?
+        assert fmt_native_value(p11 + p11)? == "2.2"
+        let e19 = num_to_f64(h, num_literal(mut h, b"1e-19")?)?
+        let e20 = num_to_f64(h, num_literal(mut h, b"1e-20")?)?
+        let e21 = num_to_f64(h, num_literal(mut h, b"5e-21")?)?
+        assert fmt_native_value(e19 + e20 - e21)? == "1.05e-19"
+    }
+}
+
+test "literal to f64 bits and special values" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let l01 = num_literal(mut h, b"0.1")?
+        assert std.f64.to_bits(num_to_f64(h, l01)?) == 0x3FB999999999999A
+        let lbig = num_literal(mut h, b"13911860366432393")?
+        assert std.f64.to_bits(num_to_f64(h, lbig)?) == 0x4348B661B3A72C44
+        let lmin = num_literal(mut h, b"5e-324")?
+        assert std.f64.to_bits(num_to_f64(h, lmin)?) == 0x1
+        let lmax = num_literal(mut h, b"1.7976931348623157e308")?
+        assert std.f64.to_bits(num_to_f64(h, lmax)?) == 0x7FEFFFFFFFFFFFFF
+        let linf = num_literal(mut h, b"1e1000")?
+        assert num_has_literal(linf)
+        assert !num_is_infinite(h, linf)
+        assert num_is_normal(h, linf)
+        assert std.f64.to_bits(num_to_f64(h, linf)?) == 0x7FF0000000000000
+        let lninf = num_literal(mut h, b"-1e1000")?
+        assert !num_is_infinite(h, lninf)
+        assert fmt_number_value(h, lninf)? == "-1E+1000"
+        assert std.f64.to_bits(num_to_f64(h, lninf)?) == 0xFFF0000000000000
+        let lnan = num_literal(mut h, b"NaN")?
+        assert !num_has_literal(lnan)
+        assert num_is_nan(h, lnan)
+        assert !num_is_normal(h, lnan)
+        assert !num_is_infinite(h, lnan)
+        let lsnan = num_literal(mut h, b"sNaN")?
+        assert num_is_nan(h, lsnan)
+        assert !num_has_literal(lsnan)
+        let loverflow = num_literal(mut h, b"1e1000000000")?
+        assert num_has_literal(loverflow)
+        assert num_is_infinite(h, loverflow)
+        assert fmt_number_value(h, loverflow)? == "1.7976931348623157e+308"
+        let lzero = num_literal(mut h, b"1e-10000000000")?
+        assert num_has_literal(lzero)
+        assert num_is_normal(h, lzero)
+        assert fmt_number_value(h, lzero)? == "0E-1147483646"
+        assert num_to_f64(h, lzero)? == 0.0
+
