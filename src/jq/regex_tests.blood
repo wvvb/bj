@@ -302,3 +302,56 @@ test "regex cache hits, lru eviction, names, errors and cleanup" {
         }
         assert cache.len() == 1
 
+        // Named captures decoded once and reused on cache hits.
+        let re_named = rxt_parse(mut h, "\"(?<x>a)\"")
+        let named = match match_impl_cached(mut h, mut cache, input, re_named, mods_null, bj.value.Val.False) {
+            .Ok(v) => bj.jq.ops.dump_compact(h, v),
+            .Err(_) => "",
+        }
+        assert named == "[{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[{\"offset\":0,\"length\":1,\"string\":\"a\",\"name\":\"x\"}]}]"
+        let named2 = match match_impl_cached(mut h, mut cache, input, re_named, mods_null, bj.value.Val.False) {
+            .Ok(v) => bj.jq.ops.dump_compact(h, v),
+            .Err(_) => "",
+        }
+        assert named2 == named
+        assert cache.len() == 2
+
+        // Cached global zero-width multibyte offsets.
+        let input_u = rxt_parse(mut h, "\"ā\"")
+        let re_empty = rxt_parse(mut h, "\"\"")
+        let zw1 = match match_impl_cached(mut h, mut cache, input_u, re_empty, mods_g, bj.value.Val.False) {
+            .Ok(v) => bj.jq.ops.dump_compact(h, v),
+            .Err(_) => "",
+        }
+        assert zw1 == "[{\"offset\":0,\"length\":0,\"string\":\"\",\"captures\":[]},{\"offset\":1,\"length\":0,\"string\":\"\",\"captures\":[]},{\"offset\":1,\"length\":0,\"string\":\"\",\"captures\":[]}]"
+        let zw2 = match match_impl_cached(mut h, mut cache, input_u, re_empty, mods_g, bj.value.Val.False) {
+            .Ok(v) => bj.jq.ops.dump_compact(h, v),
+            .Err(_) => "",
+        }
+        assert zw2 == zw1
+        assert cache.len() == 3
+
+        // Compile and modifier errors do not add entries.
+        let bad = rxt_parse(mut h, "\"(\"")
+        let err_ok = false
+        match match_impl_cached(mut h, mut cache, input, bad, mods_null, bj.value.Val.False) {
+            .Ok(_) => {}
+            .Err(e) => {
+                assert e == "Regex failure: end pattern with unmatched parenthesis"
+                err_ok = true
+            }
+        }
+        assert err_ok
+        assert cache.len() == 3
+        let badmods = rxt_parse(mut h, "\"z\"")
+        let mod_err = false
+        match match_impl_cached(mut h, mut cache, input, re_a, badmods, bj.value.Val.False) {
+            .Ok(_) => {}
+            .Err(e) => {
+                assert e == "z is not a valid modifier string"
+                mod_err = true
+            }
+        }
+        assert mod_err
+        assert cache.len() == 3
+
