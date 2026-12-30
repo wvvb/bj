@@ -1270,3 +1270,71 @@ pub struct BuiltinsBind {
     pub builtins_list_built: bool
 }
 
+/// jq `builtins_bind` with lazy prelude loading. Programs whose unbound
+/// CALL_JQ references are all satisfied by native C `function_list` entries
+/// or the five bytecoded builtins (empty/not/path/last/range) never parse or
+/// bind `BUILTIN_JQ`; only the needed binders are synthesized. Programs that
+/// reference jq-coded prelude functions (or `builtins/0`) bind the full
+/// prelude exactly as jq does. The synthesized `builtins` constant array is
+/// only materialized when the program actually calls `builtins/0`.
+pub fn builtins_bind_outcome(
+    mut arena: bj.jq.ir.IrArena,
+    mut consts: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    program: bj.jq.ir.Block,
+) -> BuiltinsBind needs { bj.ffi.decnumber.DecNumber } {
+    let scan = scan_unbound_calls(arena, program)
+    if scan.all_supported && !scan.needs_builtins {
+        if scan.names.len() == 0 {
+            return BuiltinsBind {
+                program,
+                locfile: .None,
+                prelude_loaded: false,
+                builtins_list_built: false,
+            }
+        }
+        let want_empty = key_needed(scan.names, scan.arities, "empty", 0)
+        let want_not = key_needed(scan.names, scan.arities, "not", 0)
+        let want_path = key_needed(scan.names, scan.arities, "path", 1)
+        let want_last = key_needed(scan.names, scan.arities, "last", 1)
+        let want_range = key_needed(scan.names, scan.arities, "range", 2)
+        let with_bytecoded = bind_bytecoded_builtins(
+            mut arena,
+            mut consts,
+            bj.jq.ir.gen_noop(),
+            want_empty,
+            want_not,
+            want_path,
+            want_last,
+            want_range,
+        )
+        let names = Vec.new<str>()
+        let nargs = Vec.new<i32>()
+        let i: u64 = 0
+        while i < native_count() {
+            match native_from_index(i) {
+                .Some(id) => {
+                    if key_needed(scan.names, scan.arities, native_name(id), native_nargs(id) - 1) {
+                        names.push(native_name(id))
+                        nargs.push(native_nargs(id))
+                    }
+                }
+                .None => {}
+            }
+            i += 1
+        }
+        let with_c = bj.jq.bind.gen_cbinding(mut arena, names.view_of(), nargs.view_of(), with_bytecoded)
+        let bound = bj.jq.bind.block_bind_referenced(
+            mut arena,
+            with_c,
+            program,
+            bj.jq.ir.OP_IS_CALL_PSEUDO,
+        )
+        return BuiltinsBind {
+            program: bound,
+            locfile: .None,
+            prelude_loaded: false,
+            builtins_list_built: false,
+        }
+    }
+
