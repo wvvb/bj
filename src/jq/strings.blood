@@ -101,3 +101,81 @@ pub fn explode(mut h: bj.value.Heap, a: bj.value.Val) -> Result<bj.value.Val, st
     .Ok(bj.value.array_finish(mut h, ob))
 }
 
+pub fn implode(
+    mut h: bj.value.Heap,
+    a: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(a) != .Array {
+        return .Err("implode input must be an array")
+    }
+    let n = bj.value.array_len(h, a) ?? 0
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < n {
+        let x = bj.value.array_get(h, a, i) ?? bj.value.Val.Null
+        if bj.value.kind(x) != .Number || bj.value.num_is_nan(h, x) {
+            return .Err(bj.jq.native_util.type_error(
+                h,
+                x,
+                "can't be imploded, unicode codepoint needs to be numeric",
+            ))
+        }
+        let d = match (try bj.value.num_to_f64(h, x)) {
+            .Ok(v) => v,
+            .Err(_) => 0.0,
+        }
+        let iv = d.to_i64()
+        let cp: u32 = if iv < 0 || iv > 0x10FFFF || (iv >= 0xD800 && iv <= 0xDFFF) {
+            0xFFFD
+        } else {
+            iv.to_u32()
+        }
+        let _ = bj.value.utf8.encode_codepoint(cp, mut out)
+        i += 1
+    }
+    .Ok(bj.value.string_from_bytes(mut h, out.view_of()))
+}
+
+pub fn strindices(
+    mut h: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(a) != .String {
+        return .Err(bj.jq.native_util.type_error(
+            h,
+            a,
+            "cannot be searched, as it is not a string",
+        ))
+    }
+    if bj.value.kind(b) != .String {
+        return .Err(bj.jq.native_util.type_error(h, b, "is not a string"))
+    }
+    let hv = bj.value.string_bytes(h, a) ?? b""
+    let nv = bj.value.string_bytes(h, b) ?? b""
+    let ob = bj.value.ArrayBuilder.new()
+    if nv.len() != 0 {
+        let lp: u64 = 0
+        let n: u64 = 0
+        let search: u64 = 0
+        let searching = true
+        while searching {
+            match find_bytes(hv, search, nv) {
+                .None => {
+                    searching = false
+                }
+                .Some(m) => {
+                    while lp < m {
+                        let d = bj.value.utf8.next(hv, lp) ?? bj.value.utf8.Decoded { codepoint: -1, next: hv.len() }
+                        lp = d.next
+                        n += 1
+                    }
+                    bj.value.ArrayBuilder.push(mut ob, bj.value.num(n.to_f64()))
+                    search = m + 1
+                }
+            }
+        }
+    }
+    .Ok(bj.value.array_finish(mut h, ob))
+}
+
