@@ -559,3 +559,72 @@ test "options args and jsonargs modes" {
         assert j.positional[3].kind == .Json
         assert j.positional[3].value == "{}"
 
+        let sw = ot_ok(["-n", "-c", r#"$ARGS.positional"#, "--args", "foo", "1", "--jsonargs", "2", "{}", "--args", "3", "4"])
+        assert ot_program(sw) == r#"$ARGS.positional"#
+        assert sw.positional.len() == 6
+        assert sw.positional[0].kind == .Str
+        assert sw.positional[0].value == "foo"
+        assert sw.positional[1].kind == .Str
+        assert sw.positional[1].value == "1"
+        assert sw.positional[2].kind == .Json
+        assert sw.positional[2].value == "2"
+        assert sw.positional[3].kind == .Json
+        assert sw.positional[3].value == "{}"
+        assert sw.positional[4].kind == .Str
+        assert sw.positional[4].value == "3"
+        assert sw.positional[5].kind == .Str
+        assert sw.positional[5].value == "4"
+        assert sw.files.len() == 0
+
+        let none = ot_ok(["-n", "-c", r#"$ARGS.positional"#, "--args", "--jsonargs"])
+        assert ot_program(none) == r#"$ARGS.positional"#
+        assert none.positional.len() == 0
+        assert none.files.len() == 0
+
+        let first = ot_ok(["--args", "f", "a", "b"])
+        assert ot_program(first) == "f"
+        assert first.positional.len() == 2
+        assert first.positional[0].kind == .Str
+        assert first.positional[0].value == "a"
+        assert first.positional[1].value == "b"
+
+        let notjson = ot_ok(["--jsonargs", "notjson"])
+        assert ot_program(notjson) == "notjson"
+        assert notjson.positional.len() == 0
+
+        let ws = ot_ok(["--jsonargs", ".", " 1 ", "\"a\"", "01", "NaN"])
+        assert ws.positional.len() == 4
+        assert ws.positional[0].kind == .Json
+        assert ws.positional[0].value == " 1 "
+        assert ws.positional[1].value == "\"a\""
+        assert ws.positional[2].value == "01"
+        assert ws.positional[3].value == "NaN"
+
+        let dash = ot_ok(["-n", "--args", "--", "-x", "-n"])
+        assert dash.null_input
+        assert ot_program(dash) == "-x"
+        assert dash.positional.len() == 1
+        assert dash.positional[0].kind == .Str
+        assert dash.positional[0].value == "-n"
+
+        let inv1 = ot_err(["-n", "--jsonargs", "null", "invalid"])
+        assert inv1.exit_code == 2
+        assert inv1.message == ot_die("jq: invalid JSON text passed to --jsonargs\n")
+        let inv2 = ot_err(["-n", "--jsonargs", "null", "--", "invalid"])
+        assert inv2.exit_code == 2
+        assert inv2.message == ot_die("jq: invalid JSON text passed to --jsonargs\n")
+        let inv3 = ot_err(["--jsonargs", ".", "1", "1 2"])
+        assert inv3.exit_code == 2
+        assert inv3.message == ot_die("jq: invalid JSON text passed to --jsonargs\n")
+        let inv4 = ot_err(["--jsonargs", ".", ""])
+        assert inv4.exit_code == 2
+        assert inv4.message == ot_die("jq: invalid JSON text passed to --jsonargs\n")
+        let inv5 = ot_err(["--jsonargs", ".", "[1,]"])
+        assert inv5.exit_code == 2
+        assert inv5.message == ot_die("jq: invalid JSON text passed to --jsonargs\n")
+        let inv6 = ot_err(["--jsonargs", ".", "1x"])
+        assert inv6.exit_code == 2
+        assert inv6.message == ot_die("jq: invalid JSON text passed to --jsonargs\n")
+    }
+}
+
