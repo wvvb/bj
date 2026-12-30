@@ -551,3 +551,70 @@ def main(argv: Optional[list[str]] = None) -> int:
             "version": None,
         }
 
+    if "ours" in requested:
+        require_executable(ours_path, "ours")
+        ready, detail = probe_ours(ours_path)
+        if ready:
+            version = run_version(ours_path)
+            engines_report["ours"] = {
+                "path": display_path(ours_path),
+                "status": "ready",
+                "version": version,
+            }
+            active.append("ours")
+            engine_paths["ours"] = ours_path
+        else:
+            msg = "ours: CLI not ready (skip)"
+            print(msg, file=sys.stderr)
+            notes.append(msg)
+            engines_report["ours"] = {
+                "path": display_path(ours_path),
+                "status": "not_ready",
+                "version": None,
+                "detail": detail,
+            }
+    else:
+        engines_report["ours"] = {
+            "path": display_path(ours_path),
+            "status": "not_selected",
+            "version": None,
+        }
+
+    # Correctness check pass (not timed; stdout is piped and hashed).
+    if args.check and active:
+        check_engines = list(active)
+        # If only ours was selected, still compare against ref when it exists.
+        if "ref" not in active and "ours" in active:
+            require_executable(ref_path, "reference")
+            check_engines.insert(0, "ref")
+            engine_paths["ref"] = ref_path
+
+        for w in workloads:
+            ref_res = None
+            for eng in check_engines:
+                path = engine_paths[eng]
+                cmd = w.real_args(path)
+                if w.is_startup:
+                    # Check one invocation rather than 200.
+                    cmd = cmd
+                rc, digest, nbytes, err = capture_output(cmd)
+                if rc != 0:
+                    raise RunError(
+                        f"--check: {eng} workload {w.name!r} ({w.display_command(display_path(path), args.startup_n)}) "
+                        f"exited {rc}: {err}"
+                    )
+                if eng == "ref":
+                    ref_res = (digest, nbytes)
+                    if "ours" not in active:
+                        continue
+                else:
+                    if ref_res is None:
+                        raise BenchError("internal: missing reference check result")
+                    if (digest, nbytes) != ref_res:
+                        raise BenchError(
+                            f"--check failed for {w.name!r}: outputs differ\n"
+                            f"  ref : sha256={ref_res[0]} bytes={ref_res[1]}\n"
+                            f"  ours: sha256={digest} bytes={nbytes}"
+                        )
+        notes.append("Output check passed (--check)")
+
