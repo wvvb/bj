@@ -181,3 +181,77 @@ priv fn rt_slice_from(s: str, start: u64) -> str {
     s[start..s.len()]
 }
 
+/// Parses one JSON value from a line with jq_test's `jv_parse` semantics
+/// (C string: bytes after an embedded NUL are ignored; trailing whitespace
+/// allowed; a second value is an error).
+priv fn rt_parse_line(
+    mut h: bj.value.Heap,
+    line: str,
+) -> Option<bj.value.Val> needs { bj.ffi.decnumber.DecNumber } {
+    let bytes = std.bytes.of_str(line)
+    let raw = bytes.view_of()
+    let n = raw.len()
+    let cut: u64 = n
+    let seen = false
+    let i: u64 = 0
+    while i < n && !seen {
+        if raw[i] == 0 {
+            cut = i
+            seen = true
+        }
+        i += 1
+    }
+    let p = bj.json.Parser.new()
+    p.feed(raw[0..cut])
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => match p.next(mut h) {
+            .Eof => .Some(v),
+            .NeedMore => .Some(v),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Runs the jq test format over `text`.
+pub fn run_tests_text(
+    text: str,
+    opts: TestOptions,
+) -> TestRun needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let lines = split_lines(text)
+    let line_count = lines.len()
+    let idx: u64 = 0
+    let lineno: u64 = 0
+    let tests: u64 = 0
+    let passed: u64 = 0
+    let invalid: u64 = 0
+    let must_fail = false
+    let check_msg = false
+    let err_msg = ""
+    let skip_arg: i64 = opts.skip
+    let take_arg: i64 = opts.take
+    let tests_to_skip: i64 = if skip_arg > 0 { skip_arg } else { 0 }
+    let tests_to_take: i64 = take_arg
+    let verbose = opts.verbose
+    let stdout = ""
+    let stderr = ""
+    let exit_code: u8 = 0
+    let heap = bj.value.Heap.new()
+    let io = bj.jq.native.IoState.none()
+    let link_paths = Vec.new<str>()
+    let li: u64 = 0
+    while li < opts.lib_dirs.len() {
+        let dir = opts.lib_dirs.get_cloned(li) ?? ""
+        io.search_list.push(dir.clone())
+        link_paths.push(dir)
+        li += 1
+    }
+    let link_opts = bj.jq.linker.LinkOptions {
+        library_paths: link_paths,
+        jq_origin: .None,
+        prog_origin: .None,
+    }
+    let pending_next = false
+    let done = false
+
