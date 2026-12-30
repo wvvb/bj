@@ -122,3 +122,74 @@ pub fn OutputBuffer.flush(mut b: OutputBuffer) needs { std.sys.Stdio } {
     b.bytes.clear()
 }
 
+pub fn OutputBuffer.maybe_flush(mut b: OutputBuffer, unbuffered: bool) needs { std.sys.Stdio } {
+    if b.failed {
+        b.bytes.clear()
+        return
+    }
+    if unbuffered || b.bytes.len() >= OUTPUT_BUF_SIZE {
+        b.flush()
+    }
+}
+
+/// `main.c` final status logic (handle order: `JQ_ERROR_*`, `-e` switch).
+pub fn final_exit_code(ret: i32, exit_status: bool, last_result: i32) -> u8 {
+    if exit_status {
+        if ret != JQ_OK_NO_OUTPUT {
+            let v: i64 = ret.to_i64()
+            let a = if v < 0 { -v } else { v }
+            return (a % 256).to_u64().to_u8()
+        }
+        if last_result == -1 {
+            return 4
+        }
+        if last_result == 0 {
+            return 1
+        }
+        return 0
+    }
+    if ret > 0 {
+        (ret.to_i64() % 256).to_u64().to_u8()
+    } else {
+        0
+    }
+}
+
+/// Formats `jq: error (at <pos>): ...` or `... (not a string): ...` with
+/// jq's C-string truncation for string payloads (trailing newline included).
+pub fn format_runtime_error(
+    h: bj.value.Heap,
+    pos: str,
+    payload: bj.value.Val,
+) -> std.bytes.Bytes needs { bj.ffi.decnumber.DecNumber } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("jq: error (at ")
+    out.push_str(pos)
+    out.push_str(")")
+    if bj.value.kind(payload) == .String {
+        out.push_str(": ")
+        match bj.value.string_bytes(h, payload) {
+            .Some(b) => {
+                let i: u64 = 0
+                let done = false
+                while i < b.len() && !done {
+                    let c = b[i]
+                    if c == 0 {
+                        done = true
+                    } else {
+                        out.push_byte(c)
+                        i += 1
+                    }
+                }
+            }
+            .None => {}
+        }
+        out.push_byte('\n')
+    } else {
+        out.push_str(" (not a string): ")
+        out.push_str(bj.jq.ops.dump_compact(h, payload))
+        out.push_byte('\n')
+    }
+    out
+}
+
