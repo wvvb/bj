@@ -1319,3 +1319,66 @@ test "parser object builder pool across sequences and resets" {
             _ => assert false,
         }
 
+        // Seq reset after an object parse error pools the active builder and
+        // the next document parses cleanly.
+        let ps = Parser.new_with_flags(bj.json.PARSE_SEQ)
+        ps.feed(b"\x1e{\"a\":1,}\x1e{\"b\":2}")
+        ps.finish()
+        match ps.next(mut h) {
+            .Error(e) => {
+                assert e.message == "Expected another key-value pair"
+                assert e.jq_message() == "Expected another key-value pair at line 1, column 9 (need RS to resync)"
+            }
+            _ => assert false,
+        }
+        match ps.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"{\"b\":2}"
+            }
+            _ => assert false,
+        }
+        match ps.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
+        // An oversized object builder is dropped rather than pooled; the next
+        // value still parses correctly.
+        let pw = Parser.new()
+        let wide = std.bytes.Bytes.with_capacity(20000)
+        wide.push_byte('{')
+        i = 0
+        while i < 1100 {
+            if i > 0 {
+                wide.push_byte(',')
+            }
+            wide.push_bytes(b"\"k")
+            wide.push_u64(i)
+            wide.push_bytes(b"\":1")
+            i += 1
+        }
+        wide.push_byte('}')
+        wide.push_byte(' ')
+        wide.push_bytes(b"{\"after\":true}")
+        pw.feed(wide.view_of())
+        pw.finish()
+        match pw.next(mut h) {
+            .Value(v) => assert (bj.value.object_len(h, v) ?? 0u64) == 1100u64,
+            _ => assert false,
+        }
+        match pw.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"{\"after\":true}"
+            }
+            _ => assert false,
+        }
+        match pw.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+    }
+}
