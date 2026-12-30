@@ -509,3 +509,66 @@ priv fn extract_deps(pool: bj.jq.ops.ConstPool, slot: u64) -> Vec<DepMeta> {
         }
         let raw = match bj.value.object_get_bytes(pool.heap, dep, b"raw") {
             .Some(v) => is_true(v),
+            .None => false,
+        }
+        let optional = match bj.value.object_get_bytes(pool.heap, dep, b"optional") {
+            .Some(v) => is_true(v),
+            .None => false,
+        }
+        let search_paths = Vec.new<str>()
+        let search_missing = true
+        match bj.value.object_get_bytes(pool.heap, dep, b"search") {
+            .Some(sv) => {
+                search_missing = false
+                match bj.value.kind(sv) {
+                    .Array => {
+                        let sn = bj.value.array_len(pool.heap, sv) ?? 0
+                        let si: u64 = 0
+                        while si < sn {
+                            match bj.value.array_get(pool.heap, sv, si) {
+                                .Some(item) => match val_as_str(pool.heap, item) {
+                                    .Some(s) => search_paths.push(s),
+                                    .None => {}
+                                },
+                                .None => {}
+                            }
+                            si += 1
+                        }
+                    }
+                    _ => match val_as_str(pool.heap, sv) {
+                        .Some(s) => search_paths.push(s),
+                        .None => {}
+                    },
+                }
+            }
+            .None => {}
+        }
+        out.push(DepMeta {
+            relpath,
+            as_name,
+            is_data,
+            raw,
+            optional,
+            search_missing,
+            search_paths,
+        })
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Iterative linker (process_dependencies / load_library / load_program)
+// ---------------------------------------------------------------------------
+
+priv struct LinkFrame {
+    deps: Vec<DepMeta>
+    bk: bj.jq.ir.Block
+    origin: Option<str>
+    lib_idx: u64
+    nerrors: i32
+    force_result: i32
+    has_wait: bool
+    wait_as: str
+}
+
