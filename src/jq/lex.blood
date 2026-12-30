@@ -427,3 +427,73 @@ priv fn closing_kind(state: LexState, c: u8) -> TokenKind {
     }
 }
 
+/// Longest-match exclusive QQSTRING escape rule
+/// `(\\[^u(]|\\u[a-zA-Z0-9]{0,4})+`.
+priv fn match_qq_escape_len(src: [u8], pos: u64) -> u64 {
+    let len = src.len()
+    let j = pos
+    let running = true
+    while running {
+        if j + 1 >= len || src[j] != '\\' {
+            return j - pos
+        }
+        let c = src[j + 1]
+        if c == 'u' {
+            let k = j + 2
+            let digits: u64 = 0
+            while k < len && digits < 4 && is_alnum_ascii(src[k]) {
+                k += 1
+                digits += 1
+            }
+            j = k
+        } else if c == '(' {
+            return j - pos
+        } else {
+            j += 2
+        }
+    }
+    j - pos
+}
+
+/// Inclusive-state token matching (everything except whitespace and `#`,
+/// which the lexer skips with their own location updates).
+priv fn match_inclusive(src: [u8], state: LexState, start: u64) -> (TokenKind, u64) {
+    let len = src.len()
+    let b = src[start]
+    if b == '"' {
+        return (.QqStringStart, 1)
+    }
+    if b == '(' {
+        return (.LParen, 1)
+    }
+    if b == '[' {
+        return (.LBracket, 1)
+    }
+    if b == '{' {
+        return (.LBrace, 1)
+    }
+    if b == ')' || b == ']' || b == '}' {
+        return (closing_kind(state, b), 1)
+    }
+    if b == '@' {
+        let fl = match_format_len(src, start)
+        if fl > 0 {
+            return (.Format, fl)
+        }
+        return (.InvalidCharacter, 1)
+    }
+    if b == '$' {
+        if start + 1 < len && is_ident_start(src[start + 1]) {
+            let ql = match_qualified_ident(src, start + 1)
+            let bl = 1 + ql
+            if bl == 8 && bytes_at(src, start, b"$__loc__") {
+                return (.Loc, bl)
+            }
+            return (.Binding, bl)
+        }
+        return (.Dollar, 1)
+    }
+    if is_ident_start(b) {
+        let il = match_qualified_ident(src, start)
+        match keyword_kind(src, start, il) {
+            .Some(k) => return (k, il),
