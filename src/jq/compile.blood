@@ -181,3 +181,66 @@ priv fn report_at(
 // expand_call_arglist (iterative over argument-closure recursion)
 // ---------------------------------------------------------------------------
 
+priv struct ExpandFrame {
+    phase: u8, // 0 = block instructions, 1 = pending CALL_BUILTIN args
+    src: bj.jq.ir.Block,
+    out: bj.jq.ir.Block,
+    call: u64,
+    arglist: bj.jq.ir.Block,
+    prelude: bj.jq.ir.Block,
+    actual_args: i32,
+    errs: i32,
+}
+
+priv fn new_expand_frame(src: bj.jq.ir.Block) -> ExpandFrame {
+    ExpandFrame {
+        phase: 0,
+        src,
+        out: bj.jq.ir.gen_noop(),
+        call: bj.jq.ir.NONE,
+        arglist: bj.jq.ir.gen_noop(),
+        prelude: bj.jq.ir.gen_noop(),
+        actual_args: 0,
+        errs: 0,
+    }
+}
+
+/// Port of `compile.c expand_call_arglist` without Blood recursion. Returns
+/// `(expanded_block, errors_added)`; errors are appended to `errors`.
+priv fn expand_block(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    locfiles: Vec<bj.jq.locfile.LocFile>,
+    args: CompileArgs,
+    mut env_cache: EnvCache,
+    root_block: bj.jq.ir.Block,
+) -> (bj.jq.ir.Block, i32) needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let frames = Vec.new<ExpandFrame>()
+    frames.push(new_expand_frame(root_block))
+    let have_child = false
+    let child_result = bj.jq.ir.gen_noop()
+    let child_errs: i32 = 0
+    let running = true
+    let result_block = bj.jq.ir.gen_noop()
+    let result_errs: i32 = 0
+    while running {
+        if have_child {
+            // Deliver a completed argument-block expansion to the pending
+            // CALL_BUILTIN argument list (right-to-left prelude assembly).
+            let fi = frames.len() - 1
+            let gs = bj.jq.ir.gen_subexp(mut arena, child_result)
+            let prelude = frames[fi].prelude
+            frames[fi].prelude = bj.jq.ir.block_join(mut arena, gs, prelude)
+            frames[fi].actual_args += 1
+            frames[fi].errs += child_errs
+            have_child = false
+            continue
+        }
+        let fi = frames.len() - 1
+        let phase = frames[fi].phase
+        if phase == 0 {
+            let src = frames[fi].src
+            let cur = bj.jq.ir.block_take(mut arena, mut src)
+            frames[fi].src = src
+            if cur == bj.jq.ir.NONE {
