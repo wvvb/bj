@@ -160,3 +160,67 @@ literal storage sized to the literal length (as upstream does with a trailing
 M3 implements jq 1.8.2's CLI surface in Blood (`src/cli.blood` +
 `src/main.blood`):
 
+- Argument parsing with exact jq option semantics, combined short flags,
+  `--` handling, filter/file ordering, `--arg`/`--argjson`/`--slurpfile`/
+  `--rawfile`, `--args`/`--jsonargs` + `$ARGS`, `-f` program files (NUL
+  handling), stdin vs files, `-n`, `-R`, `-s`, `-e`, `-j`, `-r`,
+  `--raw-output0` (NUL error), `-c`, `-C`/`-M`, `-S`, `-a`, `--seq`,
+  `--stream`, `--stream-errors`, `--indent`, `--tab`, `--unbuffered`,
+  `--run-tests`, `-h`, `-V`, `--build-configuration`, debug flags.
+- Exit codes and error streams per jq:
+  - 0 success, 1 last output null/false with `-e` or runtime error? (follow
+    jq 1.8.2 exact table), 2 usage/system error, 3 compile error, 4 no valid
+    result with `-e`, 5 invalid input; `halt`/`halt_error(n)` exact behavior;
+  - exact prefixes/formats (`jq: error ...`, `jq: parse error ...`,
+    `jq: error (at <stdin>:N): ...`, compile errors with source carets).
+- Input state machine: file/stdin cursor, JSON value stream, raw-line mode
+  (including NUL bytes), `--seq` RS framing with error recovery, `--stream`
+  event emission, `input`/`inputs` builtins sharing the same cursor, `$__loc__`
+  if jq supports it, module paths, `HOME`/`~/.jq`, locale/TZ environment.
+- `--run-tests`: implement the upstream test file format and built-in
+  self-tests in Blood (no libjq): start-state, compile-args, recompile,
+  exhaust/reuse, pthread tests semantics, summary/exit codes, error-callback
+  message matching.
+
+## FFI boundary
+
+Only vendored **Oniguruma** and **decNumber** are compiled via Blood's FFI
+manifest (`package.blood`):
+
+- `ffi.symbols` lists only the extern functions Blood declares:
+  `bj_onig_compile`, `bj_onig_search`, `bj_onig_region_init`,
+  `bj_onig_region_free`, `bj_onig_error_message`, `onig_free`,
+  `onig_version`, and decNumber entry points (`decContextDefault`,
+  `decContextClearStatus`, `decNumberFromString`, `decNumberToString`,
+  `decNumberAdd`, `decNumberAbs`, `decNumberMinus`, `decNumberCompare`,
+  `decNumberReduce`, `decNumberTrim`, `decNumberZero`, `decNumberCopy`,
+  `decNumberVersion`).
+- `common.c_sources`:
+  - decNumber: `vendor/decNumber/decContext.c`, `decNumber.c`;
+  - Oniguruma: 48 upstream `src/*.c` files from the jq 1.8.2 pinned
+    submodule (core + all encodings listed in upstream `src/Makefile.am`)
+    plus `vendor/oniguruma/src/bj_ffi.c`.
+- `common.include_dirs`: `vendor/decNumber`, `vendor/oniguruma/src`.
+- `common.c_flags`: `-O2`, `-std=gnu11`, `-Wno-unused-parameter`.
+- Static linking: C objects compile into the binary; `otool -L` on
+  `./jq` shows only `libSystem.B.dylib` (no Oniguruma/decNumber shared libs).
+- Oniguruma `src/config.h` was generated once from the pinned checkout with
+  `autoreconf --install --force` + `./configure --disable-shared
+  --enable-static` on macOS arm64 and committed under `vendor/oniguruma/src/`
+  so builds do not need autotools. Default configure (no POSIX API) produces
+  the same `config.h`; it is checked in so builds are offline/reproducible.
+- `vendor/oniguruma/src/bj_ffi.c` is minimal FFI glue because Blood's
+  `extern service` cannot reference C global data symbols and passes `[u8]`
+  as `(ptr, len)`: it pins jq's `ONIG_ENCODING_UTF8` + `ONIG_SYNTAX_PERL_NG`,
+  adapts slice length to `pattern_end`/search bounds, exposes region
+  init/free on a Blood-owned `@repr(C)` struct, and wraps
+  `onig_error_code_to_str`.
+- Oniguruma `OnigSyntaxType`/`OnigEncoding` and decNumber structs are
+  mirrored as `@repr(C)` Blood structs in `src/ffi/*.blood`; `OnigErrorInfo`
+  and `OnigRegion` use raw `u64` pointer words so Blood permits `mut` out
+  parameters (handles cannot cross as mutable C memory). Raw pointer fields
+  are only dereferenced through small accessor/wrapper functions (or later
+  with explicitly justified `std.Unsafe` helpers).
+- No other C/Objective-C or system library dependencies. Blood `std` host
+  services (stdio, fs, env, process, clock) are the only platform interface.
+
