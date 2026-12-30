@@ -101,3 +101,52 @@ Test #10: '2+2' at line number 37
 1 of 10 tests passed (7 malformed, 0 skipped)
 "#
 
+priv const RT_FAIL_ERR: str = r#"jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 2:
+    1+
+     ^
+jq: 1 compile error
+"#
+
+test "run_tests format helper functions" {
+    assert atoi("12") == 12
+    assert atoi("-3") == -3
+    assert atoi("  +4x") == 4
+    assert atoi("x") == 0
+    assert atoi("") == 0
+    let lines = split_lines("ab\ncd\nef")
+    assert lines.len() == 3
+    assert (lines.get_cloned(0) ?? "") == "ab\n"
+    assert (lines.get_cloned(1) ?? "") == "cd\n"
+    assert (lines.get_cloned(2) ?? "") == "ef"
+    let lines2 = split_lines("a\n")
+    assert lines2.len() == 1
+    assert (lines2.get_cloned(0) ?? "") == "a\n"
+    assert split_lines("").len() == 0
+    assert is_skipline("\n")
+    assert is_skipline("   \t\n")
+    assert is_skipline("  # comment\n")
+    assert is_skipline("")
+    assert !is_skipline("1+1\n")
+    assert is_fail_line("%%FAIL\n")
+    assert is_fail_line("%%FAIL IGNORE MSG\n")
+    assert !is_fail_line("%%FAIL IGNORE MSG")
+    assert !is_fail_line("%%FAIL \n")
+    assert is_check_msg_line("%%FAIL\n")
+    assert !is_check_msg_line("%%FAIL IGNORE MSG\n")
+    assert strip_trailing_nl("abc\n") == "abc"
+    assert strip_trailing_nl("abc") == "abc"
+    assert strip_trailing_nl("a\n\n") == "a\n"
+}
+
+test "run_tests passes a mixed test file and %%FAIL message matching" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let r = run_tests_text(RT_OK, rt_test_opts(-1, -1))
+        assert r.stdout == RT_OK_OUT
+        assert r.stderr == ""
+        assert r.exit_code == 0
+        assert r.passed == 5
+        assert r.tests == 5
+        assert r.invalid == 0
+    }
+}
+
