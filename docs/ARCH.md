@@ -641,3 +641,55 @@ Implemented under `src/jq/` and `src/value/`:
   `?//`), labels/break, closures/higher-order/value params, recursion/TCO
   with and without forkpoints, halt/halt_error, constant materialization and
   reset across documents, deep values, and native builtins.
+- `src/jq/testrunner.blood` (`bj.jq.run_tests`): ports `jq_test.c`
+  `run_jq_tests` (lines 1-271) over in-memory text. Implements `#`/blank
+  line skipping, `%%FAIL`/`%%FAIL IGNORE MSG` with last `jq: error...`
+  compile-callback message capture and sequential prefix matching (including
+  newline skipping and extra/mismatch diagnostics), line-number tracking,
+  `jq_parse` C-string/one-value input/expected parsing, `jv_equal` plus
+  dump/reparse check, insufficient/superfluous/mismatch diagnostics, exact
+  compile-failure stderr and summary text, `--skip`/`--take` quirks
+  (`Skipped N tests`, `Hit the number of tests limit`, skip-past-EOF warning
+  and exit 2), summary `P of T tests passed (I malformed, S skipped)`,
+  verbose disassembly block, and exit codes 0/1/2. Public API:
+  `TestOptions`, `TestRun`, `run_tests_text`, `atoi`, `split_lines`,
+  `is_skipline`, `is_fail_line`, `is_check_msg_line`, `strip_trailing_nl`.
+  `run_tests_tests.blood` covers helpers plus full mixed/pass/malformed/
+  skip-take/verbose runs; synthetic `%%FAIL` outputs match the reference
+  byte-for-byte.
+- `src/main.blood`: CLI wiring for `jq [-L dir]... [--debug-dump-disasm|
+  --debug-trace] --run-tests [--skip N] [--take N] [FILE...]` (`-Ldir` and
+  `-L dir`, multiple `-L`, stdin when no files, missing-file/per-arg errors,
+  exit codes); `--version`/`-V` and the M0 stub for everything else remain.
+  The runner module file is named `src/jq/testrunner.blood` (namespace still
+  `bj.jq.run_tests`) because Blood classifies `*_tests.blood` as test-only
+  and excludes such files from `blood build`.
+- Verification: `blood check`, `blood lint` (0 findings), `blood test`
+  (161 tests passing, 126 previous + 35 new), `blood build -o jq`,
+  `./jq --version`. Against upstream tests (M2b2a partial builtins):
+  `./jq --run-tests tests/upstream/jq.test` passes 459 of 557 tests
+  (13 malformed: 9 module/import compile failures for M2c, 1 module
+  `%%FAIL` expected compile failure that compiles without module loading,
+  2 superfluous-result cascades and 1 input-invalid cascade after earlier
+  missing-builtin insufficient-result tests; remaining failures from missing
+  native builtins:
+  formats/uri/csv/etc., regex/match, dates/strftime/mktime, sort/group/
+  unique/bsearch/min/max, startswith/endswith/split/explode/implode/trim/
+  _strindices, libm math functions, modulemeta, transpose/ascii_upcase and
+  their cascades), `base64.test` 0/10 and `uri.test` 0/20 (format builtins
+  deferred to M2b2b). `scripts/run-upstream-tests.sh jq` stages and runs the
+  suite with the expected failure. Deviations: Blood stack cap is an
+  explicit 4M slot limit returning `Stack overflow` instead of jq's
+  INT_MAX abort; VM debug trace printing is deferred (the flag is accepted
+  and runner prints disassembly); runner reads whole files via
+  `std.sys.Fs.read_regular_bounded` (1 GiB cap) and reports
+  `fopen: No such file or directory` for any read failure; `jq_test.c`'s
+  built-in self-test blocks after line 271 and the C runner's 4096-byte
+  fgets chunking are not ported yet; `format/1` implements only text/json
+  and returns a clear not-implemented error for other known formats.
+
+## Core builtins (M2b2b)
+
+Implemented the remaining core native builtins and ported jq 1.8.2 string,
+format, collection and libm semantics on top of the M2b2a VM/runner:
+
