@@ -287,3 +287,75 @@ priv fn corpus_options(mode: u64) -> bj.json.PrintOptions {{
 {options_fn}
 }}
 
+priv struct CorpusParseResult {{
+    out: std.bytes.Bytes
+    has_error: bool
+    error_message: str
+    error_jq: str
+    error_line: u64
+    error_column: u64
+    error_offset: u64
+    error_at_eof: bool
+    error_has_pos: bool
+}}
+
+priv fn corpus_parse_chunked(
+    mut h: bj.value.Heap,
+    input_bytes: std.bytes.Bytes,
+    strategy: u8,
+    opts: bj.json.PrintOptions,
+) -> CorpusParseResult needs {{ bj.ffi.decnumber.DecNumber }} fails {{ bj.value.ValueError }} {{
+    let p = Parser.new()
+    let out = std.bytes.Bytes.new()
+    let has_error = false
+    let emsg = ""
+    let ejq = ""
+    let eline: u64 = 0
+    let ecol: u64 = 0
+    let eoff: u64 = 0
+    let eeof = false
+    let ehpos = false
+    let n = input_bytes.len()
+    let pos: u64 = 0
+    let chunk_idx: u64 = 0
+    let feed_done = false
+    let did_finish = false
+    let stopped = false
+    while !stopped {{
+        if !feed_done {{
+            let start = if strategy == 0 {{ 0 }} else {{ pos }}
+            let size: u64 = 1
+            if strategy == 2 {{
+                let pattern: [u64; 7] = [1, 2, 3, 5, 7, 11, 4]
+                size = pattern[chunk_idx % 7]
+            }}
+            let end = if strategy == 0 {{
+                n
+            }} else if pos + size > n {{
+                n
+            }} else {{
+                pos + size
+            }}
+            p.feed(input_bytes.view_of()[start..end])
+            pos = end
+            chunk_idx += 1
+            if strategy == 0 || pos >= n {{
+                feed_done = true
+            }}
+        }} else if !did_finish {{
+            p.finish()
+            did_finish = true
+        }}
+        let draining = true
+        while draining {{
+            match p.next(mut h) {{
+                .Value(v) => {{
+                    dump(h, v, opts, mut out)?
+                    out.push_byte('\\n')
+                }}
+                .NeedMore => {{
+                    draining = false
+                    if did_finish {{
+                        stopped = true
+                    }}
+                }}
