@@ -853,3 +853,70 @@ priv fn tail_call_analyze(code: [u16], pc: u64, len: u64) -> bj.jq.ir.Op {
     }
 }
 
+/// Port of `execute.c optimize`: rewrites `CALL_JQ` to `TAIL_CALL_JQ` when
+/// followed by `RET` (through any chain of unconditional `JUMP`s) and no
+/// callee/argument closure has nesting level 0.
+pub fn optimize_program(mut program: bj.jq.bytecode.Program) {
+    let nfuncs = program.funcs.len()
+    let fid: u64 = 0
+    while fid < nfuncs {
+        let codelen = match program.funcs.get_view(fid) {
+            .Some(f) => f.code.len(),
+            .None => 0,
+        }
+        let pc: u64 = 0
+        while pc < codelen {
+            let code = match program.funcs.get_view(fid) {
+                .Some(f) => f.code.view_of(),
+                .None => break,
+            }
+            let opc = if pc < code.len() { code[pc] } else { 0 }
+            let newop = if opc == bj.jq.bytecode.op_code(.CallJq) {
+                tail_call_analyze(code, pc, codelen)
+            } else {
+                match bj.jq.bytecode.code_op(opc) {
+                    .Some(op) => op,
+                    .None => bj.jq.ir.Op.CallJq,
+                }
+            }
+            let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+            if newop == .TailCallJq {
+                program.funcs[fid].code[pc] = bj.jq.bytecode.op_code(.TailCallJq)
+            }
+            if step == 0 {
+                pc += 1
+            } else {
+                pc += step
+            }
+        }
+        fid += 1
+    }
+}
+
+// Alias matching execute.c's name for tests/callers.
+pub fn optimize(mut program: bj.jq.bytecode.Program) {
+    optimize_program(mut program)
+}
+
+// ---------------------------------------------------------------------------
+// Compile result and jq_compile entry point
+// ---------------------------------------------------------------------------
+
+pub struct CompileResult {
+    pub program: bj.jq.bytecode.Program
+    pub errors: bj.jq.locfile.CompileErrors
+    pub locfile: bj.jq.locfile.LocFile
+}
+
+pub fn CompileResult.error_count(r: CompileResult) -> u64 {
+    r.errors.count()
+}
+
+pub fn CompileResult.is_ok(r: CompileResult) -> bool {
+    r.errors.is_empty() && r.program.is_valid()
+}
+
+pub fn CompileResult.messages(r: CompileResult) -> [str] {
+    r.errors.messages()
+}
+
