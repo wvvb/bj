@@ -64,3 +64,53 @@ test "opcode code mapping roundtrips all 43 ops" {
     assert code_op(65535).is_none()
 }
 
+test "bytecode_operation_length includes CALL_JQ nargs" {
+    let jump: [u16; 2] = [op_code(.Jump), 3]
+    assert bytecode_operation_length(jump, 0) == 2
+    let call: [u16; 6] = [op_code(.CallJq), 1, 0, 4096, 0, 4097]
+    assert bytecode_operation_length(call, 0) == 6
+    let tail: [u16; 4] = [op_code(.TailCallJq), 0, 1, 4096]
+    assert bytecode_operation_length(tail, 0) == 4
+    let one: [u16; 1] = [op_code(.Ret)]
+    assert bytecode_operation_length(one, 0) == 1
+    assert bytecode_operation_length(one, 5) == 1
+    let invalid: [u16; 1] = [999]
+    assert bytecode_operation_length(invalid, 0) == 1
+}
+
+priv fn bt_root_func(move code_in: Vec<u16>, move constants_in: Vec<u64>) -> Bytecode {
+    Bytecode {
+        code: code_in,
+        constants: constants_in,
+        nlocals: 1,
+        nclosures: 0,
+        params: Vec.new<str>(),
+        locals: Vec.new<str>(),
+        name: "",
+        parent: -1,
+        nsubfunctions: 0,
+        subfunctions: Vec.new<u64>(),
+    }
+}
+
+test "Program accessors and disassembly of constants and builtins" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let pool = bj.jq.ops.ConstPool.new()
+        let slot = pool.add_string(b"hi")
+        let code = Vec.new<u16>()
+        code.push(op_code(.Top))
+        code.push(op_code(.PushkUnder))
+        code.push(0)
+        code.push(op_code(.CallBuiltin))
+        code.push(1)
+        code.push(0)
+        code.push(op_code(.Ret))
+        let constants = Vec.new<u64>()
+        constants.push(slot)
+        let funcs = Vec.new<Bytecode>()
+        funcs.push(bt_root_func(move code, move constants))
+        let cfuncs = Vec.new<CFunc>()
+        cfuncs.push(CFunc { name: "length", nargs: 1, native: .Some(.Length) })
+        let prog = Program { funcs, root: 0, cfuncs, consts: pool }
+        assert prog.is_valid()
+        assert prog.func_count() == 1
