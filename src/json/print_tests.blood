@@ -616,3 +616,75 @@ test "print scratch parity across options, colors, and reuse" {
         let nested = pr_parse_one(mut h, b"{\"b\":{\"z\":1,\"a\":[]},\"a\":{}}")
         let uni = pr_parse_one(mut h, b"{\"\xc3\xa9\":\"\xe2\x82\xac\"}")
 
+        let wb = std.bytes.Bytes.with_capacity(4096)
+        wb.push_byte('{')
+        let wi: u64 = 0
+        while wi < 100 {
+            if wi > 0 {
+                wb.push_byte(',')
+            }
+            wb.push_str("\"k")
+            wb.push_u64(wi)
+            wb.push_str("\":")
+            wb.push_u64(1000 - wi)
+            wi += 1
+        }
+        wb.push_byte('}')
+        let wide = pr_parse_one(mut h, wb.view_of())
+
+        let values: [bj.value.Val; 8] = [
+            complex,
+            nested,
+            uni,
+            wide,
+            bj.value.Val.Null,
+            bj.value.Val.True,
+            bj.value.num(1.5),
+            bj.value.num(std.f64.NAN),
+        ]
+        let opts_list: [PrintOptions; 6] = [
+            PrintOptions.compact(),
+            PrintOptions.new(),
+            PrintOptions.from_indent(0),
+            PrintOptions.tabbed(),
+            PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: true },
+            PrintOptions { pretty: true, indent: 2, tab: false, sort_keys: true, ascii_only: false },
+        ]
+        let custom = parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8")).palette
+        let defpal = default_palette()
+
+        let vi: u64 = 0
+        while vi < values.len() {
+            let v = values[vi]
+            let oi: u64 = 0
+            while oi < opts_list.len() {
+                let o = opts_list[oi]
+
+                // Uncolored: dump vs dump_with_scratch.
+                ref_out.clear()
+                dump(h, v, o, mut ref_out)?
+                out.clear()
+                dump_with_scratch(h, v, o, mut scratch, mut out)?
+                assert out.view_of() == ref_out.view_of()
+
+                // Colored with default palette.
+                ref_out.clear()
+                dump_colored(h, v, o, true, defpal, mut ref_out)?
+                out.clear()
+                dump_colored_with_scratch(h, v, o, true, defpal, mut scratch, mut out)?
+                assert out.view_of() == ref_out.view_of()
+
+                // Colored with custom palette.
+                ref_out.clear()
+                dump_colored(h, v, o, true, custom, mut ref_out)?
+                out.clear()
+                dump_colored_with_scratch(h, v, o, true, custom, mut scratch, mut out)?
+                assert out.view_of() == ref_out.view_of()
+
+                // Color disabled through dump_colored_with_scratch.
+                ref_out.clear()
+                dump_colored(h, v, o, false, custom, mut ref_out)?
+                out.clear()
+                dump_colored_with_scratch(h, v, o, false, custom, mut scratch, mut out)?
+                assert out.view_of() == ref_out.view_of()
+
