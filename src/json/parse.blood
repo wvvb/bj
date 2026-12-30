@@ -1777,3 +1777,66 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
         let ch = p.input.view_of()[p.head]
         p.head += 1
         p.offset += 1
+        p.column += 1
+        if ch == '\n' {
+            p.line += 1
+            p.column = 0
+        }
+        if p.waiting_rs {
+            if ch == 0x1E {
+                p.waiting_rs = false
+            }
+            continue
+        }
+        if (p.flags & PARSE_SEQ) != 0 && ch == 0x1E {
+            if seq_check_truncation(p) {
+                let lit_ok = true
+                match check_literal(mut p, mut h, false) {
+                    .Some(_) => lit_ok = false,
+                    .None => {}
+                }
+                let msg = if lit_ok && is_top_num(p) {
+                    "Potentially truncated top-level numeric value"
+                } else {
+                    "Truncated value"
+                }
+                return finish_scan_error(mut p, mut h, move parse_error(p, msg, false), true)
+            }
+            match check_literal(mut p, mut h, false) {
+                .Some(e) => return finish_scan_error(mut p, mut h, move e, true),
+                .None => {}
+            }
+            if !p.in_string {
+                match check_done(mut p, mut h) {
+                    .Some(v) => return .Value(v),
+                    .None => {}
+                }
+            }
+            reset_runtime(mut p)
+            continue
+        }
+        p.last_ch_was_ws = false
+        if !p.in_string {
+            let cls = classify(ch)
+            if cls == CharClass.Whitespace {
+                p.last_ch_was_ws = true
+            }
+            let captured = false
+            let cap_val = bj.value.Val.Null
+            if cls != CharClass.Literal {
+                match check_literal(mut p, mut h, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+                match check_done(mut p, mut h) {
+                    .Some(v) => {
+                        cap_val = v
+                        captured = true
+                    }
+                    .None => {}
+                }
+            }
+            if cls == CharClass.Literal {
+                p.token.push_byte(ch)
+            } else if cls == CharClass.Quote {
+                p.in_string = true
