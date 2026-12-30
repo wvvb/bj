@@ -23,3 +23,42 @@ priv fn fpt_err_text(heap: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi
     bj.jq.ops.dump_compact(heap, v)
 }
 
+priv fn fpt_vm_collect(
+    mut vm: bj.jq.vm.Vm,
+    mut heap: bj.value.Heap,
+    mut io: bj.jq.native.IoState,
+) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let outs = ""
+    let is_err = false
+    let err = ""
+    let running = true
+    while running {
+        match vm.next(mut heap, mut io) {
+            .Value(v) => {
+                if outs.len() > 0 {
+                    outs.push(";")
+                }
+                outs.push(bj.jq.ops.dump_compact(heap, v))
+            }
+            .Done => {
+                running = false
+            }
+            .Error(e) => {
+                is_err = true
+                err = fpt_err_text(heap, e.payload)
+                running = false
+            }
+            .Halted => {
+                is_err = true
+                err = "<HALTED>"
+                running = false
+            }
+        }
+    }
+    if is_err {
+        "V:${outs}|ERR:${err}"
+    } else {
+        "V:${outs}|DONE"
+    }
+}
+
