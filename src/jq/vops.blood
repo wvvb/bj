@@ -451,3 +451,53 @@ pub fn jv_setpath(
                     if bj.value.num_is_nan(h, key) {
                         return .Err("Cannot set array element at NaN index")
                     }
+                    let idx = clamp_i32(num_value(h, key))
+                    let len: i64 = if rk == .Array {
+                        (bj.value.array_len(h, cur_root) ?? 0).to_i64()
+                    } else {
+                        0
+                    }
+                    let eff = if idx < 0 { idx + len } else { idx }
+                    if eff < 0 {
+                        return .Err("Out of bounds negative array index")
+                    }
+                    let off: i64 = if rk == .Array {
+                        bj.value.array_offset(h, cur_root).to_i64()
+                    } else {
+                        0
+                    }
+                    if eff > MAX_ARRAY_INDEX_I - off {
+                        return .Err("Array index too large")
+                    }
+                } else {
+                    let kname = bj.value.type_name(key)
+                    let tname = bj.value.type_name(cur_root)
+                    return .Err("Cannot update field at ${kname} index of ${tname}")
+                }
+            } else {
+                let kname = bj.value.type_name(key)
+                let tname = bj.value.type_name(cur_root)
+                return .Err("Cannot update field at ${kname} index of ${tname}")
+            }
+        }
+        frames.push(SetPathFrame { root: cur_root, key })
+        cur_root = sub
+        i += 1
+    }
+    let result = value
+    let fi = frames.len()
+    while fi > 0 {
+        fi -= 1
+        let fr = frames.get_cloned(fi) ?? SetPathFrame { root: bj.value.Val.Null, key: bj.value.Val.Null }
+        result = match jv_set(mut h, fr.root, fr.key, result) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Deletion
+// ---------------------------------------------------------------------------
+
