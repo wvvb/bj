@@ -67,3 +67,78 @@ class Workload:
             parts.append(f"bench/data/{self.dataset}")
         return shlex.join(parts[: len(parts) - 1]) + " " + parts[-1] if parts else binary
 
+    def real_args(self, binary: Path) -> list[str]:
+        if self.is_startup:
+            return [str(binary), *self.args]
+        return [str(binary), *self.args, str(DATA_DIR / self.dataset)]
+
+
+def display_path(path: Path) -> str:
+    try:
+        rel = path.resolve().relative_to(ROOT)
+        return str(rel)
+    except ValueError:
+        return str(path)
+
+
+def require_executable(path: Path, label: str) -> None:
+    if not path.exists():
+        raise BenchError(f"{label} engine not found: {path}")
+    if not path.is_file():
+        raise BenchError(f"{label} engine is not a regular file: {path}")
+    if not os.access(path, os.X_OK):
+        raise BenchError(f"{label} engine is not executable: {path}")
+
+
+def load_workloads(path: Path) -> list[Workload]:
+    if not path.exists():
+        raise BenchError(f"workload manifest not found: {path}")
+    workloads: list[Workload] = []
+    seen: set[str] = set()
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        parts = raw.split("\t")
+        if len(parts) != 4:
+            raise BenchError(
+                f"{path}:{lineno}: expected 4 tab-separated fields "
+                f"(category, name, dataset, args)"
+            )
+        category, name, dataset, args_s = (p.strip() for p in parts)
+        if not category or not name or not dataset:
+            raise BenchError(f"{path}:{lineno}: empty field")
+        if name in seen:
+            raise BenchError(f"{path}:{lineno}: duplicate workload name {name!r}")
+        seen.add(name)
+        try:
+            args = tuple(shlex.split(args_s))
+        except ValueError as exc:
+            raise BenchError(f"{path}:{lineno}: bad args quoting: {exc}") from exc
+        if not args:
+            raise BenchError(f"{path}:{lineno}: empty jq arguments")
+        workloads.append(Workload(category=category, name=name, dataset=dataset, args=args))
+
+    if not workloads:
+        raise BenchError(f"workload manifest is empty: {path}")
+    return workloads
+
+
+def run_version(path: Path) -> str:
+    try:
+        p = subprocess.run(
+            [str(path), "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+    except OSError as exc:
+        raise BenchError(f"failed to run {path} --version: {exc}") from exc
+    if p.returncode != 0:
+        raise BenchError(
+            f"{path} --version exited {p.returncode}: "
+            f"{p.stderr.decode(errors='replace').strip()}"
+        )
+    out = p.stdout.decode(errors="replace").strip() or p.stderr.decode(errors="replace").strip()
+    return out
+
