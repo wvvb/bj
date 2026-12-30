@@ -72,3 +72,70 @@ for fn in TEST_FILES:
         else:
             fails.append((prog, ignore, exp))
 
+
+def run_ref(prog):
+    p = subprocess.run(
+        [ref, "-n", "-L", "tests/upstream/modules", prog],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=20,
+    )
+    err = p.stderr.decode("utf-8", "replace")
+    lines = err.splitlines()
+    if lines and lines[-1].startswith("jq: ") and "compile error" in lines[-1]:
+        lines = lines[:-1]
+    # Normalize resolved module paths so generated output is deterministic.
+    modpath = str(Path("tests/upstream/modules").resolve())
+    err = "\n".join(lines).replace(modpath, "tests/modules")
+    if p.returncode == 0:
+        raise SystemExit(f"expected %%FAIL reference failure for: {prog!r}")
+    return err
+
+
+PARSE_PREFIXES = (
+    "jq: error: syntax error, unexpected ",
+    "jq: error: Invalid escape at line ",
+    "jq: error: Invalid characters in \\uXXXX escape at line ",
+    "jq: error: Cannot use ",
+    "jq: error: May need parentheses around object key expression at ",
+    "jq: error: Module metadata must be constant at ",
+    "jq: error: Module metadata must be an object at ",
+    "jq: error: Import path must be constant at ",
+    "jq: error: Possibly unterminated '",
+    "jq: error: break requires a label to break to at ",
+    'jq: error: try .["field"] instead of .field for unusually named fields at ',
+)
+
+parse_fail = []   # (prog, expected_stderr)
+later_fail = []   # (prog, expected_stderr)
+for prog, ignore, exp in fails:
+    err = run_ref(prog)
+    if not err:
+        raise SystemExit(f"empty reference stderr for %%FAIL: {prog!r}")
+    msgs = []
+    cur = []
+    for line in err.split("\n"):
+        if line.startswith("jq: error: "):
+            if cur:
+                msgs.append("\n".join(cur))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        msgs.append("\n".join(cur))
+    is_top_level = all(" at <top-level>, line " in m for m in msgs)
+    all_parse_msgs = all(m.startswith(PARSE_PREFIXES) for m in msgs)
+    any_parse_msg = any(m.startswith(PARSE_PREFIXES) for m in msgs)
+    if is_top_level and all_parse_msgs:
+        parse_fail.append((prog, err))
+    elif all_parse_msgs and not is_top_level:
+        # Syntax/parse error inside an imported module: module-loading phase.
+        later_fail.append((prog, err))
+    elif not any_parse_msg:
+        # Binding/compile/module-resolution phase (M2b/M2c).
+        later_fail.append((prog, err))
+    else:
+        raise SystemExit(
+            f"ambiguous %%FAIL classification for {prog!r}:\n{err}"
+        )
+
