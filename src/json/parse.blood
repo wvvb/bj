@@ -259,3 +259,57 @@ pub fn Parser.new_with_flags(flags: u64) -> Parser {
     }
 }
 
+/// Appends input bytes. Ignored once the parser has finished or failed.
+pub fn Parser.feed(mut p: Parser, bytes: [u8]) {
+    if p.finished || p.dead || p.eof_done {
+        return
+    }
+    p.input.push_bytes(bytes)
+}
+
+/// Marks the end of the input stream.
+pub fn Parser.finish(mut p: Parser) {
+    p.finished = true
+}
+
+/// Unread bytes still buffered inside the parser. The CLI feeds the next
+/// input chunk only when this is zero (`jv_parser_remaining`).
+pub fn Parser.remaining(p: Parser) -> u64 {
+    if p.dead || p.eof_done {
+        return 0
+    }
+    if p.head >= p.input.len() {
+        return 0
+    }
+    p.input.len() - p.head
+}
+
+@overflow(wrap)
+priv fn stack_pos(p: Parser) -> u64 {
+    p.frames.len() + p.key_entries
+}
+
+priv fn parse_error(p: Parser, move msg: str, at_eof: bool) -> ParseError {
+    ParseError {
+        message: msg,
+        line: p.line,
+        column: p.column,
+        offset: p.offset,
+        at_eof,
+        has_position: true,
+        resync: false,
+    }
+}
+
+priv fn parse_error_resync(p: Parser, move msg: str, at_eof: bool) -> ParseError {
+    ParseError {
+        message: msg,
+        line: p.line,
+        column: p.column,
+        offset: p.offset,
+        at_eof,
+        has_position: true,
+        resync: true,
+    }
+}
+
