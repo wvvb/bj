@@ -759,3 +759,71 @@ test "string_cmp and ObjectBuilder.clear" {
     assert (object_len(h, o_one) ?? 0u64) == 1u64
 }
 
+test "raw f64 bit identity" {
+    assert f64_bits_identical(0.0, 0.0)
+    assert !f64_bits_identical(0.0, -0.0)
+    assert f64_bits_identical(-0.0, -0.0)
+    assert f64_bits_identical(1.5, 1.5)
+    assert !f64_bits_identical(1.5, 1.5000000000000002)
+    let n1 = std.f64.from_bits(0x7FF8000000000000)
+    let n2 = std.f64.from_bits(0xFFF8000000000000)
+    assert f64_bits_identical(n1, n1)
+    assert !f64_bits_identical(n1, n2)
+}
+
+test "persistent array push grow, aliases, slices and 65536 quirk" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let a0 = array_new(mut h)
+        let a1 = array_push(mut h, a0, num(1.0))?
+        let a2 = array_push(mut h, a1, num(2.0))?
+        assert (array_len(h, a0) ?? 9u64) == 0u64
+        assert (array_len(h, a1) ?? 9u64) == 1u64
+        assert (array_len(h, a2) ?? 9u64) == 2u64
+        assert vt_token(h, array_get(h, a1, 0) ?? null())? == "1"
+        assert vt_token(h, array_get(h, a2, 1) ?? null())? == "2"
+        assert !identical(h, a1, a2)
+        let full = array_slice(mut h, a2, 0, 2)?
+        assert identical(h, a2, full)
+        let s1 = array_slice(mut h, a2, 1, 2)?
+        let sp = array_push(mut h, s1, num(3.0))?
+        assert array_offset(h, sp) == 0u64
+        assert (array_len(h, sp) ?? 9u64) == 2u64
+        assert vt_token(h, array_get(h, sp, 0) ?? null())? == "2"
+        assert vt_token(h, array_get(h, sp, 1) ?? null())? == "3"
+        assert (array_len(h, s1) ?? 9u64) == 1u64
+        assert vt_token(h, array_get(h, s1, 0) ?? null())? == "2"
+        assert vt_token(h, array_get(h, a2, 0) ?? null())? == "1"
+        let s2 = array_slice(mut h, sp, 0, 1)?
+        assert vt_token(h, array_get(h, s2, 0) ?? null())? == "2"
+
+        let cur = a2
+        let i: u64 = 0
+        while i < 300 {
+            cur = array_push(mut h, cur, num(i.to_f64()))?
+            i += 1
+        }
+        assert (array_len(h, cur) ?? 0u64) == 302u64
+        assert vt_token(h, array_get(h, cur, 2) ?? null())? == "0"
+        assert vt_token(h, array_get(h, cur, 301) ?? null())? == "299"
+        assert (array_len(h, a2) ?? 9u64) == 2u64
+        assert vt_token(h, array_get(h, a2, 1) ?? null())? == "2"
+
+        let big_b = ArrayBuilder.new()
+        let bi: u64 = 0
+        while bi < 65540 {
+            ArrayBuilder.push(mut big_b, Val.Null)
+            bi += 1
+        }
+        let big = array_finish(mut h, big_b)
+        let before = array_slice(mut h, big, 65535, 65540)?
+        assert array_offset(h, before) == 65535u64
+        assert (array_len(h, before) ?? 0u64) == 5u64
+        let after1 = array_slice(mut h, big, 65536, 65540)?
+        let after2 = array_slice(mut h, big, 65536, 65540)?
+        assert array_offset(h, after1) == 0u64
+        assert (array_len(h, after1) ?? 0u64) == 4u64
+        assert !identical(h, after1, after2)
+    }
+}
+
