@@ -414,3 +414,63 @@ test "builtins_bind lazily skips prelude for native and bytecoded calls" {
         }
         assert !bt_names_has(bj.jq.bind.block_list_funcs(a1, out1.program, false), "map/1")
 
+        // Bytecoded range/2 only: synthesize just that closure.
+        let r2 = bj.jq.parse.parse_str("range(0;3)", "<top-level>")
+        let a2 = r2.arena
+        let c2 = r2.consts
+        let e2 = r2.errors
+        let out2 = builtins_bind_outcome(mut a2, mut c2, mut e2, r2.program)
+        assert e2.is_empty()
+        assert !out2.prelude_loaded
+        assert !out2.builtins_list_built
+        assert match out2.locfile { .Some(_) => false, .None => true }
+        let call2 = bt_find_call(a2, out2.program, "range")
+        assert match call2 {
+            .Some(id) => {
+                let binder = bj.jq.ir.inst_bound_by(a2, id)
+                binder != bj.jq.ir.NONE &&
+                    bj.jq.ir.inst_op(a2, binder) == .ClosureCreate &&
+                    bj.jq.ir.inst_symbol(a2, binder) == "range" &&
+                    bj.jq.ir.inst_nformals(a2, binder) == 2
+            }
+            .None => false,
+        }
+        let names2 = bj.jq.bind.block_list_funcs(a2, out2.program, true)
+        assert bt_names_has(names2, "range/2")
+        assert !bt_names_has(names2, "empty/0")
+        assert !bt_names_has(names2, "not/0")
+        assert !bt_names_has(names2, "path/1")
+        assert !bt_names_has(names2, "last/1")
+    }
+}
+
+test "builtins_bind lazy detection walks nested defs and modulemeta" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let r0 = bj.jq.parse.parse_str("def f: map(.); f", "<top-level>")
+        let a0 = r0.arena
+        let c0 = r0.consts
+        let e0 = r0.errors
+        let out0 = builtins_bind_outcome(mut a0, mut c0, mut e0, r0.program)
+        assert e0.is_empty()
+        assert out0.prelude_loaded
+        assert !out0.builtins_list_built
+        let call0 = bt_find_call(a0, out0.program, "map")
+        assert match call0 {
+            .Some(id) => {
+                let binder = bj.jq.ir.inst_bound_by(a0, id)
+                binder != bj.jq.ir.NONE &&
+                    bj.jq.ir.inst_op(a0, binder) == .ClosureCreate &&
+                    bj.jq.ir.inst_symbol(a0, binder) == "map"
+            }
+            .None => false,
+        }
+
+        let r1 = bj.jq.parse.parse_str("def f: length; f", "<top-level>")
+        let a1 = r1.arena
+        let c1 = r1.consts
+        let e1 = r1.errors
+        let out1 = builtins_bind_outcome(mut a1, mut c1, mut e1, r1.program)
+        assert e1.is_empty()
+        assert !out1.prelude_loaded
+        assert !out1.builtins_list_built
+
