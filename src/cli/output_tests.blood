@@ -1,0 +1,65 @@
+namespace bj.cli.output
+
+priv fn ot_parse_one(mut h: bj.value.Heap, input: [u8]) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let p = bj.json.Parser.new()
+    p.feed(input)
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn ot_cfg(
+    print: bj.json.PrintOptions,
+    color: bool,
+    raw: bool,
+    join: bool,
+    raw0: bool,
+    seq: bool,
+) -> OutputConfig {
+    OutputConfig {
+        print: print,
+        color: color,
+        palette: bj.json.default_palette(),
+        raw_output: raw,
+        join_output: join,
+        raw_output0: raw0,
+        seq: seq,
+    }
+}
+
+priv fn ot_append_json(
+    mut out: std.bytes.Bytes,
+    mut h: bj.value.Heap,
+    json: [u8],
+    cfg: OutputConfig,
+) -> Result<bool, OutputError> needs { bj.ffi.decnumber.DecNumber } {
+    let v = ot_parse_one(mut h, json)
+    append_result(mut out, h, v, cfg)
+}
+
+priv fn ot_matches(r: Result<bool, OutputError>, expected: bool) -> bool {
+    match r {
+        .Ok(v) => v == expected,
+        .Err(_) => false,
+    }
+}
+
+priv fn ot_is_nul_err(r: Result<bool, OutputError>) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(OutputError.NulInRawOutput0) => true,
+    }
+}
+
+test "output config and color resolution" {
+    let cfg = OutputConfig.new()
+    assert cfg.print.pretty && cfg.print.indent == 2 && !cfg.print.tab
+    assert !cfg.print.sort_keys && !cfg.print.ascii_only
+    assert !cfg.color && !cfg.raw_output && !cfg.join_output && !cfg.raw_output0 && !cfg.seq
+    assert cfg.palette.null_code == "0;90" && cfg.palette.field_code == "1;34"
+
+    let c = OutputConfig.from_print(bj.json.PrintOptions.compact())
+    assert !c.print.pretty && !c.color && !c.raw_output && c.palette.string_code == "0;32"
+
