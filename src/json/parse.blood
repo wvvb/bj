@@ -1725,3 +1725,55 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
     .Eof
 }
 
+/// Parses one complete top-level JSON value (or streaming event) from the
+/// buffered byte stream.
+pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    if p.dead || p.eof_done {
+        return .Eof
+    }
+    if p.bom != BOM_STATE_MALFORMED {
+        let _ = strip_bom(mut p)
+    }
+    if p.bom == BOM_STATE_MALFORMED {
+        if (p.flags & PARSE_SEQ) != 0 {
+            // jq seq mode resets parser state and scans from the mismatching
+            // byte; the malformed-BOM flag persists across calls.
+            reset_runtime(mut p)
+        } else {
+            let err = ParseError {
+                message: "Malformed BOM",
+                line: p.line,
+                column: p.column,
+                offset: p.offset,
+                at_eof: false,
+                has_position: false,
+                resync: false,
+            }
+            if (p.flags & PARSE_RECOVER) == 0 {
+                p.dead = true
+            }
+            return .Error(err)
+        }
+    }
+    if (p.flags & PARSE_STREAMING) != 0 {
+        match check_done(mut p, mut h) {
+            .Some(v) => return .Value(v),
+            .None => {}
+        }
+    }
+    if (p.flags & (PARSE_SEQ | PARSE_STREAMING)) == 0 {
+        return next_plain(mut p, mut h)
+    }
+    let scanning = true
+    while scanning {
+        if p.head >= p.input.len() {
+            if p.finished {
+                compact_buf(mut p)
+                return eof_step(mut p, mut h)
+            }
+            compact_buf(mut p)
+            return .NeedMore
+        }
+        let ch = p.input.view_of()[p.head]
+        p.head += 1
+        p.offset += 1
