@@ -968,3 +968,76 @@ priv fn gen_index(mut arena: bj.jq.ir.IrArena, obj: bj.jq.ir.Block, key: bj.jq.i
     bj.jq.ir.block_join(mut arena, c, idx)
 }
 
+priv fn gen_index_opt(mut arena: bj.jq.ir.IrArena, obj: bj.jq.ir.Block, key: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    let sub = bj.jq.ir.gen_subexp(mut arena, key)
+    let c = bj.jq.ir.block_join(mut arena, sub, obj)
+    let idx = bj.jq.ir.gen_op_simple(mut arena, .IndexOpt)
+    bj.jq.ir.block_join(mut arena, c, idx)
+}
+
+priv fn gen_slice_index(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    obj: bj.jq.ir.Block,
+    start: bj.jq.ir.Block,
+    end: bj.jq.ir.Block,
+    opt: bool,
+) -> bj.jq.ir.Block {
+    let empty_slot = add_empty_object_const(mut pool)
+    let start_slot = add_str_const(mut pool, "start")
+    let end_slot = add_str_const(mut pool, "end")
+    let emptyb = bj.jq.ir.gen_const(mut arena, empty_slot)
+    let startb = bj.jq.ir.gen_const(mut arena, start_slot)
+    let endb = bj.jq.ir.gen_const(mut arena, end_slot)
+    let key = bj.jq.ir.gen_noop()
+    key = bj.jq.ir.block_join(mut arena, key, bj.jq.ir.gen_subexp(mut arena, emptyb))
+    key = bj.jq.ir.block_join(mut arena, key, bj.jq.ir.gen_subexp(mut arena, startb))
+    key = bj.jq.ir.block_join(mut arena, key, bj.jq.ir.gen_subexp(mut arena, start))
+    key = bj.jq.ir.block_join(mut arena, key, bj.jq.ir.gen_op_simple(mut arena, .Insert))
+    key = bj.jq.ir.block_join(mut arena, key, bj.jq.ir.gen_subexp(mut arena, endb))
+    key = bj.jq.ir.block_join(mut arena, key, bj.jq.ir.gen_subexp(mut arena, end))
+    key = bj.jq.ir.block_join(mut arena, key, bj.jq.ir.gen_op_simple(mut arena, .Insert))
+    let c = bj.jq.ir.block_join(mut arena, key, obj)
+    let idxop: bj.jq.ir.Op = if opt { .IndexOpt } else { .Index }
+    bj.jq.ir.block_join(mut arena, c, bj.jq.ir.gen_op_simple(mut arena, idxop))
+}
+
+priv fn gen_definedor_assign(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    object: bj.jq.ir.Block,
+    val: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let tmp = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "tmp")
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let c = bj.jq.ir.block_join(mut arena, dup, val)
+    c = bj.jq.ir.block_join(mut arena, c, tmp)
+    let lam_obj = gen_lambda(mut arena, object)
+    let load = bj.jq.ir.gen_op_bound(mut arena, .Loadv, tmp)
+    let def = gen_definedor(mut arena, mut pool, bj.jq.ir.gen_noop(), load)
+    let lam_val = gen_lambda(mut arena, def)
+    let args = bj.jq.ir.block_join(mut arena, lam_obj, lam_val)
+    let call = gen_call(mut arena, "_modify", args)
+    bj.jq.ir.block_join(mut arena, c, call)
+}
+
+priv fn gen_update(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    object: bj.jq.ir.Block,
+    val: bj.jq.ir.Block,
+    optype: bj.jq.ops.BinOp,
+) -> bj.jq.ir.Block needs { bj.ffi.decnumber.DecNumber } {
+    let tmp = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "tmp")
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let c = bj.jq.ir.block_join(mut arena, dup, val)
+    c = bj.jq.ir.block_join(mut arena, c, tmp)
+    let lam_obj = gen_lambda(mut arena, object)
+    let load = bj.jq.ir.gen_op_bound(mut arena, .Loadv, tmp)
+    let bin = gen_binop(mut arena, mut pool, bj.jq.ir.gen_noop(), load, optype)
+    let lam_val = gen_lambda(mut arena, bin)
+    let args = bj.jq.ir.block_join(mut arena, lam_obj, lam_val)
+    let call = gen_call(mut arena, "_modify", args)
+    bj.jq.ir.block_join(mut arena, c, call)
+}
+
