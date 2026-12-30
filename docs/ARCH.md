@@ -896,3 +896,68 @@ Implemented jq 1.8.2's Oniguruma-backed `_match_impl/3` (`builtin.c` `f_match`
 plus `f_match_name_iter`) and the `builtin.jq` regex builtins built on it
 (`match`, `test`, `capture`, `scan`, `splits`, `split`, `sub`, `gsub`):
 
+- `vendor/oniguruma/src/bj_ffi.c` glue additions:
+  - `bj_onig_compile` now calls `onig_set_parse_depth_limit(1024)` before every
+    `onig_new`, matching jq `main.c`'s stack-overflow guard
+    (GHSA-f946-j5j2-4w5m) in tests and embedded contexts too.
+  - Region accessors `bj_onig_num_captures`, `bj_onig_region_num_regs`,
+    `bj_onig_region_beg`, `bj_onig_region_end` expose capture counts and
+    byte-register offsets without raw pointer access in Blood.
+  - `bj_onig_names_size` / `bj_onig_names_fill` encode `onig_foreach_name`
+    results into a caller buffer as little-endian records
+    (`u32 group`, `u32 name_len`, name bytes), one record per group when names
+    are shared (duplicate `(?<a>..)(?<a>..)`), replacing C callbacks/global
+    state with a two-pass buffer fill.
+  - Added the six new symbols to `package.blood` `ffi.symbols`; `src/ffi/onig.blood`
+    declares them on the `Onig` extern service (`empty_region` is now pub).
+- `src/jq/regex.blood` (`bj.jq.regex`):
+  - `match_impl(heap, input, regex, modifiers, testmode)` ports `f_match`
+    exactly: type errors (`cannot be matched, as it is not a string`,
+    `is not a string`), modifier parsing (`g/i/x/m/s/p/l/n`, always
+    `CAPTURE_GROUP`, unknown char suffix ` is not a valid modifier string`),
+    compile/search errors (`Regex failure: ...` via
+    `onig_error_code_to_str`), testmode `testmode is .True` boolean result,
+    global loop (`start = end[0]` or `end[0] + 1` on zero-width matches with
+    `start <= byte_len` bound), byte-offset to codepoint conversion over
+    UTF-8, zero-width match and empty/unmatched/named capture layouts
+    (including jq's field insertion orders and zero-width capture offsets),
+    and name propagation to captures/groups.
+  - `compile_pattern` borrows the pattern bytes for the whole compile so
+    `OnigErrorInfo.par` stays valid while formatting parameterized compile
+    errors (e.g. `invalid group name <1>`, `undefined name <b> reference`);
+    search errors use zeroed info (search error codes never need pattern
+    parameters).
+- `src/jq/native.blood`, `src/jq/vm.blood`, `src/jq/testrunner.blood`,
+  `src/main.blood`: dispatch `NativeBuiltin.MatchImpl` to
+  `bj.jq.regex.match_impl`, and propagate `needs { bj.ffi.onig.Onig }` from
+  `native.call`/`Vm.next`/`run_tests_text`/`run_cli`; all test providers and
+  `main` provide the `Onig` service.
+- Tests: `src/ffi/onig_tests.blood` adds 3 glue tests (region offsets with
+  duplicate named-group records, error parameter formatting, parse-depth
+  rejection); new `src/jq/regex_tests.blood` adds 5 reference-derived test
+  functions covering result shape/field order, named/duplicate/unmatched/empty
+  captures, flags and testmode, zero-width global matches (including
+  multibyte offsets), codepoint offsets, invalid types/modifiers/patterns
+  (including deep nesting parse-depth error), and `sub`/`gsub`/`splits`/
+  `split`/`scan`/`capture` integration. All expectations are embedded; tests
+  do not invoke the reference binary.
+- Verification (final): `blood check` ok, `blood lint` 0 findings,
+  `blood test` 180/180 passing (172 prior + 3 onig glue + 5 regex),
+  `blood build -o jq` ok, `./jq --version` -> `jq-1.8.2`,
+  `otool -L jq` only `libSystem.B.dylib`.
+  `./jq -L tests/upstream/modules --run-tests tests/upstream/onig.test`
+  47/47; `manonig.test` 19/19; `jq.test` 536/551 (remaining 15 are
+  date/time only); `base64.test` 10/10; `uri.test` 20/20; `man.test`
+  228/231 with `PAGER=less` (remaining 3 date/strptime; 226/231 without).
+  Ad-hoc reference parity probes (88 behavior cases and 16 error cases,
+  including NUL/newline patterns, lookaround/empty captures, multibyte
+  zero-width global offsets, and all modifier/type/compile errors) matched
+  byte-for-byte.
+- Deviations/risks: none known for regex behavior; regex compile errors that
+  embed pattern text now preserve it via the borrowed pattern buffer.
+  Search-error formatting uses a zeroed `OnigErrorInfo` because Oniguruma
+  search error codes do not consume pattern parameters. The global loop reuses
+  one Oniguruma `OnigRegion` across matches (jq frees/reallocs per non-zero
+  match) with identical results. Date/time builtins, `modulemeta` stderr
+  diagnostics, and full CLI remain deferred as before.
+
