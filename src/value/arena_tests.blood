@@ -264,3 +264,57 @@ test "persistent object set/delete and sorted keys" {
     }
 }
 
+test "large object hash index correctness" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let h = Heap.with_hash_keys(0x123456789ABCDEF0, 0x0FEDCBA987654321)
+    let b = ObjectBuilder.new()
+    let keys = Vec.with_capacity<Val>(160)
+    let i: u64 = 0
+    while i < 160 {
+        let s = "k"
+        std.text.push_u64(mut s, i)
+        let k = string_from_str(mut h, s)
+        keys.push(k)
+        object_builder_set(mut b, h, k, num(i.to_f64()))?
+        i += 1
+    }
+    let o = object_finish(mut h, b)
+    assert (object_len(h, o) ?? 0u64) == 160u64
+    i = 0
+    while i < 160 {
+        let got = object_get(h, o, keys[i]) ?? null()
+        assert vt_token(h, got)? == vt_token(h, num(i.to_f64()))?
+        i += 1
+    }
+    // update in place preserves the original first-key position
+    let k0 = string_from_bytes(mut h, b"k0")
+    let o2 = object_set(mut h, o, k0, num(999.0))?
+    assert (vt_token(h, object_get(h, o2, k0) ?? null())?) == "999"
+    assert (vt_string(h, object_key_at(h, o2, 0) ?? null())) == "k0"
+    let o3 = object_delete(mut h, o2, k0)?
+    assert (object_len(h, o3) ?? 0u64) == 159u64
+    assert object_get(h, o3, k0).is_none()
+    let o4 = object_set(mut h, o3, k0, num(1.0))?
+    let last = (object_len(h, o4) ?? 0u64) - 1u64
+    assert (vt_string(h, object_key_at(h, o4, last) ?? null())) == "k0"
+    }
+}
+
+test "identical follows jq jv_identical rules" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        assert identical(h, null(), null())
+        assert identical(h, bool_val(false), bool_val(false))
+        assert !identical(h, bool_val(false), bool_val(true))
+        assert !identical(h, null(), bool_val(false))
+
+        let z = 0.0
+        let nz = -0.0
+        assert identical(h, num(z), num(z))
+        assert !identical(h, num(z), num(nz))
+        let nan1 = std.f64.from_bits(0x7FF8000000000000)
+        let nan2 = std.f64.from_bits(0xFFF8000000000000)
+        assert identical(h, num(nan1), num(nan1))
+        assert !identical(h, num(nan1), num(nan2))
+        assert num_is_nan(h, num(nan1))
+
