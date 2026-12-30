@@ -1146,3 +1146,62 @@ priv fn gen_builtin_list(
     bj.jq.ir.block_join(mut arena, builtins, builtins_fn)
 }
 
+/// True when `name/nformals` is one of the five bytecoded builtins.
+priv fn bytecoded_supports(name: str, nformals: i32) -> bool {
+    if name == "empty" && nformals == 0 {
+        return true
+    }
+    if name == "not" && nformals == 0 {
+        return true
+    }
+    if name == "path" && nformals == 1 {
+        return true
+    }
+    if name == "last" && nformals == 1 {
+        return true
+    }
+    if name == "range" && nformals == 2 {
+        return true
+    }
+    false
+}
+
+/// True when `name/nformals` matches a native C `function_list` entry
+/// (its `nargs` includes the implicit input, so nformals = nargs - 1).
+priv fn native_supports(name: str, nformals: i32) -> bool {
+    let i: u64 = 0
+    while i < native_count() {
+        match native_from_index(i) {
+            .Some(id) => {
+                if native_nargs(id) - 1 == nformals && native_name(id) == name {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when `name/nformals` is already recorded in `names`/`arities`.
+priv fn key_needed(names: Vec<str>, arities: Vec<i32>, name: str, nformals: i32) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        if (arities.get_cloned(i) ?? -2) == nformals {
+            if (names.get_cloned(i) ?? "") == name {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+struct CallScan {
+    all_supported: bool,
+    needs_builtins: bool,
+    names: Vec<str>,
+    arities: Vec<i32>,
+}
+
