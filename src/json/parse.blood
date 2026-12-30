@@ -887,3 +887,74 @@ priv fn reset_runtime(mut p: Parser) {
     p.waiting_rs = false
 }
 
+/// Mirrors `parse_check_done`/`stream_check_done`: removes one completed value
+/// or streaming output array from parser state and builds the result value.
+priv fn check_done(mut p: Parser, mut h: bj.value.Heap) -> Option<bj.value.Val> {
+    if (p.flags & PARSE_STREAMING) != 0 {
+        if p.path.len() == 0 && p.have_next {
+            let v = p.next_val
+            p.have_next = false
+            p.next_val = bj.value.Val.Null
+            let ev = emit_path_value(mut h, p.path, v)
+            return .Some(ev)
+        }
+        if p.out_kind != 0 {
+            if p.out_kind == 3 {
+                let v = p.out_val
+                let ev = emit_path_value(mut h, p.out_path, v)
+                p.out_kind = 1
+                return .Some(ev)
+            }
+            if p.out_kind == 2 {
+                let v = p.out_val
+                let ev = emit_path_value(mut h, p.out_path, v)
+                p.out_kind = 0
+                p.out_path.clear()
+                p.out_val = bj.value.Val.Null
+                return .Some(ev)
+            }
+            // out_kind == 1: `[path]` end marker.
+            let ev = emit_path_only(mut h, p.out_path)
+            p.out_kind = 0
+            p.out_path.clear()
+            return .Some(ev)
+        }
+        return .None
+    }
+    if stack_pos(p) == 0 && p.have_next {
+        let v = p.next_val
+        p.have_next = false
+        p.next_val = bj.value.Val.Null
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn seq_check_truncation(p: Parser) -> bool {
+    if (p.flags & PARSE_STREAMING) != 0 {
+        if p.path.len() > 0 {
+            return true
+        }
+        if p.have_next {
+            match p.next_val {
+                .Null | .False | .True | .Num(_) | .Dec(_) => return true,
+                _ => {}
+            }
+        }
+        return false
+    }
+    if p.last_ch_was_ws {
+        return false
+    }
+    if stack_pos(p) > 0 || p.token.len() > 0 {
+        return true
+    }
+    if p.have_next {
+        match bj.value.kind(p.next_val) {
+            .Number => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
