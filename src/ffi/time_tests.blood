@@ -20,3 +20,22 @@ priv fn tt_cstr(s: str) -> (std.bytes.Bytes, u64) {
     out.push_byte(0)
     (out, len)
 }
+
+test "time shim UTC conversion and formatting are deterministic" {
+    provide { Time } {
+        let fields = tt_fields()
+        let t = Time.bj_time_mktime_utc(fields.view_of())
+        assert t == 1425599507
+        let out = Vec.filled<i32>(8, 0)
+        let slice = out.slice_mut(0, 8)
+        assert Time.bj_time_gmtime(t, mut slice) == 1
+        assert slice[0] == 115 && slice[1] == 2 && slice[2] == 5
+        assert slice[3] == 23 && slice[4] == 51 && slice[5] == 47
+        let (fmt, _flen) = tt_cstr("%Y-%m-%dT%H:%M:%SZ")
+        let buf = std.Vec.zeroed_u8(64)
+        let bslice = buf.slice_mut(0, 64)
+        let n = Time.bj_time_format_utc(fields.view_of(), fmt.view_of(), mut bslice)
+        assert n == 20
+        assert std.text.from_utf8_lossy(bslice[0..20]) == "2015-03-05T23:51:47Z"
+    }
+}
