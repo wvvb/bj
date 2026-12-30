@@ -813,3 +813,69 @@ test "options library paths realpath" {
         ot_dir("/m1/sub")?
         ot_dir("/m2")?
 
+        let o = ot_ok(["-L", "/m1", "--library-path", "/m2"])
+        assert o.library_paths.len() == 2
+        assert (o.library_paths.get_cloned(0) ?? "") == "/m1"
+        assert (o.library_paths.get_cloned(1) ?? "") == "/m2"
+
+        let norm = ot_ok(["-L", "/m1//sub"])
+        assert norm.library_paths.len() == 1
+        assert (norm.library_paths.get_cloned(0) ?? "") == "/m1/sub"
+
+        let missing = ot_ok(["-L", "/no/such//lib"])
+        assert (missing.library_paths.get_cloned(0) ?? "") == "/no/such//lib"
+
+        let att = ot_ok(["-L/m1"])
+        assert (att.library_paths.get_cloned(0) ?? "") == "/m1"
+
+        let stack = ot_ok(["-nL/m1"])
+        assert stack.null_input
+        assert (stack.library_paths.get_cloned(0) ?? "") == "/m1"
+
+        let stack2 = ot_ok(["-nL", "/m1"])
+        assert stack2.null_input
+        assert (stack2.library_paths.get_cloned(0) ?? "") == "/m1"
+
+        let attached = ot_ok(["-nLmissing"])
+        assert attached.null_input
+        assert (attached.library_paths.get_cloned(0) ?? "") == "missing"
+
+        let consumes = ot_ok(["-L", "-n"])
+        assert !consumes.null_input
+        assert consumes.library_paths.len() == 1
+        assert (consumes.library_paths.get_cloned(0) ?? "") == "-n"
+
+        let order = ot_ok(["-s", "-L", "/m1", "-r", "-L", "/m2", "-n"])
+        assert order.slurp
+        assert order.raw_output
+        assert order.null_input
+        assert order.library_paths.len() == 2
+        assert (order.library_paths.get_cloned(0) ?? "") == "/m1"
+        assert (order.library_paths.get_cloned(1) ?? "") == "/m2"
+    }
+}
+
+test "options run-tests stops scanning immediately" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Fs.Empty } {
+        let r = ot_ok(["--run-tests"])
+        assert r.mode == .RunTests
+        assert r.run_tests_args.len() == 0
+        assert r.program.is_none()
+        assert !r.debug_dump_disasm
+        assert !r.debug_trace
+        assert !r.debug_trace_all
+        assert !r.run_tests_verbose()
+
+        let r2 = ot_ok(["--run-tests", "--skip", "1", "file.jq", "-V", "--bad", "--args"])
+        assert r2.mode == .RunTests
+        assert r2.run_tests_args.len() == 6
+        assert (r2.run_tests_args.get_cloned(0) ?? "") == "--skip"
+        assert (r2.run_tests_args.get_cloned(1) ?? "") == "1"
+        assert (r2.run_tests_args.get_cloned(2) ?? "") == "file.jq"
+        assert (r2.run_tests_args.get_cloned(3) ?? "") == "-V"
+        assert (r2.run_tests_args.get_cloned(4) ?? "") == "--bad"
+        assert (r2.run_tests_args.get_cloned(5) ?? "") == "--args"
+        assert r2.program.is_none()
+        assert !r2.null_input
+        assert r2.mode != .Version
+
