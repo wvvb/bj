@@ -150,3 +150,54 @@ test "run_tests passes a mixed test file and %%FAIL message matching" {
     }
 }
 
+test "run_tests reports malformed tests and failure messages exactly" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let r = run_tests_text(RT_FAIL, rt_test_opts(-1, -1))
+        assert r.stdout == RT_FAIL_OUT
+        assert r.stderr == RT_FAIL_ERR
+        assert r.exit_code == 1
+        assert r.passed == 1
+        assert r.tests == 10
+        assert r.invalid == 7
+    }
+}
+
+test "run_tests skip and take quirks match jq_test" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let r0 = run_tests_text(RT_OK, rt_test_opts(0, 1))
+        assert r0.stdout == "Skipped 0 tests\nTest #1: '.' at line number 2\nHit the number of tests limit (1), breaking\n1 of 1 tests passed (0 malformed, 0 skipped)\n"
+        assert r0.exit_code == 0
+        assert r0.passed == 1
+        assert r0.tests == 1
+
+        let r1 = run_tests_text(RT_OK, rt_test_opts(-1, 0))
+        assert r1.stdout == "Hit the number of tests limit (0), breaking\n0 of 0 tests passed (0 malformed, 0 skipped)\n"
+        assert r1.exit_code == 0
+
+        let r2 = run_tests_text(RT_OK, rt_test_opts(99, -1))
+        assert r2.stdout == "0 of 0 tests passed (0 malformed, 5 skipped)\nWARN: skipped past the end of file, exiting with status 2\n"
+        assert r2.exit_code == 2
+
+        let r3 = run_tests_text(RT_OK, rt_test_opts(1, 2))
+        assert r3.stdout == "Skipped 1 tests\nTest #2: '1+2' at line number 6\nTest #3: '1+' at line number 11\nHit the number of tests limit (2), breaking\n2 of 2 tests passed (0 malformed, 1 skipped)\n"
+        assert r3.exit_code == 0
+        assert r3.passed == 2
+        assert r3.tests == 2
+
+        let single = "1+1\nnull\n2\n"
+        let r4 = run_tests_text(single, rt_test_opts(1, -1))
+        assert r4.stdout == "0 of 0 tests passed (0 malformed, 1 skipped)\n"
+        assert r4.exit_code == 0
+    }
+}
+
+test "run_tests verbose prints disassembly" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let text = "1\nnull\n1\n"
+        let opts = TestOptions { verbose: true, skip: -1, take: -1, lib_dirs: Vec.new<str>() }
+        let r = run_tests_text(text, opts)
+        assert r.exit_code == 0
+        assert r.passed == 1
+        assert r.stdout == "Test #1: '1' at line number 1\nDisassembly:\n  0000 TOP\n  0001 LOADK 1\n  0003 RET\n\n0000 TOP\t\n0001 LOADK 1\tnull\n0003 RET\t1\n0003 RET\t\t<backtracking>\n1 of 1 tests passed (0 malformed, 0 skipped)\n"
+    }
+}
