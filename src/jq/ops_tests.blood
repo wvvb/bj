@@ -63,3 +63,50 @@ test "const pool constructors and values" {
         let badarr = pool.add_array_ids([n, 999])
         assert match badarr { .Err(e) => e == "Invalid constant id", .Ok(_) => false }
 
+        let j = match pool.add_json(b"[1,\"x\",{\"k\":true}]") {
+            .Ok(id) => id,
+            .Err(_) => 0,
+        }
+        assert dump_compact(pool.heap, ot_complete(pool, j)) == "[1,\"x\",{\"k\":true}]"
+        let badj = pool.add_json(b"[1,]")
+        assert match badj { .Err(e) => e == "Expected another array element at line 1, column 4", .Ok(_) => false }
+        let extraj = pool.add_json(b"1 2")
+        assert match extraj { .Err(e) => e == "Unexpected extra JSON values", .Ok(_) => false }
+        let emptyj = pool.add_json(b"")
+        assert match emptyj { .Err(e) => e == "Expected JSON value", .Ok(_) => false }
+    }
+}
+
+test "dump_trunc matches jq truncation and utf8 backtracking" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let long = bj.value.string_from_bytes(mut h, b"abcdefghijklmnopqrstuvwxyz0123456789")
+        let full = dump_compact(h, long)
+        assert full == "\"abcdefghijklmnopqrstuvwxyz0123456789\""
+        assert dump_trunc(h, long, 30) == "\"abcdefghijklmnopqrstuvwx...\""
+        assert dump_trunc(h, long, 7) == "\"abcde"
+        assert dump_trunc(h, long, 8) == "\"ab...\""
+        assert dump_trunc(h, long, 0) == ""
+        let utf = ""
+        let i: u64 = 0
+        while i < 20 {
+            utf.push("é")
+            i += 1
+        }
+        let uval = bj.value.string_from_bytes(mut h, std.bytes.of_str(utf).view_of())
+        let expected = "\"éééééééééééé...\""
+        assert dump_trunc(h, uval, 30) == expected
+        let elems = Vec.with_capacity<bj.value.Val>(20)
+        let e: u64 = 1
+        while e <= 20 {
+            elems.push(bj.value.num(e.to_f64()))
+            e += 1
+        }
+        let arr = bj.value.array_from_slice(mut h, elems.view_of())
+        assert dump_trunc(h, arr, 30) == "[1,2,3,4,5,6,7,8,9,10,11,...]"
+        let ob = bj.value.ObjectBuilder.new()
+        let k = bj.value.string_from_str(mut h, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        bj.value.object_builder_set(mut ob, h, k, bj.value.num(1.0))?
+        let obj = bj.value.object_finish(mut h, ob)
+        assert dump_trunc(h, obj, 30) == "{\"aaaaaaaaaaaaaaaaaaaaaaa...}"
+
