@@ -221,3 +221,66 @@ test "linker imports, includes, shadowing, data and relative search" {
     }
 }
 
+test "linker missing, circular, syntax and library errors" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        lt_dir("/mods/syntaxerror")?
+        lt_write("/mods/syntaxerror/syntaxerror.jq", "wat;\n")?
+        lt_write("/mods/cycle_a.jq", "import \"cycle_b\" as b;\ndef f: null;\n")?
+        lt_write("/mods/cycle_b.jq", "import \"cycle_a\" as a;\ndef f: null;\n")?
+        lt_write("/mods/cycle_self.jq", "import \"cycle_self\" as s;\ndef f: null;\n")?
+        lt_write("/mods/main.jq", "1")?
+        lt_write("/mods/bad.json", "{bad\n")?
+        lt_write("/mods/badvar.jq", "def f: $$undefined;\n")?
+        let opts = lt_opts(["/mods"])
+        let c1 = lt_compile("import \"nope\" as x; 1", opts)
+        assert !c1.is_ok()
+        assert c1.error_count() == 1
+        assert lt_first_msg(c1) == "jq: error: module not found: nope\n"
+        let c2 = lt_compile("import \"cycle_a\" as a; null", opts)
+        assert !c2.is_ok()
+        assert lt_first_msg(c2) == "jq: error: circular import of /mods/cycle_a.jq\n"
+        let c3 = lt_compile("import \"cycle_self\" as s; null", opts)
+        assert !c3.is_ok()
+        assert lt_first_msg(c3) == "jq: error: circular import of /mods/cycle_self.jq\n"
+        let c4 = lt_compile("import \"syntaxerror\" as e; .", opts)
+        assert !c4.is_ok()
+        assert lt_first_msg(c4) == "jq: error: syntax error, unexpected ';', expecting end of file at /mods/syntaxerror/syntaxerror.jq, line 1, column 4:\n    wat;\n       ^"
+        let c5 = lt_compile("import \"main\" as x; 1", opts)
+        assert !c5.is_ok()
+        assert lt_all_msgs(c5) == "jq: error: jq: error: library should only have function definitions, not a main expression"
+        let c6 = lt_compile("import \"bad\" as $$b; $$b", opts)
+        assert !c6.is_ok()
+        assert lt_first_msg(c6) == "jq: error loading data file /mods/bad.json: Invalid numeric literal at line 2, column 0\n"
+        let c7 = lt_compile("import \"nope1\" as a; import \"nope2\" as b; 1", opts)
+        assert !c7.is_ok()
+        assert lt_first_msg(c7) == "jq: error: module not found: nope2\n"
+        let c8 = lt_compile("import \"badvar\" as m; m::f", opts)
+        assert !c8.is_ok()
+        assert lt_first_msg(c8) == "jq: error: $$undefined is not defined at /mods/badvar.jq, line 1, column 8:\n    def f: $$undefined;\n           ^^^^^^^^^^"
+        let c9 = lt_compile("import \"a\\u0000b\" as x; 1", opts)
+        assert !c9.is_ok()
+        assert lt_first_msg(c9) == "jq: error: Module path contains a NUL byte\n"
+        let c10 = lt_compile("import \"a\\\\b\" as x; 1", opts)
+        assert !c10.is_ok()
+        assert lt_first_msg(c10) == "jq: error: Modules must be named by relative paths using '/', not '\\' (a\\b)\n"
+        let c11 = lt_compile("import \"../x\" as x; 1", opts)
+        assert !c11.is_ok()
+        assert lt_first_msg(c11) == "jq: error: Relative paths to modules may not traverse to parent directories (../x)\n"
+        let c12 = lt_compile("import \"a/a\" as x; 1", opts)
+        assert !c12.is_ok()
+        assert lt_first_msg(c12) == "jq: error: module names must not have equal consecutive components: a/a\n"
+        // no-main program
+        let c14 = lt_compile("def f: 1;", opts)
+        assert !c14.is_ok()
+        assert lt_all_msgs(c14) == "jq: error: Top-level program not given (try \".\")"
+    }
+}
+
+test "linker home auto-include, home directory module and $$ORIGIN search" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        lt_dir("/home/u")?
+        lt_write("/home/u/.jq", "def f: \"foo\";\ndef g: \"bar\";\ndef fg: f+g;\n")?
+        let opts = lt_no_opts()
+        assert lt_eval("fg", "null", opts) == "V:\"foobar\"|DONE"
+
