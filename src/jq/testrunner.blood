@@ -383,3 +383,53 @@ pub fn run_tests_text(
             continue
         }
 
+        if !compiled {
+            let msgs = cres.messages()
+            let mi: u64 = 0
+            while mi < msgs.len() {
+                let m: str = msgs[mi].clone()
+                stderr.push(m)
+                stderr.push("\n")
+                mi += 1
+            }
+            stderr.push(cres.summary())
+            stderr.push("\n")
+            stdout.push("*** Test program failed to compile at line ${lineno}: ${prog}\n")
+            invalid += 1
+            pending_next = true
+            continue
+        }
+
+        let program = cres.program
+        if verbose {
+            stdout.push("Disassembly:\n")
+            stdout.push(bj.jq.bytecode.dump_disassembly(program, 2))
+            stdout.push("\n")
+        }
+        if idx >= line_count {
+            invalid += 1
+            done = true
+            continue
+        }
+        let input_line = lines.get_cloned(idx) ?? ""
+        idx += 1
+        lineno += 1
+        bj.value.Heap.reset(mut heap)
+        let input_opt = rt_parse_line(mut heap, input_line)
+        match input_opt {
+            .None => {
+                stdout.push("*** Input is invalid on line ${lineno}: ${input_line}\n")
+                invalid += 1
+                pending_next = true
+                continue
+            }
+            .Some(input) => {
+                let vm = bj.jq.vm.Vm.new(move program)
+                vm.set_debug_trace(verbose)
+                vm.start(input)
+                let exp_loop = true
+                let goto_fail = false
+                while exp_loop {
+                    if idx >= line_count {
+                        exp_loop = false
+                    } else {
