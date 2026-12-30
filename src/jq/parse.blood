@@ -1755,3 +1755,70 @@ priv fn gen_reduce(
     bj.jq.ir.block_join(mut arena, r, out)
 }
 
+priv fn gen_foreach(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    source: bj.jq.ir.Block,
+    matcher: bj.jq.ir.Block,
+    init: bj.jq.ir.Block,
+    update: bj.jq.ir.Block,
+    extract: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let state_var = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "foreach")
+    let load = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, state_var)
+    let inner = bj.jq.ir.block_join(mut arena, load, update)
+    inner = bj.jq.ir.block_join(mut arena, inner, bj.jq.ir.gen_op_simple(mut arena, .Dup))
+    let store = bj.jq.ir.gen_op_bound(mut arena, .Storev, state_var)
+    inner = bj.jq.ir.block_join(mut arena, inner, store)
+    inner = bj.jq.ir.block_join(mut arena, inner, extract)
+    let bound = bind_alternation_matchers(mut arena, mut pool, matcher, inner)
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let r = bj.jq.ir.block_join(mut arena, dup, init)
+    r = bj.jq.ir.block_join(mut arena, r, state_var)
+    r = bj.jq.ir.block_join(mut arena, r, bj.jq.ir.gen_op_simple(mut arena, .Dup))
+    r = bj.jq.ir.block_join(mut arena, r, source)
+    bj.jq.ir.block_join(mut arena, r, bound)
+}
+
+priv fn gen_module(mut arena: bj.jq.ir.IrArena, metadata: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    let id = bj.jq.ir.new_inst(mut arena, .Modulemeta)
+    match bj.jq.ir.block_const_id(arena, metadata) {
+        .Some(slot) => {
+            if slot != bj.jq.ir.NONE {
+                bj.jq.ir.set_inst_constant(mut arena, id, slot)
+            }
+        }
+        .None => {}
+    }
+    bj.jq.ir.inst_block(id)
+}
+
+priv fn gen_import(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    name: str,
+    as_name: Option<str>,
+    is_data: bool,
+) -> bj.jq.ir.Block {
+    let rel_slot = add_str_const(mut pool, name)
+    let data_slot = pool.add_bool(is_data)
+    let keys = Vec.new<str>()
+    let vals = Vec.new<u64>()
+    match as_name {
+        .Some(a) => {
+            keys.push("as")
+            let as_slot = add_str_const(mut pool, a)
+            vals.push(as_slot)
+        }
+        .None => {}
+    }
+    keys.push("is_data")
+    vals.push(data_slot)
+    keys.push("relpath")
+    vals.push(rel_slot)
+    let meta_slot = object_const_vec(mut pool, keys, vals)
+    let id = bj.jq.ir.new_inst(mut arena, .Deps)
+    bj.jq.ir.set_inst_constant(mut arena, id, meta_slot)
+    bj.jq.ir.inst_block(id)
+}
+
