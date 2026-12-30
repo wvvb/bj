@@ -760,3 +760,76 @@ priv fn parse_token(mut p: Parser, mut h: bj.value.Heap, ch: u8) -> Option<Parse
         let b = p.obj_pool.try_pop() ?? bj.value.ObjectBuilder.new()
         p.obj_builders.push(b)
         p.frames.push(Frame { kind: .Object, has_key: false, key: bj.value.Val.Null })
+        return .None
+    }
+    if ch == ']' {
+        if !top_is_array(p) {
+            return .Some(parse_error(p, "Unmatched ']'", false))
+        }
+        let idx = p.arr_starts.len() - 1
+        let start = p.arr_starts[idx]
+        if p.have_next {
+            p.arr_stage.push(p.next_val)
+            p.have_next = false
+        } else if p.arr_stage.len() != start {
+            return .Some(parse_error(p, "Expected another array element", false))
+        }
+        let arr = bj.value.array_from_slice(mut h, p.arr_stage.view_of()[start..])
+        p.arr_stage.truncate(start)
+        let _ = p.arr_starts.try_pop()
+        let n = p.frames.len()
+        p.frames.truncate(n - 1)
+        p.next_val = arr
+        p.have_next = true
+        return .None
+    }
+    if ch == '[' {
+        if p.frames.len() + p.key_entries >= MAX_PARSING_DEPTH {
+            return .Some(parse_error(p, "Exceeds depth limit for parsing", false))
+        }
+        if p.have_next {
+            return .Some(parse_error(p, "Expected separator between values", false))
+        }
+        p.arr_starts.push(p.arr_stage.len())
+        p.frames.push(Frame { kind: .Array, has_key: false, key: bj.value.Val.Null })
+        return .None
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Streaming / seq helpers
+// ---------------------------------------------------------------------------
+
+priv fn path_copy(src: Vec<PathElem>) -> Vec<PathElem> {
+    let out = Vec.new<PathElem>()
+    let i: u64 = 0
+    while i < src.len() {
+        let e = src.get_cloned(i) ?? PathElem.Null
+        out.push(e)
+        i += 1
+    }
+    out
+}
+
+priv fn materialize_path(mut h: bj.value.Heap, path: Vec<PathElem>) -> bj.value.Val {
+    let b = bj.value.ArrayBuilder.new()
+    let i: u64 = 0
+    while i < path.len() {
+        let e = path.get_cloned(i) ?? PathElem.Null
+        match e {
+            PathElem.Index(n) => {
+                bj.value.ArrayBuilder.push(mut b, bj.value.num(n.to_f64()))
+            }
+            PathElem.Key(k) => {
+                bj.value.ArrayBuilder.push(mut b, bj.value.string_from_str(mut h, k))
+            }
+            PathElem.Null => {
+                bj.value.ArrayBuilder.push(mut b, bj.value.Val.Null)
+            }
+        }
+        i += 1
+    }
+    bj.value.array_finish(mut h, b)
+}
+
