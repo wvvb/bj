@@ -52,3 +52,59 @@ and decNumber, statically linked through Blood FFI.
 
 jq 1.8.2 uses a dual representation:
 
+- `f64` native number for fast arithmetic and most values;
+- when a JSON literal cannot be represented exactly or literal preservation
+  matters, store the **raw literal** plus a **decNumber** value computed with
+  `decContext` (jq sets a large precision context; see upstream `src/jv.c`).
+- Number semantics to mirror: canonical literal retention on parse/serialize
+  (e.g. `1E123456789`), NaN/Infinity handling, `tostring`/`tojson` formatting,
+  comparisons (`decNumberCompare` fallback), `floor`/`abs`/`tonumber`,
+  integer/number distinction for indexing where jq checks values.
+
+FFI path: `decNumber` structs (`digits`, `exponent`, `bits`, trailing
+`lsu` units) must support arbitrary-length coefficients. The Blood binding
+declares a header with trailing capacity; later general values will allocate
+literal storage sized to the literal length (as upstream does with a trailing
+`decNumber` + flexible units) and pass pointers into arenas.
+
+### Error/result model
+
+- Use Blood `fails { ... }` typed errors for internal layers and convert to
+  jq's string/exit-code surface at the CLI boundary. Avoid panics/traps in
+  production; allocation limits and stack/depth limits must be explicit
+  (jq has limits tested by `shtest` and `--run-tests`).
+
+## JSON parser and serializer
+
+### Parser
+
+- **Iterative** (explicit stack, no recursion) strict JSON parser producing
+  arena values; supports jq 1.8.2 acceptance rules, error positions
+  (`line`, `column`, byte offset), and recovery modes:
+  - document stream parsing (multiple top-level values separated by
+    whitespace, not commas, with exact errors);
+  - `--seq` RS-delimited mode with parse-error ignoring/reporting;
+  - raw-input modes (`-R`, `--rawfile`) and slurp (`-s`);
+  - later `--stream` / `--stream-errors` event generation from the same parser
+    (M3) with jq's path/scalar event format and error events.
+- M1 parser is scalar-correct; M4 adds SIMD scanning (structural character
+  classification, string scanning, whitespace/ASCII fast paths) behind the
+  same event/API. Keep a single-pass incremental design that can be resumed
+  across chunk boundaries for streaming and large inputs.
+- Number token → fast `f64` parse; if the literal is not exactly round-trip
+  representable (or has huge magnitude/precision), retain raw literal and
+  create `decNumber` path. jq's exact literal selection rules are tested in
+  `jq.test`/`man.test`; differential-test against `.ref/jq-1.8.2`.
+
+### Serializer
+
+- Writes directly into a buffered output (`std.sys.Stdio.write_out` or
+  buffered writer) without building intermediate strings; supports:
+  compact, pretty with `--indent N`/`--tab`, `--sort-keys`, `--ascii-output`,
+  `--join-output`/`-j`, `--raw-output`/`-r`, `--raw-output0`,
+  `--color-output`/`-C`, `--monochrome-output`/`-M`, terminal/color detection,
+  `JQ_COLORS`/`NO_COLOR`.
+- Exact jq escaping/number formatting (including `jvp_dtoa` behavior for
+  doubles and literal preservation) is the compatibility target; M4 can add
+  specialized fast paths for escaped string scanning and number caching.
+
