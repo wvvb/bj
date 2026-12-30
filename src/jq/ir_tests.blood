@@ -72,3 +72,56 @@ test "opcode metadata table matches opcode_list.h and bytecode.c" {
     assert !op_is_binder(.Loadk)
 }
 
+test "arena allocation and block append, join, take, take_last" {
+    let a = IrArena.new()
+    assert IrArena.len(a) == 0
+    let none = gen_noop()
+    assert block_is_noop(none)
+    assert !block_is_single(none)
+    assert block_len(a, none) == 0
+    assert block_take(mut a, mut none) == NONE
+    assert block_take_last(mut a, mut none) == NONE
+
+    let acc = gen_noop()
+    let d = gen_op_simple(mut a, .Dup)
+    assert block_is_single(d)
+    assert block_first(d) == d.first
+    assert block_last(d) == d.last
+    assert inst_op(a, d.first) == .Dup
+    block_append(mut a, mut acc, d)
+    assert block_len(a, acc) == 1
+    assert acc.first == d.first && acc.last == d.last
+    let p = gen_op_simple(mut a, .Pop)
+    block_append(mut a, mut acc, p)
+    assert block_len(a, acc) == 2
+    assert inst_next(a, acc.first) == p.first
+    assert inst_prev(a, p.first) == acc.first
+    assert inst_next(a, p.first) == NONE
+    assert inst_prev(a, acc.first) == NONE
+
+    let joined = block_join(mut a, d, p)
+    assert block_len(a, joined) == 2
+    assert joined.first == d.first && joined.last == p.first
+    // Original single blocks were consumed into linked lists; new orphan
+    // instructions give independent blocks for take tests.
+    let x = gen_op_simple(mut a, .Dupn)
+    let y = gen_op_simple(mut a, .Dup2)
+    let z = gen_op_simple(mut a, .Index)
+    let t = block_join(mut a, block_join(mut a, x, y), z)
+    let tb = t
+    let first = block_take(mut a, mut tb)
+    assert first == x.first
+    assert tb.first == y.first && tb.last == z.first
+    assert inst_prev(a, tb.first) == NONE
+    assert inst_next(a, first) == NONE
+    assert block_len(a, tb) == 2
+    let last = block_take_last(mut a, mut tb)
+    assert last == z.first
+    assert tb.first == y.first && tb.last == y.first
+    assert inst_next(a, y.first) == NONE
+    assert inst_prev(a, last) == NONE
+    let final = block_take(mut a, mut tb)
+    assert final == y.first
+    assert block_is_noop(tb)
+}
+
