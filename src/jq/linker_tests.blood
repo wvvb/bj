@@ -348,3 +348,62 @@ try ("nope" | modulemeta) catch .
 null
 "module not found: nope"
 
+try ("a\u0000b" | modulemeta) catch .
+null
+"Module path contains a NUL byte"
+
+try ("a/a" | modulemeta) catch .
+null
+"module names must not have equal consecutive components: a/a"
+
+try (1 | modulemeta) catch .
+null
+"modulemeta input module name must be a string"
+
+import "data" as $d; $d
+null
+[{"this":"is a test","that":"is too"}]
+
+import "nope" as $x {optional:true}; "ok"
+null
+"ok"
+"#
+        let r = bj.jq.run_tests.run_tests_text(text, lt_test_opts(["/mods"]))
+        assert r.exit_code == 0
+        assert r.passed == 9
+        assert r.tests == 9
+        assert r.invalid == 0
+        assert r.stderr == ""
+
+        // Direct runtime attr values on IoState.
+        let h = bj.value.Heap.new()
+        let io = bj.jq.native.IoState.none()
+        io.search_list.push("/a")
+        io.search_list.push("/b")
+        io.has_prog_origin = true
+        io.prog_origin = "/proj"
+        io.has_jq_origin = true
+        io.jq_origin = "/bin"
+        let ctx = bj.jq.native.NativeCtx {
+            path_active: false,
+            value_at_path: bj.value.Val.Null,
+            input_available: false,
+        }
+        let none: [bj.value.Val; 0] = []
+        let out1 = bj.jq.native.call(mut h, .GetSearchList, bj.value.Val.Null, none, ctx, io)
+        match out1.result {
+            .Value(v) => assert bj.jq.ops.dump_compact(h, v) == "[\"/a\",\"/b\"]",
+            _ => assert false,
+        }
+        let out2 = bj.jq.native.call(mut h, .GetProgOrigin, bj.value.Val.Null, none, ctx, io)
+        match out2.result {
+            .Value(v) => assert bj.jq.ops.dump_compact(h, v) == "\"/proj\"",
+            _ => assert false,
+        }
+        let out3 = bj.jq.native.call(mut h, .GetJqOrigin, bj.value.Val.Null, none, ctx, io)
+        match out3.result {
+            .Value(v) => assert bj.jq.ops.dump_compact(h, v) == "\"/bin\"",
+            _ => assert false,
+        }
+    }
+}
