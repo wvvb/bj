@@ -361,3 +361,82 @@ test "vm fork-stack backtracking, in-place stack ops and try/path restore" {
     }
 }
 
+test "vm fast literal arithmetic, comparisons, length and helpers" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run("[1 + 2, 1.5 + 2.5, 3 - 0.5, 2 * 3, 7 / 2, 7 % 3]", "null") ==
+            "V:[3,4,2.5,6,3.5,1]|DONE"
+        assert vmt_run("[-1.5 * 2, 1.5 * -2, 0.1 + 0.2, (0.30000000000000004 == (0.1 + 0.2))]", "null") ==
+            "V:[-3,-3,0.30000000000000004,true]|DONE"
+        assert vmt_run("try (1 / 0) catch .", "null") ==
+            "V:\"number (1) and number (0) cannot be divided because the divisor is zero\"|DONE"
+        assert vmt_run("try (1.5 / -0.0) catch .", "null") ==
+            "V:\"number (1.5) and number (0.0) cannot be divided because the divisor is zero\"|DONE"
+        assert vmt_run("try (1 % 0) catch .", "null") ==
+            "V:\"number (1) and number (0) cannot be divided (remainder) because the divisor is zero\"|DONE"
+        assert vmt_run("try (1 % 0.5) catch .", "null") ==
+            "V:\"number (1) and number (0.5) cannot be divided (remainder) because the divisor is zero\"|DONE"
+        assert vmt_run("[((nan % 3) | isnan), ((3 % nan) | isnan), ((nan % nan) | isnan), (5 % -1), (-5 % 3)]", "null") ==
+            "V:[true,true,true,0,-2]|DONE"
+        assert vmt_run("[(infinite, -infinite) % (1, -1, infinite)]", "null") == "V:[0,0,0,0,0,-1]|DONE"
+        assert vmt_run("[(1.2300 | length), ((-1.2300) | length), (0 | length), (-0 | length), (0.0 | length), (-0.0 | length), (9007199254740993 | length)]", "null") ==
+            "V:[1.2300,1.2300,0,0,0.0,0.0,9007199254740993]|DONE"
+        assert vmt_run("[(\"é𝄞\" | length), (\"é𝄞\" | utf8bytelength), (123456789012345678901234567890 | length)]", "null") ==
+            "V:[2,6,123456789012345678901234567890]|DONE"
+        assert vmt_run("[(null|type), (true|type), (false|type), (1.5|type), (\"x\"|type), ([]|type), ({}|type)]", "null") ==
+            "V:[\"null\",\"boolean\",\"boolean\",\"number\",\"string\",\"array\",\"object\"]|DONE"
+        assert vmt_run("[({a:1}|has(\"a\")), ({a:1}|has(\"b\")), ({a:null}|has(\"a\")), (null|has(\"a\")), (null|has(1))]", "null") ==
+            "V:[true,false,true,false,false]|DONE"
+        assert vmt_run("[9007199254740993 == 9007199254740992, 9007199254740993 != 9007199254740992, 9007199254740993 > 9007199254740992, 9007199254740993 < 9007199254740992, 9007199254740992 < 9007199254740993, 13911860366432393 == 13911860366432392, 13911860366432393 > 13911860366432392]", "null") ==
+            "V:[false,true,true,false,true,false,true]|DONE"
+        assert vmt_run("[9007199254740993 == (9007199254740992 + 0), 9007199254740992 == (9007199254740992 + 0), 1 == (0 + 1), 1 == 1.0000000000000000001, (0 + 1) == 1.0000000000000000001]", "null") ==
+            "V:[true,true,true,false,true]|DONE"
+        assert vmt_run("[1.0000000000000001 > 1.0000000000000000, 1.0000000000000001 == 1.0000000000000000, 0.10000000000000001 > 0.1]", "null") ==
+            "V:[true,false,true]|DONE"
+        assert vmt_run("[nan == 1, nan != 1, nan < 1.5, 1.5 < nan, nan >= 1.5, 1.5 >= nan]", "null") ==
+            "V:[false,true,true,false,false,true]|DONE"
+        assert vmt_run("[-0 == 0, -0 < 0, 0 < -0, -0.0 == 0, -0.0 == -0, (-0 | length), (-0 + 0)]", "null") ==
+            "V:[true,false,false,true,true,0,0]|DONE"
+        assert vmt_run("[\"a\" == \"a\", \"a\" != \"b\", \"a\" < \"b\", \"é\" > \"z\", true == true, true != false, null == null, null < false, false < true, true < 0, \"a\" > 0]", "null") ==
+            "V:[true,true,true,true,true,true,true,true,true,true,true]|DONE"
+        assert vmt_run("[(1e1000 == 2e1000), (1e1000 < 2e1000), (1e1000 == (1e1000 + 0)), (0E-1147483646 == 0)]", "null") ==
+            "V:[false,true,true,true]|DONE"
+        assert vmt_run("[(1e3 == 1000), (1e3 < 1001), (1.5E-7 == 0.00000015), (1.234567890123456789 == 1.234567890123456789), (1.234567890123456789 < 1.234567890123456790)]", "null") ==
+            "V:[true,true,true,true,true]|DONE"
+        assert vmt_run("[\"a\" + \"b\", \"é\" + \"𝄞\"]", "null") == "V:[\"ab\",\"é𝄞\"]|DONE"
+        assert vmt_run("try path(length) catch .", "1.2300") ==
+            "V:\"Invalid path expression with result 1.2300\"|DONE"
+        assert vmt_run("try path(length) catch .", "-1.2300") ==
+            "V:\"Invalid path expression with result 1.2300\"|DONE"
+        assert vmt_run("(1.5 + 0) | path(length)", "null") == "V:[]|DONE"
+        assert vmt_run("(1.5 + 0) | (try path(length) catch .)", "null") == "V:[]|DONE"
+    }
+}
+
+test "vm regex cache clears and stays reusable across documents" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = vmt_compile("match(\"a+\"; \"g\") | length")
+        assert c.is_ok()
+        let vm = Vm.new(move c.program)
+        let heap = bj.value.Heap.new()
+        let io = bj.jq.native.IoState.none()
+        let i: u64 = 0
+        while i < 2 {
+            let input = vmt_parse(mut heap, "\"baaa\"")
+            vm.start(input)
+            match vm.next(mut heap, mut io) {
+                .Value(v) => assert bj.jq.ops.dump_compact(heap, v) == "4",
+                _ => assert false,
+            }
+            match vm.next(mut heap, mut io) {
+                .Done => assert true,
+                _ => assert false,
+            }
+            if i == 0 {
+                vm.clear_regex_cache()
+            }
+            bj.value.Heap.reset(mut heap)
+            i += 1
+        }
+        vm.clear_regex_cache()
+    }
+}
