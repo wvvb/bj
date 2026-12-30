@@ -47,3 +47,62 @@ Reimplement jq 1.8.2 in Blood as a drop-in native `jq` CLI.
 
 ### M0 — bootstrap (complete)
 
+- Blood package `bj` (`package.blood`, `src/main.blood`) with working
+  `blood check`, `blood test`, `blood build -o jq`; placeholder prints
+  `jq-1.8.2` for `--version`/`-V`/no args and exits 2 for other invocations
+  so upstream suites fail cleanly.
+- Vendored deps under `vendor/`:
+  - `vendor/oniguruma`: exact jq-1.8.2 submodule commit
+    `4ef89209a239c1aea328cf13c05a2807e5c146d1`, with generated
+    `src/config.h` and `src/bj_ffi.c` Blood ABI glue.
+  - `vendor/decNumber`: verbatim copy of jq-1.8.2 `vendor/decNumber`.
+  - Licenses retained (`vendor/oniguruma/COPYING`,
+    `vendor/decNumber/ICU-license.html`, plus source notices).
+- Blood FFI manifest compiles 49 Oniguruma sources + 2 decNumber sources
+  statically; smoke tests in `src/ffi/onig_tests.blood` and
+  `src/ffi/decnumber_tests.blood` prove regex compile/search and decimal
+  parse/add/format.
+- Upstream tests copied verbatim into `tests/upstream/` (42 files; C fuzz
+  harnesses skipped). `scripts/run-upstream-tests.sh` runs all 9 shell
+  runners with `JQ` pointing at the binary under test and reports per-suite
+  pass/fail + logs under `target/upstream-logs/`.
+- Reference jq 1.8.2 macOS arm64 binary at `.ref/jq-1.8.2`; jq-1.8.2 source
+  checkout at `/tmp/jq-1.8.2`.
+
+### M1 — JSON core
+
+- Value representation and per-document arena (strings byte arena, arrays,
+  insertion-ordered objects, numbers with f64 + raw literal + decNumber path).
+- Iterative strict JSON parser with jq 1.8.2 acceptance and error positions
+  (including invalid UTF-8 handling, big-number literal retention, truncation
+  errors, `--seq` recovery, `--stream` events later in M3).
+- Buffered serializer (compact/pretty/indent/tab/sort/ascii/color hooks) plus
+  raw string output helpers.
+- Differential tests vs `.ref/jq-1.8.2` for parse/serialize edge cases.
+
+### M2 — jq front-end + VM/builtins
+
+- Lexer/parser matching jq 1.8.2 grammar and diagnostics (precedence, string
+  interpolation, `@format` strings, modules, `try`/`catch`, patterns,
+  destructuring, `reduce`/`foreach`, function definitions, paths).
+- AST and bytecode compiler + backtracking generator VM modeled on jq's
+  execution model to guarantee semantics.
+- Builtins split between Blood-native implementations and a jq-defined
+  prelude ported from jq 1.8.2 `src/builtin.jq`; Oniguruma-backed regex
+  builtins (`test`, `match`, `capture`, `scan`, `sub`, `gsub`, `split/1`,
+  `splits`, `ltrimstr`? etc.) and decNumber-backed numeric operations.
+- Differential testing of filters against `.ref/jq-1.8.2`.
+
+### M3 — CLI parity + full upstream suite
+
+- Full CLI module: option parsing, input modes/state, `--stream`, `--seq`,
+  `-R`, `--slurp`, `--rawfile`, `--args`/`--jsonargs`, exit codes, exact
+  error/warning formatting, color/env handling, module resolution, file
+  handling, `--run-tests` mode including built-in self-tests.
+- Complete upstream suite green unchanged (`scripts/run-upstream-tests.sh`
+  with `JQ=./jq`, all 9 suites), plus module tests embedded in `shtest` and
+  `jq.test`.
+- Reference differential harness in CI/local scripts.
+
+### M4 — performance
+
