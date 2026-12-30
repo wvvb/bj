@@ -497,3 +497,65 @@ pub fn binop_minus(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Re
                     }
                     .Dec(_) => {
                         match (try bj.value.num_to_f64(h, y)) {
+                            .Ok(f) => {
+                                if !std.f64.is_nan(f) {
+                                    let norm = if f == 0.0 { 0.0 } else { f }
+                                    nums.insert(std.f64.to_bits(norm))
+                                }
+                            }
+                            .Err(_) => {
+                                index_ok = false
+                            }
+                        }
+                    }
+                    .Str(_) => {
+                        match (try bj.value.string_to_str(h, y)) {
+                            .Ok(s) => {
+                                strs.insert(s)
+                            }
+                            .Err(_) => {
+                                index_ok = false
+                            }
+                        }
+                    }
+                    .Arr(_) | .Obj(_) => {}
+                }
+                j += 1
+            }
+            if index_ok {
+                let i: u64 = 0
+                while i < alen {
+                    let x = bj.value.array_get(h, a, i) ?? bj.value.Val.Null
+                    let include = match x {
+                        .Null => !has_null,
+                        .False => !has_false,
+                        .True => !has_true,
+                        .Num(f) => if std.f64.is_nan(f) {
+                            true
+                        } else {
+                            let norm = if f == 0.0 { 0.0 } else { f }
+                            !nums.contains(std.f64.to_bits(norm))
+                        },
+                        .Str(_) => {
+                            let xb = bj.value.string_bytes(h, x) ?? b""
+                            !strs.contains_bytes(xb)
+                        },
+                        .Dec(_) | .Arr(_) | .Obj(_) => {
+                            let inc = true
+                            let k: u64 = 0
+                            while k < blen && inc {
+                                let y = bj.value.array_get(h, b, k) ?? bj.value.Val.Null
+                                match (try bj.value.equal(h, x, y)) {
+                                    .Ok(eq) => {
+                                        if eq {
+                                            inc = false
+                                        }
+                                    }
+                                    .Err(_) => return .Err("Equality check too deep"),
+                                }
+                                k += 1
+                            }
+                            inc
+                        }
+                    }
+                    if include {
