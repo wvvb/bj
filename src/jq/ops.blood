@@ -369,3 +369,62 @@ priv fn str_bytes(h: bj.value.Heap, v: bj.value.Val) -> [u8] {
     bj.value.string_bytes(h, v) ?? b""
 }
 
+priv fn bytes_find(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0 || from > hlen || nlen > hlen - from {
+        return .None
+    }
+    let at = std.bytes.find(hay, from, hlen, needle)
+    if at == hlen {
+        .None
+    } else {
+        .Some(at)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+// ---------------------------------------------------------------------------
+
+pub fn binop_plus(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ka = bj.value.kind(a)
+    let kb = bj.value.kind(b)
+    if ka == .Null {
+        return .Ok(b)
+    }
+    if kb == .Null {
+        return .Ok(a)
+    }
+    if ka == .Number && kb == .Number {
+        return .Ok(bj.value.num(num_f64(h, a) + num_f64(h, b)))
+    }
+    if ka == .String && kb == .String {
+        let ab = str_bytes(h, a)
+        let bb = str_bytes(h, b)
+        if ab.len() > STRING_LIMIT || bb.len() > STRING_LIMIT - ab.len() {
+            return .Err("String too long")
+        }
+        let out = std.bytes.Bytes.with_capacity(ab.len() + bb.len())
+        out.push_bytes(ab)
+        out.push_bytes(bb)
+        let v = bj.value.string_from_bytes(mut h, out.view_of())
+        return .Ok(v)
+    }
+    if ka == .Array && kb == .Array {
+        let alen = bj.value.array_len(h, a) ?? 0
+        let blen = bj.value.array_len(h, b) ?? 0
+        if alen > MAX_ARRAY_LEN || blen > MAX_ARRAY_LEN - alen {
+            return .Err("Array index too large")
+        }
+        return match (try bj.value.array_concat(mut h, a, b)) {
+            .Ok(v) => .Ok(v),
+            .Err(_) => .Err("Array index too large"),
+        }
+    }
+    if ka == .Object && kb == .Object {
+        return object_merge(mut h, a, b)
+    }
+    .Err(type_error2(h, a, b, "cannot be added"))
+}
+
