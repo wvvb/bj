@@ -186,3 +186,76 @@ test "parser binding: parameters, closures, shadowing and self reference" {
         assert bj.jq.ir.inst_symbol(a, lam) == "@lambda"
         assert bj.jq.ir.inst_op(a, bj.jq.ir.inst_subfn(a, lam).first) == .Loadk
 
+        // def f($x): $x; f(1)
+        let r2 = parse_str("def f($$x): $$x; f(1)", "<top-level>")
+        assert r2.is_ok()
+        let a2 = r2.arena
+        let fcl2 = bj.jq.ir.inst_next(a2, r2.program.first)
+        let p2 = bj.jq.ir.inst_arglist(a2, fcl2).first
+        assert bj.jq.ir.inst_op(a2, p2) == .ClosureParam
+        assert bj.jq.ir.inst_symbol(a2, p2) == "x"
+        assert bj.jq.ir.inst_nformals(a2, p2) == 0
+        assert bj.jq.ir.inst_bound_by(a2, p2) == p2
+        let b2 = bj.jq.ir.inst_subfn(a2, fcl2).first
+        assert bj.jq.ir.inst_op(a2, b2) == .Dup
+        let b3 = bj.jq.ir.inst_next(a2, b2)
+        assert bj.jq.ir.inst_op(a2, b3) == .SubexpBegin
+        let callx = bj.jq.ir.inst_next(a2, b3)
+        assert bj.jq.ir.inst_op(a2, callx) == .CallJq
+        assert bj.jq.ir.inst_symbol(a2, callx) == "x"
+        assert bj.jq.ir.inst_bound_by(a2, callx) == p2
+        let b4 = bj.jq.ir.inst_next(a2, callx)
+        assert bj.jq.ir.inst_op(a2, b4) == .SubexpEnd
+        let b5 = bj.jq.ir.inst_next(a2, b4)
+        assert bj.jq.ir.inst_op(a2, b5) == .Pop
+        let store = bj.jq.ir.inst_next(a2, b5)
+        assert bj.jq.ir.inst_op(a2, store) == .Storev
+        assert bj.jq.ir.inst_symbol(a2, store) == "x"
+        assert bj.jq.ir.inst_bound_by(a2, store) == store
+        let load = bj.jq.ir.inst_next(a2, store)
+        assert bj.jq.ir.inst_op(a2, load) == .Loadv
+        assert bj.jq.ir.inst_bound_by(a2, load) == store
+
+        // def f: f; if false then f else . end
+        let r3 = parse_str("def f: f; if false then f else . end", "<top-level>")
+        assert r3.is_ok()
+        let a3 = r3.arena
+        let fcl3 = bj.jq.ir.inst_next(a3, r3.program.first)
+        assert bj.jq.ir.inst_op(a3, fcl3) == .ClosureCreate
+        assert bj.jq.ir.inst_bound_by(a3, fcl3) == fcl3
+        let selfcall = bj.jq.ir.inst_subfn(a3, fcl3).first
+        assert bj.jq.ir.inst_op(a3, selfcall) == .CallJq
+        assert bj.jq.ir.inst_symbol(a3, selfcall) == "f"
+        assert bj.jq.ir.inst_bound_by(a3, selfcall) == fcl3
+        let mut_cur = bj.jq.ir.inst_next(a3, fcl3)
+        let found_call = false
+        while mut_cur != bj.jq.ir.NONE && !found_call {
+            let op = bj.jq.ir.inst_op(a3, mut_cur)
+            let sym = bj.jq.ir.inst_symbol(a3, mut_cur)
+            if op == .CallJq && sym == "f" {
+                assert bj.jq.ir.inst_bound_by(a3, mut_cur) == fcl3
+                found_call = true
+            }
+            mut_cur = bj.jq.ir.inst_next(a3, mut_cur)
+        }
+        assert found_call
+
+        // def f(x): def g: x; g; f(1)
+        let r4 = parse_str("def f(x): def g: x; g; f(1)", "<top-level>")
+        assert r4.is_ok()
+        let a4 = r4.arena
+        let fcl4 = bj.jq.ir.inst_next(a4, r4.program.first)
+        let px = bj.jq.ir.inst_arglist(a4, fcl4).first
+        let gcl = bj.jq.ir.inst_subfn(a4, fcl4).first
+        assert bj.jq.ir.inst_op(a4, gcl) == .ClosureCreate
+        assert bj.jq.ir.inst_symbol(a4, gcl) == "g"
+        assert bj.jq.ir.inst_bound_by(a4, gcl) == gcl
+        let callg = bj.jq.ir.inst_next(a4, gcl)
+        assert bj.jq.ir.inst_op(a4, callg) == .CallJq
+        assert bj.jq.ir.inst_symbol(a4, callg) == "g"
+        assert bj.jq.ir.inst_bound_by(a4, callg) == gcl
+        let callxin = bj.jq.ir.inst_subfn(a4, gcl).first
+        assert bj.jq.ir.inst_op(a4, callxin) == .CallJq
+        assert bj.jq.ir.inst_symbol(a4, callxin) == "x"
+        assert bj.jq.ir.inst_bound_by(a4, callxin) == px
+
