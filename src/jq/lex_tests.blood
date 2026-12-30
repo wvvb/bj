@@ -253,3 +253,66 @@ test "string text chunks, interpolation stacks and nested strings" {
     }
 }
 
+test "string escape errors match jq and locate with reference positions" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let t = lt_tok_at(b"\"a\\v\"", 2)
+        assert t.kind == .QqStringText && t.text == ""
+        assert t.loc.start == 2 && t.loc.end == 4
+        let e = match t.error {
+            .Some(x) => x.clone(),
+            .None => "",
+        }
+        assert e == "Invalid escape at line 1, column 4 (while parsing '\"\\v\"')"
+        let lf = bj.jq.locfile.LocFile.new("<top-level>", b"\"a\\v\"")
+        assert bj.jq.locfile.locate_error(lf, t.loc, e) ==
+            "jq: error: Invalid escape at line 1, column 4 (while parsing '\"\\v\"') at <top-level>, line 1, column 3:\n    \"a\\v\"\n      ^^"
+
+        let multi = lt_tok_at(b"\"a\n\\v\"", 2)
+        assert multi.loc.start == 3 && multi.loc.end == 5
+        let me = match multi.error {
+            .Some(x) => x.clone(),
+            .None => "",
+        }
+        let lfm = bj.jq.locfile.LocFile.new("<top-level>", b"\"a\n\\v\"")
+        assert bj.jq.locfile.locate_error(lfm, multi.loc, me) ==
+            "jq: error: Invalid escape at line 1, column 4 (while parsing '\"\\v\"') at <top-level>, line 2, column 1:\n    \\v\"\n    ^^"
+
+        let ubytes = std.bytes.Bytes.new()
+        ubytes.push_byte('"')
+        ubytes.push_byte(0xC3)
+        ubytes.push_byte(0xA9)
+        ubytes.push_byte('\\')
+        ubytes.push_byte('v')
+        ubytes.push_byte('"')
+        let uraw = ubytes.view_of()
+        let utf_err = lt_tok_at(uraw, 2)
+        assert utf_err.kind == .QqStringText && utf_err.loc.start == 3 && utf_err.loc.end == 5
+        let ue = match utf_err.error {
+            .Some(x) => x.clone(),
+            .None => "",
+        }
+        let lfu = bj.jq.locfile.LocFile.from_str("<top-level>", "\"é\\v\"")
+        assert bj.jq.locfile.locate_error(lfu, utf_err.loc, ue) ==
+            "jq: error: Invalid escape at line 1, column 4 (while parsing '\"\\v\"') at <top-level>, line 1, column 4:\n    \"é\\v\"\n       ^^"
+
+        let u1 = lt_tok_at(b"\"\\u12\"", 1)
+        assert u1.loc.start == 1 && u1.loc.end == 5
+        assert (match u1.error {
+            .Some(x) => x.clone(),
+            .None => "",
+        }) == "Invalid \\uXXXX escape at line 1, column 6 (while parsing '\"\\u12\"')"
+
+        let u2 = lt_tok_at(b"\"\\u123g\"", 1)
+        assert u2.loc.start == 1 && u2.loc.end == 7
+        assert (match u2.error {
+            .Some(x) => x.clone(),
+            .None => "",
+        }) == "Invalid characters in \\uXXXX escape at line 1, column 8 (while parsing '\"\\u123g\"')"
+
+        let u3 = lt_tok_at(b"\"\\uD800\"", 1)
+        assert u3.loc.start == 1 && u3.loc.end == 7
+        assert (match u3.error {
+            .Some(x) => x.clone(),
+            .None => "",
+        }) == "Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 8 (while parsing '\"\\uD800\"')"
+
