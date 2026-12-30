@@ -1438,3 +1438,88 @@ priv fn check_done_plain(mut p: Parser) -> Option<bj.value.Val> {
 /// Batches raw strings, literal runs, and whitespace while preserving the
 /// byte-exact state machine of the reference parser.
 @overflow(wrap)
+priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let len = p.input.len()
+    let data = p.input.view_of()
+    // Pending literal parsed straight from the input slice; accepted at the
+    // exact point the delimiter branch would flush `p.token`.
+    let lit_pending = false
+    let lit_val = bj.value.Val.Null
+    while true {
+        if p.head >= len {
+            if p.finished {
+                compact_buf(mut p)
+                return eof_step(mut p, mut h)
+            }
+            compact_buf(mut p)
+            return .NeedMore
+        }
+        if p.in_string {
+            if !p.escaped {
+                let stop = find_str_stop(data, p.head, len)
+                if stop > p.head {
+                    p.token.push_bytes(data[p.head..stop])
+                    advance_flat(mut p, stop - p.head)
+                    p.last_ch_was_ws = false
+                    continue
+                }
+            }
+            let ch = data[p.head]
+            p.last_ch_was_ws = false
+            advance_char(mut p, ch)
+            if ch == '"' && !p.escaped {
+                match found_string(mut p, mut h) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+                p.in_string = false
+                p.escaped = false
+                match check_done_plain(mut p) {
+                    .Some(v) => return .Value(v),
+                    .None => {}
+                }
+            } else {
+                p.token.push_byte(ch)
+                if ch == '\\' && !p.escaped {
+                    p.escaped = true
+                } else {
+                    p.escaped = false
+                }
+            }
+            continue
+        }
+        let ch = data[p.head]
+        if is_json_ws(ch) {
+            advance_char(mut p, ch)
+            p.last_ch_was_ws = true
+            if lit_pending {
+                match accept_value(mut p, lit_val, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+                lit_pending = false
+            } else if p.token.len() > 0 {
+                match check_literal(mut p, mut h, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+            }
+            let captured = false
+            let cap_val = bj.value.Val.Null
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            if captured {
+                return .Value(cap_val)
+            }
