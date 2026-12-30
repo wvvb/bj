@@ -659,3 +659,75 @@ def run_case(case: Case, args: argparse.Namespace, base_tmp: Path, index: int) -
         return False, [header, *mismatches]
     return True, []
 
+
+def select_cases(cases: list[Case], pattern: str | None) -> list[Case]:
+    if pattern is None:
+        return cases
+    return [case for case in cases if pattern in case.test_id]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="scripts/diff-cli.sh",
+        description="Differential CLI test harness comparing ./jq against reference jq 1.8.2.",
+    )
+    parser.add_argument(
+        "--ours",
+        default=str(REPO_ROOT / "jq"),
+        metavar="PATH",
+        help="candidate jq binary (default: <repo>/jq)",
+    )
+    parser.add_argument(
+        "--ref",
+        default=str(REPO_ROOT / ".ref" / "jq-1.8.2"),
+        metavar="PATH",
+        help="reference jq binary (default: <repo>/.ref/jq-1.8.2)",
+    )
+    parser.add_argument(
+        "--filter",
+        metavar="SUBSTR",
+        help="run only cases whose category/name contains SUBSTR",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="print PASS/SKIP lines as well as failures",
+    )
+    parser.add_argument(
+        "--keep",
+        action="store_true",
+        help="keep per-case temporary directories",
+    )
+    parser.add_argument(
+        "--max-fail",
+        type=int,
+        default=0,
+        metavar="N",
+        help="stop after N failed cases (0 = unlimited)",
+    )
+    parser.add_argument(
+        "--timeout-ms",
+        type=int,
+        default=DEFAULT_TIMEOUT_MS,
+        metavar="MS",
+        help=f"default per-run timeout in ms (default: {DEFAULT_TIMEOUT_MS})",
+    )
+    ns = parser.parse_args(argv)
+    if ns.max_fail < 0:
+        parser.error("--max-fail must be >= 0")
+    if ns.timeout_ms <= 0:
+        parser.error("--timeout-ms must be positive")
+
+    try:
+        cases = load_cases()
+        selected = select_cases(cases, ns.filter)
+        if not selected:
+            raise HarnessError(
+                f"no cases matched --filter {ns.filter!r} (of {len(cases)} cases)"
+            )
+        ns.ours_path = resolve_binary(ns.ours, "ours")
+        ns.ref_path = resolve_binary(ns.ref, "ref")
+    except HarnessError as exc:
+        print(f"diff-cli: error: {exc}", file=sys.stderr)
+        return 2
+
