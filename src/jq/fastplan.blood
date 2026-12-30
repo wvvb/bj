@@ -1400,3 +1400,65 @@ priv fn parse_tuple_body(
         let st = starts.get_cloned(ei) ?? return .None
         let en = if ei + 1 < n {
             let nxt = starts.get_cloned(ei + 1) ?? return .None
+            if nxt < 2 {
+                return .None
+            }
+            nxt - 2
+        } else {
+            body_end
+        }
+        if en < st || en > body_end {
+            return .None
+        }
+        if ei + 1 < n {
+            let jpc = en
+            if jpc + 2 > body_end || code_at(p, fid, jpc) != OP_JUMP {
+                return .None
+            }
+            let jt = jpc + 2 + code_at(p, fid, jpc + 1).to_u64()
+            let want = if ei + 2 < n {
+                let n2 = starts.get_cloned(ei + 2) ?? return .None
+                if n2 < 2 {
+                    return .None
+                }
+                n2 - 2
+            } else {
+                body_end
+            }
+            if jt != want {
+                return .None
+            }
+        }
+        let out = match parse_expr_region(p, fid, mut b, st, en) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if out.optional {
+            return .None
+        }
+        b.args.push(out.expr)
+        ei += 1
+    }
+    let id = b_add(mut b, .ArrayLit { start: args_start, len: n.to_u32() }, false)
+    .Some(id)
+}
+
+priv fn parse_lambda_expr(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    mut b: Build,
+) -> Option<ScanOut> {
+    if func_params_len(p, fid) != 0 || func_nclosures(p, fid) != 0 {
+        return .None
+    }
+    let clen = code_len(p, fid)
+    if clen < 1 {
+        return .None
+    }
+    if code_at(p, fid, clen - 1) != OP_RET {
+        return .None
+    }
+    let opts = ScanOpts { allow_each: false, x_var: .None }
+    scan_range(p, fid, mut b, 0, clen - 1, opts)
+}
+
