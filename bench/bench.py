@@ -210,3 +210,68 @@ def run_timed(cmd: list[str], want_rss: bool) -> tuple[float, Optional[int]]:
             )
         return ms, rss
 
+    t0 = time.perf_counter()
+    p = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    if p.returncode != 0:
+        stderr_text = p.stderr.decode(errors="replace").strip()
+        raise RunError(f"exit {p.returncode}: {stderr_text[:2000]}")
+    return ms, None
+
+
+def capture_output(cmd: list[str]) -> tuple[int, str, int, str]:
+    """Run cmd, hash stdout incrementally, return (rc, sha256, bytes, stderr_excerpt)."""
+    with tempfile.TemporaryFile() as errf:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=errf,
+            )
+        except OSError as exc:
+            raise RunError(f"failed to start: {exc}") from exc
+        assert proc.stdout is not None
+        h = hashlib.sha256()
+        nbytes = 0
+        while True:
+            chunk = proc.stdout.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+            nbytes += len(chunk)
+        rc = proc.wait()
+        errf.seek(0)
+        err = errf.read(65536).decode(errors="replace").strip()
+    return rc, h.hexdigest(), nbytes, err
+
+
+def measure_workload(
+    workload: Workload, binary: Path, startup_n: int, want_rss: bool
+) -> tuple[float, Optional[int]]:
+    if workload.is_startup:
+        cmd = workload.real_args(binary)
+        t0 = time.perf_counter()
+        for i in range(startup_n):
+            p = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            if p.returncode != 0:
+                err = p.stderr.decode(errors="replace").strip()
+                raise RunError(
+                    f"exit {p.returncode} on invocation {i + 1}/{startup_n}: {err[:2000]}"
+                )
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        rss = None
+        if want_rss:
+            _, rss = run_timed(cmd, True)
+        return total_ms / startup_n, rss
+
