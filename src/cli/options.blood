@@ -560,3 +560,66 @@ priv fn load_slurpfile(path: str) -> Result<str, str> needs { bj.ffi.decnumber.D
     }
 }
 
+/// Parses jq-style CLI arguments (without argv[0]).
+pub fn parse_options(args: [str]) -> ParseResult needs { bj.ffi.decnumber.DecNumber, std.sys.Fs } {
+    let opts = CliOptions.new()
+    let args_done = false
+    let further_strings = false
+    let further_json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if args_done || !isoptish(arg) {
+            if opts.program.is_none() {
+                opts.program = .Some(arg)
+            } else if further_strings {
+                opts.positional.push(PositionalArg { kind: .Str, value: arg })
+            } else if further_json {
+                if !json_is_valid(arg) {
+                    return .Error(die_error("jq: invalid JSON text passed to --jsonargs\n"))
+                }
+                opts.positional.push(PositionalArg { kind: .Json, value: arg })
+            } else {
+                opts.files.push(arg)
+            }
+        } else if arg == "--" {
+            args_done = true
+        } else if arg.byte(1) == '-' {
+            let rest: str = arg[2..arg.len()].clone()
+            if rest == "slurp" {
+                opts.slurp = true
+            } else if rest == "raw-output" {
+                opts.raw_output = true
+            } else if rest == "raw-output0" {
+                opts.raw_output = true
+                opts.join_output = true
+                opts.raw_output0 = true
+            } else if rest == "join-output" {
+                opts.raw_output = true
+                opts.join_output = true
+            } else if rest == "compact-output" {
+                opts.apply_compact()
+            } else if rest == "color-output" {
+                match opts.color_mode {
+                    .Never => {}
+                    .Auto => opts.color_mode = .Always,
+                    .Always => {}
+                }
+            } else if rest == "monochrome-output" {
+                opts.color_mode = .Never
+            } else if rest == "ascii-output" {
+                opts.ascii_output = true
+            } else if rest == "unbuffered" {
+                opts.unbuffered = true
+            } else if rest == "sort-keys" {
+                opts.sort_keys = true
+            } else if rest == "raw-input" {
+                opts.raw_input = true
+            } else if rest == "null-input" {
+                opts.null_input = true
+            } else if rest == "from-file" {
+                opts.from_file = true
+            } else if rest == "library-path" {
+                if i + 1 >= args.len() {
+                    return .Error(lib_missing_error())
+                }
