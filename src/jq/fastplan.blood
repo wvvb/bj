@@ -1462,3 +1462,54 @@ priv fn parse_lambda_expr(
     scan_range(p, fid, mut b, 0, clen - 1, opts)
 }
 
+/// Returns a new expression equivalent to `id` with every Identity leaf
+/// replaced by `repl` (a strict filter expression evaluated on the same outer
+/// input).  Used to lower `base | if ...` and `base | [...]` pipelines.
+priv fn subst_expr(
+    p: bj.jq.bytecode.Program,
+    mut b: Build,
+    id: u32,
+    repl: u32,
+) -> Option<u32> {
+    if repl == 0 || id == 0 {
+        if id == 0 {
+            return .Some(repl)
+        }
+        return .Some(id)
+    }
+    let e = match b.exprs.get_cloned(id.to_u64()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let old_opt = b_opt(b, id)
+    let repl_opt = b_opt(b, repl)
+    match e {
+        .Identity => .Some(repl),
+        .Const { .. } => .Some(id),
+        .FieldStr { base, slot, opt } => {
+            let nb = match subst_expr(p, mut b, base, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if nb == base {
+                return .Some(id)
+            }
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .FieldStr { base: nb, slot, opt }, no))
+        }
+        .FieldIdx { base, idx, opt } => {
+            let nb = match subst_expr(p, mut b, base, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            let ni = match subst_expr(p, mut b, idx, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if nb == base && ni == idx {
+                return .Some(id)
+            }
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .FieldIdx { base: nb, idx: ni, opt }, no))
+        }
+        .Unary { op, arg } => {
