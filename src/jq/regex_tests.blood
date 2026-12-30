@@ -171,3 +171,52 @@ test "regex offsets count codepoints and multibyte UTF-8" {
     }
 }
 
+test "regex invalid types, modifiers and patterns" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert rxt_run("try (1 | _match_impl(\"a\"; null; false)) catch .", "null")
+            == "V:\"number (1) cannot be matched, as it is not a string\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(1; null; false)) catch .", "null")
+            == "V:\"number (1) is not a string\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(null; null; false)) catch .", "null")
+            == "V:\"null (null) is not a string\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(\"a\"; 1; false)) catch .", "null")
+            == "V:\"number (1) is not a string\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(\"a\"; \"z\"; false)) catch .", "null")
+            == "V:\"z is not a valid modifier string\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(\"a\"; \"giz\"; false)) catch .", "null")
+            == "V:\"giz is not a valid modifier string\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(\"a\"; \"é\"; false)) catch .", "null")
+            == "V:\"é is not a valid modifier string\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(\"(\"; null; false)) catch .", "null")
+            == "V:\"Regex failure: end pattern with unmatched parenthesis\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(\"(?<1>a)\"; null; false)) catch .", "null")
+            == "V:\"Regex failure: invalid group name <1>\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(\"(?<a>a)\\\\k<b>\"; null; false)) catch .", "null")
+            == "V:\"Regex failure: undefined name <b> reference\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(\"[a\"; null; false)) catch .", "null")
+            == "V:\"Regex failure: premature end of char-class\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(\"*\"; null; false)) catch .", "null")
+            == "V:\"Regex failure: target of repeat operator is not specified\"|DONE"
+        assert rxt_run("try (\"a\" | _match_impl(\"a{2,1}\"; null; false)) catch .", "null")
+            == "V:\"Regex failure: upper is smaller than lower in repeat range\"|DONE"
+        assert rxt_run("[_match_impl(\"a\"; null; false)]", "\"a\"")
+            == "V:[[{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[]}]]|DONE"
+
+        let pat = ""
+        let i: u64 = 0
+        while i < 1100 {
+            pat.push("(")
+            i += 1
+        }
+        pat.push("a")
+        let j: u64 = 0
+        while j < 1100 {
+            pat.push(")")
+            j += 1
+        }
+        let deep_json = "\"${pat}\""
+        assert rxt_direct_error("\"a\"", deep_json, "null", "false")
+            == "ERR:Regex failure: parse depth limit over"
+    }
+}
+
