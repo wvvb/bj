@@ -254,3 +254,73 @@ test "input raw UTF-8 4096-byte fgets boundaries" {
         assert s5.current_line() == Option.Some(1)
         s5.close()
 
+        // Invalid UTF-8 split across files is sanitized per read chunk, not
+        // joined across files (jq's jv_string_sized runs per chunk).
+        it_write_bytes("/split1", b"a\xe2")?
+        it_write_bytes("/split2", b"\x82\xacb\n")?
+        let s6 = InputState.new(cfg, ["/split1", "/split2"])
+        match s6.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 11
+                        assert bs[0] == 'a'
+                        assert bs[1] == 0xEF
+                        assert bs[4] == 0xEF
+                        assert bs[7] == 0xEF
+                        assert bs[10] == 'b'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        s6.close()
+
+        let rscfg = it_raw_slurp_config()
+        let s7 = InputState.new(rscfg, ["/split1", "/split2"])
+        match s7.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 12
+                        assert bs[11] == '\n'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        s7.close()
+
+        // 4090/4095 NUL bytes + invalid UTF-8 + newline (utf8test boundary
+        // style): NULs are preserved, each chunk's invalid byte becomes one
+        // U+FFFD, and the newline-containing chunk counts as line 1.
+        let z1 = std.bytes.Bytes.with_capacity(4092)
+        i = 0
+        while i < 4090 {
+            z1.push_byte(0)
+            i += 1
+        }
+        z1.push_bytes(b"\xff\n")
+        it_write_bytes("/z1", z1.view_of())?
+        let sz1 = InputState.new(cfg, ["/z1"])
+        match sz1.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4093
+                        assert bs[0] == 0
+                        assert bs[4089] == 0
+                        assert bs[4090] == 0xEF
+                        assert bs[4091] == 0xBF
+                        assert bs[4092] == 0xBD
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert sz1.current_line() == Option.Some(1)
+        sz1.close()
+
