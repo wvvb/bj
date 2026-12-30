@@ -1011,3 +1011,66 @@ test "persistent object chunked promotion snapshots and operations" {
         assert vt_token(h, object_get(h, o4, k21) ?? null())? == "21"
         assert object_get(h, o3, k21).is_none()
 
+        let k4 = string_from_str(mut h, "k4")
+        let o5 = object_delete(mut h, o4, k4)?
+        assert (object_len(h, o5) ?? 0u64) == 21u64
+        assert object_get(h, o5, k4).is_none()
+        assert (object_len(h, o4) ?? 0u64) == 22u64
+        assert vt_token(h, object_get(h, o4, k4) ?? null())? == "4"
+        assert vt_string(h, object_key_at(h, o5, 4) ?? null()) == "k5"
+        assert vt_string(h, object_key_at(h, o5, 20) ?? null()) == "k21"
+        let miss = object_delete(mut h, o5, k4)?
+        assert identical(h, o5, miss)
+        let o6 = object_set(mut h, o5, k4, num(44.0))?
+        assert (object_len(h, o6) ?? 0u64) == 22u64
+        assert vt_string(h, object_key_at(h, o6, 21) ?? null()) == "k4"
+        assert vt_token(h, object_get(h, o6, k4) ?? null())? == "44"
+        let o7 = object_set(mut h, o6, k4, num(44.0))?
+        assert !identical(h, o6, o7)
+        assert vt_token(h, object_get(h, o7, k4) ?? null())? == "44"
+
+        let uns = object_keys_unsorted(h, o7) ?? Vec.new<Val>()
+        assert uns.len() == 22
+        assert vt_string(h, uns[0]) == "k0"
+        assert vt_string(h, uns[21]) == "k4"
+        let sorted = object_keys_sorted(h, o7) ?? Vec.new<Val>()
+        assert sorted.len() == 22
+        assert vt_string(h, sorted[0]) == "k0"
+        assert vt_string(h, sorted[21]) == "k9"
+    }
+}
+
+test "persistent object branching from shared chunked base" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let pair = vt_build_object(mut h, 32, "k")?
+        let flat = pair.0
+        let k0 = string_from_str(mut h, "k0")
+        let base = object_set(mut h, flat, k0, num(0.0))?
+        assert !identical(h, base, flat)
+
+        let k5 = string_from_str(mut h, "k5")
+        let ua = object_set(mut h, base, k5, num(333.0))?
+        let ub = object_set(mut h, base, k5, num(444.0))?
+        assert vt_token(h, object_get(h, base, k5) ?? null())? == "5"
+        assert vt_token(h, object_get(h, ua, k5) ?? null())? == "333"
+        assert vt_token(h, object_get(h, ub, k5) ?? null())? == "444"
+        assert (object_len(h, base) ?? 0u64) == 32u64
+        assert vt_string(h, object_key_at(h, ua, 5) ?? null()) == "k5"
+        assert vt_string(h, object_key_at(h, ub, 5) ?? null()) == "k5"
+
+        let na = string_from_str(mut h, "newA")
+        let nb = string_from_str(mut h, "newB")
+        let aa = object_set(mut h, base, na, num(1.0))?
+        let bb = object_set(mut h, base, nb, num(2.0))?
+        assert (object_len(h, base) ?? 0u64) == 32u64
+        assert (object_len(h, aa) ?? 0u64) == 33u64
+        assert (object_len(h, bb) ?? 0u64) == 33u64
+        assert vt_token(h, object_get(h, aa, na) ?? null())? == "1"
+        assert object_get(h, aa, nb).is_none()
+        assert vt_token(h, object_get(h, bb, nb) ?? null())? == "2"
+        assert object_get(h, bb, na).is_none()
+        assert object_get(h, base, na).is_none()
+        assert vt_string(h, object_key_at(h, aa, 32) ?? null()) == "newA"
+        assert vt_string(h, object_key_at(h, bb, 32) ?? null()) == "newB"
+
