@@ -320,3 +320,53 @@ test "parser BOM handling and terminal state" {
             _ => assert false,
         }
 
+        // Partial BOM at EOF behaves like empty input in jq.
+        let p2 = Parser.new()
+        p2.feed(b"\xef")
+        p2.finish()
+        match p2.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        let p3 = Parser.new()
+        p3.feed(b"\xef\xbb")
+        p3.finish()
+        match p3.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        let p4 = Parser.new()
+        p4.feed(b"\xef\xbb\xbf")
+        p4.finish()
+        match p4.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
+        // Malformed BOM across a split (EF BB then 1).
+        let p5 = Parser.new()
+        p5.feed(b"\xef\xbb")
+        match p5.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p5.feed(b"1")
+        match p5.next(mut h) {
+            .Error(e) => {
+                assert e.message == "Malformed BOM"
+                assert e.jq_message() == "Malformed BOM"
+                assert !e.has_position && e.offset == 2
+            }
+            _ => assert false,
+        }
+        // Error is terminal: later next returns Eof and feeds are ignored.
+        p5.feed(b"2")
+        match p5.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        match p5.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
