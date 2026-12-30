@@ -1,0 +1,60 @@
+/// UTF-8 decoding, validation, sanitization and codepoint helpers.
+///
+/// Mirrors jq 1.8.2's `jv_unicode.c` exactly: `next` consumes invalid byte
+/// sequences the same way `jvp_utf8_next` does, and `sanitize_into` emits one
+/// U+FFFD per invalid sequence. All strings created through `bj.value` are
+/// valid UTF-8; these helpers are also useful for raw input handling.
+namespace bj.value.utf8
+
+@derive(Copy, Eq, Show)
+pub struct Decoded {
+    /// Unicode scalar value, or -1 when the sequence was invalid.
+    pub codepoint: i32
+    /// Byte offset of the next sequence (== len when a truncated sequence ran
+    /// to the end of input).
+    pub next: u64
+}
+
+/// Decodes one sequence starting at byte offset `at`, exactly like
+/// `jvp_utf8_next`: invalid lead/continuation bytes consume one byte,
+/// truncated sequences consume the remaining bytes, and a bad continuation
+/// stops after the valid prefix.
+pub fn next(bytes: [u8], at: u64) -> Option<Decoded> {
+    let len = bytes.len()
+    if at >= len {
+        return .None
+    }
+    let first = bytes[at]
+    if (first & 0x80) == 0 {
+        return .Some(Decoded { codepoint: first.to_i32(), next: at + 1 })
+    }
+    let seq_len: u64 = if first >= 0xC2 && first <= 0xDF {
+        2
+    } else if first >= 0xE0 && first <= 0xEF {
+        3
+    } else if first >= 0xF0 && first <= 0xF4 {
+        4
+    } else {
+        0
+    }
+    if seq_len == 0 {
+        return .Some(Decoded { codepoint: -1, next: at + 1 })
+    }
+    let remaining = len - at
+    if seq_len > remaining {
+        return .Some(Decoded { codepoint: -1, next: len })
+    }
+    let mask: u8 = if seq_len == 2 {
+        0x1F
+    } else if seq_len == 3 {
+        0x0F
+    } else {
+        0x07
+    }
+    let cp: i32 = (first & mask).to_i32()
+    let consumed: u64 = seq_len
+    let i: u64 = 1
+    while i < seq_len {
+        let ch = bytes[at + i]
+        if ch < 0x80 || ch > 0xBF {
+            cp = -1
