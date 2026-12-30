@@ -107,3 +107,67 @@ test "block_take_imports consumes leading MODULEMETA and DEPS" {
         assert bj.jq.ops.dump_compact(consts.heap, e1) ==
             "{\"is_data\":false,\"relpath\":\"z\"}"
 
+        let r2 = bj.jq.parse.parse_str("module {a:1}; .", "<top-level>")
+        assert r2.is_ok()
+        let arena2 = r2.arena
+        let consts2 = r2.consts
+        let body2 = r2.program
+        let slot2 = match block_take_imports(mut arena2, mut body2, mut consts2) {
+            .Ok(s) => s,
+            .Err(_) => bj.jq.ir.NONE,
+        }
+        let arr2 = consts2.const_val(slot2) ?? bj.value.Val.Null
+        assert bj.value.kind(arr2) == .Array
+        assert (bj.value.array_len(consts2.heap, arr2) ?? 0) == 0
+        assert bj.jq.ir.inst_op(arena2, body2.first) == .Top
+    }
+}
+
+test "gen_cbinding prepends CLOSURE_CREATE_C entries in order" {
+    let arena = bj.jq.ir.IrArena.new()
+    let names: [str; 2] = ["alpha", "beta"]
+    let nargs: [i32; 2] = [2, 3]
+    let b = gen_cbinding(mut arena, names, nargs, bj.jq.ir.gen_noop())
+    assert b.first != bj.jq.ir.NONE
+    assert bj.jq.ir.inst_op(arena, b.first) == .ClosureCreateC
+    assert bj.jq.ir.inst_symbol(arena, b.first) == "beta"
+    assert bj.jq.ir.inst_nformals(arena, b.first) == 2
+    let second = bj.jq.ir.inst_next(arena, b.first)
+    assert second == b.last
+    assert bj.jq.ir.inst_symbol(arena, second) == "alpha"
+    assert bj.jq.ir.inst_nformals(arena, second) == 1
+    assert bj.jq.ir.inst_any_unbound(arena, b.first) == 0
+    assert bj.jq.ir.inst_bound_by(arena, b.first) == bj.jq.ir.NONE
+}
+
+test "block_drop_unreferenced prunes unreferenced defs transitively" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let r = bj.jq.parse.parse_library_str(
+            "def foo: 1; def b: 2; def a: b; def dead: 3;",
+            "lib.jq",
+        )
+        assert r.is_ok()
+        let arena = r.arena
+        let consts = r.consts
+        let errors = bj.jq.locfile.CompileErrors.new()
+        // Bind library defs among themselves first (load_library does this).
+        let lib = block_bind_self(mut arena, r.program, bj.jq.ir.OP_IS_CALL_PSEUDO)
+        let main = bj.jq.parse.parse_into(
+            mut arena,
+            mut consts,
+            mut errors,
+            bj.jq.locfile.LocFile.from_str("<top-level>", "a"),
+            false,
+            0,
+        )
+        let bound_main = block_bind_library(mut arena, lib, main, bj.jq.ir.OP_IS_CALL_PSEUDO, "")
+        let combined = bj.jq.ir.block_join(mut arena, lib, bound_main)
+        let dropped = block_drop_unreferenced(mut arena, combined)
+        let funcs = block_list_funcs(arena, dropped, false)
+        assert funcs.len() == 2
+        assert (funcs.get_cloned(0) ?? "") == "b/0"
+        assert (funcs.get_cloned(1) ?? "") == "a/0"
+        assert errors.is_empty()
+    }
+}
+
