@@ -497,3 +497,64 @@ test "parser depth limit matches jq stack counting" {
             _ => assert false,
         }
 
+        let in4 = pt_nested_object_input(5001)
+        let p4 = Parser.new()
+        p4.feed(in4.view_of())
+        p4.finish()
+        match p4.next(mut h) {
+            .Error(e) => {
+                assert e.message == "Exceeds depth limit for parsing"
+                assert e.jq_message() == "Exceeds depth limit for parsing at line 1, column 25001"
+                assert e.line == 1 && e.column == 25001 && !e.at_eof
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "parser large one-byte chunked string" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let p = Parser.new()
+        p.feed(b"\"")
+        match p.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        let i: u64 = 0
+        while i < 1000 {
+            p.feed(b"a")
+            match p.next(mut h) {
+                .NeedMore => {}
+                _ => assert false,
+            }
+            i += 1
+        }
+        p.feed(b"\"")
+        match p.next(mut h) {
+            .Value(v) => {
+                assert (bj.value.string_len(h, v) ?? 0) == 1000
+                match bj.value.string_bytes(h, v) {
+                    .Some(bytes) => {
+                        assert bytes.len() == 1000
+                        assert bytes[0] == 'a'
+                        assert bytes[999] == 'a'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p.finish()
+        match p.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+    }
+}
+
+
