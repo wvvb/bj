@@ -206,3 +206,55 @@ test "literal to f64 bits and special values" {
         assert fmt_number_value(h, lzero)? == "0E-1147483646"
         assert num_to_f64(h, lzero)? == 0.0
 
+        let huge1 = num_literal(mut h, b"1E+1000")?
+        let huge2 = num_literal(mut h, b"2E+1000")?
+        assert num_cmp(h, huge1, huge2)? == .Less
+        assert num_cmp(h, huge2, huge1)? == .Greater
+        let nan = std.f64.from_bits(0x7FF8000000000000)
+        assert num_cmp(h, num(nan), num(1.0))? == .Greater
+        assert num_cmp(h, num(1.0), num(nan))? == .Greater
+        assert num_cmp(h, num(nan), num(nan))? == .Greater
+        // literal compared with a native value uses the converted double
+        assert num_cmp(h, lbig, num(13911860366432392.0))? == .Equal
+        assert num_cmp(h, lbig, huge1)? == .Less
+    }
+}
+
+test "numeric abs/neg on native and literal special values" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let neg_zero = num_neg(mut h, num(0.0))?
+        match neg_zero {
+            .Num(x) => assert std.f64.to_bits(x) == 0x8000000000000000,
+            _ => assert false,
+        }
+        match num_abs(mut h, neg_zero)? {
+            .Num(x) => assert std.f64.to_bits(x) == 0x0,
+            _ => assert false,
+        }
+        let neg_inf = num_neg(mut h, num(std.f64.INFINITY))?
+        assert fmt_native_value(num_to_f64(h, neg_inf)?)? == "-1.7976931348623157e+308"
+        let pos_inf = num_abs(mut h, neg_inf)?
+        assert fmt_native_value(num_to_f64(h, pos_inf)?)? == "1.7976931348623157e+308"
+        let linf = num_literal(mut h, b"1e1000")?
+        let lminus = num_neg(mut h, linf)?
+        assert fmt_number_value(h, lminus)? == "-1E+1000"
+        assert fmt_number_value(h, num_abs(mut h, lminus)?)? == "1E+1000"
+        let lzero = num_literal(mut h, b"-0.0")?
+        assert fmt_number_value(h, num_neg(mut h, lzero)?)? == "0.0"
+        assert fmt_number_value(h, num_abs(mut h, lzero)?)? == "0.0"
+        // invalid non-numbers fail NotNumber rather than trap
+        let out = std.bytes.Bytes.new()
+        let r1 = try format_number(h, null(), mut out)
+        assert match r1 { .Err(e) => e == ValueError.NotNumber, .Ok(_) => false }
+        let r2 = try num_to_f64(h, null())
+        assert match r2 { .Err(e) => e == ValueError.NotNumber, .Ok(x) => x == 0.0 }
+        let r3 = try num_neg(mut h, null())
+        assert match r3 { .Err(e) => e == ValueError.NotNumber, .Ok(_) => false }
+        let r4 = try num_abs(mut h, null())
+        assert match r4 { .Err(e) => e == ValueError.NotNumber, .Ok(_) => false }
+        let r5 = try num_cmp(h, null(), num(1.0))
+        assert match r5 { .Err(e) => e == ValueError.NotNumber, .Ok(_) => false }
+    }
+}
+
