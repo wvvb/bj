@@ -284,3 +284,67 @@ test "linker home auto-include, home directory module and $$ORIGIN search" {
         let opts = lt_no_opts()
         assert lt_eval("fg", "null", opts) == "V:\"foobar\"|DONE"
 
+        std.sys.Env.Test.set("HOME", "/home2")
+        lt_dir("/home2/.jq")?
+        lt_write("/home2/.jq/g.jq", "def g: 1;\n")?
+        let opts2 = LinkOptions {
+            library_paths: default_search_list(),
+            jq_origin: .Some("/jqbin"),
+            prog_origin: .Some("/proj"),
+        }
+        let c2 = lt_compile("include \"g\"; g", opts2)
+        assert c2.is_ok()
+        assert lt_eval("include \"g\"; g", "null", opts2) == "V:1|DONE"
+
+        // $ORIGIN expansion relative to jq_origin.
+        lt_dir("/tools/bin")?
+        lt_dir("/tools/lib/jq")?
+        lt_write("/tools/lib/jq/e.jq", "def e: \"origin\";\n")?
+        let o3paths = Vec.new<str>()
+        o3paths.push("$$ORIGIN/../lib/jq")
+        let opts3 = LinkOptions {
+            library_paths: o3paths,
+            jq_origin: .Some("/tools/bin"),
+            prog_origin: .None,
+        }
+        let c3 = lt_compile("import \"e\" as e; e::e", opts3)
+        assert lt_all_msgs(c3) == ""
+        assert lt_eval("import \"e\" as e; e::e", "null", opts3) == "V:\"origin\"|DONE"
+
+        // HOME unset: default search records the expansion failure.
+        std.sys.Env.Test.unset("HOME")
+        let opts4 = LinkOptions {
+            library_paths: default_search_list(),
+            jq_origin: .None,
+            prog_origin: .None,
+        }
+        let c4 = lt_compile("import \"nope\" as x; 1", opts4)
+        assert !c4.is_ok()
+        assert lt_first_msg(c4) ==
+            "jq: error: module not found: nope (Could not expand ~/.jq. (Could not find home directory.))\n"
+    }
+}
+
+test "linker modulemeta through test runner and runtime attrs" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        lt_dir("/mods/c")?
+        lt_write("/mods/a.jq", "module {version:1.7};\ndef a: \"a\";\n")?
+        lt_write("/mods/c/c.jq", "module {whatever:null};\nimport \"a\" as foo;\nimport \"d\" as d {search:\"./\"};\nimport \"data\" as $$d;\ndef a: 0;\ndef c: 1;\n")?
+        lt_write("/mods/c/d.jq", "def meh: \"meh\";\n")?
+        lt_write("/mods/data.json", "{\"this\":\"is a test\",\"that\":\"is too\"}\n")?
+        let text = r#"get_search_list
+null
+["/mods"]
+
+modulemeta
+"c"
+{"whatever":null,"deps":[{"as":"foo","is_data":false,"relpath":"a"},{"search":"./","as":"d","is_data":false,"relpath":"d"},{"as":"d","is_data":true,"relpath":"data"}],"defs":["a/0","c/0"]}
+
+[get_jq_origin, get_prog_origin]
+null
+[]
+
+try ("nope" | modulemeta) catch .
+null
+"module not found: nope"
+
