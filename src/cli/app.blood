@@ -432,3 +432,65 @@ priv fn append_result_with_scratch(
             match bj.value.string_bytes(h, v) {
                 .Some(bytes) => {
                     if cfg.raw_output0 && bytes_have_nul(bytes) {
+                        return .Err(bj.cli.output.OutputError.NulInRawOutput0)
+                    }
+                    out.bytes.push_bytes(bytes)
+                }
+                .None => {}
+            }
+        }
+    } else {
+        match v {
+            .Null | .False => {
+                falsy = true
+            }
+            _ => {}
+        }
+        if cfg.seq {
+            out.bytes.push_byte(0x1e)
+        }
+        match (try bj.json.dump_colored_with_scratch(
+            h,
+            v,
+            cfg.print,
+            cfg.color,
+            cfg.palette,
+            mut out.scratch,
+            mut out.bytes,
+        )) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    if !no_lf {
+        out.bytes.push_byte('\n')
+    }
+    if cfg.raw_output0 {
+        out.bytes.push_byte(0)
+    }
+    .Ok(falsy)
+}
+
+priv fn process_value(
+    mut vm: bj.jq.vm.Vm,
+    mut heap: bj.value.Heap,
+    mut io: bj.jq.native.IoState,
+    value: bj.value.Val,
+    cfg: bj.cli.output.OutputConfig,
+    unbuffered: bool,
+    mut out: OutputBuffer,
+) -> i32 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    vm.start(value)
+    let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
+    let ret: i32 = JQ_OK_NO_OUTPUT
+    let running = true
+    while running {
+        let next = vm.next(mut heap, mut io)
+        let trace = vm.take_trace()
