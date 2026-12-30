@@ -275,3 +275,69 @@ def measure_workload(
             _, rss = run_timed(cmd, True)
         return total_ms / startup_n, rss
 
+    cmd = workload.real_args(binary)
+    return run_timed(cmd, want_rss)
+
+
+def host_info() -> dict:
+    info: dict = {
+        "platform": platform.platform(),
+        "system": platform.system(),
+        "release": platform.release(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "cpus": os.cpu_count(),
+    }
+
+    def sysctl(name: str) -> Optional[str]:
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", name], stderr=subprocess.DEVNULL, text=True
+            )
+            return out.strip()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+    if platform.system() == "Darwin":
+        try:
+            info["macos_version"] = subprocess.check_output(
+                ["sw_vers", "-productVersion"], stderr=subprocess.DEVNULL, text=True
+            ).strip()
+            info["macos_build"] = subprocess.check_output(
+                ["sw_vers", "-buildVersion"], stderr=subprocess.DEVNULL, text=True
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        brand = sysctl("machdep.cpu.brand_string")
+        if brand:
+            info["cpu_brand"] = brand
+        mem = sysctl("hw.memsize")
+        if mem and mem.isdigit():
+            info["memory_bytes"] = int(mem)
+    return info
+
+
+def list_datasets() -> list[dict]:
+    if not DATA_DIR.exists():
+        return []
+    out = []
+    for p in sorted(DATA_DIR.iterdir()):
+        if not p.is_file() or p.name.startswith("."):
+            continue
+        size = p.stat().st_size
+        out.append({"name": p.name, "bytes": size, "mb": size / 1_000_000})
+    return out
+
+
+def stats_from_ms(samples: list[float]) -> dict:
+    med = statistics.median(samples)
+    mad = statistics.median([abs(x - med) for x in samples])
+    stdev = statistics.stdev(samples) if len(samples) > 1 else 0.0
+    return {
+        "median_ms": med,
+        "min_ms": min(samples),
+        "max_ms": max(samples),
+        "mad_ms": mad,
+        "stdev_ms": stdev,
+    }
+
