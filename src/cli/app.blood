@@ -679,3 +679,54 @@ pub fn run(args: [str]) -> u8 needs {
         .Run => {}
     }
 
+    // main.c order: resolve tty/color + JQ_COLORS before program loading.
+    let color_mode = match opts.color_mode {
+        .Auto => bj.cli.output.ColorMode.Auto,
+        .Always => bj.cli.output.ColorMode.Always,
+        .Never => bj.cli.output.ColorMode.Never,
+    }
+    let stdout_tty = std.sys.Stdio.is_tty(1)
+    let stdin_tty = std.sys.Stdio.is_tty(0)
+    let color = bj.cli.output.resolve_color(color_mode, env_text("NO_COLOR"), stdout_tty)
+    let colors = bj.json.parse_jq_colors(env_text("JQ_COLORS"))
+    if !colors.ok {
+        write_stderr_text("Failed to set $$JQ_COLORS\n")
+    }
+    let palette = colors.palette
+
+    let program_opt = opts.program.clone()
+    if program_opt.is_none() && !opts.from_file && (!stdin_tty || !stdout_tty) {
+        program_opt = .Some(".")
+    }
+    let program_text = match program_opt {
+        .Some(p) => p,
+        .None => {
+            write_stderr_text(bj.cli.options.short_usage_text())
+            return 2
+        }
+    }
+
+    let source = std.bytes.Bytes.new()
+    let prog_origin = ""
+    if opts.from_file {
+        match bj.cli.input.load_raw_string(program_text) {
+            .Err(msg) => {
+                write_stderr_text("jq: ")
+                write_stderr_text(msg)
+                write_stderr_text("\n")
+                return 2
+            }
+            .Ok(data) => {
+                if str_has_nul(data) {
+                    write_stderr_text("jq: program file contains NUL bytes\n")
+                    return 2
+                }
+                source.push_str(data)
+                prog_origin = bj.jq.linker.jq_realpath(bj.jq.linker.dirname(program_text))
+            }
+        }
+    } else {
+        source.push_str(program_text)
+        prog_origin = bj.jq.linker.jq_realpath(".")
+    }
+
