@@ -220,16 +220,20 @@ int64_t bj_time_format_utc(const int32_t *fields, size_t nfields,
   if (memchr(fmt, '\0', fmt_len) == NULL) return -1;
   struct tm tm;
   bj_fill_tm(fields, nfields, &tm);
+  int64_t result = -1;
+  pthread_mutex_lock(&bj_time_lock);
   (void)bj_timegm(&tm);
   char *saved = NULL;
   int had = 0;
-  if (bj_save_tz(&saved, &had) != 0) return -1;
-  setenv("TZ", "UTC", 1);
-  tzset();
-  size_t n = strftime(out, out_len, fmt, &tm);
-  bj_restore_tz(saved, had);
-  if (n > (size_t)INT64_MAX) return -1;
-  return (int64_t)n;
+  if (bj_save_tz(&saved, &had) == 0) {
+    setenv("TZ", "UTC", 1);
+    tzset();
+    size_t n = strftime(out, out_len, fmt, &tm);
+    bj_restore_tz(saved, had);
+    if (n <= (size_t)INT64_MAX) result = (int64_t)n;
+  }
+  pthread_mutex_unlock(&bj_time_lock);
+  return result;
 }
 
 int64_t bj_time_format_local(const int32_t *fields, size_t nfields,
