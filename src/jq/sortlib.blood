@@ -271,3 +271,55 @@ pub fn group_by_impl(
     .Ok(bj.value.array_finish(mut h, outer))
 }
 
+priv fn minmax_by(
+    h: bj.value.Heap,
+    values: bj.value.Val,
+    keys: bj.value.Val,
+    is_min: bool,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(values) != .Array || bj.value.kind(keys) != .Array {
+        return .Err(bj.jq.native_util.type_error2(
+            h,
+            values,
+            keys,
+            "cannot be iterated over",
+        ))
+    }
+    let n = bj.value.array_len(h, values) ?? 0
+    let kn = bj.value.array_len(h, keys) ?? 0
+    if n != kn {
+        return .Err(bj.jq.native_util.type_error2(h, values, keys, "have wrong length"))
+    }
+    if n == 0 {
+        return .Ok(bj.value.Val.Null)
+    }
+    let ret = bj.value.array_get(h, values, 0) ?? bj.value.Val.Null
+    let retkey = bj.value.array_get(h, keys, 0) ?? bj.value.Val.Null
+    let i: u64 = 1
+    while i < n {
+        let item = bj.value.array_get(h, keys, i) ?? bj.value.Val.Null
+        let cmp = match (try bj.value.cmp(h, item, retkey)) {
+            .Ok(o) => o,
+            .Err(_) => return .Err("Comparison too deep"),
+        }
+        let replace = match cmp {
+            .Less => is_min,
+            .Equal => !is_min,
+            .Greater => !is_min,
+        }
+        if replace {
+            ret = bj.value.array_get(h, values, i) ?? bj.value.Val.Null
+            retkey = item
+        }
+        i += 1
+    }
+    .Ok(ret)
+}
+
+pub fn min_array(
+    h: bj.value.Heap,
+    input: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    minmax_by(h, input, input, true)
+}
+
