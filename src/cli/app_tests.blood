@@ -250,3 +250,67 @@ test "app append_result_with_scratch parity matrix and reuse" {
         assert out.bytes.view_of() == expected.view_of()
         assert at_same_result(r3, r4)
 
+        // Reuse one OutputBuffer/scratch for a multi-document stream.
+        let stream_cfg = bj.cli.output.OutputConfig {
+            print: bj.json.PrintOptions.compact(),
+            color: true,
+            palette: custom.clone(),
+            raw_output: false,
+            join_output: false,
+            raw_output0: false,
+            seq: false,
+        }
+        expected.clear()
+        out.bytes.clear()
+        let si: u64 = 0
+        while si < values.len() {
+            let v = values[si]
+            let ra = bj.cli.output.append_result(mut expected, h, v, stream_cfg)
+            let rb = append_result_with_scratch(mut out, h, v, stream_cfg)
+            assert out.bytes.view_of() == expected.view_of()
+            assert at_same_result(ra, rb)
+            si += 1
+        }
+        assert out.bytes.view_of() == expected.view_of()
+    }
+}
+
+test "app output buffer threshold, unbuffered, and final flush" {
+    provide { std.sys.Stdio.Capture } {
+        let out = OutputBuffer.new()
+        assert out.bytes.len() == 0
+        assert !out.failed
+
+        out.push_str("abc")
+        out.maybe_flush(false)
+        assert out.bytes.view_of() == b"abc"
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+
+        out.maybe_flush(true)
+        assert out.bytes.len() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "abc"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let unit = ""
+        let ui: u64 = 0
+        while ui < 1024 {
+            unit.push("x")
+            ui += 1
+        }
+        let k: u64 = 0
+        while k < 256 {
+            out.push_str(unit)
+            k += 1
+        }
+        assert out.bytes.len() == 262144
+        out.maybe_flush(false)
+        assert out.bytes.len() == 0
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 262144
+
+        std.sys.Stdio.Capture.clear_stdout()
+        out.push_str("tail")
+        out.flush()
+        assert out.bytes.len() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "tail"
+    }
+}
