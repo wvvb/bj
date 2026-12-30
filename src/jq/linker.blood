@@ -637,3 +637,67 @@ priv fn link_block(
                 let pi = frames.len() - 1
                 frames[pi].nerrors += result
                 if frames[pi].has_wait {
+                    if frames[pi].nerrors == 0 {
+                        let as_name = frames[pi].wait_as.clone()
+                        let newbk = bj.jq.bind.block_bind_library(
+                            mut arena,
+                            bound_def,
+                            frames[pi].bk,
+                            bj.jq.ir.OP_IS_CALL_PSEUDO,
+                            as_name,
+                        )
+                        frames[pi].bk = newbk
+                    }
+                    frames[pi].has_wait = false
+                }
+            }
+            continue
+        }
+        let dep = match (try frames[fi].deps.pop()) {
+            .Ok(d) => d,
+            .Err(_) => continue,
+        }
+        let DepMeta { relpath, as_name, is_data, raw, optional, search_missing, search_paths } = dep
+        let search = Vec.new<str>()
+        if search_missing {
+            search.push(".")
+            let bi2: u64 = 0
+            while bi2 < base_paths.len() {
+                search.push(base_paths.get_cloned(bi2) ?? "")
+                bi2 += 1
+            }
+        } else {
+            let si: u64 = 0
+            while si < search_paths.len() {
+                search.push(search_paths.get_cloned(si) ?? "")
+                si += 1
+            }
+        }
+        match validate_relpath(relpath) {
+            .Err(vmsg) => {
+                if optional {
+                    continue
+                }
+                errors.push("jq: error: ${vmsg}\n")
+                frames[fi].force_result = 1
+                frames[fi].deps.clear()
+                continue
+            }
+            .Ok(_) => {}
+        }
+        let suffix = if is_data { ".json" } else { ".jq" }
+        let resolved = match find_lib(relpath, search, suffix, jq_origin, frames[fi].origin) {
+            .Ok(p) => p,
+            .Err(emsg) => {
+                if optional {
+                    continue
+                }
+                errors.push("jq: error: ${emsg}\n")
+                frames[fi].force_result = 1
+                frames[fi].deps.clear()
+                continue
+            }
+        }
+        if is_data {
+            match load_data_slot(resolved, raw, mut pool) {
+                .Err(dmsg) => {
