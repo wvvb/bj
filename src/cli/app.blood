@@ -263,3 +263,41 @@ pub fn build_compile_args(
         ni += 1
     }
 
+    let pos_slots = Vec.new<u64>()
+    let pi: u64 = 0
+    while pi < opts.positional.len() {
+        let kind = opts.positional[pi].kind
+        let raw = opts.positional[pi].value.clone()
+        let slot: u64 = match kind {
+            .Str => {
+                let b = std.bytes.of_str(raw)
+                pool.add_string(b.view_of())
+            }
+            .Json => {
+                let b = std.bytes.of_str(raw)
+                match pool.add_json(b.view_of()) {
+                    .Ok(s) => s,
+                    .Err(_) => pool.add_null(),
+                }
+            }
+        }
+        pos_slots.push(slot)
+        pi += 1
+    }
+    let pos_slot = match pool.add_array_ids(pos_slots.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => pool.add_null(),
+    }
+    let named_slot = match pool.add_object_ids(user_names.view_of(), user_slots.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => pool.add_null(),
+    }
+    let args_keys = Vec.new<str>()
+    args_keys.push("positional")
+    args_keys.push("named")
+    let args_ids: [u64; 2] = [pos_slot, named_slot]
+    let args_slot = match pool.add_object_ids(args_keys.view_of(), args_ids) {
+        .Ok(s) => s,
+        .Err(_) => pool.add_null(),
+    }
+
