@@ -60,3 +60,66 @@ test "print string escaping raw and ascii" {
         dump(h, s_punct, PrintOptions.compact(), mut out)?
         assert out.view_of() == b"\"\\\"\\\\/\""
 
+        let s_utf8 = bj.value.string_from_bytes(mut h, b"\xC3\xA9\xE2\x82\xAC\xF0\x9F\x92\xA9")
+        out.clear()
+        dump(h, s_utf8, PrintOptions.compact(), mut out)?
+        assert out.view_of() == b"\"\xC3\xA9\xE2\x82\xAC\xF0\x9F\x92\xA9\""
+        out.clear()
+        dump(h, s_utf8, ascii_opts, mut out)?
+        assert out.view_of() == b"\"\\u00e9\\u20ac\\ud83d\\udca9\""
+
+        let s_bad = bj.value.string_from_bytes(mut h, b"a\x80b")
+        out.clear()
+        dump(h, s_bad, PrintOptions.compact(), mut out)?
+        assert out.view_of() == b"\"a\xEF\xBF\xBDb\""
+        out.clear()
+        dump(h, s_bad, ascii_opts, mut out)?
+        assert out.view_of() == b"\"a\\ufffdb\""
+
+        let s_nul = bj.value.string_from_bytes(mut h, b"a\x00b")
+        out.clear()
+        dump(h, s_nul, PrintOptions.compact(), mut out)?
+        assert out.view_of() == b"\"a\\u0000b\""
+    }
+}
+
+test "print scalars, numbers, append, and dump_string" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let out = std.bytes.Bytes.new()
+        let c = PrintOptions.compact()
+
+        dump(h, bj.value.Val.Null, c, mut out)?
+        assert out.view_of() == b"null"
+        out.clear()
+        dump(h, bj.value.Val.False, c, mut out)?
+        assert out.view_of() == b"false"
+        out.clear()
+        dump(h, bj.value.Val.True, c, mut out)?
+        assert out.view_of() == b"true"
+        out.clear()
+        dump(h, bj.value.num(std.f64.NAN), c, mut out)?
+        assert out.view_of() == b"null"
+        out.clear()
+        dump(h, bj.value.num(std.f64.INFINITY), c, mut out)?
+        assert out.view_of() == b"1.7976931348623157e+308"
+        out.clear()
+        dump(h, bj.value.num(std.f64.NEG_INFINITY), c, mut out)?
+        assert out.view_of() == b"-1.7976931348623157e+308"
+        out.clear()
+        dump(h, bj.value.num(-0.0), c, mut out)?
+        assert out.view_of() == b"-0"
+        out.clear()
+        dump(h, bj.value.num(0.1), c, mut out)?
+        assert out.view_of() == b"0.1"
+        out.clear()
+
+        let lit = bj.value.num_literal(mut h, b"1e1000")?
+        dump(h, lit, c, mut out)?
+        assert out.view_of() == b"1E+1000"
+        out.clear()
+        let big = bj.value.num_literal(mut h, b"13911860366432393")?
+        dump(h, big, c, mut out)?
+        assert out.view_of() == b"13911860366432393"
+        out.clear()
+
