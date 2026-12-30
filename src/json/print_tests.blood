@@ -372,3 +372,67 @@ test "color dump default palette, custom palette, pretty, sort, ascii" {
         dump_colored(h, complex, PrintOptions.compact(), true, custom, mut out)?
         assert out.view_of() == b"\x1b[6m[\x1b[0m\x1b[7m{\x1b[0m\x1b[8m\"a\"\x1b[0m\x1b[7m:\x1b[0m\x1b[3mtrue\x1b[0m\x1b[7m,\x1b[0m\x1b[8m\"b\"\x1b[0m\x1b[7m:\x1b[0m\x1b[2mfalse\x1b[0m\x1b[7m}\x1b[0m\x1b[6m,\x1b[0m\x1b[5m\"abc\"\x1b[0m\x1b[6m,\x1b[0m\x1b[4m123\x1b[0m\x1b[6m,\x1b[0m\x1b[1mnull\x1b[0m\x1b[6m]\x1b[0m"
 
+        // Pretty output with empty nested containers and indentation.
+        let nested = pr_parse_one(mut h, b"{\"b\":{\"z\":1,\"a\":[]},\"a\":{}}")
+        out.clear()
+        dump_colored(h, nested, PrintOptions.new(), true, def, mut out)?
+        assert out.view_of() == b"\x1b[1;39m{\x1b[0m\n  \x1b[1;34m\"b\"\x1b[0m\x1b[1;39m:\x1b[0m \x1b[1;39m{\x1b[0m\n    \x1b[1;34m\"z\"\x1b[0m\x1b[1;39m:\x1b[0m \x1b[0;39m1\x1b[0m\x1b[1;39m,\x1b[0m\n    \x1b[1;34m\"a\"\x1b[0m\x1b[1;39m:\x1b[0m \x1b[1;39m[]\x1b[0m\n  \x1b[1;39m}\x1b[0m\x1b[1;39m,\x1b[0m\n  \x1b[1;34m\"a\"\x1b[0m\x1b[1;39m:\x1b[0m \x1b[1;39m{}\x1b[0m\n\x1b[1;39m}\x1b[0m"
+
+        let ind0 = pr_parse_one(mut h, b"{\"a\":[1,2]}")
+        out.clear()
+        dump_colored(h, ind0, PrintOptions.from_indent(0), true, custom, mut out)?
+        assert out.view_of() == b"\x1b[7m{\x1b[0m\n\x1b[8m\"a\"\x1b[0m\x1b[7m:\x1b[0m \x1b[6m[\x1b[0m\n\x1b[4m1\x1b[0m\x1b[6m,\x1b[0m\n\x1b[4m2\x1b[0m\n\x1b[6m]\x1b[0m\n\x1b[7m}\x1b[0m"
+
+        out.clear()
+        dump_colored(h, ind0, PrintOptions.tabbed(), true, custom, mut out)?
+        assert out.view_of() == b"\x1b[7m{\x1b[0m\n\t\x1b[8m\"a\"\x1b[0m\x1b[7m:\x1b[0m \x1b[6m[\x1b[0m\n\t\t\x1b[4m1\x1b[0m\x1b[6m,\x1b[0m\n\t\t\x1b[4m2\x1b[0m\n\t\x1b[6m]\x1b[0m\n\x1b[7m}\x1b[0m"
+
+        // Sorted keys with colors.
+        let unsorted = pr_parse_one(mut h, b"{\"b\":1,\"a\":2}")
+        let sorted = PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: false }
+        out.clear()
+        dump_colored(h, unsorted, sorted, true, def, mut out)?
+        assert out.view_of() == b"\x1b[1;39m{\x1b[0m\x1b[1;34m\"a\"\x1b[0m\x1b[1;39m:\x1b[0m\x1b[0;39m2\x1b[0m\x1b[1;39m,\x1b[0m\x1b[1;34m\"b\"\x1b[0m\x1b[1;39m:\x1b[0m\x1b[0;39m1\x1b[0m\x1b[1;39m}\x1b[0m"
+
+        // ASCII escaping inside colored keys and strings.
+        let uni = pr_parse_one(mut h, b"{\"\xc3\xa9\":\"\xe2\x82\xac\"}")
+        let ascii_sorted = PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: true }
+        out.clear()
+        dump_colored(h, uni, ascii_sorted, true, def, mut out)?
+        assert out.view_of() == b"\x1b[1;39m{\x1b[0m\x1b[1;34m\"\\u00e9\"\x1b[0m\x1b[1;39m:\x1b[0m\x1b[0;32m\"\\u20ac\"\x1b[0m\x1b[1;39m}\x1b[0m"
+
+        // Empty color slot emits ESC [ m; reset is always ESC [ 0 m.
+        let colon_pal = parse_jq_colors(Option.Some(":")).palette
+        let nullv = bj.value.Val.Null
+        out.clear()
+        dump_colored(h, nullv, PrintOptions.compact(), true, colon_pal, mut out)?
+        assert out.view_of() == b"\x1b[mnull\x1b[0m"
+        let falsev = bj.value.Val.False
+        out.clear()
+        dump_colored(h, falsev, PrintOptions.compact(), true, colon_pal, mut out)?
+        assert out.view_of() == b"\x1b[0;39mfalse\x1b[0m"
+
+        // NaN recurses through jv_null() in jv_print.c: number color wraps
+        // an inner null color + "null" + reset, then the outer reset.
+        let nanv = bj.value.num(std.f64.NAN)
+        out.clear()
+        dump_colored(h, nanv, PrintOptions.compact(), true, def, mut out)?
+        assert out.view_of() == b"\x1b[0;39m\x1b[0;90mnull\x1b[0m\x1b[0m"
+        out.clear()
+        dump(h, nanv, PrintOptions.compact(), mut out)?
+        assert out.view_of() == b"null"
+
+        // Truecolor codes pass through verbatim.
+        let tc_pal = parse_jq_colors(Option.Some("38;2;255;173;173")).palette
+        out.clear()
+        dump_colored(h, nullv, PrintOptions.compact(), true, tc_pal, mut out)?
+        assert out.view_of() == b"\x1b[38;2;255;173;173mnull\x1b[0m"
+
+        // dump() stays uncolored and dump_string unchanged.
+        out.clear()
+        dump(h, complex, PrintOptions.compact(), mut out)?
+        assert out.view_of() == b"[{\"a\":true,\"b\":false},\"abc\",123,null]"
+        assert dump_string(h, bj.value.Val.True, PrintOptions.compact())? == "true"
+    }
+}
+
