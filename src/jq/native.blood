@@ -383,3 +383,67 @@ pub fn call(
             }
         }
         .Tojson => {
+            let s = bj.jq.ops.dump_compact(h, input)
+            out_value(bj.value.string_from_str(mut h, s))
+        }
+        .Fromjson => {
+            if bj.value.kind(input) != .String {
+                type_error_out(mut h, input, "only strings can be parsed")
+            } else {
+                match parse_json_sized(mut h, input) {
+                    .Ok(v) => out_value(v),
+                    .Err(e) => out_error_str(mut h, e),
+                }
+            }
+        }
+        .Tonumber => {
+            let k = bj.value.kind(input)
+            if k == .Number {
+                out_value(input)
+            } else if k == .String {
+                let (buf, has_nul) = copy_and_nul(h, input)
+                if has_nul {
+                    type_error_out(mut h, input, "cannot be parsed as a number")
+                } else {
+                    match (try bj.value.num_literal(mut h, buf.view_of())) {
+                        .Ok(v) => out_value(v),
+                        .Err(_) => type_error_out(mut h, input, "cannot be parsed as a number"),
+                    }
+                }
+            } else {
+                type_error_out(mut h, input, "cannot be parsed as a number")
+            }
+        }
+        .Toboolean => {
+            let k = bj.value.kind(input)
+            if k == .Boolean {
+                out_value(input)
+            } else if k == .String {
+                let (buf, has_nul) = copy_and_nul(h, input)
+                if !has_nul && bytes_eq_str(buf.view_of(), "true") {
+                    out_value(bj.value.Val.True)
+                } else if !has_nul && bytes_eq_str(buf.view_of(), "false") {
+                    out_value(bj.value.Val.False)
+                } else {
+                    type_error_out(mut h, input, "cannot be parsed as a boolean")
+                }
+            } else {
+                type_error_out(mut h, input, "cannot be parsed as a boolean")
+            }
+        }
+        .Keys => {
+            let k = bj.value.kind(input)
+            if k == .Object {
+                match bj.value.object_keys_sorted(h, input) {
+                    .Some(keys) => out_value(bj.value.array_from_slice(mut h, keys.view_of())),
+                    .None => type_error_out(mut h, input, "has no keys"),
+                }
+            } else if k == .Array {
+                let ob = bj.value.ArrayBuilder.new()
+                let n = bj.value.array_len(h, input) ?? 0
+                let i: u64 = 0
+                while i < n {
+                    bj.value.ArrayBuilder.push(mut ob, bj.value.num(i.to_f64()))
+                    i += 1
+                }
+                out_value(bj.value.array_finish(mut h, ob))
