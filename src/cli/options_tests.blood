@@ -687,3 +687,65 @@ test "options named args, duplicates and validation" {
         assert c2.kind == .Json
         assert c2.value == "1"
 
+        let dup_arity = ot_err(["--arg", "a", "x", "--arg"])
+        assert dup_arity.exit_code == 2
+        assert dup_arity.message == ot_die("jq: --arg takes two parameters (e.g. --arg varname value)\n")
+        let dup_arity2 = ot_err(["--arg", "a", "x", "--argjson", "a"])
+        assert dup_arity2.message == ot_die("jq: --argjson takes two parameters (e.g. --argjson varname text)\n")
+
+        let bad = ot_err(["--argjson", "x", "bad"])
+        assert bad.exit_code == 2
+        assert bad.message == ot_die("jq: invalid JSON text passed to --argjson\n")
+        let bad2 = ot_err(["--argjson", "x", "1 2"])
+        assert bad2.message == ot_die("jq: invalid JSON text passed to --argjson\n")
+        let bad3 = ot_err(["--argjson", "x", ""])
+        assert bad3.message == ot_die("jq: invalid JSON text passed to --argjson\n")
+        let bad4 = ot_err(["--argjson", "x", "[1,]"])
+        assert bad4.message == ot_die("jq: invalid JSON text passed to --argjson\n")
+        let bad5 = ot_err(["--argjson", "x", "1x"])
+        assert bad5.message == ot_die("jq: invalid JSON text passed to --argjson\n")
+
+        let reserved = ot_ok(["--arg", "ARGS", "x", "--arg", "JQ_BUILD_CONFIGURATION", "y"])
+        assert reserved.named.len() == 2
+        let r0 = reserved.named.get_cloned(0) ?? ot_named_const()
+        assert r0.name == "ARGS"
+        assert r0.value == "x"
+        let r1 = reserved.named.get_cloned(1) ?? ot_named_const()
+        assert r1.name == "JQ_BUILD_CONFIGURATION"
+        assert r1.value == "y"
+    }
+}
+
+test "options rawfile and slurpfile loading" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs } {
+        ot_dir("/f")?
+        ot_write("/f/good.txt", "line1\nline2\n")?
+        ot_write("/f/nul.bin", "a\x00b")?
+        ot_write_bytes("/f/raw.bin", b"abc\xff\xfe\n")?
+        ot_write("/f/empty", "")?
+        ot_write("/f/bad.json", "{\"a\":")?
+        ot_write("/f/vals.json", "1 2.50\n{\"b\":2,\"a\":1}\n")?
+        ot_write("/f/ws.json", " \n\t ")?
+        ot_dir("/f/adir")?
+
+        let r = ot_ok(["--rawfile", "x", "/f/good.txt", "-n"])
+        assert r.null_input
+        let rn = r.named.get_cloned(0) ?? ot_named_const()
+        assert rn.name == "x"
+        assert rn.kind == .RawFile
+        assert rn.value == "line1\nline2\n"
+
+        let rnul = ot_ok(["--rawfile", "x", "/f/nul.bin"])
+        let rnuln = rnul.named.get_cloned(0) ?? ot_named_const()
+        let nul_b = std.bytes.of_str(rnuln.value)
+        assert nul_b.view_of() == b"a\x00b"
+
+        let rbin = ot_ok(["--rawfile", "x", "/f/raw.bin"])
+        let rbinn = rbin.named.get_cloned(0) ?? ot_named_const()
+        let rbin_b = std.bytes.of_str(rbinn.value)
+        assert rbin_b.view_of() == b"abc\xEF\xBF\xBD\xEF\xBF\xBD\n"
+
+        let rempty = ot_ok(["--rawfile", "x", "/f/empty"])
+        let remptyn = rempty.named.get_cloned(0) ?? ot_named_const()
+        assert remptyn.value == ""
+
