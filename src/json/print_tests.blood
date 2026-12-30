@@ -1,0 +1,62 @@
+namespace bj.json
+
+priv fn pr_parse_one(mut h: bj.value.Heap, input: [u8]) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    p.feed(input)
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn pr_nest_arrays(mut h: bj.value.Heap, n: u64) -> bj.value.Val {
+    let cur = bj.value.num(0.0)
+    let i: u64 = 0
+    while i < n {
+        let one: [bj.value.Val; 1] = [cur]
+        cur = bj.value.array_from_slice(mut h, one)
+        i += 1
+    }
+    cur
+}
+
+test "print options constructors and fields" {
+    let o = PrintOptions.new()
+    assert o.pretty && o.indent == 2 && !o.tab && !o.sort_keys && !o.ascii_only
+    let c = PrintOptions.compact()
+    assert !c.pretty && c.indent == 2 && !c.tab && !c.sort_keys && !c.ascii_only
+    let t = PrintOptions.tabbed()
+    assert t.pretty && t.tab && !t.sort_keys && !t.ascii_only
+    let ti = PrintOptions.from_indent(-1)
+    assert ti.pretty && ti.tab
+    let t8 = PrintOptions.from_indent(8)
+    assert t8.pretty && t8.tab
+    let s0 = PrintOptions.from_indent(0)
+    assert s0.pretty && !s0.tab && s0.indent == 0
+    let s7 = PrintOptions.from_indent(7)
+    assert s7.pretty && !s7.tab && s7.indent == 7
+    let s3 = PrintOptions.from_indent(3)
+    assert s3.pretty && !s3.tab && s3.indent == 3
+}
+
+test "print string escaping raw and ascii" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let ascii_opts = PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: false, ascii_only: true }
+
+        let s_controls = bj.value.string_from_bytes(mut h, b"\x00\x01\x1f\x7f")
+        let out = std.bytes.Bytes.new()
+        dump(h, s_controls, PrintOptions.compact(), mut out)?
+        assert out.view_of() == b"\"\\u0000\\u0001\\u001f\\u007f\""
+
+        let s_named = bj.value.string_from_bytes(mut h, b"\x08\x09\x0a\x0c\x0d")
+        out.clear()
+        dump(h, s_named, PrintOptions.compact(), mut out)?
+        assert out.view_of() == b"\"\\b\\t\\n\\f\\r\""
+
+        let s_punct = bj.value.string_from_bytes(mut h, b"\"\\/")
+        out.clear()
+        dump(h, s_punct, PrintOptions.compact(), mut out)?
+        assert out.view_of() == b"\"\\\"\\\\/\""
+
