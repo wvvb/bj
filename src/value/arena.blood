@@ -1348,3 +1348,74 @@ priv fn obj_chunk_entry(h: Heap, cid: u64, slot: u64) -> Entry {
     }
 }
 
+priv fn obj_chunk_id(h: Heap, node: ObjectNode, c: u64) -> u64 {
+    let chunks = (node.len + CHUNK_SIZE - 1) / CHUNK_SIZE
+    if chunks <= DIR_FANOUT {
+        h.obj_dirs.get_cloned(node.dir_off + c) ?? DIR_EMPTY
+    } else {
+        let group = c / DIR_FANOUT
+        let leaf = h.obj_dirs.get_cloned(node.dir_off + group) ?? DIR_EMPTY
+        if leaf == DIR_EMPTY {
+            return DIR_EMPTY
+        }
+        h.obj_dirs.get_cloned(leaf + (c % DIR_FANOUT)) ?? DIR_EMPTY
+    }
+}
+
+priv fn object_entry_rel(h: Heap, node: ObjectNode, rel: u64) -> Entry {
+    if !node.chunked {
+        return entry_at(h, node.entry_off + rel)
+    }
+    let c = rel / CHUNK_SIZE
+    let slot = rel % CHUNK_SIZE
+    let cid = obj_chunk_id(h, node, c)
+    obj_chunk_entry(h, cid, slot)
+}
+
+// Fills valid hashes for flat entries that may have been created hashless
+// (small indexless objects). Callers must ensure this before building an index
+// or promoting entries into a chunked object.
+priv fn hash_flat_entries(mut h: Heap, entry_off: u64, len: u64) {
+    let j: u64 = 0
+    while j < len {
+        let e = entry_at(h, entry_off + j)
+        h.obj_entries[entry_off + j].hash = hash_bytes(h, str_bytes_or_empty(h, e.key))
+        j += 1
+    }
+}
+
+// Callers must ensure entries have valid hashes whenever an index is created
+// (len > HASH_THRESHOLD).
+priv fn build_object_index(mut h: Heap, entry_off: u64, len: u64) -> (u64, u64) {
+    if len <= HASH_THRESHOLD {
+        return (0, 0)
+    }
+    let buckets: u64 = 32
+    let want = len * 2
+    while buckets < want {
+        buckets = buckets * 2
+    }
+    let index_off = h.obj_index.len()
+    let i: u64 = 0
+    while i < buckets {
+        h.obj_index.push(INDEX_EMPTY)
+        i += 1
+    }
+    let mask = buckets - 1
+    let j: u64 = 0
+    while j < len {
+        let e = entry_at(h, entry_off + j)
+        let bucket = e.hash & mask
+        loop {
+            let slot = index_at(h, index_off + bucket)
+            if slot == INDEX_EMPTY {
+                h.obj_index[index_off + bucket] = j
+                break
+            }
+            bucket = (bucket + 1) & mask
+        }
+        j += 1
+    }
+    (index_off, buckets)
+}
+
