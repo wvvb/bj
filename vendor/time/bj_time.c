@@ -38,6 +38,9 @@
 #define BJ_TIME_HAVE_TIMEGM 1
 #endif
 
+/* Serializes all shim calls that depend on process-global TZ or locale state. */
+static pthread_mutex_t bj_time_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static char *bj_env_copy(const char *name) {
   const char *v = getenv(name);
   if (v == NULL) {
