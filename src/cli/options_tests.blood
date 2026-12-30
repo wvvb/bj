@@ -749,3 +749,67 @@ test "options rawfile and slurpfile loading" {
         let remptyn = rempty.named.get_cloned(0) ?? ot_named_const()
         assert remptyn.value == ""
 
+        let s = ot_ok(["--slurpfile", "y", "/f/vals.json"])
+        assert s.named.len() == 1
+        let sn = s.named.get_cloned(0) ?? ot_named_const()
+        assert sn.name == "y"
+        assert sn.kind == .SlurpFile
+        assert sn.value == "[1,2.50,{\"b\":2,\"a\":1}]"
+
+        let se = ot_ok(["--slurpfile", "y", "/f/empty", "--slurpfile", "z", "/f/ws.json"])
+        assert se.named.len() == 2
+        let sen = se.named.get_cloned(0) ?? ot_named_const()
+        assert sen.value == "[]"
+        let sez = se.named.get_cloned(1) ?? ot_named_const()
+        assert sez.value == "[]"
+
+        let dup = ot_ok(["--rawfile", "x", "/f/good.txt", "--rawfile", "x", "/f/missing"])
+        assert dup.named.len() == 1
+        let dupn = dup.named.get_cloned(0) ?? ot_named_const()
+        assert dupn.value == "line1\nline2\n"
+
+        let dup2 = ot_ok(["--slurpfile", "x", "/f/vals.json", "--slurpfile", "x", "/f/missing"])
+        assert dup2.named.len() == 1
+        let dup2n = dup2.named.get_cloned(0) ?? ot_named_const()
+        assert dup2n.kind == .SlurpFile
+        assert dup2n.value == "[1,2.50,{\"b\":2,\"a\":1}]"
+
+        let cross = ot_ok(["--arg", "x", "hi", "--rawfile", "x", "/f/missing"])
+        assert cross.named.len() == 1
+        let crossn = cross.named.get_cloned(0) ?? ot_named_const()
+        assert crossn.kind == .Str
+        assert crossn.value == "hi"
+
+        let cross2 = ot_ok(["--rawfile", "x", "/f/good.txt", "--argjson", "x", "{bad"])
+        assert cross2.named.len() == 1
+        let cross2n = cross2.named.get_cloned(0) ?? ot_named_const()
+        assert cross2n.kind == .RawFile
+
+        let arity_raw = ot_err(["--arg", "a", "b", "--rawfile"])
+        assert arity_raw.message == ot_die("jq: --rawfile takes two parameters (e.g. --rawfile varname filename)\n")
+        let arity_sl = ot_err(["--arg", "a", "b", "--slurpfile", "x"])
+        assert arity_sl.message == ot_die("jq: --slurpfile takes two parameters (e.g. --slurpfile varname filename)\n")
+
+        let miss = ot_err(["--rawfile", "x", "/f/missing"])
+        assert miss.exit_code == 2
+        assert miss.message == "jq: Bad JSON in --rawfile x /f/missing: Could not open /f/missing: No such file or directory\n"
+
+        let miss_s = ot_err(["--slurpfile", "x", "/f/missing"])
+        assert miss_s.exit_code == 2
+        assert miss_s.message == "jq: Bad JSON in --slurpfile x /f/missing: Could not open /f/missing: No such file or directory\n"
+
+        let dir_e = ot_err(["--rawfile", "x", "/f/adir"])
+        assert dir_e.exit_code == 2
+        assert dir_e.message == "jq: Bad JSON in --rawfile x /f/adir: Could not open /f/adir: It's a directory\n"
+
+        let bad_s = ot_err(["--slurpfile", "x", "/f/bad.json"])
+        assert bad_s.exit_code == 2
+        assert bad_s.message == "jq: Bad JSON in --slurpfile x /f/bad.json: Unfinished JSON term at EOF at line 1, column 5\n"
+    }
+}
+
+test "options library paths realpath" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs } {
+        ot_dir("/m1/sub")?
+        ot_dir("/m2")?
+
