@@ -436,3 +436,68 @@ test "color dump default palette, custom palette, pretty, sort, ascii" {
     }
 }
 
+test "color dump wraps deep skip marker using skipped value kind color" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let depth: u64 = 10001
+        let v = pr_nest_arrays(mut h, depth)
+        let out = std.bytes.Bytes.new()
+        dump_colored(h, v, PrintOptions.compact(), true, default_palette(), mut out)?
+        let exp = std.bytes.Bytes.with_capacity(depth * 34 + 64)
+        let i: u64 = 0
+        while i < depth {
+            exp.push_bytes(b"\x1b[1;39m[\x1b[0m")
+            i += 1
+        }
+        exp.push_bytes(b"\x1b[0;39m<skipped: too deep>\x1b[0m")
+        i = 0
+        while i < depth {
+            exp.push_bytes(b"\x1b[1;39m]\x1b[0m")
+            i += 1
+        }
+        assert out.view_of() == exp.view_of()
+    }
+}
+
+test "print sorted wide and nested objects" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let out = std.bytes.Bytes.new()
+        let sorted = PrintOptions {
+            pretty: false,
+            indent: 2,
+            tab: false,
+            sort_keys: true,
+            ascii_only: false,
+        }
+
+        let wide = pr_parse_one(
+            mut h,
+            b"{\"k9\":0,\"k1\":1,\"k10\":2,\"k2\":3,\"k19\":4,\"k3\":5,\"k18\":6,\"k4\":7,\"k17\":8,\"k5\":9,\"k16\":10,\"k6\":11,\"k15\":12,\"k7\":13,\"k14\":14,\"k8\":15,\"k13\":16,\"k11\":17,\"k12\":18,\"k00\":19}",
+        )
+        dump(h, wide, sorted, mut out)?
+        assert out.to_str()? ==
+            r#"{"k00":19,"k1":1,"k10":2,"k11":17,"k12":18,"k13":16,"k14":14,"k15":12,"k16":10,"k17":8,"k18":6,"k19":4,"k2":3,"k3":5,"k4":7,"k5":9,"k6":11,"k7":13,"k8":15,"k9":0}"#
+
+        let nested = pr_parse_one(
+            mut h,
+            b"{\"b\":{\"z\":1,\"a\":2,\"m\":{\"q\":3,\"p\":4}},\"a\":{\"y\":5,\"b\":6}}",
+        )
+        out.clear()
+        dump(h, nested, sorted, mut out)?
+        assert out.to_str()? == r#"{"a":{"b":6,"y":5},"b":{"a":2,"m":{"p":4,"q":3},"z":1}}"#
+
+        let nested_pretty = PrintOptions {
+            pretty: true,
+            indent: 1,
+            tab: false,
+            sort_keys: true,
+            ascii_only: false,
+        }
+        out.clear()
+        dump(h, nested, nested_pretty, mut out)?
+        assert out.to_str()? ==
+            "{\n \"a\": {\n  \"b\": 6,\n  \"y\": 5\n },\n \"b\": {\n  \"a\": 2,\n  \"m\": {\n   \"p\": 4,\n   \"q\": 3\n  },\n  \"z\": 1\n }\n}"
+    }
+}
+
