@@ -1142,3 +1142,62 @@ priv fn stream_token(mut p: Parser, mut h: bj.value.Heap, ch: u8) -> Option<Pars
         if p.last_seen == LastSeen.Comma {
             return .Some(parse_error(p, "Expected another key:value pair", false))
         }
+        let top = path_top_elem(p)
+        match top {
+            PathElem.Index(_) => {
+                return .Some(parse_error(p, "Unmatched '}' in the middle of an array", false))
+            }
+            _ => {}
+        }
+        let k_is_string = match top {
+            PathElem.Key(_) => true,
+            _ => false,
+        }
+        let was_open_object = p.last_seen == LastSeen.OpenObject
+        let had_next = p.have_next
+        if had_next {
+            if !k_is_string {
+                return .Some(parse_error(p, "Objects must consist of key:value pairs", false))
+            }
+            p.out_path = path_copy(p.path)
+            p.out_kind = 3
+            p.out_val = p.next_val
+            p.have_next = false
+            p.next_val = bj.value.Val.Null
+        } else {
+            if p.last_seen == LastSeen.Colon {
+                return .Some(parse_error(p, "Missing value in key:value pair", false))
+            }
+            if p.last_seen == LastSeen.Comma {
+                return .Some(parse_error(p, "Expected another key-value pair", false))
+            }
+            if p.last_seen == LastSeen.OpenArray {
+                return .Some(parse_error(p, "Unmatched '}' in the middle of an array", false))
+            }
+            if p.last_seen != LastSeen.Value && !was_open_object {
+                return .Some(parse_error(p, "Unmatched '}'", false))
+            }
+            if !was_open_object {
+                p.out_path = path_copy(p.path)
+                p.out_kind = 1
+            }
+        }
+        let n = p.path.len()
+        p.path.truncate(n - 1)
+        p.have_next = false
+        p.next_val = bj.value.Val.Null
+        if was_open_object {
+            p.out_path = path_copy(p.path)
+            p.out_kind = 2
+            p.out_val = bj.value.object_new(mut h)
+        }
+        if p.path.len() == 0 {
+            p.last_seen = LastSeen.None
+        } else {
+            p.last_seen = LastSeen.Value
+        }
+        return .None
+    }
+    .None
+}
+
