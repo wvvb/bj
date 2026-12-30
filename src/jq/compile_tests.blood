@@ -55,3 +55,69 @@ priv fn ct_first_code(prog: bj.jq.bytecode.Program) -> u16 {
     }
 }
 
+test "compile basic constant" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let r = ct_compile("1")
+        assert r.is_ok()
+        assert r.error_count() == 0
+        assert bj.jq.bytecode.dump_disassembly(r.program, 0) ==
+            "0000 TOP\n0001 LOADK 1\n0003 RET\n"
+    }
+}
+
+test "compile identity" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let r = ct_compile(".")
+        assert r.is_ok()
+        assert bj.jq.bytecode.dump_disassembly(r.program, 0) ==
+            "0000 TOP\n0001 RET\n"
+    }
+}
+
+test "TCO rewrites recursive tail calls to TAIL_CALL_JQ" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        assert ct_disasm("def f: if . then f else . end; f") ==
+            "0000 TOP\n0001 CALL_JQ f:0\n0005 RET\nf:0:\n  0000 DUP\n  0001 DUP\n  0002 POP\n  0003 JUMP_F 0012\n  0005 POP\n  0006 TAIL_CALL_JQ f:0^1\n  0010 JUMP 0013\n  0012 POP\n  0013 RET\n"
+        // Root-level call with level 0 must stay CALL_JQ.
+        assert ct_disasm("def f: .; f") ==
+            "0000 TOP\n0001 CALL_JQ f:0\n0005 RET\nf:0:\n  0000 RET\n"
+        // Argument closure at level 0 blocks TCO even though callee is outer.
+        assert ct_disasm("def f(x): x; def h: f(.); h") ==
+            "0000 TOP\n0001 CALL_JQ h:1\n0005 RET\nf:0:\n  [params: x]\n  0000 CALL_JQ x:0\n  0004 RET\nh:1:\n  0000 CALL_JQ f:0^1 @lambda:0\n  0006 RET\n  @lambda:0:\n    0000 RET\n"
+        // Call not followed by RET (subexpression) is not a tail call.
+        assert ct_disasm("def f: 1 + f; f") ==
+            "0000 TOP\n0001 CALL_JQ f:0\n0005 RET\nf:0:\n  0000 SUBEXP_BEGIN\n  0001 CALL_JQ f:0^1\n  0005 SUBEXP_END\n  0006 PUSHK_UNDER 1\n  0008 CALL_BUILTIN _plus\n  0011 RET\n"
+    }
+}
+
+test "optimize_program handles shallow tails, jump chains and level-0 blocks" {
+    let call0 = bj.jq.bytecode.op_code(.CallJq)
+    let tail0 = bj.jq.bytecode.op_code(.TailCallJq)
+    let ret0 = bj.jq.bytecode.op_code(.Ret)
+    let jump0 = bj.jq.bytecode.op_code(.Jump)
+    let pop0 = bj.jq.bytecode.op_code(.Pop)
+
+    // CALL_JQ (level 1) followed directly by RET -> TAIL_CALL_JQ.
+    let c1 = Vec.new<u16>()
+    c1.push(call0)
+    c1.push(0)
+    c1.push(1)
+    c1.push(4096)
+    c1.push(ret0)
+    let p1 = ct_prog_with_code(move c1)
+    optimize_program(mut p1)
+    assert ct_first_code(p1) == tail0
+
+    // CALL_JQ followed by JUMP -> RET (forward) -> TAIL_CALL_JQ.
+    let c2 = Vec.new<u16>()
+    c2.push(call0)
+    c2.push(0)
+    c2.push(1)
+    c2.push(4096)
+    c2.push(jump0)
+    c2.push(0)
+    c2.push(ret0)
+    let p2 = ct_prog_with_code(move c2)
+    optimize_program(mut p2)
+    assert ct_first_code(p2) == tail0
+
