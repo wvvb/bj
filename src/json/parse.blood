@@ -313,3 +313,72 @@ priv fn parse_error_resync(p: Parser, move msg: str, at_eof: bool) -> ParseError
     }
 }
 
+/// Drops consumed input bytes once they dominate the buffer, retaining
+/// capacity for the common case where the whole buffer was consumed.
+priv fn compact_buf(mut p: Parser) {
+    if p.head == 0 {
+        return
+    }
+    if p.head >= p.input.len() {
+        p.input.clear()
+        p.head = 0
+    } else if p.head >= 4096 && p.head >= p.input.len() - p.head {
+        p.input.consume(p.head)
+        p.head = 0
+    }
+}
+
+/// Consumes UTF-8 BOM bytes available at the stream start. Returns false when
+/// a prefix of the BOM was followed by a mismatching byte.
+priv fn strip_bom(mut p: Parser) -> bool {
+    let ok = true
+    while ok && p.bom < 3 && p.head < p.input.len() {
+        let b = p.input.view_of()[p.head]
+        let want: u8 = if p.bom == 0 {
+            0xEF
+        } else if p.bom == 1 {
+            0xBB
+        } else {
+            0xBF
+        }
+        if b == want {
+            p.head += 1
+            p.offset += 1
+            p.bom += 1
+        } else if p.bom == 0 {
+            // No BOM in this document; leave the byte for normal scanning.
+            p.bom = 3
+        } else {
+            p.bom = BOM_STATE_MALFORMED
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_i32()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a' + 10).to_i32()
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A' + 10).to_i32()
+    } else {
+        -1
+    }
+}
+
+priv fn unhex4_at(tok: std.bytes.Bytes, at: u64) -> i32 {
+    let r: i32 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let n = hex_val(tok.byte(at + i))
+        if n < 0 {
+            return -1
+        }
+        r = (r << 4) | n
+        i += 1
+    }
+    r
+}
+
