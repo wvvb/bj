@@ -267,3 +267,57 @@ pub fn jv_has(
     .Err("Cannot check whether ${tname} has a ${kname} key")
 }
 
+/// Port of `jv_set`: auto-vivifies null into object/array, applies negative
+/// index normalization and jq's array size limits, supports array slice
+/// assignment (replacement must be an array), and returns exact error text.
+pub fn jv_set(
+    mut h: bj.value.Heap,
+    t: bj.value.Val,
+    k: bj.value.Val,
+    v: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let tk = bj.value.kind(t)
+    let kk = bj.value.kind(k)
+    if kk == .String && (tk == .Object || tk == .Null) {
+        let base = if tk == .Null { bj.value.object_new(mut h) } else { t }
+        return match (try bj.value.object_set(mut h, base, k, v)) {
+            .Ok(r) => .Ok(r),
+            .Err(_) => .Err("Object too big"),
+        }
+    }
+    if kk == .Number && (tk == .Array || tk == .Null) {
+        if bj.value.num_is_nan(h, k) {
+            return .Err("Cannot set array element at NaN index")
+        }
+        let idx = clamp_i32(num_value(h, k))
+        let base = if tk == .Null { bj.value.array_new(mut h) } else { t }
+        let len = (bj.value.array_len(h, base) ?? 0).to_i64()
+        let eff = if idx < 0 { idx + len } else { idx }
+        if eff < 0 {
+            return .Err("Out of bounds negative array index")
+        }
+        let off = bj.value.array_offset(h, base).to_i64()
+        if eff > MAX_ARRAY_INDEX_I - off {
+            return .Err("Array index too large")
+        }
+        return match (try bj.value.array_set(mut h, base, eff, v)) {
+            .Ok(r) => .Ok(r),
+            .Err(bj.value.ValueError.ArrayIndexOutOfBounds) => .Err("Out of bounds negative array index"),
+            .Err(bj.value.ValueError.ArrayIndexTooLarge) => .Err("Array index too large"),
+            .Err(_) => .Err("Array index too large"),
+        }
+    }
+    if kk == .Object && (tk == .Array || tk == .Null) {
+        let base = if tk == .Null { bj.value.array_new(mut h) } else { t }
+        let s = match parse_slice(mut h, base, k) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        if bj.value.kind(v) != .Array {
+            return .Err("A slice of an array can only be assigned another array")
+        }
+        let len = bj.value.array_len(h, base) ?? 0
+        let ilen = len.to_i64()
+        let start = if s.start < 0 {
+            0u64
+        } else if s.start > ilen {
