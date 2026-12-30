@@ -631,3 +631,65 @@ pub fn gen_op_targetlater(mut a: IrArena, op: Op) -> Block {
     inst_block(id)
 }
 
+/// Sets the branch target of single-instruction block `b` to `target.last`.
+pub fn inst_set_target(mut a: IrArena, b: Block, target: Block) {
+    if b.first != NONE {
+        a.insts[b.first].target = target.last
+    }
+}
+
+/// Alias matching compile.c's `inst_set_target` shorthand in task/API docs.
+pub fn set_target(mut a: IrArena, b: Block, target: Block) {
+    inst_set_target(mut a, b, target)
+}
+
+pub fn gen_subexp(mut a: IrArena, val: Block) -> Block {
+    if block_is_noop(val) {
+        return gen_op_simple(mut a, .Dup)
+    }
+    if block_is_single(val) && a.insts[val.first].op == .Loadk {
+        let cid = a.insts[val.first].constant
+        return gen_op_pushk_under(mut a, cid)
+    }
+    let start = gen_op_simple(mut a, .SubexpBegin)
+    let joined = block_join(mut a, start, val)
+    let end = gen_op_simple(mut a, .SubexpEnd)
+    block_join(mut a, joined, end)
+}
+
+pub fn gen_dictpair(mut a: IrArena, k: Block, v: Block) -> Block {
+    let out = gen_subexp(mut a, k)
+    block_append(mut a, mut out, gen_subexp(mut a, v))
+    block_append(mut a, mut out, gen_op_simple(mut a, .Insert))
+    out
+}
+
+pub fn gen_location(
+    mut a: IrArena,
+    loc: bj.jq.locfile.Location,
+    locfile_id: i64,
+    b: Block,
+) -> Block {
+    let cur = b.first
+    let limit = a.insts.len() + 1
+    let seen: u64 = 0
+    while cur != NONE && seen < limit {
+        if a.insts[cur].loc.start == -1 && a.insts[cur].loc.end == -1 {
+            a.insts[cur].loc = loc
+            a.insts[cur].locfile = locfile_id
+        }
+        cur = a.insts[cur].next
+        seen += 1
+    }
+    b
+}
+
+pub fn gen_both(mut a: IrArena, x: Block, y: Block) -> Block {
+    let jump = gen_op_targetlater(mut a, .Jump)
+    let fork = gen_op_target(mut a, .Fork, jump)
+    let c = block_join(mut a, fork, x)
+    let c2 = block_join(mut a, c, jump)
+    let c3 = block_join(mut a, c2, y)
+    inst_set_target(mut a, jump, c3)
+    c3
+}
