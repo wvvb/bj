@@ -771,3 +771,71 @@ pub fn hash_bytes(h: Heap, bytes: [u8]) -> u64 {
     std.crypto.siphash13(h.hash_k0, h.hash_k1, bytes)
 }
 
+priv fn string_eq_bytes(h: Heap, key: Val, bytes: [u8]) -> bool {
+    match string_bytes(h, key) {
+        .Some(kb) => kb == bytes,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arrays
+// ---------------------------------------------------------------------------
+
+priv fn array_node_at(h: Heap, idx: u64) -> Option<ArrayNode> {
+    match h.array_nodes.get_view(idx) {
+        .Some(n) => .Some(ArrayNode { backing: n.backing, start: n.start, len: n.len }),
+        .None => .None,
+    }
+}
+
+priv fn array_node_of(h: Heap, v: Val) -> ArrayNode {
+    match v {
+        .Arr(idx) => array_node_at(h, idx) ?? ArrayNode { backing: 0, start: 0, len: 0 },
+        _ => ArrayNode { backing: 0, start: 0, len: 0 },
+    }
+}
+
+priv fn backing_at(h: Heap, idx: u64) -> ArrayBacking {
+    match h.array_backings.get_view(idx) {
+        .Some(b) => ArrayBacking { off: b.off, len: b.len, cap: b.cap, layout: b.layout },
+        .None => ArrayBacking { off: 0, len: 0, cap: 0, layout: ArrayLayout.Flat },
+    }
+}
+
+priv fn array_grow_cap_for(need: u64) -> u64 {
+    let doubled = need * 2
+    if doubled < 8 { 8 } else { doubled }
+}
+
+priv fn array_alloc_grow(mut h: Heap, cap: u64) -> u64 {
+    let off = h.array_grow.len()
+    h.array_grow.reserve(cap)
+    let i: u64 = 0
+    while i < cap {
+        h.array_grow.push(Val.Null)
+        i += 1
+    }
+    off
+}
+
+priv fn array_alloc_chunk(mut h: Heap) -> u64 {
+    let id = h.array_chunks.len() / CHUNK_SIZE
+    let i: u64 = 0
+    while i < CHUNK_SIZE {
+        h.array_chunks.push(Val.Null)
+        i += 1
+    }
+    id
+}
+
+priv fn array_alloc_dir(mut h: Heap) -> u64 {
+    let off = h.array_dirs.len()
+    let i: u64 = 0
+    while i < DIR_FANOUT {
+        h.array_dirs.push(DIR_EMPTY)
+        i += 1
+    }
+    off
+}
+
