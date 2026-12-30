@@ -2799,3 +2799,50 @@ priv fn container_value(
     }
 }
 
+priv fn cannot_iterate_val(
+    mut heap: bj.value.Heap,
+    container: bj.value.Val,
+) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let kname = bj.value.type_name(container)
+    let d = bj.jq.ops.dump_trunc(heap, container, 30)
+    let msg = "Cannot iterate over ${kname} (${d})"
+    bj.value.string_from_str(mut heap, msg)
+}
+
+priv fn error_from_str(mut heap: bj.value.Heap, msg: str) -> Out {
+    .Err(bj.value.string_from_str(mut heap, msg))
+}
+
+priv fn eval_expr(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    id: u32,
+    input: bj.value.Val,
+) -> Out needs { bj.ffi.decnumber.DecNumber } {
+    let e = match plan.exprs.get_cloned(id.to_u64()) {
+        .Some(x) => x,
+        .None => return .Fallback,
+    }
+    match e {
+        .Identity => .One(input),
+        .Const { slot } => match materialize_const(mut s, mut heap, consts, slot) {
+            .Some(v) => .One(v),
+            .None => .Fallback,
+        },
+        .FieldStr { base, slot, opt } => {
+            let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
+            match bout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(bv) => {
+                    let kv = match materialize_const(mut s, mut heap, consts, slot) {
+                        .Some(v) => v,
+                        .None => return .Fallback,
+                    }
+                    match bj.jq.vops.jv_get(mut heap, bv, kv) {
+                        .Ok(v) => .One(v),
+                        .Err(msg) => {
+                            if opt {
