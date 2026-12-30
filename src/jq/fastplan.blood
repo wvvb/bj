@@ -2593,3 +2593,62 @@ priv fn call_callee_is_add(p: bj.jq.bytecode.Program, call: CallDecoded) -> bool
     }
 }
 
+priv fn match_root_collector_stream(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    start: u64,
+    ret: u64,
+    mut b: Build,
+) -> Option<PlanKind> {
+    if code_at(p, fid, start) != OP_DUP {
+        return .None
+    }
+    let cl = match collector_layout(p, fid, start) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let has_len = false
+    if cl.after_pc == ret {
+        has_len = false
+    } else if cl.after_pc + 3 == ret && code_at(p, fid, cl.after_pc) == OP_CALL_BUILTIN {
+        let info = match call_builtin_info(p, fid, cl.after_pc) {
+            .Some(x) => x,
+            .None => return .None,
+        };
+        if info.0 != 1 || info.1 != .Length {
+            return .None
+        }
+        has_len = true
+    } else {
+        return .None
+    }
+    let elen = b.exprs.len()
+    let olen = b.optional.len()
+    let alen = b.args.len()
+    let opts = ScanOpts { allow_each: true, x_var: .None }
+    let out = match scan_range(p, fid, mut b, cl.body_start, cl.body_end, opts) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if !out.each_seen {
+        // Tuple array literal; generic expression scanner owns it.
+        b.exprs.truncate(elen)
+        b.optional.truncate(olen)
+        b.args.truncate(alen)
+        return .None
+    }
+    let sp = split_select(b, out.expr)
+    if has_len {
+        if !sp.has || !expr_is_identity(b, sp.body) {
+            return .None
+        }
+        return .Some(PlanKind.CountWhere { opt: out.each_opt, pred: sp.pred })
+    }
+    .Some(PlanKind.MapCollect {
+        opt: out.each_opt,
+        has_select: sp.has,
+        pred: sp.pred,
+        body: sp.body,
+    })
+}
+
