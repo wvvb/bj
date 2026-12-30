@@ -370,3 +370,80 @@ test "parser BOM handling and terminal state" {
             _ => assert false,
         }
 
+        // A trailing literal error poisons the parser similarly.
+        let p6 = Parser.new()
+        p6.feed(b"1e")
+        p6.finish()
+        match p6.next(mut h) {
+            .Error(e) => {
+                assert e.message == "Invalid numeric literal"
+                assert e.at_eof
+            }
+            _ => assert false,
+        }
+        p6.feed(b"2")
+        match p6.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+    }
+}
+
+test "parser numeric quirks and string normalization" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+
+        assert pt_dump_input(mut h, b"01")?.view_of() == b"1"
+        assert pt_dump_input(mut h, b"+1")?.view_of() == b"1"
+        assert pt_dump_input(mut h, b".5")?.view_of() == b"0.5"
+        assert pt_dump_input(mut h, b"1.")?.view_of() == b"1"
+        assert pt_dump_input(mut h, b"1e1000")?.view_of() == b"1E+1000"
+        assert pt_dump_input(mut h, b"1\0x")?.view_of() == b"1"
+        assert pt_dump_input(mut h, b"NaN\0x")?.view_of() == b"null"
+        assert pt_dump_input(mut h, b"Infinity")?.view_of() == b"1.7976931348623157e+308"
+        assert pt_dump_input(mut h, b"-Infinity")?.view_of() == b"-1.7976931348623157e+308"
+        assert pt_dump_input(mut h, b"NaN")?.view_of() == b"null"
+
+        // Bare NaN from parsing is a native NaN value, not a literal.
+        let p = Parser.new()
+        p.feed(b"NaN")
+        p.finish()
+        match p.next(mut h) {
+            .Value(v) => {
+                assert bj.value.num_is_nan(h, v)
+                assert !bj.value.num_has_literal(v)
+            }
+            _ => assert false,
+        }
+
+        // Unpaired low surrogate, invalid raw UTF-8 and DEL handling.
+        assert pt_dump_input(mut h, b"\"\\uDC00\"")?.view_of() == b"\"\xEF\xBF\xBD\""
+        assert pt_dump_input(mut h, b"\"\\uDC00\\uDC01\"")?.view_of() == b"\"\xEF\xBF\xBD\xEF\xBF\xBD\""
+        assert pt_dump_input(mut h, b"\"a\x80b\"")?.view_of() == b"\"a\xEF\xBF\xBDb\""
+        assert pt_dump_input(mut h, b"\"\xe2\x82\"")?.view_of() == b"\"\xEF\xBF\xBD\""
+        assert pt_dump_input(mut h, b"\"a\x7fb\"")?.view_of() == b"\"a\\u007fb\""
+        assert pt_dump_input(mut h, b"\"a\\u0000b\"")?.view_of() == b"\"a\\u0000b\""
+
+        // Byte-counted columns count UTF-8 bytes, and a prior value is
+        // emitted before the later token error.
+        let p2 = Parser.new()
+        p2.feed(b"\"\xc3\xa9\" x")
+        p2.finish()
+        match p2.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"\"\xC3\xA9\""
+            }
+            _ => assert false,
+        }
+        match p2.next(mut h) {
+            .Error(e) => {
+                assert e.message == "Invalid numeric literal"
+                assert e.line == 1 && e.column == 6 && e.at_eof && e.offset == 6
+            }
+            _ => assert false,
+        }
+    }
+}
+
