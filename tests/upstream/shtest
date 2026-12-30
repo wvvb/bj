@@ -308,3 +308,85 @@ cat > $d/expected <<'EOF'
 EOF
 cmp $d/out $d/expected
 
+# --args, --jsonargs, $ARGS.positional
+$VALGRIND $JQ -n -c --args '$ARGS.positional' foo bar baz > $d/out
+printf '["foo","bar","baz"]\n' > $d/expected
+cmp $d/out $d/expected
+$VALGRIND $JQ -n -c --jsonargs '$ARGS.positional' null true '[]' '{}' > $d/out
+printf '[null,true,[],{}]\n' > $d/expected
+cmp $d/out $d/expected
+$VALGRIND $JQ -n -c '$ARGS.positional' --args foo 1 --jsonargs 2 '{}' --args 3 4 > $d/out
+printf '["foo","1",2,{},"3","4"]\n' > $d/expected
+cmp $d/out $d/expected
+$VALGRIND $JQ -n -c '$ARGS.positional' --args --jsonargs > $d/out
+printf '[]\n' > $d/expected
+cmp $d/out $d/expected
+
+## Regression test for issue #2572 assert when using --jsonargs and invalid JSON
+$VALGRIND $JQ -n --jsonargs null invalid && EC=$? || EC=$?
+if [ "$EC" -ne 2 ]; then
+    echo "--jsonargs exited with wrong exit code, expected 2 got $EC" 1>&2
+    exit 1
+fi
+# this tests the args_done code path "--"
+$VALGRIND $JQ -n --jsonargs null -- invalid && EC=$? || EC=$?
+if [ "$EC" -ne 2 ]; then
+    echo "--jsonargs exited with wrong exit code, expected 2 got $EC" 1>&2
+    exit 1
+fi
+
+## Fuzz parser
+
+## XXX With a $(urandom) builtin we could move this test into tests/all.test
+clean=false
+if dd if=/dev/urandom bs=16 count=1024 > $d/rand 2>/dev/null; then
+    # Have a /dev/urandom, good
+    $VALGRIND $Q $JQ --seq . $d/rand >/dev/null 2>&1
+    $VALGRIND $Q $JQ --seq --stream . $d/rand >/dev/null 2>&1
+    dd if=/dev/urandom bs=16 count=1024 > $d/rand 2>/dev/null
+    $VALGRIND $Q $JQ --seq . $d/rand >/dev/null 2>&1
+    $VALGRIND $Q $JQ --seq --stream . $d/rand >/dev/null 2>&1
+    dd if=/dev/urandom bs=16 count=1024 > $d/rand 2>/dev/null
+    $VALGRIND $Q $JQ --seq . $d/rand >/dev/null 2>&1
+    $VALGRIND $Q $JQ --seq --stream . $d/rand >/dev/null 2>&1
+fi
+clean=true
+
+## Test library/module system
+
+# Check handling of ~/.jq; these can't move into jq_test.c yet because
+# they depend on $HOME
+if [ "$(HOME="$mods/home1" $VALGRIND $Q $JQ -nr fg)" != foobar ]; then
+    echo "Bug #479 appears to be back" 1>&2
+    exit 1
+fi
+
+if $msys || $mingw; then
+    HOME_BAK=$HOME
+    unset HOME
+    if [ "$(USERPROFILE="$mods/home1" $VALGRIND $Q $JQ -nr foo)" != baz ]; then
+        echo "Bug #3104 regressed (sourcing %USERPROFILE%/.jq on Windows)" 1>&2
+        exit 1
+    fi
+    export HOME=$HOME_BAK
+    unset HOME_BAK
+fi
+
+if [ $(HOME="$mods/home1" $VALGRIND $Q $JQ --debug-dump-disasm -n fg | grep '^[a-z]' | wc -l) -ne 3 ]; then
+    echo "Binding too many defs into program" 1>&2
+    exit 1
+fi
+
+if ! HOME="$mods/home2" $VALGRIND $Q $JQ -n 'include "g"; empty'; then
+    echo "Mishandling directory ~/.jq" 1>&2
+    exit 1
+fi
+
+(
+cd "$JQBASEDIR" # so that relative library paths are guaranteed correct
+if ! $VALGRIND $Q $JQ -L ./tests/modules -ne 'import "test_bind_order" as check; check::check==true'; then
+    echo "Issue #817 regression?" 1>&2
+    exit 1
+fi
+)
+
