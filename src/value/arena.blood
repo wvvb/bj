@@ -3353,3 +3353,68 @@ pub fn clone_into(src: Heap, v: Val, mut dst: Heap) -> Val {
         stack.truncate(ti)
         match task {
             .Visit(x) => match x {
+                .Null => results.push(Val.Null),
+                .False => results.push(Val.False),
+                .True => results.push(Val.True),
+                .Num(f) => results.push(Val.Num(f)),
+                .Dec(idx) => results.push(clone_dec_meta(src, idx, mut dst)),
+                .Str(idx) => {
+                    let m = match src.str_meta.get_view(idx) {
+                        .Some(s) => StrMeta { off: s.off, len: s.len },
+                        .None => StrMeta { off: 0, len: 0 },
+                    }
+                    let off = dst.str_bytes.len()
+                    dst.str_bytes.push_bytes(src.str_bytes.view_of()[m.off..m.off + m.len])
+                    dst.str_meta.push(StrMeta { off, len: m.len })
+                    results.push(Val.Str(dst.str_meta.len() - 1))
+                }
+                .Arr(_) => {
+                    let node = array_node_of(src, x)
+                    stack.push(.FinishArray(node.len))
+                    let j = node.len
+                    while j > 0 {
+                        j -= 1
+                        let child = array_get(src, x, j) ?? Val.Null
+                        stack.push(.Visit(child))
+                    }
+                }
+                .Obj(_) => {
+                    let node = object_node_of(src, x)
+                    stack.push(.FinishObject(node.len))
+                    let j = node.len
+                    while j > 0 {
+                        j -= 1
+                        let e = object_entry_rel(src, node, j)
+                        stack.push(.Visit(e.value))
+                        stack.push(.Visit(e.key))
+                    }
+                }
+            }
+            .FinishArray(n) => {
+                let base = if n <= results.len() { results.len() - n } else { 0 }
+                let arr = array_from_slice(mut dst, results.view_of()[base..base + n])
+                results.truncate(base)
+                results.push(arr)
+            }
+            .FinishObject(n) => {
+                let take = n * 2
+                let base = if take <= results.len() { results.len() - take } else { 0 }
+                let ob = ObjectBuilder.new()
+                let i: u64 = 0
+                while i < n && base + i * 2 + 1 < results.len() {
+                    let k = results.get_cloned(base + i * 2) ?? Val.Null
+                    let val = results.get_cloned(base + i * 2 + 1) ?? Val.Null
+                    match (try object_builder_set(mut ob, dst, k, val)) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    i += 1
+                }
+                results.truncate(base)
+                let obj = object_finish(mut dst, ob)
+                results.push(obj)
+            }
+        }
+    }
+    results.get_cloned(0) ?? Val.Null
+}
