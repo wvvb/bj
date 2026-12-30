@@ -382,3 +382,64 @@ priv fn unhex4_at(tok: std.bytes.Bytes, at: u64) -> i32 {
     r
 }
 
+/// Decodes escapes and copies raw bytes into `tok` in place (out <= in), then
+/// truncates to the decoded length. Surrogates are encoded exactly like
+/// `jvp_utf8_encode`; `string_from_bytes` later sanitizes raw invalid UTF-8
+/// and unpaired surrogates like `jv_string_sized`.
+priv fn decode_string_token(mut tok: std.bytes.Bytes) -> StrDecode {
+    let len = tok.len()
+    let inp: u64 = 0
+    let outp: u64 = 0
+    while inp < len {
+        let c = tok.byte(inp)
+        inp += 1
+        if c == '\\' {
+            if inp >= len {
+                return .EscAtEnd
+            }
+            let e = tok.byte(inp)
+            inp += 1
+            if e == '\\' || e == '"' || e == '/' {
+                tok.set(outp, e)
+                outp += 1
+            } else if e == 'b' {
+                tok.set(outp, 0x08)
+                outp += 1
+            } else if e == 'f' {
+                tok.set(outp, 0x0C)
+                outp += 1
+            } else if e == 't' {
+                tok.set(outp, 0x09)
+                outp += 1
+            } else if e == 'n' {
+                tok.set(outp, 0x0A)
+                outp += 1
+            } else if e == 'r' {
+                tok.set(outp, 0x0D)
+                outp += 1
+            } else if e == 'u' {
+                if inp + 4 > len {
+                    return .ShortU
+                }
+                let hv = unhex4_at(tok, inp)
+                if hv < 0 {
+                    return .BadHex
+                }
+                inp += 4
+                let cp: u32 = hv.to_u32()
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if inp + 6 > len || tok.byte(inp) != '\\' || tok.byte(inp + 1) != 'u' {
+                        return .BadSurrogate
+                    }
+                    let sur = unhex4_at(tok, inp + 2)
+                    if sur < 0xDC00 || sur > 0xDFFF {
+                        return .BadSurrogate
+                    }
+                    inp += 6
+                    let cp_hi = cp - 0xD800
+                    let cp_lo = sur.to_u32() - 0xDC00
+                    cp = 0x10000 + ((cp_hi << 10) | cp_lo)
+                }
+                if cp > 0x10FFFF {
+                    cp = 0xFFFD
+                }
