@@ -136,3 +136,65 @@ def make_long_record(rng: random.Random, i: int, name_chars: int = 360) -> dict:
     }
 
 
+def gen_large_array(path: Path) -> None:
+    rng = random.Random(SEED_LARGE)
+    n = 32_000
+    with atomic_text_writer(path) as f:
+        f.write("[")
+        buf: list[str] = []
+        for i in range(n):
+            if i:
+                buf.append(",")
+            rec = make_long_record(rng, i)
+            buf.append(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+            if len(buf) >= 1024:
+                f.write("".join(buf))
+                buf.clear()
+        if buf:
+            f.write("".join(buf))
+        f.write("]\n")
+
+
+def gen_nested(path: Path) -> None:
+    rng = random.Random(SEED_NESTED)
+    sections = []
+    for s in range(12):
+        records = []
+        for j in range(200):
+            idx = s * 10_000 + j
+            values = [
+                rng.randrange(-1000, 1000) if k % 2 == 0 else round(rng.uniform(-100.0, 100.0), 3)
+                for k in range(8)
+            ]
+            records.append(
+                {
+                    "id": idx,
+                    "label": make_long_name(rng, idx, 820),
+                    "values": values,
+                    "meta": {
+                        "active": rng.random() < 0.5,
+                        "tags": [rng.choice(TAGS) for _ in range(rng.randrange(0, 4))],
+                        "inner": {
+                            "depth": {
+                                "flag": bool(rng.getrandbits(1)),
+                                "text": pad_to(rng, f"inner_{idx:06d}_", 860),
+                                "nums": [rng.randrange(100) for _ in range(3)],
+                            }
+                        },
+                    },
+                }
+            )
+        sections.append({"id": s, "title": f"section_{s}", "records": records})
+    catalog = {}
+    for k in range(500):
+        catalog[f"k_{k:04d}"] = {
+            "count": rng.randrange(1000),
+            "tags": [rng.choice(TAGS) for _ in range(rng.randrange(0, 3))],
+            "info": {"x": rng.randrange(100), "y": round(rng.uniform(0, 1), 6)},
+        }
+    root = {"version": 1, "sections": sections, "catalog": catalog}
+    with atomic_text_writer(path) as f:
+        json.dump(root, f, ensure_ascii=False, separators=(",", ":"))
+        f.write("\n")
+
+
