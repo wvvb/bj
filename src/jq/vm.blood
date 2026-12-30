@@ -442,3 +442,72 @@ pub fn Vm.take_trace(mut vm: Vm) -> str {
     s
 }
 
+pub fn Vm.take_side_effect(mut vm: Vm) -> Option<SideEffect> {
+    if vm.side_effect_pos < vm.side_effects.len() {
+        let se = vm.side_effects.get_cloned(vm.side_effect_pos) ?? SideEffect {
+            kind: 0,
+            value: bj.value.Val.Null,
+        }
+        vm.side_effect_pos += 1
+        .Some(se)
+    } else {
+        vm.side_effects.clear()
+        vm.side_effect_pos = 0
+        .None
+    }
+}
+
+priv fn sync_io_input(vm: Vm, mut io: bj.jq.native.IoState) {
+    if io.has_input && vm.input_active {
+        match vm.input.current_filename() {
+            .Some(f) => {
+                io.has_input_filename = true
+                io.input_filename = f
+            }
+            .None => {
+                io.has_input_filename = false
+                io.input_filename = ""
+            }
+        }
+        match vm.input.current_line() {
+            .Some(line) => {
+                io.has_input_line_number = true
+                io.input_line_number = line
+            }
+            .None => {
+                io.has_input_line_number = false
+            }
+        }
+    }
+}
+
+priv fn drain_input_errors_into_effects(mut vm: Vm, mut heap: bj.value.Heap) {
+    if !vm.input_active {
+        return
+    }
+    let running = true
+    while running {
+        match vm.input.take_error() {
+            .Some(msg) => {
+                let v = bj.value.string_from_str(mut heap, msg)
+                vm.side_effects.push(SideEffect { kind: 2, value: v })
+            }
+            .None => running = false
+        }
+    }
+}
+
+priv fn input_builtin_result(
+    mut vm: Vm,
+    mut heap: bj.value.Heap,
+) -> bj.jq.native.NativeResult needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio, std.sys.Fs } {
+    let outcome = vm.input.next(mut heap)
+    drain_input_errors_into_effects(mut vm, mut heap)
+    match outcome {
+        .Value(v) => .Value(v),
+        .Eof => .Error(bj.value.string_from_str(mut heap, "break")),
+        .ParseError(msg) => .Error(bj.value.string_from_str(mut heap, msg)),
+        .IgnoredParseError(msg) => .Error(bj.value.string_from_str(mut heap, msg)),
+    }
+}
+
