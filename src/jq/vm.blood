@@ -2115,3 +2115,68 @@ pub fn Vm.next(
                         pc += 2
                         let nargs = nargs_u.to_u64()
                         if nargs < 1 || nargs > 4 {
+                            set_error_msg(mut vm, mut heap, "Invalid call arity")
+                            Flow.Backtrack
+                        } else {
+                            let n = nargs
+                            let dlen = vm.data_stack.len()
+                            let done = false
+                            if dlen >= n &&
+                                vm.data_top != NONE32 &&
+                                vm.data_top.to_u64() + 1 == dlen &&
+                                vm.data_stack[dlen - 1].seq + 1 == vm.phys_count &&
+                                vm.data_stack[dlen - n].seq.to_u64() + n == vm.phys_count.to_u64() {
+                                match cache_cfunc_native(vm.cache, cidx) {
+                                    .Some(id) => {
+                                        let iv0 = vm.data_stack[dlen - 1].val
+                                        let iv1 = if n >= 2 { vm.data_stack[dlen - 2].val } else { bj.value.Val.Null }
+                                        let iv2 = if n >= 3 { vm.data_stack[dlen - 3].val } else { bj.value.Val.Null }
+                                        match fast_builtin_result(mut heap, id, nargs, iv0, iv1, iv2) {
+                                            .Some(res) => {
+                                                let base_i = dlen - n
+                                                vm.data_stack[base_i].val = res
+                                                if n > 1 {
+                                                    vm.data_stack.truncate(base_i + 1)
+                                                    vm.phys_count -= (n - 1).to_u32()
+                                                    vm.data_top = base_i.to_u32()
+                                                }
+                                                done = true
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            if done {
+                                Flow.Continue
+                            } else {
+                            let v0 = stack_pop(mut vm)
+                            let v1 = if nargs >= 2 { stack_pop(mut vm) } else { bj.value.Val.Null }
+                            let v2 = if nargs >= 3 { stack_pop(mut vm) } else { bj.value.Val.Null }
+                            let v3 = if nargs >= 4 { stack_pop(mut vm) } else { bj.value.Val.Null }
+                            match cache_cfunc_native(vm.cache, cidx) {
+                                .None => {
+                                    set_error_msg(mut vm, mut heap, "Invalid builtin")
+                                    Flow.Backtrack
+                                }
+                                .Some(id) => {
+                                    if id == .MatchImpl {
+                                        match bj.jq.regex.match_impl_cached(mut heap, mut vm.regex_cache, v0, v1, v2, v3) {
+                                            .Ok(v) => {
+                                                stack_push(mut vm, v)
+                                                Flow.Continue
+                                            }
+                                            .Err(e) => {
+                                                let ev = bj.value.string_from_str(mut heap, e)
+                                                set_error(mut vm, ev)
+                                                Flow.Backtrack
+                                            }
+                                        }
+                                    } else {
+                                    match try_fast_builtin(mut vm, mut heap, id, nargs, v0, v1, v2) {
+                                        .Some(f) => f,
+                                        .None => {
+                                            let buf: [bj.value.Val; 3] = [v1, v2, v3]
+                                            let argc = nargs - 1
+                                            let ctx = bj.jq.native.NativeCtx {
