@@ -559,3 +559,70 @@ pub fn binop_minus(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Re
                         }
                     }
                     if include {
+                        bj.value.ArrayBuilder.push(mut out, x)
+                    }
+                    i += 1
+                }
+                return .Ok(bj.value.array_finish(mut h, out))
+            }
+        }
+        let i: u64 = 0
+        while i < alen {
+            let x = bj.value.array_get(h, a, i) ?? bj.value.Val.Null
+            let include = true
+            let j: u64 = 0
+            while j < blen && include {
+                let y = bj.value.array_get(h, b, j) ?? bj.value.Val.Null
+                match (try bj.value.equal(h, x, y)) {
+                    .Ok(eq) => {
+                        if eq {
+                            include = false
+                        }
+                    }
+                    .Err(_) => return .Err("Equality check too deep"),
+                }
+                j += 1
+            }
+            if include {
+                bj.value.ArrayBuilder.push(mut out, x)
+            }
+            i += 1
+        }
+        return .Ok(bj.value.array_finish(mut h, out))
+    }
+    .Err(type_error2(h, a, b, "cannot be subtracted"))
+}
+
+priv fn string_repeat(mut h: bj.value.Heap, s: bj.value.Val, count: i64) -> Result<bj.value.Val, str> {
+    if count < 0 {
+        return .Ok(bj.value.Val.Null)
+    }
+    let bytes = str_bytes(h, s)
+    let blen = bytes.len()
+    let n = if count == 0 { 0 } else { count.to_u64() }
+    if blen == 0 || n == 0 {
+        let empty = bj.value.string_from_bytes(mut h, b"")
+        return .Ok(empty)
+    }
+    if blen >= STRING_LIMIT || n > (STRING_LIMIT - 1) / blen {
+        return .Err("Repeat string result too long")
+    }
+    let res_len = blen * n
+    if res_len >= STRING_LIMIT {
+        return .Err("Repeat string result too long")
+    }
+    let out = std.bytes.Bytes.new()
+    out.write_spare(res_len, |mut w| {
+        w.push_bytes(bytes)
+        let filled = blen
+        while filled < res_len {
+            let remaining = res_len - filled
+            let chunk = if filled < remaining { filled } else { remaining }
+            w.copy_within(filled, chunk)
+            filled += chunk
+        }
+    })
+    let v = bj.value.string_from_bytes(mut h, out.view_of())
+    .Ok(v)
+}
+
