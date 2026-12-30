@@ -319,3 +319,67 @@ pub fn call(
         .Less => {
             let r = bj.jq.ops.binop_less(h, a0, a1)
             binop_out(mut h, r)
+        }
+        .Lesseq => {
+            let r = bj.jq.ops.binop_lesseq(h, a0, a1)
+            binop_out(mut h, r)
+        }
+        .Greater => {
+            let r = bj.jq.ops.binop_greater(h, a0, a1)
+            binop_out(mut h, r)
+        }
+        .Greatereq => {
+            let r = bj.jq.ops.binop_greatereq(h, a0, a1)
+            binop_out(mut h, r)
+        }
+        .Negate => {
+            let r = bj.jq.ops.negate(mut h, input)
+            binop_out(mut h, r)
+        }
+        .Error => NativeOutcome { result: .Error(input), path_update: .None },
+        .Type => out_value(bj.value.string_from_str(mut h, bj.value.type_name(input))),
+        .Length => {
+            let k = bj.value.kind(input)
+            if k == .Array {
+                let n = (bj.value.array_len(h, input) ?? 0).to_f64()
+                out_value(bj.value.num(n))
+            } else if k == .Object {
+                let n = (bj.value.object_len(h, input) ?? 0).to_f64()
+                out_value(bj.value.num(n))
+            } else if k == .String {
+                let cp = match bj.value.string_codepoint_len(h, input) {
+                    .Some(n) => n,
+                    .None => 0,
+                }
+                out_value(bj.value.num(cp.to_f64()))
+            } else if k == .Number {
+                match (try bj.value.num_abs(mut h, input)) {
+                    .Ok(v) => out_value(v),
+                    .Err(_) => type_error_out(mut h, input, "has no length"),
+                }
+            } else if k == .Null {
+                out_value(bj.value.num(0.0))
+            } else {
+                type_error_out(mut h, input, "has no length")
+            }
+        }
+        .Utf8bytelength => {
+            if bj.value.kind(input) == .String {
+                let n = match bj.value.string_len(h, input) {
+                    .Some(x) => x,
+                    .None => 0,
+                }
+                out_value(bj.value.num(n.to_f64()))
+            } else {
+                type_error_out(mut h, input, "only strings have UTF-8 byte length")
+            }
+        }
+        .Tostring => {
+            if bj.value.kind(input) == .String {
+                out_value(input)
+            } else {
+                let s = bj.jq.ops.dump_compact(h, input)
+                out_value(bj.value.string_from_str(mut h, s))
+            }
+        }
+        .Tojson => {
