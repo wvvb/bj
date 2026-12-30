@@ -624,3 +624,69 @@ priv struct SortEntry {
 
 /// Stable bottom-up merge sort by jq total order (`jv_cmp`), preserving
 /// original order for equal paths like jq's `sort_cmp` index tie-break.
+priv fn sort_paths(
+    h: bj.value.Heap,
+    move items: Vec<SortEntry>,
+) -> Result<Vec<SortEntry>, str> needs { bj.ffi.decnumber.DecNumber } {
+    let n = items.len()
+    if n <= 1 {
+        return .Ok(items)
+    }
+    let arr = items
+    let width: u64 = 1
+    while width < n {
+        let merged = Vec.with_capacity<SortEntry>(n)
+        let lo: u64 = 0
+        while lo < n {
+            let mid0 = lo + width
+            let mid = if mid0 > n { n } else { mid0 }
+            let hi0 = mid0 + width
+            let hi = if hi0 > n { n } else { hi0 }
+            let i: u64 = lo
+            let j: u64 = mid
+            while i < mid && j < hi {
+                let a = arr[i]
+                let b = arr[j]
+                let ord = match (try bj.value.cmp(h, a.val, b.val)) {
+                    .Ok(o) => o,
+                    .Err(_) => return .Err("Comparison too deep"),
+                }
+                let take_left = match ord {
+                    .Less => true,
+                    .Equal => true,
+                    .Greater => false,
+                }
+                if take_left {
+                    merged.push(a)
+                    i += 1
+                } else {
+                    merged.push(b)
+                    j += 1
+                }
+            }
+            while i < mid {
+                merged.push(arr[i])
+                i += 1
+            }
+            while j < hi {
+                merged.push(arr[j])
+                j += 1
+            }
+            lo += width * 2
+        }
+        arr = merged
+        width *= 2
+    }
+    .Ok(arr)
+}
+
+@derive(Copy)
+priv struct DpFrame {
+    object: bj.value.Val,
+    start: u64,
+    next_i: u64,
+    hi: u64,
+    delkeys_base: u64,
+    pending_key: bj.value.Val,
+}
+
