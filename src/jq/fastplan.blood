@@ -2483,3 +2483,61 @@ priv fn match_root_call_special(
                 .Func(x) => x,
                 .Param { .. } => return .None,
             }
+            if !validate_map_func(p, map_f) {
+                return .None
+            }
+            if (c1.arg0_raw & 0x1000) == 0 {
+                return .None
+            }
+            let lam = match c1.arg0 {
+                .Some(.Func(x)) => x,
+                _ => return .None,
+            }
+            let out = match parse_lambda_expr(p, lam, mut b) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if out.optional || out.each_seen {
+                return .None
+            }
+            let add_f = match c2.callee {
+                .Func(x) => x,
+                .Param { .. } => return .None,
+            }
+            let init_slot = match validate_add_wrapper(p, add_f) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            return .Some(PlanKind.ReduceEach {
+                opt: false,
+                init_slot,
+                op: FastBinOp.Plus,
+                elem_expr: out.expr,
+                defer_binop_err: true,
+            })
+        }
+        return .None
+    }
+    // Sequence: map(select(pred)) | length
+    if c1.next < ret && code_at(p, fid, c1.next) == OP_CALL_BUILTIN {
+        if c1.next + 3 != ret {
+            return .None
+        }
+        let info = match call_builtin_info(p, fid, c1.next) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if info.0 != 1 || info.1 != .Length {
+            return .None
+        }
+        if c1.nargs != 1 {
+            return .None
+        }
+        let map_f = match c1.callee {
+            .Func(x) => x,
+            .Param { .. } => return .None,
+        }
+        if !validate_map_func(p, map_f) {
+            return .None
+        }
+        if (c1.arg0_raw & 0x1000) == 0 {
