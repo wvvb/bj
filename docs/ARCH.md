@@ -693,3 +693,58 @@ Implemented under `src/jq/` and `src/value/`:
 Implemented the remaining core native builtins and ported jq 1.8.2 string,
 format, collection and libm semantics on top of the M2b2a VM/runner:
 
+- `src/jq/native_util.blood` (`bj.jq.native_util`): shared exact
+  `type_error`/`type_error2` formatting (30-byte `dump_trunc`), C-string
+  format prefix matching (`cstr_eq`, so `"json\u0000junk"` matches `json`
+  like `strcmp`), owned string-byte copies and `f_tostring` as a value.
+- `src/jq/formats.blood` (`bj.jq.formats`): `format/1` for every jq 1.8.2
+  format — `text`, `json`, `csv`, `tsv`, `html`, `uri`, `urid`, `sh`,
+  `base64`, `base64d`. Ports `builtin.c`'s `escape_string` (NUL always
+  `\0`; CSV doubles `"`, TSV escapes tab/CR/LF/backslash, HTML entities,
+  `@sh` `'\''`), CSV/TSV array-only and per-element errors (both use
+  `is not valid in a csv row`), NaN -> empty cells, literal-preserving number
+  dumps, URI unreserved bytes and uppercase `%XX`, `@urid` hex validation and
+  full decoded UTF-8 validation, `@base64` padding, `@base64d` stopping at
+  the first `=`, optional padding, invalid/trailing-byte errors and
+  `string_from_bytes` UTF-8 sanitization, and unknown-format messages
+  preserving the format bytes.
+- `src/jq/strings.blood` (`bj.jq.strings`): `startswith/1`, `endswith/1`,
+  `split/1` (empty separator -> codepoints; non-empty byte search with
+  trailing-empty element), `explode/0`, `implode/0` (truncation toward zero,
+  out-of-range/surrogate -> U+FFFD, NaN/non-number errors), `_strindices/1`
+  (overlapping byte matches mapped to codepoint indices, empty needle -> `[]`),
+  `trim/0`, `ltrim/0`, `rtrim/0` using jq's Unicode White_Space set.
+- `src/jq/sortlib.blood` (`bj.jq.sortlib`): iterative stable bottom-up merge
+  sort using `bj.value.cmp` with original-index stability (no XS/recursion);
+  `sort/0`, `_sort_by_impl/1`, `_group_by_impl/1` (adjacency groups via
+  `bj.value.equal`), `unique/0`, `_unique_by_impl/1`, `min/0`, `max/0`,
+  `_min_by_impl/1`, `_max_by_impl/1` (first-min / last-max tie handling,
+  `null` on empty, exact `cannot be iterated over` / `have wrong length` /
+  `cannot be sorted...` errors), `bsearch/1` binary search with exact
+  `cannot be searched from` error. Comparison/equality depth failures map to
+  `Comparison too deep` / `Equality check too deep`.
+- `src/jq/mathlib.blood` (`bj.jq.mathlib`) + dispatch in `src/jq/native.blood`:
+  all `builtin.c` libm entries. `std.f64` backs `acos`, `asin`, `atan`,
+  `atan2`, `cbrt`, `cos`, `cosh`, `exp`, `exp2`, `floor`, `ceil`, `hypot`,
+  `ln`/`log`, `log10`, `log2`, `log1p`, `pow`, `sin`, `sinh`, `sqrt`, `tan`,
+  `tanh`, `erf`, `erfc`, `expm1`, `fabs`, `round`, `trunc`, `fma`,
+  `copysign`, `max`/`min`, plus `nearbyint`/`rint` (ties-to-even). Pure-Blood
+  helpers implement `acosh`, `asinh`, `atanh`, `exp10`, `fmod` (exact
+  Sterbenz-scaling loop), `remainder`/`drem` (nearest-even tie via quotient
+  parity), `fdim`, `fmax`/`fmin`, `nextafter`/`nexttoward` (bit stepping),
+  `ldexp`/`scalb`/`scalbln`, `logb`, `significand`, `modf`, `frexp`,
+  Lanczos `tgamma`/`gamma`/`lgamma`/`lgamma_r`, and Bessel `j0`/`j1`/`y0`/
+  `y1`/`jn`/`yn`. Unary math validates input with `type_error(x, "number
+  required")`; binary libm ignores `.` and validates args left to right;
+  `fma` takes three args; `modf`/`frexp`/`lgamma_r` return `[value, aux]`.
+- Runtime/IO: `IoState` gained `search_list`, optional `input_filename`/
+  `input_line_number` and origin attrs (still a mutable context, no longer
+  `Copy`). `native.call` and `Vm.next` now require `std.sys.Env` (for
+  `env/0` via `std.os.environ_bytes`: first `=` splits key/value; no `=` ->
+  `null` value; jq string sanitization). In `--run-tests` mode (no input
+  callback) `input_filename` -> `null`, `input_line_number` -> error
+  `Unknown input line number`, `get_search_list` -> populated from
+  `TestOptions.lib_dirs` (empty by default), `get_prog_origin`/
+  `get_jq_origin` -> empty (attrs unset). `debug`/`stderr` remain silent
+  pass-throughs; `halt`/`halt_error` behavior unchanged and matched the
+  reference runner.
