@@ -2450,3 +2450,49 @@ pub fn object_finish(mut h: Heap, b: ObjectBuilder) -> Val {
     Val.Obj(node)
 }
 
+/// Finishes `b` into an object snapshot and clears the builder, retaining its
+/// buffers for reuse. Earlier snapshots are unaffected because finish copies
+/// entries into the heap.
+pub fn object_finish_reuse(mut h: Heap, mut b: ObjectBuilder) -> Val {
+    let v = object_finish(mut h, b)
+    ObjectBuilder.clear(mut b)
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+/// jq `jv_identical`: pointer/handle identity, not structural equality.
+/// Native numbers compare raw IEEE bits (so NaN bit patterns and -0/+0
+/// differ); literals/strings/objects compare handles; arrays compare
+/// (backing, offset, length) like jq's array handle fields, so repeated
+/// slices of the same backing are identical when those fields match.
+pub fn identical(h: Heap, a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.False, .False) => true,
+        (.True, .True) => true,
+        (.Num(x), .Num(y)) => f64_bits_identical(x, y),
+        (.Dec(x), .Dec(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Obj(x), .Obj(y)) => x == y,
+        (.Arr(x), .Arr(y)) => match (array_node_at(h, x), array_node_at(h, y)) {
+            (.Some(nx), .Some(ny)) => nx.backing == ny.backing && nx.start == ny.start && nx.len == ny.len,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Equality, total order, containment (iterative, jq depth limits)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum EqWork {
+    Pair(Val, Val, u64),
+    ArrayItems(Val, Val, u64, u64),
+    ObjectItems(Val, Val, u64, u64),
+}
+
