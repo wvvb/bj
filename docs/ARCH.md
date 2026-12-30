@@ -480,3 +480,57 @@ Implemented under `src/jq/`:
 
 ## Bytecode compiler (M2b1)
 
+Implemented under `src/jq/` (still no VM execution, `--run-tests` runner,
+runtime builtin bodies, or module linker):
+
+- `bind.blood` extensions (`bj.jq.bind`): `block_bind_library` (reverse binder
+  iteration, `<lib>::` prefixing, `STORE_GLOBAL` `OP_HAS_VARIABLE|OP_HAS_CONSTANT`
+  flag override to `OP_HAS_VARIABLE|OP_HAS_BINDING`, returns body without
+  joining binder), `block_mark_referenced`/`block_drop_unreferenced` (worklist
+  backward reachability from `TOP` through bound targets and `arglist`/`subfn`,
+  dropping unreferenced top-level self-bound definitions),
+  `block_take_imports` (consumes leading `MODULEMETA`/`DEPS` and returns a
+  `ConstPool` slot for the JSON array of `DEPS` metadata), `block_list_funcs`
+  (insertion-ordered dedup of `name/arity`, optional `_` omission) and
+  `gen_cbinding` (prepends `CLOSURE_CREATE_C` binders with `nformals=nargs-1`).
+- `builtins.blood` (`bj.jq.builtins`): complete `NativeBuiltin` enum/table for
+  all 136 C entries of `builtin.c`'s `function_list` (libm entries, binops,
+  native functions; stable index order, `nargs` includes implicit input,
+  `native_by_name`/`native_table`/`native_info`/`native_index`/`native_from_index`)
+  plus the five bytecoded builtins (`empty/0`, `not/0`, `path/1`, `last/1`,
+  `range/2`, rebuilt with jq's exact `gen_function`/`gen_condbranch`/`gen_last_1`
+  shapes). `BUILTIN_JQ` embeds jq 1.8.2 `src/builtin.jq` verbatim (9631 bytes,
+  parsed as `<builtin>` with locfile id 1, 103 public defs). `builtins_bind`
+  mirrors `builtin.c`: parse prelude, bind bytecoded builtins, prepend
+  `gen_cbinding` entries, synthesize `def builtins` from the exact 226-entry
+  `block_list_funcs(...,1) + "builtins/0"` array, then
+  `block_bind_referenced(..., OP_IS_CALL_PSEUDO)` against the program.
+- `bytecode.blood` (`bj.jq.bytecode`): flat-indexed `Program`/`Bytecode`
+  representation (root at index 0; `code: Vec<u16>`, per-function constant
+  slot array into `Program.consts`, `nlocals`, `nclosures`, `params`,
+  `locals`, `name`, `parent`, `nsubfunctions`, `subfunctions` indices; shared
+  `cfuncs` table with `native` id; `ARG_NEWCLOSURE=0x1000`;
+  `op_code`/`code_op`, `bytecode_operation_length` matching `bytecode.h`
+  lengths including `CALL_JQ`/`TAIL_CALL_JQ` `2*nargs`, accessors and
+  `dump_disassembly(program, indent)`). The disassembler port prints PC
+  `%04d`, branch target PCs, compact constant JSON, `$local:var` + `^level`,
+  `CALL_JQ`/`CALL_BUILTIN` operands, `[params: ...]` headers and indented
+  `<name>:<idx>:` subfunction headers exactly like `bytecode.c`; no trailing
+  CLI blank line.
+- `compile.blood` (`bj.jq.compile`): `CompileArgs` (named globals name ->
+  `ConstPool` slot with last-wins lookup; `add_named_str`, `add_named_json`,
+  `set_named`, optional explicit `$ENV` slot, `use_process_env` flag;
+  default lazy process `$ENV` object built from `std.os.environ_bytes()`,
+  entry-containing-`=` split and jq-sanitized strings; `$ARGS` resolves as a
+  normal named global), `CompileResult`, and `jq_compile(move parse_result,
+  args)`. Pipeline: preserve parse errors, enforce `block_has_main`
+  (`Top-level program not given (try ".")`), `block_drop_unreferenced`,
+  `builtins_bind`, iterative `expand_call_arglist` (ENV/args resolution,
+  exact unbound `$var`, `name/arity`, break diagnostics, CALL_JQ
+  arg transposition, CALL_JQ->CALL_BUILTIN with right-to-left `gen_subexp`
+  prelude and `intval=args+1`), iterative pass 1 (PC assignment, variable
+  indices, `nlocals=maxvar+2`, function/closure indices, 4096 local-function
+  and parameter limits, `>0xFFFF` byte diagnostic), pass 2 subfunction
+  worklist (closure parameter indices/levels, shared cfunc table), pass 3
+  emission (`CALL_JQ`/`TAIL_CALL_JQ` closure levels + `ARG_NEWCLOSURE`,
+  `CALL_BUILTIN` cfunc index, `STORE_GLOBAL`, branch forward offsets,
