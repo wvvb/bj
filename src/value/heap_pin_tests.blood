@@ -300,3 +300,67 @@ test "pinned flat and chunked objects keep index and chunk writes copy-on-write"
     assert hp_get_num(h, small3, sk2) == 3.0
     assert hp_get_num(h, small3, sk) == 2.0
 
+    // Flat indexed object: append and update promote to chunked with fresh
+    // chunks/directories/index; pinned index slots must stay untouched.
+    let fresh = string_from_str(mut h, "fresh")
+    let flat2 = object_set(mut h, flat, fresh, num(77.0))?
+    assert (object_len(h, flat) ?? 0u64) == 20u64
+    assert object_get(h, flat, fresh).is_none()
+    assert (object_len(h, flat2) ?? 0u64) == 21u64
+    assert hp_get_num(h, flat2, fresh) == 77.0
+    assert hp_get_num(h, flat2, fkeys[0]) == 0.0
+    assert hp_get_num(h, flat2, fkeys[19]) == 19.0
+    let flat_up = object_set(mut h, flat, fkeys[3], num(333.0))?
+    assert hp_get_num(h, flat, fkeys[3]) == 3.0
+    assert hp_get_num(h, flat_up, fkeys[3]) == 333.0
+    // Chunked snapshot whose index still points at the pinned flat index.
+    let flat_up2 = object_set(mut h, flat_up, fresh, num(78.0))?
+    assert object_get(h, flat_up, fresh).is_none()
+    assert hp_get_num(h, flat_up2, fresh) == 78.0
+    assert hp_get_num(h, flat_up2, fkeys[3]) == 333.0
+
+    // Chunked object: appending at slot 8 must copy the chunk and dir.
+    let cnew = string_from_str(mut h, "cnew")
+    let ch1 = object_set(mut h, chunked, cnew, num(88.0))?
+    assert (object_len(h, chunked) ?? 0u64) == 40u64
+    assert object_get(h, chunked, cnew).is_none()
+    assert (object_len(h, ch1) ?? 0u64) == 41u64
+    assert hp_get_num(h, ch1, cnew) == 88.0
+    assert hp_get_num(h, ch1, ckeys[0]) == 400.0
+    assert hp_get_num(h, ch1, ckeys[39]) == 39.0
+    let cnew2 = string_from_str(mut h, "cnew2")
+    let ch2 = object_set(mut h, ch1, cnew2, num(89.0))?
+    assert object_get(h, ch1, cnew2).is_none()
+    assert (object_len(h, ch2) ?? 0u64) == 42u64
+    assert hp_get_num(h, ch2, cnew2) == 89.0
+    let ch_up = object_set(mut h, chunked, ckeys[5], num(555.0))?
+    assert hp_get_num(h, chunked, ckeys[5]) == 5.0
+    assert hp_get_num(h, ch_up, ckeys[5]) == 555.0
+    assert hp_get_num(h, ch_up, ckeys[0]) == 400.0
+
+    // Deletes (delpaths-style) copy pinned objects without mutation.
+    let flat_del = object_delete(mut h, flat, fkeys[3])?
+    assert (object_len(h, flat) ?? 0u64) == 20u64
+    assert hp_get_num(h, flat, fkeys[3]) == 3.0
+    assert (object_len(h, flat_del) ?? 0u64) == 19u64
+    assert object_get(h, flat_del, fkeys[3]).is_none()
+    let del_keys: [Val; 2] = [fkeys[4], fkeys[6]]
+    let flat_del2 = object_delete_keys(mut h, flat, del_keys)?
+    assert (object_len(h, flat) ?? 0u64) == 20u64
+    assert hp_get_num(h, flat, fkeys[4]) == 4.0
+    assert object_get(h, flat_del2, fkeys[4]).is_none()
+    assert object_get(h, flat_del2, fkeys[6]).is_none()
+    assert hp_get_num(h, flat_del2, fkeys[5]) == 5.0
+    let chunk_del = object_delete(mut h, chunked, ckeys[5])?
+    assert (object_len(h, chunked) ?? 0u64) == 40u64
+    assert hp_get_num(h, chunked, ckeys[5]) == 5.0
+    assert (object_len(h, chunk_del) ?? 0u64) == 39u64
+    assert object_get(h, chunk_del, ckeys[5]).is_none()
+    let cdel_keys: [Val; 2] = [ckeys[1], ckeys[38]]
+    let chunk_del2 = object_delete_keys(mut h, chunked, cdel_keys)?
+    assert (object_len(h, chunked) ?? 0u64) == 40u64
+    assert hp_get_num(h, chunked, ckeys[1]) == 1.0
+    assert object_get(h, chunk_del2, ckeys[1]).is_none()
+    assert object_get(h, chunk_del2, ckeys[38]).is_none()
+    assert hp_get_num(h, chunk_del2, ckeys[39]) == 39.0
+
