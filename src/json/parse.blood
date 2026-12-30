@@ -1840,3 +1840,67 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 p.token.push_byte(ch)
             } else if cls == CharClass.Quote {
                 p.in_string = true
+                p.escaped = false
+            } else if cls == CharClass.Structure {
+                if (p.flags & PARSE_STREAMING) != 0 {
+                    match stream_token(mut p, mut h, ch) {
+                        .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                        .None => {}
+                    }
+                } else {
+                    match parse_token(mut p, mut h, ch) {
+                        .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                        .None => {}
+                    }
+                }
+            }
+            // Bottom check_done (jq scan runs it even when check_literal
+            // already produced a top-level value; a later error discards it).
+            match check_done(mut p, mut h) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            if captured {
+                return .Value(cap_val)
+            }
+        } else {
+            if ch == '"' && !p.escaped {
+                match found_string(mut p, mut h) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+                p.in_string = false
+                p.escaped = false
+                match check_done(mut p, mut h) {
+                    .Some(v) => return .Value(v),
+                    .None => {}
+                }
+            } else {
+                p.token.push_byte(ch)
+                if ch == '\\' && !p.escaped {
+                    p.escaped = true
+                } else {
+                    p.escaped = false
+                }
+                // Stream/seq string interior: batch the ordinary run up to
+                // the next quote, backslash, or control byte. Seq mode skips
+                // this so RS handling stays byte-exact inside strings.
+                if !p.escaped && (p.flags & PARSE_SEQ) == 0 && p.head < p.input.len() {
+                    let data = p.input.view_of()
+                    let stop = find_str_stop(data, p.head, data.len())
+                    if stop > p.head {
+                        p.token.push_bytes(data[p.head..stop])
+                        let n = stop - p.head
+                        p.head = stop
+                        p.offset += n
+                        p.column += n
+                    }
+                }
+            }
+        }
+    }
+    .Eof
+}
