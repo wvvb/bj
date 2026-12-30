@@ -210,3 +210,65 @@ for prog in extras:
         continue
     disasm_programs.append(prog)
 
+disasm = []
+for prog in disasm_programs:
+    s, err = ref_disasm(prog)
+    if s is None:
+        raise SystemExit(f"could not capture disassembly for {prog!r}: {err!r}")
+    disasm.append((prog, s))
+
+# Compile-phase %%FAIL cases from upstream (exclude parse-phase and
+# module-loading failures) plus curated binding/compile error probes.
+PARSE_PREFIXES = (
+    "jq: error: syntax error, unexpected ",
+    "jq: error: Invalid escape at line ",
+    "jq: error: Invalid characters in \\uXXXX escape at line ",
+    "jq: error: Cannot use ",
+    "jq: error: May need parentheses around object key expression at ",
+    "jq: error: Module metadata must be constant at ",
+    "jq: error: Module metadata must be an object at ",
+    "jq: error: Import path must be constant at ",
+    "jq: error: Possibly unterminated '",
+    "jq: error: break requires a label to break to at ",
+    "jq: error: try .[\"field\"] instead of .field for unusually named fields at ",
+)
+
+error_programs = []
+seen_err = set()
+
+
+def add_error_prog(prog):
+    if prog in seen_err:
+        return
+    seen_err.add(prog)
+    error_programs.append(prog)
+
+
+for prog, ignore, exp in fails:
+    err = ref_compile_error(prog)
+    msgs = err.split("\n")
+    # module-loading errors mention a resolved module path; defer to M2c
+    if "tests/modules" in err or " at <top-level>, line " not in err:
+        continue
+    first = msgs[0]
+    if any(first.startswith(p) for p in PARSE_PREFIXES):
+        continue
+    add_error_prog(prog)
+
+curated_errors = [
+    "$nope",
+    "break $x",
+    "def f: 1; g",
+    "def f(x): x; f",
+    "def f($x): $x; f(1;2)",
+    "def f($a; $b): $a; f(1)",
+    "def f: 1;",
+    "def f: g; def g: 1; f",
+    "1 as $x | 2 as $y | $x+$y+$z",
+    "def f: 1; f; $x",
+    "label $x | break $y",
+    "def f: 1; def g: h; g",
+]
+for prog in curated_errors:
+    add_error_prog(prog)
+
