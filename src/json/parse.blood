@@ -175,3 +175,87 @@ priv enum StrDecode {
     Control,
 }
 
+/// Incremental strict JSON parser. Holds partial token bytes and an explicit
+/// container frame stack; resumable across arbitrary `feed` chunking.
+pub struct Parser {
+    flags: u64,
+    input: std.bytes.Bytes,
+    head: u64,
+    finished: bool,
+    /// UTF-8 BOM match position 0..2, 3 when done/absent, 0xFF malformed.
+    bom: u8,
+    in_string: bool,
+    escaped: bool,
+    token: std.bytes.Bytes,
+    frames: Vec<Frame>,
+    /// Shared LIFO staging for array values; each open array stores its base
+    /// offset in `arr_starts` so no per-container ArrayBuilder is allocated.
+    arr_stage: Vec<bj.value.Val>,
+    arr_starts: Vec<u64>,
+    obj_builders: Vec<bj.value.ObjectBuilder>,
+    /// Cleared builders retained across objects/resets for reuse; capped and
+    /// filtered by `ObjectBuilder.poolable` to avoid pinning wide-object memory.
+    obj_pool: Vec<bj.value.ObjectBuilder>,
+    /// Number of object frames currently holding a pending `key:` entry;
+    /// jq's parse stack counts these in addition to container frames.
+    key_entries: u64,
+    have_next: bool,
+    next_val: bj.value.Val,
+    line: u64,
+    column: u64,
+    offset: u64,
+    dead: bool,
+    eof_done: bool,
+    // --seq / streaming state (mirrors jv_parse.c fields).
+    waiting_rs: bool,
+    last_ch_was_ws: bool,
+    last_seen: LastSeen,
+    path: Vec<PathElem>,
+    /// Pending streaming output: 0 none, 1 `[path]`, 2 `[path, val]`,
+    /// 3 `[path, val, true]` (emits `[path, val]` then leaves `[path]`).
+    out_kind: u8,
+    out_path: Vec<PathElem>,
+    out_val: bj.value.Val,
+}
+
+pub fn Parser.new() -> Parser {
+    Parser.new_with_flags(0)
+}
+
+pub fn Parser.new_with_flags(flags: u64) -> Parser {
+    let f = flags
+    if (f & PARSE_STREAMING) == 0 {
+        f = f & (~PARSE_STREAM_ERRORS)
+    }
+    Parser {
+        flags: f,
+        input: std.bytes.Bytes.new(),
+        head: 0,
+        finished: false,
+        bom: 0,
+        in_string: false,
+        escaped: false,
+        token: std.bytes.Bytes.new(),
+        frames: Vec.new<Frame>(),
+        arr_stage: Vec.new<bj.value.Val>(),
+        arr_starts: Vec.new<u64>(),
+        obj_builders: Vec.new<bj.value.ObjectBuilder>(),
+        obj_pool: Vec.new<bj.value.ObjectBuilder>(),
+        key_entries: 0,
+        have_next: false,
+        next_val: bj.value.Val.Null,
+        line: 1,
+        column: 0,
+        offset: 0,
+        dead: false,
+        eof_done: false,
+        waiting_rs: (f & PARSE_SEQ) != 0,
+        last_ch_was_ws: false,
+        last_seen: LastSeen.None,
+        path: Vec.new<PathElem>(),
+        out_kind: 0,
+        out_path: Vec.new<PathElem>(),
+        out_val: bj.value.Val.Null,
+    }
+}
+
