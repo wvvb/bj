@@ -190,3 +190,64 @@ test "print pretty, indent, tab, sort, ascii, and duplicates" {
         dump(h, uni, ascii_sorted, mut out)?
         assert out.view_of() == b"{\"a\":3,\"z\":2,\"\\u00e9\":1}"
 
+        let kv = pr_parse_one(mut h, b"{\"\xc3\xa9\":\"\xe2\x82\xac\"}")
+        out.clear()
+        dump(h, kv, PrintOptions.compact(), mut out)?
+        assert out.view_of() == b"{\"\xC3\xA9\":\"\xE2\x82\xAC\"}"
+        out.clear()
+        dump(h, kv, ascii_sorted, mut out)?
+        assert out.view_of() == b"{\"\\u00e9\":\"\\u20ac\"}"
+    }
+}
+
+test "print deep nesting uses iterative traversal and jq skip marker" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+
+        let v10000 = pr_nest_arrays(mut h, 10000)
+        let out = std.bytes.Bytes.new()
+        dump(h, v10000, PrintOptions.compact(), mut out)?
+        let exp = std.bytes.Bytes.with_capacity(20001)
+        let i: u64 = 0
+        while i < 10000 {
+            exp.push_byte('[')
+            i += 1
+        }
+        exp.push_byte('0')
+        i = 0
+        while i < 10000 {
+            exp.push_byte(']')
+            i += 1
+        }
+        assert out.view_of() == exp.view_of()
+
+        let v10001 = pr_nest_arrays(mut h, 10001)
+        let out2 = std.bytes.Bytes.new()
+        dump(h, v10001, PrintOptions.compact(), mut out2)?
+        let exp2 = std.bytes.Bytes.with_capacity(20021)
+        i = 0
+        while i < 10001 {
+            exp2.push_byte('[')
+            i += 1
+        }
+        exp2.push_bytes(b"<skipped: too deep>")
+        i = 0
+        while i < 10001 {
+            exp2.push_byte(']')
+            i += 1
+        }
+        assert out2.view_of() == exp2.view_of()
+    }
+}
+
+priv fn pr_palette_is_default(p: ColorPalette) -> bool {
+    p.null_code == "0;90" &&
+        p.false_code == "0;39" &&
+        p.true_code == "0;39" &&
+        p.number_code == "0;39" &&
+        p.string_code == "0;32" &&
+        p.array_code == "1;39" &&
+        p.object_code == "1;39" &&
+        p.field_code == "1;34"
+}
+
