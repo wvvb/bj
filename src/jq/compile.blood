@@ -798,3 +798,58 @@ priv fn compile_tree(
     root_errors
 }
 
+// ---------------------------------------------------------------------------
+// TCO optimization (execute.c optimize / tail_call_analyze / ret_follows)
+// ---------------------------------------------------------------------------
+
+priv fn ret_follows(code: [u16], start: u64, len: u64) -> bool {
+    let p = start
+    let steps: u64 = 0
+    while p < len && steps <= len {
+        let opc = code[p]
+        if opc == bj.jq.bytecode.op_code(.Ret) {
+            return true
+        }
+        if opc != bj.jq.bytecode.op_code(.Jump) {
+            return false
+        }
+        if p + 1 >= len {
+            return false
+        }
+        let imm = code[p + 1].to_u64()
+        let next = p + 2 + imm
+        if next <= p || next >= len {
+            return false
+        }
+        p = next
+        steps += 1
+    }
+    false
+}
+
+priv fn tail_call_analyze(code: [u16], pc: u64, len: u64) -> bj.jq.ir.Op {
+    if pc + 1 >= len {
+        return .CallJq
+    }
+    let nargs = code[pc + 1].to_u64()
+    let total = nargs + 1
+    let cursor = pc + 2
+    let i: u64 = 0
+    while i < total {
+        if cursor + 1 >= len {
+            return .CallJq
+        }
+        let level = code[cursor]
+        cursor += 2
+        if level == 0 {
+            return .CallJq
+        }
+        i += 1
+    }
+    if ret_follows(code, cursor, len) {
+        .TailCallJq
+    } else {
+        .CallJq
+    }
+}
+
