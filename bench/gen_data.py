@@ -338,3 +338,76 @@ def gen_wide_object(path: Path) -> None:
         f.write("}\n")
 
 
+def gen_deep(path: Path) -> None:
+    depth = 2500
+    value = '{"leaf":true}'
+    for i in range(depth):
+        if i % 2 == 0:
+            value = "[" + value + "]"
+        else:
+            value = '{"n":' + value + "}"
+    with atomic_text_writer(path) as f:
+        f.write(value)
+        f.write("\n")
+
+
+def gen_small(path: Path) -> None:
+    rng = random.Random(SEED_SMALL)
+    seeds = [
+        "alpha",
+        "aaaa",
+        "beta",
+        "zzz",
+        "日本語",
+        "Üser_Café",
+        "no_a_here",
+        "x",
+        "gamma_delta",
+        "snow_blue",
+        "theta_iota",
+        "café_東京",
+        "beta_beta_aaaa",
+        "klmnop",
+    ]
+    records = []
+    for i in range(1000):
+        base = f"{seeds[i % len(seeds)]}_{i}"
+        name = pad_to(rng, base, 300, unicode_ok=True)
+        tags = None
+        if i % 11 != 0:
+            tags = [rng.choice(TAGS) for _ in range(i % 4)]
+        records.append(
+            {
+                "id": i,
+                "name": name,
+                "active": i % 3 != 0,
+                "score": round(rng.uniform(-10.0, 100.0), 4),
+                "tags": tags,
+                "meta": {
+                    "bucket": i % 5,
+                    "note": None if i % 7 == 0 else f"note_{i}",
+                },
+            }
+        )
+    with atomic_text_writer(path) as f:
+        json.dump(records, f, ensure_ascii=False, separators=(",", ":"))
+        f.write("\n")
+
+
+def gen_small_text(path: Path) -> None:
+    rng = random.Random(SEED_SMALL_TEXT)
+    lines = [
+        "alpha beta gamma",
+        "日本語のテキスト",
+        "Üser_Café naïve",
+        "",
+        'quotes "here" and \\backslash',
+        "a" * 200,
+        "short",
+    ]
+    for i in range(120):
+        lines.append(f"line_{i:04d} " + " ".join(rng.choice(WORDS_NO_A) for _ in range(4)))
+    with atomic_text_writer(path) as f:
+        f.write("\n".join(lines) + "\n")
+
+
