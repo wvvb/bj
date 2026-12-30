@@ -452,3 +452,82 @@ priv fn copy_raw_adjusted(mut h: Heap, m: DecMeta, effective_mode: i32) -> RawSi
     RawSignResult { off: new_off, len: h.dec_raw.len() - new_off }
 }
 
+priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    match v {
+        .Num(x) => {
+            if mode == 0 {
+                Val.Num(std.f64.abs(x))
+            } else {
+                Val.Num(-x)
+            }
+        }
+        .Dec(idx) => {
+            let m = match dec_meta_at(h, idx) {
+                .Some(x) => x,
+                .None => fail ValueError.NotNumber,
+            }
+            let zero = if (m.flags & DF_FAST_INT) != 0 {
+                m.val == 0
+            } else if (m.flags & DF_BLOB) != 0 {
+                dec_blob_is_zero(h, m)
+            } else if (m.flags & DF_RAW) != 0 {
+                raw_is_zero_at(h, m)
+            } else {
+                false
+            }
+            let effective_mode = if mode == 1 && zero { 0 } else { mode }
+            if (m.flags & DF_BLOB) == 0 {
+                let r = copy_raw_adjusted(mut h, m, effective_mode)
+                let new_bits: u8 = if effective_mode == 0 {
+                    m.bits & (~DECNEG)
+                } else {
+                    m.bits ^ DECNEG
+                }
+                let new_val: u64 = if (m.flags & DF_FAST_INT) != 0 {
+                    if zero { 0 } else { m.val }
+                } else {
+                    if effective_mode == 0 {
+                        m.val & 0x7FFFFFFFFFFFFFFF
+                    } else {
+                        m.val ^ 0x8000000000000000
+                    }
+                }
+                h.dec_meta.push(DecMeta {
+                    off: 0,
+                    raw_off: r.off,
+                    val: new_val,
+                    raw_len: r.len.to_u32(),
+                    words: 0,
+                    bits: new_bits,
+                    flags: m.flags,
+                })
+                return Val.Dec(h.dec_meta.len() - 1)
+            }
+            let n = m.words.to_u64()
+            let new_off = h.dec_words.len()
+            h.dec_words.reserve(n)
+            let i: u64 = 0
+            while i < n {
+                let w = h.dec_words.get_cloned(m.off + i) ?? 0
+                h.dec_words.push(w)
+                i += 1
+            }
+            let out = h.dec_words.slice_mut(new_off, new_off + n)
+            bj.ffi.decnumber.adjust_sign(mut out, effective_mode)
+            let new_blob = h.dec_words.view_of()[new_off..new_off + n]
+            let new_bits = bj.ffi.decnumber.header_bits(new_blob).to_u8()
+            h.dec_meta.push(DecMeta {
+                off: new_off,
+                raw_off: 0,
+                val: 0,
+                raw_len: 0,
+                words: m.words,
+                bits: new_bits,
+                flags: DF_BLOB,
+            })
+            Val.Dec(h.dec_meta.len() - 1)
+        }
+        _ => fail ValueError.NotNumber,
+    }
+}
+
