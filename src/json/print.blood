@@ -319,3 +319,53 @@ priv fn decode_nonascii(bytes: [u8], pos: u64) -> (i32, u64) {
     (d.codepoint, d.next)
 }
 
+/// Appends the JSON string token for a `Val.Str` (or `""` defensively for a
+/// non-string). Mirrors `jvp_dump_string` in `jv_print.c`: bulk-copy clean
+/// spans and handle escapes/non-ASCII one sequence at a time.
+@inline
+priv fn dump_string_value(h: bj.value.Heap, v: bj.value.Val, ascii_only: bool, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    match bj.value.string_bytes(h, v) {
+        .Some(bytes) => {
+            let len = bytes.len()
+            let pos: u64 = 0
+            if ascii_only {
+                while pos < len {
+                    let b = bytes[pos]
+                    if b >= 0x80 {
+                        let (cp_i, next) = decode_nonascii(bytes, pos)
+                        if cp_i < 0 {
+                            push_hex4(0xFFFD, mut out)
+                        } else {
+                            let cp = cp_i.to_u32()
+                            if cp <= 0xFFFF {
+                                push_hex4(cp, mut out)
+                            } else {
+                                let v2 = cp - 0x10000
+                                let hi: u32 = 0xD800 + ((v2 >> 10) & 0x3FF)
+                                let lo: u32 = 0xDC00 + (v2 & 0x3FF)
+                                push_hex4(hi, mut out)
+                                push_hex4(lo, mut out)
+                            }
+                        }
+                        pos = next
+                    } else if b < 0x20 || b == 0x7F {
+                        push_control_escape(b, mut out)
+                        pos += 1
+                    } else if b == '"' || b == '\\' {
+                        out.push_byte('\\')
+                        out.push_byte(b)
+                        pos += 1
+                    } else {
+                        // Start of a safe printable-ASCII run; find its end.
+                        let hit = match std.bytes.ByteSet.find_first(
+                            ASCII_ESCAPE_SET,
+                            bytes,
+                            pos + 1,
+                        ) {
+                            .Some(i) => i,
+                            .None => len,
+                        }
+                        out.push_bytes(bytes[pos..hit])
+                        pos = hit
+                    }
