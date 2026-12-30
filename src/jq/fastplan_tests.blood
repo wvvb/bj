@@ -446,3 +446,38 @@ test "fastplan recognizes stream map count reduce keyed shapes" {
         }
         let pr2 = fpt_plan("reduce .[]? as $$x (0; . - $$x.a)")
         match pr2.kind {
+            .ReduceEach { opt, op, elem_expr, .. } => {
+                assert opt
+                assert op == FastBinOp.Minus
+                match pr2.exprs.get_cloned(elem_expr.to_u64()) {
+                    .Some(.FieldStr { .. }) => assert true,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let pr3 = fpt_plan("add")
+        match pr3.kind {
+            .ReduceEach { opt, op, elem_expr, defer_binop_err, .. } => {
+                assert !opt
+                assert op == FastBinOp.Plus
+                assert !defer_binop_err
+                match pr3.exprs.get_cloned(elem_expr.to_u64()) {
+                    .Some(.Identity) => assert true,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let pr4 = fpt_plan("map(.a) | add")
+        match pr4.kind {
+            .ReduceEach { defer_binop_err, elem_expr, .. } => {
+                assert defer_binop_err
+                match pr4.exprs.get_cloned(elem_expr.to_u64()) {
+                    .Some(.FieldStr { .. }) => assert true,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let pk = fpt_plan("sort_by(.a)")
