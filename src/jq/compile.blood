@@ -116,3 +116,68 @@ priv fn make_empty_object_slot(mut pool: bj.jq.ops.ConstPool) -> u64 {
     pool.add(obj)
 }
 
+/// Builds the jq `make_env` object from the process environment: entries
+/// containing `=` split at the first `=` (keys/values sanitized as jq
+/// strings), inserted in environment order. Entries without `=` are omitted
+/// (`jv_object_delete` on an empty/same-key object is a no-op in jq unless a
+/// previous entry created the key; duplicate keys update in place).
+priv fn make_env_slot(mut pool: bj.jq.ops.ConstPool) -> u64 needs { std.sys.Env } {
+    let entries = std.os.environ_bytes()
+    let ob = bj.value.ObjectBuilder.new()
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries.get_cloned(i) {
+            .Some(entry) => {
+                let raw = entry.view_of()
+                let eq: i64 = -1
+                let j: u64 = 0
+                while j < raw.len() && eq < 0 {
+                    if raw[j] == '=' {
+                        eq = j.to_i64()
+                    }
+                    j += 1
+                }
+                if eq >= 0 {
+                    let eqi = eq.to_u64()
+                    let k = bj.value.string_from_bytes(mut pool.heap, raw[0..eqi])
+                    let v = bj.value.string_from_bytes(mut pool.heap, raw[eqi + 1..raw.len()])
+                    match (try bj.value.object_builder_set(mut ob, pool.heap, k, v)) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let obj = bj.value.object_finish(mut pool.heap, ob)
+    pool.add(obj)
+}
+
+priv fn loc_at(locfiles: Vec<bj.jq.locfile.LocFile>, id: i64) -> bj.jq.locfile.LocFile {
+    let idx = if id > 0 { id.to_u64() } else { 0 }
+    match locfiles.get_cloned(idx) {
+        .Some(lf) => lf,
+        .None => match locfiles.get_cloned(0) {
+            .Some(lf) => lf,
+            .None => bj.jq.locfile.LocFile.from_str("", ""),
+        },
+    }
+}
+
+priv fn report_at(
+    mut errors: bj.jq.locfile.CompileErrors,
+    locfiles: Vec<bj.jq.locfile.LocFile>,
+    locfile_id: i64,
+    loc: bj.jq.locfile.Location,
+    msg: str,
+) {
+    let lf = loc_at(locfiles, locfile_id)
+    errors.push_located(lf, loc, msg)
+}
+
+// ---------------------------------------------------------------------------
+// expand_call_arglist (iterative over argument-closure recursion)
+// ---------------------------------------------------------------------------
+
