@@ -730,3 +730,66 @@ pub fn run(args: [str]) -> u8 needs {
         prog_origin = bj.jq.linker.jq_realpath(".")
     }
 
+    let search_list = Vec.new<str>()
+    if opts.library_paths.len() > 0 {
+        let si: u64 = 0
+        while si < opts.library_paths.len() {
+            search_list.push(opts.library_paths[si].clone())
+            si += 1
+        }
+    } else {
+        let defaults = bj.jq.linker.default_search_list()
+        let si: u64 = 0
+        while si < defaults.len() {
+            search_list.push(defaults[si].clone())
+            si += 1
+        }
+    }
+    let io_search = Vec.new<str>()
+    let si2: u64 = 0
+    while si2 < search_list.len() {
+        io_search.push(search_list[si2].clone())
+        si2 += 1
+    }
+    let jq_origin = bj.jq.linker.origin_from_arg0()
+    let link_opts = bj.jq.linker.LinkOptions {
+        library_paths: search_list,
+        jq_origin: jq_origin.clone(),
+        prog_origin: .Some(prog_origin.clone()),
+    }
+    let linked = bj.jq.linker.load_program(source.view_of(), "<top-level>", link_opts)
+    let bj.jq.linker.LinkedProgram {
+        arena,
+        consts,
+        program,
+        errors,
+        main_locfile,
+        module_locfiles,
+    } = move linked
+    let cargs = build_compile_args(mut consts, opts)
+    let relinked = bj.jq.linker.LinkedProgram {
+        arena,
+        consts,
+        program,
+        errors,
+        main_locfile,
+        module_locfiles,
+    }
+    let cres = bj.jq.compile.jq_compile_linked(move relinked, cargs)
+    if !cres.is_ok() {
+        let n = cres.error_count()
+        let msgs = cres.messages()
+        let mi: u64 = 0
+        while mi < msgs.len() {
+            write_stderr_text(msgs[mi].clone())
+            write_stderr_text("\n")
+            mi += 1
+        }
+        write_stderr_text(bj.jq.locfile.summary_line(n))
+        write_stderr_text("\n")
+        return 3
+    }
+    let compiled_program = cres.program
+    let vm = bj.jq.vm.Vm.new(move compiled_program)
+    vm.set_debug_trace(opts.debug_trace)
+
