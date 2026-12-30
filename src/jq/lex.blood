@@ -728,3 +728,85 @@ priv fn validate_numeric_literal(mut scratch: bj.value.Heap, raw: [u8]) -> Optio
 // Scanner
 // ---------------------------------------------------------------------------
 
+/// Returns the next token. Repeated calls after EOF keep returning `Eof`
+/// with the last matched location (flex/Bison behavior).
+pub fn Lexer.next(mut lx: Lexer) -> Token needs { bj.ffi.decnumber.DecNumber } {
+    while true {
+        let len = lx.source.len()
+        if lx.pos >= len {
+            if lx.state == .InComment {
+                // `<IN_COMMENT><<EOF>> { yy_pop_state }`
+                lx.state = stack_pop(mut lx)
+            } else {
+                return Token {
+                    kind: .Eof,
+                    loc: bj.jq.locfile.Location { start: lx.last_start, end: lx.last_end },
+                    text: "",
+                    error: .None,
+                }
+            }
+        } else if lx.state == .InComment {
+            let start = lx.pos
+            let b = lx.source.byte(start)
+            if b == '\\' && start + 1 < len && lx.source.byte(start + 1) == '\\' {
+                set_loc(mut lx, start, 2)
+            } else if b == '\\' && start + 1 < len && lx.source.byte(start + 1) == '\n' {
+                set_loc(mut lx, start, 2)
+            } else if b == '\\' && start + 2 < len && lx.source.byte(start + 1) == '\r' && lx.source.byte(start + 2) == '\n' {
+                set_loc(mut lx, start, 3)
+            } else if b == '\r' && start + 1 < len && lx.source.byte(start + 1) == '\n' {
+                set_loc(mut lx, start, 2)
+                lx.state = stack_pop(mut lx)
+            } else if b == '\n' {
+                set_loc(mut lx, start, 1)
+                lx.state = stack_pop(mut lx)
+            } else {
+                set_loc(mut lx, start, 1)
+            }
+        } else if lx.state == .InQqString {
+            let start = lx.pos
+            let b = lx.source.byte(start)
+            if b == '\\' && start + 1 < len && lx.source.byte(start + 1) == '(' {
+                let loc = bj.jq.locfile.Location { start: start.to_i64(), end: (start + 2).to_i64() }
+                set_loc(mut lx, start, 2)
+                push_named(mut lx, .InQqInterp)
+                return Token { kind: .QqStringInterpStart, loc, text: "", error: .None }
+            }
+            if b == '"' {
+                let loc = bj.jq.locfile.Location { start: start.to_i64(), end: (start + 1).to_i64() }
+                set_loc(mut lx, start, 1)
+                lx.state = stack_pop(mut lx)
+                return Token { kind: .QqStringEnd, loc, text: "", error: .None }
+            }
+            if b == '\\' {
+                let src = lx.source.view_of()
+                let esc_len = match_qq_escape_len(src, start)
+                if esc_len > 0 {
+                    let chunk = slice_copy(src, start, esc_len)
+                    let loc = bj.jq.locfile.Location { start: start.to_i64(), end: (start + esc_len).to_i64() }
+                    set_loc(mut lx, start, esc_len)
+                    match decode_escape_chunk(mut lx.scratch, chunk.view_of()) {
+                        .Text(s) => return Token { kind: .QqStringText, loc, text: s, error: .None },
+                        .Error(e) => return Token { kind: .QqStringText, loc, text: "", error: .Some(e) },
+                    }
+                }
+            }
+            if b != '\\' && b != '"' {
+                let src = lx.source.view_of()
+                let j = start + 1
+                let scanning = true
+                while scanning && j < len {
+                    let c = src[j]
+                    if c == '\\' || c == '"' {
+                        scanning = false
+                    } else {
+                        j += 1
+                    }
+                }
+                let raw_len = j - start
+                let chunk = slice_copy(src, start, raw_len)
+                let loc = bj.jq.locfile.Location { start: start.to_i64(), end: j.to_i64() }
+                set_loc(mut lx, start, raw_len)
+                let text = sanitize_raw_chunk(mut lx.scratch, chunk.view_of())
+                return Token { kind: .QqStringText, loc, text, error: .None }
+            }
