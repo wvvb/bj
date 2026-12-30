@@ -498,3 +498,56 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--ours", type=Path, default=DEFAULT_OURS)
     args = parser.parse_args(argv)
 
+    if args.runs < 1:
+        raise BenchError("--runs must be >= 1")
+    if args.warmup < 0:
+        raise BenchError("--warmup must be >= 0")
+    if args.startup_n < 1:
+        raise BenchError("--startup-n must be >= 1")
+
+    ref_path = args.ref.expanduser()
+    ours_path = args.ours.expanduser()
+    workloads = load_workloads(args.manifest)
+    if args.filter:
+        needle = args.filter.lower()
+        selected = [
+            w
+            for w in workloads
+            if needle in w.name.lower() or needle in w.category.lower()
+        ]
+        if not selected:
+            raise BenchError(f"--filter {args.filter!r} matched no workloads")
+        workloads = selected
+
+    for w in workloads:
+        if w.is_startup:
+            continue
+        if not w.data_path().is_file():
+            raise BenchError(
+                f"dataset missing for workload {w.name!r}: {w.data_path()}\n"
+                "Run: python3 bench/gen_data.py"
+            )
+
+    requested = ["ref", "ours"] if args.engine == "both" else [args.engine]
+    notes: list[str] = []
+    engines_report: dict[str, dict] = {}
+    active: list[str] = []
+    engine_paths: dict[str, Path] = {}
+
+    if "ref" in requested:
+        require_executable(ref_path, "reference")
+        version = run_version(ref_path)
+        engines_report["ref"] = {
+            "path": display_path(ref_path),
+            "status": "ready",
+            "version": version,
+        }
+        active.append("ref")
+        engine_paths["ref"] = ref_path
+    else:
+        engines_report["ref"] = {
+            "path": display_path(ref_path),
+            "status": "not_selected",
+            "version": None,
+        }
+
