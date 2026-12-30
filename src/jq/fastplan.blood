@@ -3021,3 +3021,47 @@ priv fn eval_expr(
         .Select { pred, base } => {
             let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
             match bout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(bv) => {
+                    let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
+                    match pout {
+                        .Fallback => .Fallback,
+                        .Err(x) => .Err(x),
+                        .Zero => .Zero,
+                        .One(pv) => {
+                            if bj.value.is_truthy(pv) {
+                                .One(bv)
+                            } else {
+                                .Zero
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn eval_map_collect(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    opt: bool,
+    has_select: bool,
+    pred: u32,
+    body: u32,
+) -> Out needs { bj.ffi.decnumber.DecNumber } {
+    let container = s.input
+    let ck = bj.value.kind(container)
+    let ob = bj.value.ArrayBuilder.new()
+    if ck != .Array && ck != .Object {
+        if opt {
+            return .One(bj.value.array_finish(mut heap, ob))
+        }
+        return .Err(cannot_iterate_val(mut heap, container))
+    }
+    let idx: u64 = 0
+    let looping = true
