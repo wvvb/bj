@@ -757,3 +757,89 @@ priv fn parse_temp_blob(bytes: [u8]) -> Vec<u32> needs { bj.ffi.decnumber.DecNum
     v
 }
 
+/// Fast exact numeric comparison without decNumber FFI when possible.
+/// Mirrors `num_cmp` semantics: native/native and mixed native/literal compare
+/// via f64; literal/literal compares exactly (fast ints directly, fast
+/// decimals via a monotonic f64 pre-compare when both convert finitely and
+/// differ, then exact raw text compare). Returns `None` for blob-only
+/// literals so callers fall back to `num_cmp`.
+pub fn fast_num_cmp_inline(h: Heap, a: Val, b: Val) -> Option<Ordering> {
+    match (a, b) {
+        (.Num(x), .Num(y)) => .Some(cmp_f64(x, y)),
+        (.Num(x), .Dec(ib)) => match dec_meta_at(h, ib) {
+            .Some(mb) => match dec_meta_f64(mb) {
+                .Some(y) => .Some(cmp_f64(x, y)),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        (.Dec(ia), .Num(y)) => match dec_meta_at(h, ia) {
+            .Some(ma) => match dec_meta_f64(ma) {
+                .Some(x) => .Some(cmp_f64(x, y)),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        (.Dec(ia), .Dec(ib)) => {
+            let ma = match dec_meta_at(h, ia) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            let mb = match dec_meta_at(h, ib) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if (ma.flags & DF_FAST_INT) != 0 && (mb.flags & DF_FAST_INT) != 0 {
+                return .Some(cmp_fast_int(ma, mb))
+            }
+            match (dec_meta_f64(ma), dec_meta_f64(mb)) {
+                (.Some(fa), .Some(fb)) => {
+                    if std.f64.is_finite(fa) && std.f64.is_finite(fb) {
+                        if fa < fb {
+                            return .Some(.Less)
+                        }
+                        if fa > fb {
+                            return .Some(.Greater)
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if (ma.flags & DF_RAW) != 0 && (mb.flags & DF_RAW) != 0 {
+                let ra = h.dec_raw.view_of()[ma.raw_off..ma.raw_off + ma.raw_len.to_u64()]
+                let rb = h.dec_raw.view_of()[mb.raw_off..mb.raw_off + mb.raw_len.to_u64()]
+                return .Some(raw_decimal_cmp(ra, rb))
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// jq `jvp_number_cmp`: literal-literal decNumberCompare, otherwise compare
+/// the f64 values. NaN comparisons return Greater on either side (matching
+/// jq's `if (da < db) -1 else if (da == db) 0 else 1`).
+pub fn num_cmp(h: Heap, a: Val, b: Val) -> Ordering needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    match (a, b) {
+        (.Num(x), .Num(y)) => cmp_f64(x, y),
+        (.Dec(ia), .Dec(ib)) => {
+            let ma = match dec_meta_at(h, ia) {
+                .Some(x) => x,
+                .None => fail ValueError.NotNumber,
+            }
+            let mb = match dec_meta_at(h, ib) {
+                .Some(x) => x,
+                .None => fail ValueError.NotNumber,
+            }
+            if (ma.flags & DF_FAST_INT) != 0 && (mb.flags & DF_FAST_INT) != 0 {
+                return cmp_fast_int(ma, mb)
+            }
+            // Rounding to f64 is monotonic: strictly unequal finite f64
+            // conversions preserve the exact ordering; equal/overflowing
+            // conversions fall through to exact raw/decNumber comparison.
+            match (dec_meta_f64(ma), dec_meta_f64(mb)) {
+                (.Some(fa), .Some(fb)) => {
+                    if std.f64.is_finite(fa) && std.f64.is_finite(fb) {
+                        if fa < fb {
+                            return .Less
+                        }
