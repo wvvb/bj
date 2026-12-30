@@ -1,0 +1,60 @@
+namespace bj.json
+
+priv fn pt_dump_input(mut h: bj.value.Heap, input: [u8]) -> std.bytes.Bytes needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    let p = Parser.new()
+    p.feed(input)
+    p.finish()
+    let out = std.bytes.Bytes.new()
+    match p.next(mut h) {
+        .Value(v) => dump(h, v, PrintOptions.compact(), mut out)?,
+        _ => out.push_bytes(b"UNEXPECTED"),
+    }
+    out
+}
+
+priv fn pt_error_for(mut h: bj.value.Heap, input: [u8]) -> ParseError needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    p.feed(input)
+    p.finish()
+    match p.next(mut h) {
+        .Error(e) => e,
+        _ => ParseError { message: "UNEXPECTED", line: 0, column: 0, offset: 0, at_eof: false, has_position: false, resync: false },
+    }
+}
+
+priv fn pt_nested_array_input(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n * 2 + 1)
+    let i: u64 = 0
+    while i < n {
+        b.push_byte('[')
+        i += 1
+    }
+    b.push_byte('0')
+    i = 0
+    while i < n {
+        b.push_byte(']')
+        i += 1
+    }
+    b
+}
+
+priv fn pt_nested_object_input(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n * 6 + 1)
+    let i: u64 = 0
+    while i < n {
+        b.push_bytes(b"{\"a\":")
+        i += 1
+    }
+    b.push_byte('0')
+    i = 0
+    while i < n {
+        b.push_byte('}')
+        i += 1
+    }
+    b
+}
+
+test "parser incremental values, chunk splits, and eof" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+
