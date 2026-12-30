@@ -1548,3 +1548,73 @@ priv fn gen_object_matcher(
     bj.jq.ir.block_join(mut arena, r2, curr)
 }
 
+priv fn gen_var_binding(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    var: bj.jq.ir.Block,
+    name: str,
+    body: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let matcher = bj.jq.ir.gen_op_unbound(mut arena, .Storev, name)
+    gen_destructure(mut arena, mut pool, var, matcher, body)
+}
+
+priv fn block_get_unbound_vars(arena: bj.jq.ir.IrArena, b: bj.jq.ir.Block) -> Vec<str> {
+    let vars = Vec.new<str>()
+    let frames = Vec.new<u64>()
+    if b.first != bj.jq.ir.NONE {
+        frames.push(b.first)
+    }
+    while frames.len() > 0 {
+        let fi = frames.len() - 1
+        let cur = frames[fi]
+        if cur == bj.jq.ir.NONE {
+            frames.truncate(fi)
+            continue
+        }
+        frames[fi] = bj.jq.ir.inst_next(arena, cur)
+        let sub = bj.jq.ir.inst_subfn(arena, cur)
+        if sub.first != bj.jq.ir.NONE {
+            frames.push(sub.first)
+        } else {
+            let op = bj.jq.ir.inst_op(arena, cur)
+            if (op == .Storev || op == .Storevn) && bj.jq.ir.inst_bound_by(arena, cur) == bj.jq.ir.NONE {
+                let sym = bj.jq.ir.inst_symbol(arena, cur)
+                let found = false
+                let j: u64 = 0
+                while j < vars.len() {
+                    let existing = vars.get_cloned(j) ?? ""
+                    if existing == sym {
+                        found = true
+                    }
+                    j += 1
+                }
+                if !found {
+                    vars.push(sym)
+                }
+            }
+        }
+    }
+    vars
+}
+
+priv fn merge_var_names(mut dst: Vec<str>, src: Vec<str>) {
+    let i: u64 = 0
+    while i < src.len() {
+        let s = src.get_cloned(i) ?? ""
+        let found = false
+        let j: u64 = 0
+        while j < dst.len() {
+            let d = dst.get_cloned(j) ?? ""
+            if d == s {
+                found = true
+            }
+            j += 1
+        }
+        if !found {
+            dst.push(s)
+        }
+        i += 1
+    }
+}
+
