@@ -1349,3 +1349,64 @@ priv fn fast_bool_val(b: bool) -> bj.value.Val {
     }
 }
 
+/// Pure result computation for the hottest CALL_BUILTIN targets. Returns
+/// None when exact semantics belong to full native dispatch (non-fast
+/// shapes, coercions, errors, deep comparisons, IO).
+@overflow(wrap)
+priv fn fast_builtin_result(
+    mut heap: bj.value.Heap,
+    id: bj.jq.builtins.NativeBuiltin,
+    nargs: u64,
+    input: bj.value.Val,
+    a0: bj.value.Val,
+    a1: bj.value.Val,
+) -> Option<bj.value.Val> needs { bj.ffi.decnumber.DecNumber } {
+    if nargs == 1 {
+        match id {
+            .Length => match input {
+                .Null => return .Some(bj.value.Val.Num(0.0)),
+                .Num(x) => return .Some(bj.value.Val.Num(std.f64.abs(x))),
+                .Dec(_) => {
+                    match bj.value.fast_num_abs_copy(mut heap, input) {
+                        .Some(v) => return .Some(v),
+                        .None => {}
+                    }
+                }
+                .Str(_) => {
+                    let bytes = bj.value.string_bytes(heap, input) ?? b""
+                    let n = bj.value.utf8.valid_utf8_codepoint_len(bytes)
+                    return .Some(bj.value.Val.Num(n.to_f64()))
+                }
+                .Arr(_) => {
+                    let n = bj.value.array_len(heap, input) ?? 0
+                    return .Some(bj.value.Val.Num(n.to_f64()))
+                }
+                .Obj(_) => {
+                    let n = bj.value.object_len(heap, input) ?? 0
+                    return .Some(bj.value.Val.Num(n.to_f64()))
+                }
+                _ => {}
+            }
+            .Utf8bytelength => match input {
+                .Str(_) => {
+                    let n = bj.value.string_len(heap, input) ?? 0
+                    return .Some(bj.value.Val.Num(n.to_f64()))
+                }
+                _ => {}
+            }
+            .Type => {
+                let s = bj.value.type_name(input)
+                return .Some(bj.value.string_from_str(mut heap, s))
+            }
+            .Negate => match input {
+                .Num(x) => return .Some(bj.value.Val.Num(-x)),
+                _ => {}
+            }
+            _ => {}
+        }
+        return .None
+    }
+    if nargs == 2 {
+        match id {
+            .Has => {
+                let tk = bj.value.kind(input)
