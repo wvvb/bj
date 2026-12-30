@@ -202,3 +202,47 @@ priv fn parse_modifiers(
     .Err(bj.jq.native_util.type_error(h, modifiers, "is not a string"))
 }
 
+priv fn regex_error(
+    code: i32,
+    einfo: bj.ffi.onig.ErrorInfo,
+) -> str needs { bj.ffi.onig.Onig } {
+    let buf: [u8; 128] = [0; 128]
+    let n = bj.ffi.onig.Onig.bj_onig_error_message(code, einfo, mut buf)
+    let msg = if n > 0 && n.to_u64() <= 128 {
+        std.text.from_utf8_lossy(buf[0..n.to_u64()])
+    } else {
+        ""
+    }
+    let out = "Regex failure: "
+    out.push(msg)
+    out
+}
+
+/// Compiles `pat` while the caller's buffer stays borrowed, because
+/// `OnigErrorInfo.par` points into the pattern for parameterized errors.
+priv fn compile_pattern(
+    pat: [u8],
+    options: u32,
+) -> Result<std.ffi.MutPtr<u8>, str> needs { bj.ffi.onig.Onig } {
+    let einfo = bj.ffi.onig.ErrorInfo { enc: 0, par: 0, par_end: 0 }
+    let rc: i32 = 0
+    let compiled = bj.ffi.onig.Onig.bj_onig_compile(pat, options, mut rc, mut einfo)
+    match compiled {
+        .Some(p) => .Ok(p),
+        .None => .Err(regex_error(rc, einfo)),
+    }
+}
+
+priv fn cache_find(cache: RegexCache, pat: [u8], options: u32) -> Option<u64> {
+    let n = cache.entries.len()
+    let i: u64 = 0
+    while i < n {
+        if cache.entries[i].options == options &&
+            bytes_eq_str(pat, cache.entries[i].pattern) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
