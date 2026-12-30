@@ -1019,3 +1019,79 @@ priv fn array_grow_in_place_ok(h: Heap, backing_idx: u64, slot_idx: u64) -> bool
     backing_idx >= h.pin.array_backings && slot_idx >= h.pin.array_grow
 }
 
+pub fn array_push(mut h: Heap, arr: Val, val: Val) -> Val fails { ValueError } {
+    let node = match arr {
+        .Arr(idx) => array_node_at(h, idx) ?? fail ValueError.NotArray,
+        _ => fail ValueError.NotArray,
+    }
+    if node.len > MAX_ARRAY_INDEX {
+        fail ValueError.ArrayIndexTooLarge
+    }
+    let new_len = node.len + 1
+    let backing = backing_at(h, node.backing)
+    if node.start == 0 && backing.layout == .Grow && node.len == backing.len && backing.len < backing.cap
+        && array_grow_in_place_ok(h, node.backing, backing.off + backing.len) {
+        h.array_grow[backing.off + backing.len] = val
+        h.array_backings[node.backing].len = backing.len + 1
+        let new_node = h.array_nodes.len()
+        h.array_nodes.push(ArrayNode { backing: node.backing, start: 0, len: new_len })
+        return Val.Arr(new_node)
+    }
+    let cap = array_grow_cap_for(new_len)
+    let off = array_alloc_grow(mut h, cap)
+    let i: u64 = 0
+    while i < node.len {
+        let x = match array_get(h, arr, i) {
+            .Some(v) => v,
+            .None => fail ValueError.NotArray,
+        }
+        h.array_grow[off + i] = x
+        i += 1
+    }
+    h.array_grow[off + node.len] = val
+    let new_backing = h.array_backings.len()
+    h.array_backings.push(ArrayBacking { off, len: new_len, cap, layout: ArrayLayout.Grow })
+    let new_node = h.array_nodes.len()
+    h.array_nodes.push(ArrayNode { backing: new_backing, start: 0, len: new_len })
+    Val.Arr(new_node)
+}
+
+pub fn array_concat(mut h: Heap, a: Val, b: Val) -> Val fails { ValueError } {
+    let na = match a {
+        .Arr(idx) => array_node_at(h, idx) ?? fail ValueError.NotArray,
+        _ => fail ValueError.NotArray,
+    }
+    let nb = match b {
+        .Arr(idx) => array_node_at(h, idx) ?? fail ValueError.NotArray,
+        _ => fail ValueError.NotArray,
+    }
+    if na.len > MAX_ARRAY_INDEX || nb.len > MAX_ARRAY_INDEX - na.len {
+        fail ValueError.ArrayIndexTooLarge
+    }
+    let alen = na.len
+    let blen = nb.len
+    if blen == 0 {
+        // Fresh copy, never aliasing the left operand.
+        let off = h.array_vals.len()
+        h.array_vals.reserve(alen)
+        let i: u64 = 0
+        while i < alen {
+            let x = array_get(h, a, i) ?? fail ValueError.NotArray
+            h.array_vals.push(x)
+            i += 1
+        }
+        let backing = h.array_backings.len()
+        h.array_backings.push(ArrayBacking { off, len: alen, cap: alen, layout: ArrayLayout.Flat })
+        let new_node = h.array_nodes.len()
+        h.array_nodes.push(ArrayNode { backing, start: 0, len: alen })
+        return Val.Arr(new_node)
+    }
+    let total = alen + blen
+    let ba = backing_at(h, na.backing)
+    if na.start == 0 && ba.layout == .Grow && na.len == ba.len && total <= ba.cap
+        && array_grow_in_place_ok(h, na.backing, ba.off + alen) {
+        // Extending beyond old high-water is invisible to old nodes.
+        let j: u64 = 0
+        while j < blen {
+            let x = array_get(h, b, j) ?? fail ValueError.NotArray
+            h.array_grow[ba.off + alen + j] = x
