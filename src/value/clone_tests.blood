@@ -1,0 +1,47 @@
+namespace bj.value
+
+priv fn cl_dump(h: Heap, v: Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let out = std.bytes.Bytes.new()
+    match (try format_number(h, v, mut out)) {
+        .Ok(_) => {}
+        .Err(_) => return "<not-number>"
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn cl_str(h: Heap, v: Val) -> str {
+    match (try string_to_str(h, v)) {
+        .Ok(s) => s,
+        .Err(_) => ""
+    }
+}
+
+test "clone_into scalars, strings, arrays and objects" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let src = Heap.new()
+    let dst = Heap.new()
+    assert kind(clone_into(src, Val.Null, mut dst)) == .Null
+    match clone_into(src, Val.False, mut dst) {
+        .False => assert true,
+        _ => assert false,
+    }
+    match clone_into(src, Val.True, mut dst) {
+        .True => assert true,
+        _ => assert false,
+    }
+    let n = clone_into(src, Val.Num(-0.0), mut dst)
+    match n {
+        .Num(x) => assert f64_bits_identical(x, -0.0),
+        _ => assert false,
+    }
+    let nan = clone_into(src, Val.Num(std.f64.NAN), mut dst)
+    match nan {
+        .Num(x) => assert std.f64.is_nan(x),
+        _ => assert false,
+    }
+    let s = string_from_bytes(mut src, b"a\x00b\xC3\xA9")
+    let sc = clone_into(src, s, mut dst)
+    assert cl_str(dst, sc) == cl_str(src, s)
+    assert cl_str(dst, sc).len() == 5
+    assert cl_str(dst, sc).byte(1) == 0
+
