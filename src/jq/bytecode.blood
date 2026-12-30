@@ -1,0 +1,77 @@
+/// jq 1.8.2 bytecode representation and disassembler (`bytecode.h`,
+/// `bytecode.c`).
+///
+/// Public API (namespace `bj.jq.bytecode`):
+/// * `ARG_NEWCLOSURE` (`0x1000`), `op_code(op)` / `code_op(code)` mapping
+///   `bj.jq.ir.Op` to/from the 16-bit opcode emitted in bytecode.
+/// * `CFunc { name, nargs, native }`: one entry of the shared global cfunction
+///   table (`Program.cfuncs`, index = `CALL_BUILTIN` operand).
+/// * `Bytecode { code, constants, nlocals, nclosures, params, locals, name,
+///   parent, nsubfunctions, subfunctions }`: flat-indexed function record;
+///   `code` is the raw 16-bit instruction stream, `constants` holds slots
+///   into `Program.consts`, `subfunctions` holds indices into
+///   `Program.funcs`, `parent` is `-1` for the root function.
+/// * `Program { funcs, root, cfuncs, consts }`: compiled program; `root` is
+///   the index of the top-level function (`bj.jq.ir.NONE` when compilation
+///   failed) and `consts` owns all constant values referenced by functions.
+/// * `bytecode_operation_length(code, pc)`: instruction length in 16-bit
+///   code units (`CALL_JQ`/`TAIL_CALL_JQ` include `2 * nargs`).
+/// * `dump_disassembly(program, indent)`: exact `bytecode.c` disassembly text
+///   (no trailing extra blank line; the CLI prints that separately).
+/// * Accessors: `Program.is_valid`, `Program.func_count`,
+///   `Program.cfunc_count`, `Program.cfunc_name`, `Program.func_name`,
+///   `Program.const_dump`, `Program.constant_val`.
+namespace bj.jq.bytecode
+
+/// `ARG_NEWCLOSURE`: bit set in closure indices in `CALL_JQ` operands.
+pub const ARG_NEWCLOSURE: u32 = 4096
+
+/// Maps an `Op` to its 16-bit bytecode opcode (opcode_list order).
+pub fn op_code(op: bj.jq.ir.Op) -> u16 {
+    match op {
+        .Loadk => 0,
+        .Dup => 1,
+        .Dupn => 2,
+        .Dup2 => 3,
+        .PushkUnder => 4,
+        .Pop => 5,
+        .Loadv => 6,
+        .Loadvn => 7,
+        .Storev => 8,
+        .StoreGlobal => 9,
+        .Index => 10,
+        .IndexOpt => 11,
+        .Each => 12,
+        .EachOpt => 13,
+        .Fork => 14,
+        .TryBegin => 15,
+        .TryEnd => 16,
+        .Jump => 17,
+        .JumpF => 18,
+        .Backtrack => 19,
+        .Append => 20,
+        .Insert => 21,
+        .Range => 22,
+        .SubexpBegin => 23,
+        .SubexpEnd => 24,
+        .PathBegin => 25,
+        .PathEnd => 26,
+        .CallBuiltin => 27,
+        .CallJq => 28,
+        .Ret => 29,
+        .TailCallJq => 30,
+        .ClosureParam => 31,
+        .ClosureRef => 32,
+        .ClosureCreate => 33,
+        .ClosureCreateC => 34,
+        .Top => 35,
+        .ClosureParamRegular => 36,
+        .Deps => 37,
+        .Modulemeta => 38,
+        .Genlabel => 39,
+        .DestructureAlt => 40,
+        .Storevn => 41,
+        .Errork => 42,
+    }
+}
+
