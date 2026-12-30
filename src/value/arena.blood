@@ -1692,3 +1692,50 @@ priv fn obj_dir_append_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64
     }
 }
 
+// `hash` is only consulted when `node.index_len > 0`; indexless flat objects
+// may have arbitrary entry hashes, so callers pass 0 and lookup compares key
+// bytes directly.
+priv fn object_lookup_rel(h: Heap, node: ObjectNode, key_bytes: [u8], hash: u64) -> Option<u64> {
+    if node.len == 0 {
+        return .None
+    }
+    if node.index_len == 0 {
+        let i: u64 = 0
+        while i < node.len {
+            let e = object_entry_rel(h, node, i)
+            if string_eq_bytes(h, e.key, key_bytes) {
+                return .Some(i)
+            }
+            i += 1
+        }
+        return .None
+    }
+    let mask = node.index_len - 1
+    let bucket = hash & mask
+    let steps: u64 = 0
+    while steps < node.index_len {
+        let rel = index_at(h, node.index_off + bucket)
+        if rel == INDEX_EMPTY {
+            return .None
+        }
+        if rel != INDEX_DELETED && rel < node.len {
+            let e = object_entry_rel(h, node, rel)
+            if e.hash == hash && string_eq_bytes(h, e.key, key_bytes) {
+                return .Some(rel)
+            }
+        }
+        bucket = (bucket + 1) & mask
+        steps += 1
+    }
+    .None
+}
+
+pub fn object_new(mut h: Heap) -> Val {
+    let entry_off = h.obj_entries.len()
+    let node = h.obj_nodes.len()
+    h.obj_nodes.push(ObjectNode {
+        entry_off, len: 0, index_off: 0, index_len: 0, chunked: false, dir_off: 0,
+    })
+    Val.Obj(node)
+}
+
