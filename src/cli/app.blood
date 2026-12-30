@@ -60,3 +60,65 @@ priv fn write_stdout_text(s: str) needs { std.sys.Stdio } {
     }
 }
 
+priv fn str_has_nul(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv const OUTPUT_BUF_SIZE: u64 = 262144
+
+/// Buffered stdout writer matching jq's fwrite/fflush behavior: flush on
+/// ~256 KiB boundaries, after each result with `--unbuffered`, and at exit.
+pub struct OutputBuffer {
+    pub bytes: std.bytes.Bytes
+    pub scratch: bj.json.DumpScratch
+    pub failed: bool
+    pub error: str
+}
+
+pub fn OutputBuffer.new() -> OutputBuffer {
+    OutputBuffer {
+        bytes: std.bytes.Bytes.with_capacity(OUTPUT_BUF_SIZE),
+        scratch: bj.json.DumpScratch.new(),
+        failed: false,
+        error: "",
+    }
+}
+
+pub fn OutputBuffer.push_str(mut b: OutputBuffer, s: str) {
+    if !b.failed {
+        b.bytes.push_str(s)
+    }
+}
+
+pub fn OutputBuffer.push_byte(mut b: OutputBuffer, byte: u8) {
+    if !b.failed {
+        b.bytes.push_byte(byte)
+    }
+}
+
+pub fn OutputBuffer.flush(mut b: OutputBuffer) needs { std.sys.Stdio } {
+    if b.failed {
+        b.bytes.clear()
+        return
+    }
+    if b.bytes.len() == 0 {
+        return
+    }
+    match (try std.sys.Stdio.write_out(b.bytes.view_of())) {
+        .Ok(_) => {}
+        .Err(e) => {
+            b.failed = true
+            b.error = io_reason(e.kind)
+        }
+    }
+    b.bytes.clear()
+}
+
