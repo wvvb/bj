@@ -239,3 +239,83 @@ pub fn DumpScratch.new() -> DumpScratch {
     }
 }
 
+/// Byte sets used for bulk string-escape scanning.
+/// `ESCAPE_SET`: JSON/serializer special bytes in raw UTF-8 mode (controls,
+/// `"`, `\`, DEL); bytes >= 0x80 are copied verbatim as valid UTF-8.
+/// `ASCII_ESCAPE_SET`: also every byte >= 0x7F, so `-a` stops at non-ASCII
+/// boundaries and at DEL.
+priv const ESCAPE_SET: std.bytes.ByteSet = std.bytes.ByteSet.ascii_ctrl_or(b"\"\\\x7f")
+priv const ASCII_ESCAPE_SET: std.bytes.ByteSet = std.bytes.ByteSet.union(
+    std.bytes.ByteSet.ascii_ctrl_or(b"\"\\"),
+    std.bytes.ByteSet.range(0x7f, 0xff),
+)
+priv const HEX_LOWER: [u8; 16] = b"0123456789abcdef"
+priv const SPACES: [u8; 64] = b"                                                                "
+priv const TABS: [u8; 64] = b"\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t"
+
+/// Writes `\u` followed by four lowercase hex digits in one buffer append.
+@inline
+priv fn push_hex4(cp: u32, mut out: std.bytes.Bytes) {
+    let buf: [u8; 6] = [0x5c, 0x75, 0, 0, 0, 0]
+    buf[2] = HEX_LOWER[((cp >> 12) & 0xF).to_u64()]
+    buf[3] = HEX_LOWER[((cp >> 8) & 0xF).to_u64()]
+    buf[4] = HEX_LOWER[((cp >> 4) & 0xF).to_u64()]
+    buf[5] = HEX_LOWER[(cp & 0xF).to_u64()]
+    out.push_bytes(buf)
+}
+
+@inline
+priv fn push_control_escape(b: u8, mut out: std.bytes.Bytes) {
+    match b {
+        0x08 => out.push_bytes(b"\\b"),
+        0x09 => out.push_bytes(b"\\t"),
+        0x0D => out.push_bytes(b"\\r"),
+        0x0A => out.push_bytes(b"\\n"),
+        0x0C => out.push_bytes(b"\\f"),
+        _ => push_hex4(b.to_u32(), mut out),
+    }
+}
+
+/// Decodes one UTF-8 scalar starting at a non-ASCII byte. Heap strings are
+/// valid UTF-8, so the inline path handles all well-formed sequences and the
+/// shared validator fallback keeps jq's replacement behavior for anything
+/// malformed.
+@inline
+priv fn decode_nonascii(bytes: [u8], pos: u64) -> (i32, u64) {
+    let len = bytes.len()
+    let b = bytes[pos]
+    if b >= 0xC2 && b <= 0xDF && pos + 1 < len {
+        let b1 = bytes[pos + 1]
+        if (b1 & 0xC0) == 0x80 {
+            let cp: i32 = (((b & 0x1F).to_i32()) << 6) | (b1 & 0x3F).to_i32()
+            return (cp, pos + 2)
+        }
+    } else if b >= 0xE0 && b <= 0xEF && pos + 2 < len {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+            let cp: i32 = ((b & 0x0F).to_i32() << 12) |
+                ((b1 & 0x3F).to_i32() << 6) |
+                (b2 & 0x3F).to_i32()
+            if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
+                return (cp, pos + 3)
+            }
+        }
+    } else if b >= 0xF0 && b <= 0xF4 && pos + 3 < len {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        let b3 = bytes[pos + 3]
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+            let cp: i32 = ((b & 0x07).to_i32() << 18) |
+                ((b1 & 0x3F).to_i32() << 12) |
+                ((b2 & 0x3F).to_i32() << 6) |
+                (b3 & 0x3F).to_i32()
+            if cp >= 0x10000 && cp <= 0x10FFFF {
+                return (cp, pos + 4)
+            }
+        }
+    }
+    let d = bj.value.utf8.next(bytes, pos) ?? bj.value.utf8.Decoded { codepoint: -1, next: len }
+    (d.codepoint, d.next)
+}
+
