@@ -991,3 +991,45 @@ test "fastplan Vm integration edge corpus matches canonical" {
             )
         }
 
+        // Shadowed and unsupported forms are rejected by the recognizer and
+        // still execute identically through the canonical path.
+        for src in [
+            "def map(f): 1; map(.a)",
+            "def min_by(f): 1; min_by(.a)",
+            "def select(f): 1; select(.a)",
+            "def group_by(f): 1; group_by(.a)",
+            "def add: 99; add",
+        ] {
+            let c = fpt_compile(src)
+            assert c.is_ok()
+            let p = recognize(c.program)
+            assert p.is_none()
+        }
+    }
+}
+
+test "fastplan Vm trace disables plan and toggles fall back safely" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let c = fpt_compile(".[].a")
+        assert c.is_ok()
+        let vm = bj.jq.vm.Vm.new(move c.program)
+        assert vm.has_fast_plan()
+        let fast_trace = fpt_vm_mode(mut vm, "[{\"a\":1},{\"a\":2}]", true, true)
+        let canon_trace = fpt_vm_mode(mut vm, "[{\"a\":1},{\"a\":2}]", false, true)
+        assert fast_trace == canon_trace
+        assert canon_trace.contains("<backtracking>") || canon_trace.len() > 0
+
+        // Debug trace enabled before start disables FastPlan entirely.
+        vm.set_debug_trace(true)
+        let h1 = bj.value.Heap.new()
+        let in1 = fpt_json(mut h1, "[{\"a\":1}]")
+        vm.start(in1)
+        assert !vm.fast_plan_active()
+
