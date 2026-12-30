@@ -186,3 +186,88 @@ pub fn unique(
     unique_from(mut h, input, input)
 }
 
+pub fn unique_by_impl(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    keys: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    match validate_pair(h, input, keys) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    unique_from(mut h, input, keys)
+}
+
+priv fn unique_from(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    keys: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let sorted = match sorted_entries(h, input, keys) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let ob = bj.value.ArrayBuilder.new()
+    let n = sorted.objs.len()
+    let have_cur = false
+    let cur = bj.value.Val.Null
+    let i: u64 = 0
+    while i < n {
+        let key = sorted.keys.get_cloned(i) ?? bj.value.Val.Null
+        let eq = if have_cur {
+            match (try bj.value.equal(h, cur, key)) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("Equality check too deep"),
+            }
+        } else {
+            false
+        }
+        if !eq {
+            cur = key
+            have_cur = true
+            bj.value.ArrayBuilder.push(mut ob, sorted.objs.get_cloned(i) ?? bj.value.Val.Null)
+        }
+        i += 1
+    }
+    .Ok(bj.value.array_finish(mut h, ob))
+}
+
+pub fn group_by_impl(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    keys: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    match validate_pair(h, input, keys) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let sorted = match sorted_entries(h, input, keys) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let outer = bj.value.ArrayBuilder.new()
+    let n = sorted.objs.len()
+    if n > 0 {
+        let cur = sorted.keys.get_cloned(0) ?? bj.value.Val.Null
+        let group = bj.value.ArrayBuilder.new()
+        bj.value.ArrayBuilder.push(mut group, sorted.objs.get_cloned(0) ?? bj.value.Val.Null)
+        let i: u64 = 1
+        while i < n {
+            let key = sorted.keys.get_cloned(i) ?? bj.value.Val.Null
+            let eq = match (try bj.value.equal(h, cur, key)) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("Equality check too deep"),
+            }
+            if !eq {
+                bj.value.ArrayBuilder.push(mut outer, bj.value.array_finish(mut h, group))
+                group = bj.value.ArrayBuilder.new()
+                cur = key
+            }
+            bj.value.ArrayBuilder.push(mut group, sorted.objs.get_cloned(i) ?? bj.value.Val.Null)
+            i += 1
+        }
+        bj.value.ArrayBuilder.push(mut outer, bj.value.array_finish(mut h, group))
+    }
+    .Ok(bj.value.array_finish(mut h, outer))
+}
+
