@@ -446,3 +446,70 @@ test "input JSON files, positions, cross-file documents and slurp" {
         assert it_summary(cfg, ["/bad2"])? ==
             "PE:Unfinished JSON term at EOF at line 2, column 1\nFAIL:0\n"
 
+        // Like jq's callback, a non-seq parse error resets the parser and a
+        // later next call continues on the next read chunk (input builtin
+        // catching the error and retrying); line/column keep advancing.
+        it_write_text("/recover", "x\n2\n")?
+        let sr = InputState.new(cfg, ["/recover"])
+        match sr.next(mut h) {
+            .ParseError(msg) => {
+                assert msg == "Invalid numeric literal at line 2, column 0"
+            }
+            _ => assert false,
+        }
+        match sr.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"2"
+            }
+            _ => assert false,
+        }
+        match sr.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        sr.close()
+    }
+}
+
+test "input stdin via Stdio.Capture" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(b"a\nb\n")
+        let cfg = it_raw_config()
+        assert it_summary(cfg, [])? == "V:\"a\"\nV:\"b\"\nFAIL:0\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed(b"1\n2\n")
+        let jcfg = it_json_config()
+        let h = bj.value.Heap.new()
+        let s = InputState.new(jcfg, [])
+        match s.next(mut h) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert s.current_filename() == Option.Some("<stdin>")
+        assert s.current_position() == "<stdin>:1"
+        match s.next(mut h) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert s.current_position() == "<stdin>:2"
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s.close()
+
+        // Explicit "-" also means stdin.
+        std.sys.Stdio.Capture.feed(b"7\n")
+        let s2 = InputState.new(jcfg, ["-"])
+        match s2.next(mut h) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert s2.current_filename() == Option.Some("<stdin>")
+        s2.close()
+    }
+}
+
