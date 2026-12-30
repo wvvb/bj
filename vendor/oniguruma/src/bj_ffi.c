@@ -15,6 +15,7 @@
 #include "oniguruma.h"
 
 static pthread_once_t bj_onig_once = PTHREAD_ONCE_INIT;
+static char bj_onig_version_buf[16];
 
 static void bj_onig_init_once(void) {
   OnigEncoding encs[1] = { ONIG_ENCODING_UTF8 };
