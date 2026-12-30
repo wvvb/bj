@@ -694,3 +694,67 @@ priv fn validate_select_func(p: bj.jq.bytecode.Program, fid: u64) -> bool {
     }
     if code_at(p, fid, 8) != OP_JUMP_F {
         return false
+    }
+    let else_pop = 8 + 2 + code_at(p, fid, 9).to_u64()
+    if else_pop != 13 {
+        return false
+    }
+    if code_at(p, fid, 10) != OP_POP || code_at(p, fid, 11) != OP_JUMP {
+        return false
+    }
+    let end_pc = 11 + 2 + code_at(p, fid, 12).to_u64()
+    if end_pc != 18 {
+        return false
+    }
+    if code_at(p, fid, 13) != OP_POP {
+        return false
+    }
+    let cop = code_at(p, fid, 14)
+    if cop != OP_TAIL_CALL_JQ && cop != OP_CALL_JQ {
+        return false
+    }
+    if code_at(p, fid, 15) != 0 {
+        return false
+    }
+    match resolve_target(p, fid, code_at(p, fid, 16), code_at(p, fid, 17)) {
+        .Some(.Func(child)) => {
+            if !validate_empty_func(p, child) {
+                return false
+            }
+        }
+        _ => return false,
+    }
+    code_at(p, fid, 18) == OP_RET
+}
+
+/// Validates a `[f]` collector lambda nested in a keyed helper function:
+/// collects the single output of closure parameter `owner_param_owner`'s
+/// parameter 0 into an array.
+priv fn validate_key_collector(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    owner_param_owner: u64,
+) -> bool {
+    if func_params_len(p, fid) != 0 || func_nclosures(p, fid) != 0 {
+        return false
+    }
+    if code_len(p, fid) != 20 {
+        return false
+    }
+    if code_at(p, fid, 0) != OP_DUP || code_at(p, fid, 1) != OP_LOADK {
+        return false
+    }
+    let eslot = match const_slot_at(p, fid, code_at(p, fid, 2).to_u64()) { .Some(x) => x, .None => return false }
+    match p.consts.const_val(eslot) {
+        .Some(v) => {
+            if bj.value.kind(v) != .Array {
+                return false
+            }
+            if (bj.value.array_len(p.consts.heap, v) ?? 0) != 0 {
+                return false
+            }
+        }
+        .None => return false,
+    }
+    if code_at(p, fid, 3) != OP_STOREV || code_at(p, fid, 4) != 0 {
+        return false
