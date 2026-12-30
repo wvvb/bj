@@ -76,3 +76,63 @@ def pad_to(rng: random.Random, prefix: str, target_chars: int, unicode_ok: bool 
         left -= len(unit)
     return "".join(out)
 
+
+def make_name(rng: random.Random, i: int) -> str:
+    """Short mostly-ASCII name with some Unicode and a mix of 'a' patterns."""
+    mod = i % 97
+    if mod == 0:
+        return f"日本語ユーザー_{i:06d}"
+    if mod == 53:
+        return f"Üser_Café_{i:06d}_東京"
+    r = rng.random()
+    if r < 0.24:
+        return f"user_{i:06d}"
+    if r < 0.65:
+        return f"{rng.choice(WORDS_WITH_A)}_{i:06d}_{rng.choice(WORDS_WITH_A)}"
+    return f"{rng.choice(WORDS_NO_A)}_{i:06d}_{rng.choice(WORDS_NO_A)}"
+
+
+def make_long_name(rng: random.Random, i: int, target_chars: int) -> str:
+    """Name padded to target_chars; ~6% are fully Unicode-heavy for -a tests."""
+    if i % 17 == 0:
+        prefix = f"日本語ユーザー_{i:06d}_"
+        return pad_to(rng, prefix, target_chars, unicode_ok=True)
+    if i % 29 == 0:
+        prefix = f"Üser_Café_{i:06d}_"
+        return pad_to(rng, prefix, target_chars, unicode_ok=True)
+    r = rng.random()
+    if r < 0.22:
+        prefix = f"user_{i:06d}_"
+    elif r < 0.62:
+        prefix = f"{rng.choice(WORDS_WITH_A)}_{i:06d}_{rng.choice(WORDS_WITH_A)}_"
+    else:
+        prefix = f"{rng.choice(WORDS_NO_A)}_{i:06d}_{rng.choice(WORDS_NO_A)}_"
+    return pad_to(rng, prefix, target_chars, unicode_ok=True)
+
+
+def make_long_record(rng: random.Random, i: int, name_chars: int = 360) -> dict:
+    name = make_long_name(rng, i, name_chars)
+    tags = None
+    if rng.random() >= 0.12:
+        tags = [rng.choice(TAGS) for _ in range(rng.randrange(5, 11))]
+    note = None
+    if rng.random() < 0.85:
+        note = f"note_{i:06d}_" + rng.choice(FILLER_NO_A) * rng.randrange(1, 3)
+    return {
+        "id": i,
+        "name": name,
+        "active": rng.random() < 0.60,
+        "score": round(rng.uniform(0.0, 100.0), 4),
+        "tags": tags,
+        "meta": {
+            "bucket": i % 16,
+            "note": note,
+            "nested": {
+                "flag": bool(rng.getrandbits(1)),
+                "level": rng.randrange(0, 8),
+                "detail": f"detail_{i % 1000:03d}",
+            },
+        },
+    }
+
+
