@@ -248,3 +248,55 @@ test "pinned chunked arrays keep persistent updates and resets intact" {
     assert hp_arr_num(h, sl, 15) == 17.0
     assert identical(h, chunked, called_slice_full(mut h, chunked)?)
 
+    let cycle: u64 = 0
+    while cycle < 6 {
+        let u = array_set(mut h, chunked, 0, num(500.0 + cycle.to_f64()))?
+        let p = array_push(mut h, chunked, num(cycle.to_f64()))?
+        assert hp_arr_num(h, u, 0) == 500.0 + cycle.to_f64()
+        assert hp_arr_num(h, p, 20) == cycle.to_f64()
+        assert (array_len(h, chunked) ?? 0u64) == 20u64
+        assert hp_arr_num(h, chunked, 0) == 0.0
+        assert hp_arr_num(h, chunked, 3) == 300.0
+        Heap.reset_to(mut h, pin)
+        assert Heap.mark(h) == pin
+        assert (array_len(h, chunked) ?? 0u64) == 20u64
+        assert hp_arr_num(h, chunked, 0) == 0.0
+        assert hp_arr_num(h, chunked, 3) == 300.0
+        assert hp_arr_num(h, chunked, 19) == 19.0
+        cycle += 1
+    }
+    assert Heap.byte_len(h) == base_len
+}
+
+priv fn called_slice_full(mut h: Heap, arr: Val) -> Val fails { ValueError } {
+    let n = array_len(h, arr) ?? 0u64
+    array_slice(mut h, arr, 0i64, n.to_i64())?
+}
+
+test "pinned flat and chunked objects keep index and chunk writes copy-on-write" {
+    let h = Heap.with_hash_keys(0x1122334455667788, 0x8877665544332211)
+    // Small flat object.
+    let sk = string_from_str(mut h, "s")
+    let small = object_set(mut h, object_new(mut h), sk, num(1.0))?
+    // Large flat object with a hash index (20 entries).
+    let flat_pair = hp_build_object(mut h, 20, "f")?
+    let flat = flat_pair.0
+    let fkeys = flat_pair.1
+    // Chunked object (40 entries) created by updating a flat 40-key object.
+    let base_pair = hp_build_object(mut h, 40, "c")?
+    let base40 = base_pair.0
+    let ckeys = base_pair.1
+    let chunked = object_set(mut h, base40, ckeys[0], num(400.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+
+    // Small flat object copy path.
+    let sk2 = string_from_str(mut h, "s2")
+    let small2 = object_set(mut h, small, sk, num(2.0))?
+    let small3 = object_set(mut h, small2, sk2, num(3.0))?
+    assert hp_get_num(h, small, sk) == 1.0
+    assert hp_get_num(h, small2, sk) == 2.0
+    assert object_get(h, small2, sk2).is_none()
+    assert hp_get_num(h, small3, sk2) == 3.0
+    assert hp_get_num(h, small3, sk) == 2.0
+
