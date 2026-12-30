@@ -45,3 +45,63 @@ test "clone_into scalars, strings, arrays and objects" {
     assert cl_str(dst, sc).len() == 5
     assert cl_str(dst, sc).byte(1) == 0
 
+    let ab = ArrayBuilder.new()
+    ArrayBuilder.push(mut ab, Val.Num(1.0))
+    ArrayBuilder.push(mut ab, s)
+    ArrayBuilder.push(mut ab, Val.True)
+    let arr = array_finish(mut src, ab)
+    let ac = clone_into(src, arr, mut dst)
+    assert (array_len(dst, ac) ?? 0) == 3
+    match array_get(dst, ac, 0) ?? Val.Null {
+        .Num(x) => assert x == 1.0,
+        _ => assert false,
+    }
+    match array_get(dst, ac, 1) ?? Val.Null {
+        .Str(_) => assert true,
+        _ => assert false,
+    }
+    assert kind(clone_into(src, Val.Num(1.0), mut dst)) == .Number
+
+    let ob = ObjectBuilder.new()
+    let k1 = string_from_str(mut src, "b")
+    let k2 = string_from_str(mut src, "a")
+    object_builder_set(mut ob, src, k1, Val.Num(1.0))?
+    object_builder_set(mut ob, src, k2, Val.Num(2.0))?
+    let obj = object_finish(mut src, ob)
+    let oc = clone_into(src, obj, mut dst)
+    assert (object_len(dst, oc) ?? 0) == 2
+    assert cl_str(dst, object_key_at(dst, oc, 0) ?? Val.Null) == "b"
+    assert cl_str(dst, object_key_at(dst, oc, 1) ?? Val.Null) == "a"
+    assert cl_dump(dst, object_value_at(dst, oc, 0) ?? Val.Null) == "1"
+    assert cl_dump(dst, object_value_at(dst, oc, 1) ?? Val.Null) == "2"
+    assert kind(clone_into(src, obj, mut dst)) == .Object
+    }
+}
+
+test "clone_into preserves literal number blobs and slices" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let src = Heap.new()
+        let dst = Heap.new()
+        let lit = num_literal(mut src, b"1.2300")?
+        let inf = num_literal(mut src, b"Infinity")?
+        let huge = num_literal(mut src, b"1E123456789")?
+        let lc = clone_into(src, lit, mut dst)
+        let ic = clone_into(src, inf, mut dst)
+        let hc = clone_into(src, huge, mut dst)
+        assert num_has_literal(lc)
+        assert cl_dump(dst, lc) == "1.2300"
+        assert cl_dump(dst, ic) == "1.7976931348623157e+308"
+        assert cl_dump(dst, hc) == "1E+123456789"
+        assert cl_dump(src, lit) == cl_dump(dst, lc)
+
+        let arr = array_from_slice(mut src, [Val.Num(1.0), Val.Num(2.0), Val.Num(3.0)])
+        let sl = array_slice(mut src, arr, 1, 3)?
+        assert array_offset(src, arr) == 0
+        assert array_offset(src, sl) == 1
+        let slc = clone_into(src, sl, mut dst)
+        assert (array_len(dst, slc) ?? 0) == 2
+        assert cl_dump(dst, array_get(dst, slc, 0) ?? Val.Null) == "2"
+        assert cl_dump(dst, array_get(dst, slc, 1) ?? Val.Null) == "3"
+    }
+}
+
