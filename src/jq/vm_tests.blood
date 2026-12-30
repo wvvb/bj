@@ -191,3 +191,71 @@ test "vm labels, closures, parameters, recursion and TCO" {
     }
 }
 
+test "vm destructuring alternates and errors" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run(".[] | . as [$$a,$$b] ?// $$a | [$$a,$$b]", "[[1,2],3]") == "V:[1,2];[3,null]|DONE"
+        assert vmt_run(".[] | . as {a:$$a} ?// [$$a] ?// $$a | $$a", "[{\"a\":1},[2],3]") == "V:1;2;3|DONE"
+        assert vmt_run(".[] | . as {a:$$a} ?// {a:$$a} ?// $$a | $$a", "[[3],[4],{\"a\":5},6]") == "V:[3];[4];5;6|DONE"
+        assert vmt_run(".[] as {a:$$a} ?// {a:$$a} ?// $$a | $$a", "[[3],[4],5]") == "V:[3];[4];5|DONE"
+    }
+}
+
+test "vm native builtins through compiled programs" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run("length", "[1,2,3]") == "V:3|DONE"
+        assert vmt_run("length", "\"αβ\"") == "V:2|DONE"
+        assert vmt_run("type", "{}") == "V:\"object\"|DONE"
+        assert vmt_run("tojson", "{\"a\":1}") == "V:\"{\\\"a\\\":1}\"|DONE"
+        assert vmt_run("fromjson", "\"{\\\"a\\\":1}\"") == "V:{\"a\":1}|DONE"
+        assert vmt_run("tonumber", "\"1.2300\"") == "V:1.2300|DONE"
+        assert vmt_run("\"1.2300\" | tonumber | tojson", "null") == "V:\"1.2300\"|DONE"
+        assert vmt_run("toboolean", "\"true\"") == "V:true|DONE"
+        assert vmt_run("has(\"a\")", "{\"a\":1}") == "V:true|DONE"
+        assert vmt_run("has(\"b\")", "{\"a\":1}") == "V:false|DONE"
+        assert vmt_run("contains({a:1})", "{\"a\":1,\"b\":2}") == "V:true|DONE"
+        assert vmt_run("getpath([\"a\",0])", "{\"a\":[7]}") == "V:7|DONE"
+        assert vmt_run("setpath([\"a\"]; 3)", "{}") == "V:{\"a\":3}|DONE"
+        assert vmt_run("delpaths([[\"a\"]])", "{\"a\":1,\"b\":2}") == "V:{\"b\":2}|DONE"
+        assert vmt_run("[infinite|isinfinite, (nan|isnan), (1e999|isinfinite), (1|isnormal), (0|isnormal)]", "null") == "V:[true,true,true,true,false]|DONE"
+        assert vmt_run("have_decnum, have_literal_numbers", "null") == "V:true;true|DONE"
+        assert vmt_run("utf8bytelength", "\"αβ\"") == "V:4|DONE"
+        assert vmt_run("try input catch .", "null") == "V:\"break\"|DONE"
+    }
+}
+
+test "vm halt and halt_error states" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run("halt", "null") == "V:|HALT:-:-"
+        assert vmt_run("1, halt_error(2)", "null") == "V:1|HALT:2:null"
+        assert vmt_run("try halt_error(5) catch .", "\"boom\"") == "V:|HALT:5:\"boom\""
+    }
+}
+
+test "vm constant materialization, identity and reset across documents" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        // Same constant slot is materialized once per document (LOADK keeps
+        // identity); values are safe after heap reset because start clears
+        // the materialization cache and reloads into the new document.
+        let c = vmt_compile("[1,2,3]")
+        assert c.is_ok()
+        let vm = Vm.new(move c.program)
+        let heap = bj.value.Heap.new()
+        let io = bj.jq.native.IoState.none()
+        let i: u64 = 0
+        while i < 3 {
+            let input = vmt_parse(mut heap, "null")
+            vm.start(input)
+            match vm.next(mut heap, mut io) {
+                .Value(v) => {
+                    assert bj.jq.ops.dump_compact(heap, v) == "[1,2,3]"
+                }
+                _ => assert false,
+            }
+            match vm.next(mut heap, mut io) {
+                .Done => assert true,
+                _ => assert false,
+            }
+            bj.value.Heap.reset(mut heap)
+            i += 1
+        }
+
