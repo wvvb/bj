@@ -534,3 +534,41 @@ runtime builtin bodies, or module linker):
   worklist (closure parameter indices/levels, shared cfunc table), pass 3
   emission (`CALL_JQ`/`TAIL_CALL_JQ` closure levels + `ARG_NEWCLOSURE`,
   `CALL_BUILTIN` cfunc index, `STORE_GLOBAL`, branch forward offsets,
+  constants), then iterative TCO `optimize_program`/`optimize` following
+  `RET` through unconditional `JUMP` chains with no level-0 callee/argument
+  closure.
+- Tests: `bind_tests.blood` (7), `builtins_tests.blood` (5, including the
+  complete 136-entry native table fixture, verbatim prelude parse count and
+  compiled 226-entry `builtins` constant array), `bytecode_tests.blood` (5,
+  opcode roundtrip/length/accessors/STORE_GLOBAL/CALL_JQ-level disasm),
+  `compile_tests.blood` (12: TCO disasm + direct `optimize_program` jump
+  chains/level-0 cases, constant folding line counts, parse-error/no-main
+  preservation, args/ARGS/shadowing, explicit/process/disabled ENV,
+  generated 4097-arg and 4097-param limit diagnostics and 13999-term
+  too-long function diagnostic). `scripts/gen-compile-cases.sh` regenerates
+  `compile_corpus_tests.blood` from `.ref/jq-1.8.2`: 850 module-free upstream
+  normal programs + 24 curated extras have exact `dump_disassembly`
+  byte-for-byte parity (874 total), 1 `$ENV` program is checked for compile
+  success (851 module-free normal programs total; 9 module-import programs
+  are excluded for M2c), and 14 compile-phase `%%FAIL`/probe programs match
+  reference error messages byte-for-byte. Committed tests never invoke the
+  reference binary.
+- Deviations/notes: module linker/import resolution remains M2c (leading
+  `MODULEMETA`/`DEPS` stay in the IR if such a program is compiled directly;
+  module imports are not resolved); `$ENV` from the process omits entries
+  without `=` and empty-key entries via `std.os.environ_bytes()` (jq deletes
+  no-`=` keys and would keep a literal `=value` key); explicit
+  `CompileArgs.set_env_slot` is a test/CLI extension and takes precedence over
+  process env; `jq_compile` consumes its `ParseResult` by `move`; on the
+  4097-param two-function probe the reference reports "function has too many
+  parameters (max 4095)" plus the caller local-function error and then trips
+  a `jv_mem_calloc` assertion, while bj reports the same two errors without
+  crashing; libm entries match the macOS jq 1.8.2 build's `libm.h` list
+  (including `jn`/`yn`); `block_take_imports` returns a `Result` slot instead
+  of an owned JSON value; compile diagnostics at limit/long-function points
+  use the main locfile/unknown-location formatting exactly as `compile.c`.
+
+## VM + test runner (M2b2a)
+
+Implemented under `src/jq/` and `src/value/`:
+
