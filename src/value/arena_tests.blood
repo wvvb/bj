@@ -447,3 +447,73 @@ test "structural equality and jq array offset quirk" {
     }
 }
 
+test "equality depth limit matches jq" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let a = vt_nest(mut h, 10000)
+        let b = vt_nest(mut h, 10000)
+        assert equal(h, a, b)?
+        let c = vt_nest(mut h, 10001)
+        let d = vt_nest(mut h, 10001)
+        let res = try equal(h, c, d)
+        assert match res { .Err(e) => e == ValueError.EqualityTooDeep, .Ok(_) => false }
+        // Different-length arrays at the depth boundary fail before any
+        // deeper child comparison would be needed.
+        let shallow = array_new(mut h)
+        assert !equal(h, a, shallow)?
+    }
+}
+
+test "total ordering ranks, keys, NaN quirk, and lexicographic arrays" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let order: Vec<Val> = [null(), bool_val(false), bool_val(true), num(0.0), string_from_str(mut h, ""), array_new(mut h), object_new(mut h)]
+        let i: u64 = 0
+        while i + 1 < order.len() {
+            assert cmp(h, order[i], order[i + 1])? == .Less
+            assert cmp(h, order[i + 1], order[i])? == .Greater
+            assert cmp(h, order[i], order[i])? == .Equal
+            i += 1
+        }
+
+        let s_a = string_from_str(mut h, "a")
+        let s_aa = string_from_str(mut h, "aa")
+        let s_b = string_from_str(mut h, "b")
+        let s_e = string_from_bytes(mut h, b"\xC3\xA9")
+        assert cmp(h, s_a, s_aa)? == .Less
+        assert cmp(h, s_aa, s_b)? == .Less
+        assert cmp(h, s_b, s_e)? == .Less
+
+        let ab1 = ArrayBuilder.new()
+        let ab2 = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab1, num(1.0))
+        ArrayBuilder.push(mut ab2, num(1.0))
+        ArrayBuilder.push(mut ab2, num(2.0))
+        let arr1 = array_finish(mut h, ab1)
+        let arr2 = array_finish(mut h, ab2)
+        let arr3 = array_new(mut h)
+        assert cmp(h, arr3, arr1)? == .Less
+        assert cmp(h, arr1, arr2)? == .Less
+
+        let k1 = string_from_str(mut h, "a")
+        let k2 = string_from_str(mut h, "b")
+        let ob = ObjectBuilder.new()
+        object_builder_set(mut ob, h, k2, num(2.0))?
+        object_builder_set(mut ob, h, k1, num(1.0))?
+        let obj1 = object_finish(mut h, ob)
+        let ob2 = ObjectBuilder.new()
+        let k1b = string_from_str(mut h, "a")
+        let k2b = string_from_str(mut h, "b")
+        object_builder_set(mut ob2, h, k1b, num(1.0))?
+        object_builder_set(mut ob2, h, k2b, num(3.0))?
+        let obj2 = object_finish(mut h, ob2)
+        assert cmp(h, obj1, obj2)? == .Less
+        let ob3 = ObjectBuilder.new()
+        let ka3 = string_from_str(mut h, "a")
+        let kb3 = string_from_str(mut h, "c")
+        object_builder_set(mut ob3, h, ka3, num(1.0))?
+        object_builder_set(mut ob3, h, kb3, num(0.0))?
+        let obj3 = object_finish(mut h, ob3)
+        assert cmp(h, obj1, obj3)? == .Less
+        assert cmp(h, obj3, obj1)? == .Greater
+
