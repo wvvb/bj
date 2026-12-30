@@ -194,3 +194,65 @@ test "binding generators, targets, location propagation and gen_both" {
     inst_set_target(mut a, br, newt)
     assert inst_target(a, br.first) == newt.first
 
+    let gloc = bj.jq.locfile.Location { start: 2, end: 5 }
+    let loc_block = block_join(mut a, gen_op_simple(mut a, .Dup), gen_op_simple(mut a, .Pop))
+    let first_id = loc_block.first
+    let second_id = loc_block.last
+    let preset = bj.jq.locfile.Location { start: 10, end: 12 }
+    set_inst_location(mut a, second_id, preset)
+    set_inst_locfile_id(mut a, second_id, 99)
+    gen_location(mut a, gloc, 7, loc_block)
+    assert inst_location(a, first_id) == gloc
+    assert inst_locfile_id(a, first_id) == 7
+    assert inst_location(a, second_id) == preset
+    assert inst_locfile_id(a, second_id) == 99
+
+    let x = gen_op_simple(mut a, .Dup)
+    let y = gen_op_simple(mut a, .Pop)
+    let both = gen_both(mut a, x, y)
+    assert block_len(a, both) == 4
+    let i0 = both.first
+    let i1 = inst_next(a, i0)
+    let i2 = inst_next(a, i1)
+    let i3 = inst_next(a, i2)
+    assert i3 == both.last
+    assert inst_op(a, i0) == .Fork
+    assert inst_op(a, i1) == .Dup
+    assert inst_op(a, i2) == .Jump
+    assert inst_op(a, i3) == .Pop
+    assert inst_target(a, i0) == i2
+    assert inst_target(a, i2) == i3
+    assert inst_next(a, i3) == NONE
+    assert inst_prev(a, i0) == NONE
+
+    let g = gen_const_global(mut a, sid, "g")
+    assert inst_op(a, g.first) == .StoreGlobal
+    assert inst_symbol(a, g.first) == "g"
+    assert inst_any_unbound(a, g.first) == 0
+    let id = new_inst(mut a, .Top)
+    assert inst_nformals(a, id) == -1
+    assert inst_nactuals(a, id) == -1
+    assert inst_bytecode_pos(a, id) == -1
+    assert inst_compiled(a, id) == 0
+    assert inst_locfile_id(a, id) == -1
+    set_inst_nformals(mut a, id, 2)
+    set_inst_nactuals(mut a, id, 3)
+    set_inst_bytecode_pos(mut a, id, 14)
+    set_inst_compiled(mut a, id, 5)
+    set_inst_referenced(mut a, id, true)
+    set_inst_intval(mut a, id, 42)
+    set_inst_symbol(mut a, id, "sym")
+    set_inst_subfn(mut a, id, fresh)
+    set_inst_arglist(mut a, id, bound)
+    set_inst_op(mut a, id, .CallJq)
+    assert inst_nformals(a, id) == 2
+    assert inst_nactuals(a, id) == 3
+    assert inst_bytecode_pos(a, id) == 14
+    assert inst_compiled(a, id) == 5
+    assert inst_referenced(a, id)
+    assert inst_intval(a, id) == 42
+    assert inst_symbol(a, id) == "sym"
+    assert inst_subfn(a, id).first == fresh.first
+    assert inst_arglist(a, id).first == bound.first
+    assert inst_op(a, id) == .CallJq
+}
