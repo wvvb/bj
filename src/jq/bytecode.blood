@@ -221,3 +221,72 @@ priv fn code_at(code: [u16], index: u64) -> u16 {
     }
 }
 
+/// Port of `bytecode_operation_length`: base opcode length plus `2 * nargs`
+/// for `CALL_JQ`/`TAIL_CALL_JQ`.
+pub fn bytecode_operation_length(code: [u16], pc: u64) -> u64 {
+    if pc >= code.len() {
+        return 1
+    }
+    let raw = code[pc]
+    match code_op(raw) {
+        .Some(op) => {
+            let base = bj.jq.ir.op_length(op)
+            if base <= 0 {
+                return 1
+            }
+            let len = base.to_u64()
+            if op == .CallJq || op == .TailCallJq {
+                len += code_at(code, pc + 1).to_u64() * 2
+            }
+            len
+        }
+        .None => 1,
+    }
+}
+
+priv fn push_spaces(mut out: str, n: i32) {
+    let i: i32 = 0
+    while i < n {
+        out.push(" ")
+        i += 1
+    }
+}
+
+priv fn push_u64_dec(mut out: str, v: u64) {
+    std.text.push_u64(mut out, v)
+}
+
+priv fn push_pad4(mut out: str, v: u64) {
+    if v < 1000 {
+        out.push("0")
+    }
+    if v < 100 {
+        out.push("0")
+    }
+    if v < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, v)
+}
+
+/// Walks `level` parent links from `func_id` (`getlevel` in bytecode.c).
+priv fn getlevel_func(p: Program, func_id: u64, level: u64) -> u64 {
+    let cur = func_id
+    let remaining = level
+    let steps: u64 = 0
+    while remaining > 0 && steps <= p.funcs.len() {
+        match p.funcs.get_view(cur) {
+            .Some(f) => {
+                if f.parent < 0 {
+                    return cur
+                }
+                cur = f.parent.to_u64()
+            }
+            .None => return cur
+        }
+        remaining -= 1
+        steps += 1
+    }
+    cur
+}
+
