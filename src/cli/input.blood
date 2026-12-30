@@ -549,3 +549,59 @@ priv fn fill_chunk(mut s: InputState) needs { std.sys.Stdio, std.sys.Fs } {
     }
 }
 
+/// Mirrors `jq_util_input_read_more`: advances files on EOF/error, opens the
+/// next queued file, reads one fgets-sized chunk into `chunk`, and returns
+/// `is_last` (`curr_file == nfiles && !current_input`).
+priv fn read_more(mut s: InputState) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    if s.src_kind == SRC_NONE || s.src_eof || s.src_error {
+        if s.src_kind != SRC_NONE && s.src_error {
+            s.errors.push("jq: error: ${s.src_err_msg}")
+        }
+        if s.src_kind != SRC_NONE {
+            close_source(mut s)
+        }
+        if s.implicit_stdin && s.files.len() == 0 {
+            s.implicit_stdin = false
+            s.files.push("-")
+        }
+        if s.curr_file < s.files.len() {
+            let f = s.files.get_cloned(s.curr_file) ?? ""
+            s.curr_file += 1
+            s.has_current_filename = true
+            s.current_filename_value = f.clone()
+            s.current_line_value = 0
+            if f == "-" {
+                s.src_kind = SRC_STDIN
+                s.current_filename_value = "<stdin>"
+                s.src_eof = false
+                s.src_error = false
+            } else {
+                let opened = try std.sys.Fs.open(f, .Read)
+                match opened {
+                    .Ok(fd) => {
+                        s.src_fd = std.os.into_raw(move fd)
+                        s.src_kind = SRC_FILE
+                        s.src_eof = false
+                        s.src_error = false
+                    }
+                    .Err(e) => {
+                        s.src_kind = SRC_NONE
+                        s.src_fd = -1
+                        s.failures += 1
+                        s.errors.push("jq: error: Could not open file ${f}: ${reason_of(e)}")
+                    }
+                }
+            }
+        }
+    }
+    s.chunk.clear()
+    if s.src_kind != SRC_NONE {
+        fill_chunk(mut s)
+    }
+    s.curr_file == s.files.len() && s.src_kind == SRC_NONE
+}
+
+// ---------------------------------------------------------------------------
+// Pull API
+// ---------------------------------------------------------------------------
+
