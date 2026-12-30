@@ -98,3 +98,36 @@ priv fn fpdt_run(
     }
     out
 }
+
+priv fn fpdt_same(src: str, inputs: [str]) -> bool needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let parsed = bj.jq.parse.parse_str(src, "<top-level>")
+    let args = CompileArgs.new()
+    args.use_process_env(false)
+    let cr = jq_compile(move parsed, args)
+    if !cr.is_ok() {
+        return true
+    }
+    let vm = bj.jq.vm.Vm.new(move cr.program)
+    // Non-recognized programs always use the canonical path; comparing them
+    // would only duplicate canonical execution.
+    if !bj.jq.vm.Vm.has_fast_plan(vm) {
+        return true
+    }
+    for inp in inputs {
+        // Reset VM between runs; fast and canonical share the public API.
+        let slow = fpdt_run(mut vm, inp, false)
+        let fast = fpdt_run(mut vm, inp, true)
+        if slow != fast {
+            return false
+        }
+    }
+    true
+}
+
