@@ -1569,3 +1569,53 @@ priv fn subst_expr(
             }
             let no = old_opt || repl_opt
             .Some(b_add(mut b, .ArrayLit { start: nstart, len }, no))
+        }
+        .Format { arg, fmt_slot } => {
+            let na = match subst_expr(p, mut b, arg, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if na == arg {
+                return .Some(id)
+            }
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .Format { arg: na, fmt_slot }, no))
+        }
+        .IfElse { cond, then, alt } => {
+            let nc = match subst_expr(p, mut b, cond, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            let nt = match subst_expr(p, mut b, then, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            let na = match subst_expr(p, mut b, alt, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if nc == cond && nt == then && na == alt {
+                return .Some(id)
+            }
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .IfElse { cond: nc, then: nt, alt: na }, no))
+        }
+        .Select { pred, base } => {
+            // The predicate is evaluated against the base result, so only the
+            // base sees the outer input being substituted.
+            let nb = match subst_expr(p, mut b, base, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if nb == base {
+                return .Some(id)
+            }
+            .Some(b_add(mut b, .Select { pred, base: nb }, true))
+        }
+    }
+}
+
+/// Scans a straight-line expression region starting with one input token.
+/// When `allow_each` is true, a single EACH/EACH_OPT may appear, acting as a
+/// generator binding: the element becomes the canonical Identity token while
+/// constants/wrappers lifted before EACH remain on the symbolic stack.
