@@ -125,3 +125,66 @@ test "append_result json pretty, compact, color, sort, ascii" {
         assert ot_matches(r4, false)
         assert out.view_of() == b"\x1b[7m{\x1b[0m\x1b[8m\"a\"\x1b[0m\x1b[7m:\x1b[0m\x1b[5m\"\\u00e9\"\x1b[0m\x1b[7m,\x1b[0m\x1b[8m\"b\"\x1b[0m\x1b[7m:\x1b[0m\x1b[4m1\x1b[0m\x1b[7m}\x1b[0m\n"
 
+        // Pretty indentation option passes through.
+        out.clear()
+        let cfg_tab = ot_cfg(bj.json.PrintOptions.tabbed(), false, false, false, false, false)
+        let r5 = ot_append_json(mut out, mut h, b"{\"a\":[1]}", cfg_tab)
+        assert ot_matches(r5, false)
+        assert out.to_str()? == "{\n\t\"a\": [\n\t\t1\n\t]\n}\n"
+    }
+}
+
+test "append_result raw, ascii, raw-output0 and join" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let out = std.bytes.Bytes.new()
+        let compact = bj.json.PrintOptions.compact()
+        let ascii_print = bj.json.PrintOptions {
+            pretty: false,
+            indent: 2,
+            tab: false,
+            sort_keys: false,
+            ascii_only: true,
+        }
+
+        // -r raw string (including embedded newline and NUL).
+        let cfg_raw = ot_cfg(compact, false, true, false, false, false)
+        let r = ot_append_json(mut out, mut h, b"\"a\\nb\\u0000c\"", cfg_raw)
+        assert ot_matches(r, false)
+        assert out.view_of() == b"a\nb\x00c\n"
+
+        out.clear()
+        let r2 = ot_append_json(mut out, mut h, b"\"\xc3\xa9\"", cfg_raw)
+        assert ot_matches(r2, false)
+        assert out.view_of() == b"\xc3\xa9\n"
+
+        // -r empty string is truthy and prints just the newline.
+        out.clear()
+        let r3 = ot_append_json(mut out, mut h, b"\"\"", cfg_raw)
+        assert ot_matches(r3, false)
+        assert out.view_of() == b"\n"
+
+        // -ra: ASCII-escaped quoted JSON, no color even with color enabled.
+        out.clear()
+        let cfg_ra_c = ot_cfg(ascii_print, true, true, false, false, false)
+        let r4 = ot_append_json(mut out, mut h, b"\"\xc3\xa9\"", cfg_ra_c)
+        assert ot_matches(r4, false)
+        assert out.view_of() == b"\"\\u00e9\"\n"
+
+        out.clear()
+        let r5 = ot_append_json(mut out, mut h, b"\"a\\u0000b\"", cfg_ra_c)
+        assert ot_matches(r5, false)
+        assert out.view_of() == b"\"a\\u0000b\"\n"
+
+        // -r non-strings go through JSON dump (color applies) and -e flags.
+        out.clear()
+        let cfg_raw_c = ot_cfg(compact, true, true, false, false, false)
+        let r6 = ot_append_json(mut out, mut h, b"1", cfg_raw_c)
+        assert ot_matches(r6, false)
+        assert out.view_of() == b"\x1b[0;39m1\x1b[0m\n"
+
+        out.clear()
+        let r7 = ot_append_json(mut out, mut h, b"null", cfg_raw)
+        assert ot_matches(r7, true)
+        assert out.view_of() == b"null\n"
+
