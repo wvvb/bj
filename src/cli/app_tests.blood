@@ -57,3 +57,76 @@ test "app runtime error and halt number formatting" {
         let e5s = std.text.from_utf8_lossy(e5.view_of())
         assert e5s == "jq: error (at <stdin>:3) (not a string): {\"a\":1}\n"
 
+        assert halt_number_to_i32(h, bj.value.num(1.9)) == 1
+        assert halt_number_to_i32(h, bj.value.num(-0.9)) == 0
+        assert halt_number_to_i32(h, bj.value.num(std.f64.NAN)) == 0
+        assert halt_number_to_i32(h, bj.value.num(std.f64.INFINITY)) == 2147483647
+        assert halt_number_to_i32(h, bj.value.num(-std.f64.INFINITY)) == -2147483648
+        assert halt_number_to_i32(h, bj.value.num(-4.0)) == -4
+    }
+}
+
+test "app compile args ARGS and JQ_BUILD_CONFIGURATION injection" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let opts = bj.cli.options.CliOptions.new()
+        opts.named.push(bj.cli.options.NamedArg { name: "b", kind: .Str, value: "1" })
+        opts.named.push(bj.cli.options.NamedArg { name: "a", kind: .Json, value: "2" })
+        opts.positional.push(bj.cli.options.PositionalArg { kind: .Str, value: "x" })
+        let prog = "[$$ARGS, $$ARGS.positional, $$ARGS.named, $$b, $$a, $$JQ_BUILD_CONFIGURATION]"
+        let parsed = bj.jq.parse.parse_str(prog, "<top-level>")
+        let cargs = build_compile_args(mut parsed.consts, opts)
+        let c = bj.jq.compile.jq_compile(move parsed, cargs)
+        assert c.is_ok()
+        let h = bj.value.Heap.new()
+        let vm = bj.jq.vm.Vm.new(move c.program)
+        vm.start(bj.value.Val.Null)
+        let io = bj.jq.native.IoState.none()
+        match vm.next(mut h, mut io) {
+            .Value(v) => {
+                let actual = bj.jq.ops.dump_compact(h, v)
+                let expected = "[{\"positional\":[\"x\"],\"named\":{\"b\":\"1\",\"a\":2}},[\"x\"],{\"b\":\"1\",\"a\":2},\"1\",2,\"${bj.cli.options.JQ_CONFIG}\"]"
+                assert actual == expected
+            }
+            _ => assert false,
+        }
+
+        // User-bound ARGS is snapshotted inside $ARGS.named, replaced as the
+        // global $ARGS value, and a user JQ_BUILD_CONFIGURATION is preserved.
+        let opts2 = bj.cli.options.CliOptions.new()
+        opts2.named.push(bj.cli.options.NamedArg { name: "ARGS", kind: .Str, value: "u" })
+        opts2.named.push(bj.cli.options.NamedArg { name: "JQ_BUILD_CONFIGURATION", kind: .Str, value: "custom" })
+        let prog2 = "[$$ARGS, $$JQ_BUILD_CONFIGURATION]"
+        let parsed2 = bj.jq.parse.parse_str(prog2, "<top-level>")
+        let cargs2 = build_compile_args(mut parsed2.consts, opts2)
+        let c2 = bj.jq.compile.jq_compile(move parsed2, cargs2)
+        assert c2.is_ok()
+        let h2 = bj.value.Heap.new()
+        let vm2 = bj.jq.vm.Vm.new(move c2.program)
+        vm2.start(bj.value.Val.Null)
+        let io2 = bj.jq.native.IoState.none()
+        match vm2.next(mut h2, mut io2) {
+            .Value(v) => {
+                let actual = bj.jq.ops.dump_compact(h2, v)
+                assert actual == "[{\"positional\":[],\"named\":{\"ARGS\":\"u\",\"JQ_BUILD_CONFIGURATION\":\"custom\"}},\"custom\"]"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+priv fn at_same_result(
+    a: Result<bool, bj.cli.output.OutputError>,
+    b: Result<bool, bj.cli.output.OutputError>,
+) -> bool {
+    match a {
+        .Ok(x) => match b {
+            .Ok(y) => x == y,
+            .Err(_) => false,
+        },
+        .Err(_) => match b {
+            .Err(_) => true,
+            .Ok(_) => false,
+        },
+    }
+}
+
