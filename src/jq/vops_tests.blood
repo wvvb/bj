@@ -299,3 +299,68 @@ priv fn vt_arr_json_n(n: u64) -> str {
     s
 }
 
+test "jv_setpath error ordering on invalid multi-segment paths" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert vt_setpath("[5]", "[[1],\"x\"]", "9") == "ERR:Cannot update field at array index of array"
+        assert vt_setpath("[5]", "[[1],0]", "9") == "ERR:Cannot update field at array index of array"
+        assert vt_setpath("[5]", "[{\"start\":0,\"end\":1},\"x\"]", "9") == "ERR:Cannot index array with string (\"x\")"
+        assert vt_setpath("[5]", "[\"x\",{\"start\":0,\"end\":1}]", "9") == "ERR:Cannot index array with string (\"x\")"
+        assert vt_setpath("\"abc\"", "[{\"start\":0,\"end\":1}]", "[9]") == "ERR:Cannot update string slices"
+        assert vt_setpath("\"abc\"", "[{\"start\":0,\"end\":1},0]", "9") == "ERR:Cannot index string with number (0)"
+        assert vt_setpath("[1]", "[nan]", "9") == "ERR:Cannot set array element at NaN index"
+        assert vt_setpath("[1]", "[-2]", "9") == "ERR:Out of bounds negative array index"
+        assert vt_setpath("{}", "[0,\"x\"]", "9") == "ERR:Cannot index object with number (0)"
+        assert vt_setpath("{\"a\":1}", "[\"a\",\"b\"]", "9") == "ERR:Cannot index number with string (\"b\")"
+        assert vt_setpath("{\"a\":1}", "[\"a\",0]", "9") == "ERR:Cannot index number with number (0)"
+    }
+}
+
+test "jv_setpath preserves old snapshots and order for wide objects and arrays" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let obj = vt_parse(mut h, vt_obj_json_n(24))
+        let old_obj_dump = vt_dump(h, obj)
+        let p5 = vt_parse(mut h, "[\"k5\"]")
+        let updated = match jv_setpath(mut h, obj, p5, bj.value.num(99.0)) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert vt_dump(h, obj) == old_obj_dump
+        let exp_upd = "{"
+        let i: u64 = 0
+        while i < 24 {
+            if i > 0 {
+                exp_upd.push(",")
+            }
+            exp_upd.push("\"k")
+            std.text.push_u64(mut exp_upd, i)
+            exp_upd.push("\":")
+            if i == 5 {
+                exp_upd.push("99")
+            } else {
+                std.text.push_u64(mut exp_upd, i)
+            }
+            i += 1
+        }
+        exp_upd.push("}")
+        assert vt_dump(h, updated) == exp_upd
+
+        let pnew = vt_parse(mut h, "[\"knew\"]")
+        let inserted = match jv_setpath(mut h, obj, pnew, bj.value.num(7.0)) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert vt_dump(h, obj) == old_obj_dump
+        let exp_ins = "{"
+        i = 0
+        while i < 24 {
+            exp_ins.push("\"k")
+            std.text.push_u64(mut exp_ins, i)
+            exp_ins.push("\":")
+            std.text.push_u64(mut exp_ins, i)
+            exp_ins.push(",")
+            i += 1
+        }
+        exp_ins.push("\"knew\":7}")
+        assert vt_dump(h, inserted) == exp_ins
+
