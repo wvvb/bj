@@ -1229,3 +1229,57 @@ priv fn gen_const_object(
     bj.jq.ir.gen_const(mut arena, obj_slot)
 }
 
+priv fn gen_function(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    name: str,
+    formals: bj.jq.ir.Block,
+    body_in: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let closure = bj.jq.ir.new_inst(mut arena, .ClosureCreate)
+    let body = body_in
+    let nformals: i32 = 0
+    let cur = formals.last
+    while cur != bj.jq.ir.NONE {
+        nformals += 1
+        bj.jq.ir.set_inst_nformals(mut arena, cur, 0)
+        let prev = bj.jq.ir.inst_prev(arena, cur)
+        if bj.jq.ir.inst_op(arena, cur) == .ClosureParamRegular {
+            bj.jq.ir.set_inst_op(mut arena, cur, .ClosureParam)
+            let sym = bj.jq.ir.inst_symbol(arena, cur)
+            let call = gen_call(mut arena, sym, bj.jq.ir.gen_noop())
+            body = gen_var_binding(mut arena, mut pool, call, sym, body)
+        }
+        let _ = bj.jq.bind.block_bind_subblock(
+            mut arena,
+            bj.jq.ir.inst_block(cur),
+            body,
+            bj.jq.ir.OP_IS_CALL_PSEUDO | bj.jq.ir.OP_HAS_BINDING,
+            0,
+        )
+        cur = prev
+    }
+    bj.jq.ir.set_inst_subfn(mut arena, closure, body)
+    bj.jq.ir.set_inst_symbol(mut arena, closure, name)
+    bj.jq.ir.set_inst_any_unbound(mut arena, closure, -1)
+    bj.jq.ir.set_inst_nformals(mut arena, closure, nformals)
+    bj.jq.ir.set_inst_arglist(mut arena, closure, formals)
+    let b = bj.jq.ir.inst_block(closure)
+    let _ = bj.jq.bind.block_bind_subblock(
+        mut arena,
+        b,
+        b,
+        bj.jq.ir.OP_IS_CALL_PSEUDO | bj.jq.ir.OP_HAS_BINDING,
+        0,
+    )
+    b
+}
+
+priv fn gen_param_regular(mut arena: bj.jq.ir.IrArena, name: str) -> bj.jq.ir.Block {
+    bj.jq.ir.gen_op_unbound(mut arena, .ClosureParamRegular, name)
+}
+
+priv fn gen_param(mut arena: bj.jq.ir.IrArena, name: str) -> bj.jq.ir.Block {
+    bj.jq.ir.gen_op_unbound(mut arena, .ClosureParam, name)
+}
+
