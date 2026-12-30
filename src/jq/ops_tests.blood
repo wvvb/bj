@@ -1,0 +1,65 @@
+namespace bj.jq.ops
+
+priv fn ot_complete(pool: ConstPool, id: u64) -> bj.value.Val {
+    pool.const_val(id) ?? bj.value.Val.Null
+}
+
+priv fn ot_ok(res: Result<bj.value.Val, str>) -> bj.value.Val {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => bj.value.Val.Null,
+    }
+}
+
+priv fn ot_err(res: Result<bj.value.Val, str>) -> str {
+    match res {
+        .Ok(_) => "",
+        .Err(msg) => msg.clone(),
+    }
+}
+
+test "const pool constructors and values" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let pool = ConstPool.new()
+        assert ConstPool.len(pool) == 0
+        assert ConstPool.const_val(pool, 0).is_none()
+        let n = pool.add_null()
+        let t = pool.add_bool(true)
+        let f = pool.add_bool(false)
+        let x = pool.add_number(1.5)
+        let s = pool.add_string(b"a\x80b")
+        let lit = match pool.add_literal(b"1.2300") {
+            .Ok(id) => id,
+            .Err(_) => 0,
+        }
+        let badlit = pool.add_literal(b"1e")
+        assert match badlit { .Err(e) => e == bj.value.ValueError.InvalidNumber, .Ok(_) => false }
+        assert ConstPool.len(pool) == 6
+        assert bj.value.kind(ot_complete(pool, n)) == .Null
+        assert bj.value.kind(ot_complete(pool, t)) == .Boolean
+        assert bj.value.kind(ot_complete(pool, f)) == .Boolean
+        assert dump_compact(pool.heap, ot_complete(pool, x)) == "1.5"
+        assert dump_compact(pool.heap, ot_complete(pool, s)) == "\"a�b\""
+        assert dump_compact(pool.heap, ot_complete(pool, lit)) == "1.2300"
+        assert pool.const_kind(lit) is .Some(_)
+        assert pool.const_kind(999).is_none()
+        assert (pool.dump_compact(lit) ?? "") == "1.2300"
+        assert pool.dump_compact(999).is_none()
+
+        let arr = match pool.add_array_ids([n, t, lit]) {
+            .Ok(id) => id,
+            .Err(_) => 0,
+        }
+        assert dump_compact(pool.heap, ot_complete(pool, arr)) == "[null,true,1.2300]"
+        let keys: [str; 3] = ["b", "a", "b"]
+        let oid = match pool.add_object_ids(keys, [n, t, lit]) {
+            .Ok(id) => id,
+            .Err(_) => 0,
+        }
+        assert dump_compact(pool.heap, ot_complete(pool, oid)) == "{\"b\":1.2300,\"a\":true}"
+        let bad_keys: [str; 1] = ["a"]
+        let badobj = pool.add_object_ids(bad_keys, [n, t])
+        assert match badobj { .Err(e) => e == "Invalid constant id", .Ok(_) => false }
+        let badarr = pool.add_array_ids([n, 999])
+        assert match badarr { .Err(e) => e == "Invalid constant id", .Ok(_) => false }
+
