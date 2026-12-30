@@ -186,3 +186,70 @@ test "comments, line continuations, CRLF and EOF locations" {
             "QQSTRING_START QQSTRING_TEXT(a) QQSTRING_INTERP_START LITERAL(1) QQSTRING_INTERP_END QQSTRING_TEXT(b) QQSTRING_END end of file"
         assert ci.len() == 8
 
+        // Repeated next after EOF returns the same EOF token location.
+        let lx = Lexer.new(b"1")
+        let a = lx.next()
+        assert a.kind == .Literal
+        let e1 = lx.next()
+        let e2 = lx.next()
+        assert e1.kind == .Eof && e1.loc.start == 0 && e1.loc.end == 1
+        assert e2.kind == .Eof && e2.loc.start == 0 && e2.loc.end == 1
+    }
+}
+
+test "string text chunks, interpolation stacks and nested strings" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert lt_sig(b"\"a\\(1)b\\(2)c\"") ==
+            "QQSTRING_START QQSTRING_TEXT(a) QQSTRING_INTERP_START LITERAL(1) QQSTRING_INTERP_END QQSTRING_TEXT(b) QQSTRING_INTERP_START LITERAL(2) QQSTRING_INTERP_END QQSTRING_TEXT(c) QQSTRING_END end of file"
+        assert lt_sig(b"\"a\\(\"b\")c\"") ==
+            "QQSTRING_START QQSTRING_TEXT(a) QQSTRING_INTERP_START QQSTRING_START QQSTRING_TEXT(b) QQSTRING_END QQSTRING_INTERP_END QQSTRING_TEXT(c) QQSTRING_END end of file"
+        assert lt_sig(b"\"x\\((1))y\"") ==
+            "QQSTRING_START QQSTRING_TEXT(x) QQSTRING_INTERP_START '(' LITERAL(1) ')' QQSTRING_INTERP_END QQSTRING_TEXT(y) QQSTRING_END end of file"
+        assert lt_sig(b"\"a\\u0041b\"") ==
+            "QQSTRING_START QQSTRING_TEXT(a) QQSTRING_TEXT(A) QQSTRING_TEXT(b) QQSTRING_END end of file"
+        assert lt_sig(b"\"a\\uD83D\\uDCA9b\"") ==
+            "QQSTRING_START QQSTRING_TEXT(a) QQSTRING_TEXT(💩) QQSTRING_TEXT(b) QQSTRING_END end of file"
+        assert lt_sig(b"\"\\u12345\"") ==
+            "QQSTRING_START QQSTRING_TEXT(ሴ) QQSTRING_TEXT(5) QQSTRING_END end of file"
+        assert lt_qq_text(b"\"a\\nb\"") == "a\nb"
+        assert lt_qq_text(b"\"a\\n\\tb\"") == "a\n\tb"
+        assert lt_qq_text(b"\"a\nb\tc\"") == "a\nb\tc"
+        assert lt_qq_text(b"\"# not a comment\"") == "# not a comment"
+        assert lt_qq_text(b"\"\\\\n\"") == "\\n"
+        assert lt_qq_text(b"\"\\/\"" ) == "/"
+        let nul = lt_qq_text(b"\"\\u0000\"")
+        assert nul.len() == 1 && nul.byte(0) == 0
+        let z = lt_qq_text(b"\"\\u00e9\"")
+        assert z == "é"
+        assert lt_sig(b"\"\\u1234_\"") ==
+            "QQSTRING_START QQSTRING_TEXT(ሴ) QQSTRING_TEXT(_) QQSTRING_END end of file"
+        let flx = Lexer.from_locfile(bj.jq.locfile.LocFile.new("<top-level>", b"1"))
+        let ft = flx.next()
+        assert ft.kind == .Literal && ft.text == "1"
+
+        // Raw invalid UTF-8 is sanitized like jv_string_sized.
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_byte('"')
+        bytes.push_byte('a')
+        bytes.push_byte(0x80)
+        bytes.push_byte('b')
+        bytes.push_byte('"')
+        assert lt_qq_text(bytes.view_of()) == "a�b"
+
+        // Unterminated string: EOF keeps the last text token's location.
+        let un = lt_tokens(b"\"abc")
+        assert un.len() == 3
+        assert un[0].kind == .QqStringStart && un[0].loc.start == 0 && un[0].loc.end == 1
+        assert un[1].kind == .QqStringText && un[1].text == "abc" && un[1].loc.start == 1 && un[1].loc.end == 4
+        assert un[2].kind == .Eof && un[2].loc.start == 1 && un[2].loc.end == 4
+
+        // Backslash at EOF is INVALID_CHARACTER; escaped quote is text then EOF.
+        assert lt_sig(b"\"a\\") == "QQSTRING_START QQSTRING_TEXT(a) INVALID_CHARACTER end of file"
+        let eq = lt_tokens(b"\"a\\\"")
+        assert eq[0].kind == .QqStringStart
+        assert eq[1].kind == .QqStringText && eq[1].text == "a"
+        assert eq[2].kind == .QqStringText && eq[2].text == "\""
+        assert eq[3].kind == .Eof && eq[3].loc.start == 2 && eq[3].loc.end == 4
+    }
+}
+
