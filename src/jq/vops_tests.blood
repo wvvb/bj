@@ -364,3 +364,71 @@ test "jv_setpath preserves old snapshots and order for wide objects and arrays" 
         exp_ins.push("\"knew\":7}")
         assert vt_dump(h, inserted) == exp_ins
 
+        let arr = vt_parse(mut h, vt_arr_json_n(24))
+        let old_arr_dump = vt_dump(h, arr)
+        let pidx = vt_parse(mut h, "[5]")
+        let updated_arr = match jv_setpath(mut h, arr, pidx, bj.value.num(99.0)) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert vt_dump(h, arr) == old_arr_dump
+        let exp_arr = "["
+        i = 0
+        while i < 24 {
+            if i > 0 {
+                exp_arr.push(",")
+            }
+            if i == 5 {
+                exp_arr.push("99")
+            } else {
+                std.text.push_u64(mut exp_arr, i)
+            }
+            i += 1
+        }
+        exp_arr.push("]")
+        assert vt_dump(h, updated_arr) == exp_arr
+    }
+}
+
+test "jv_dels batch deletion, identity, duplicates and reinsert order" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let empty_obj = vt_parse(mut h, "{}")
+        let no_keys = Vec.new<bj.value.Val>()
+        let r0 = match jv_dels(mut h, empty_obj, no_keys.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert bj.value.identical(h, r0, empty_obj)
+        assert vt_dump(h, r0) == "{}"
+
+        let obj = vt_parse(mut h, vt_obj_json_n(24))
+        let old_dump = vt_dump(h, obj)
+        let k0 = bj.value.string_from_str(mut h, "k0")
+        let k5 = bj.value.string_from_str(mut h, "k5")
+        let k23 = bj.value.string_from_str(mut h, "k23")
+        let missing = bj.value.string_from_str(mut h, "missing")
+        let deleted = match jv_dels(mut h, obj, [k0, k5, k5, k23, missing]) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert vt_dump(h, obj) == old_dump
+        let exp = "{"
+        let first = true
+        let i: u64 = 0
+        while i < 24 {
+            if i != 0 && i != 5 && i != 23 {
+                if !first {
+                    exp.push(",")
+                }
+                first = false
+                exp.push("\"k")
+                std.text.push_u64(mut exp, i)
+                exp.push("\":")
+                std.text.push_u64(mut exp, i)
+            }
+            i += 1
+        }
+        exp.push("}")
+        assert vt_dump(h, deleted) == exp
+
