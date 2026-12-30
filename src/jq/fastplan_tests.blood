@@ -562,3 +562,27 @@ test "fastplan rejects unsafe and unsupported filters" {
     }
 }
 
+test "fastplan corpus fields streams and select" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let inputs = ["null", "1", "\"s\"", "true", "[]", "[1,2,3]", "{}", "{\"a\":1,\"b\":\"b\"}", "{\"a\":{\"b\":2}}", "{\"a\":[10,20]}", "[{\"a\":1},2]"]
+        for src in [".", "42", "\"hi\"", "true", "null", ".a", ".a.b", ".a.b?", ".a?.b", ".[\"k\"]", ".[0]", ".a[0]", ".[-1]", ".[1.5]", ".a?", ".[.b]", ".a[.b]", ".a | .[.b]"] {
+            fpt_check_same(src, inputs)
+        }
+        let arr_inputs = ["[]", "[1,2,3]", "[{\"a\":1},{\"a\":2}]", "[{\"a\":1},2,{\"a\":3}]", "{\"x\":{\"a\":1},\"y\":{\"a\":2}}", "null", "1", "{\"a\":1}"]
+        for src in [".[]", ".[]?", ".[].a", ".[] | .a", ".[] | .a?", ".[] | .a + 1", ".[].a + 1", ".[] | . * 2", ".[] | .a.b", ".[] | select(. > 1)", ".[] | .a | select(. > 0)", "select(. > 1)", ".a | select(. > 1)", "select(.)", "select(false)", "select(true)", "select(.a) | .b", ".[] | .a | .b"] {
+            fpt_check_same(src, arr_inputs)
+        }
+        fpt_check_same(".a + .b", ["1", "\"x\"", "null", "{\"a\":1,\"b\":2}", "{\"a\":\"x\",\"b\":\"y\"}", "{\"a\":[1],\"b\":[2]}"])
+        fpt_check_same(".a | .b + 1", ["{\"a\":{\"b\":2}}", "{\"a\":{\"b\":\"x\"}}", "1", "null"])
+        fpt_check_same(".a | .b | .c", ["{\"a\":{\"b\":{\"c\":3}}}", "1"])
+        fpt_check_same(".a | length + 1", ["{\"a\":[1,2]}", "{\"a\":\"abc\"}", "1"])
+        fpt_check_same(".a | if . then 1 else 2 end", ["{\"a\":true}", "{\"a\":false}", "1", "null"])
+        fpt_check_same(".a | [.b, .c]", ["{\"a\":{\"b\":1,\"c\":2}}", "1", "null"])
+        fpt_check_same(".a | select(. > 1) | .b", ["{\"a\":2,\"b\":3}", "{\"a\":1,\"b\":3}", "1"])
+        fpt_check_same(".a | not", ["{\"a\":true}", "{\"a\":false}", "1"])
+        assert fpt_plan_tag(".a? | if . then 1 else 2 end") == "none"
+        assert fpt_plan_tag(".a? | [.b]") == "none"
+        fpt_check_same(".a[.b]", ["1", "\"x\"", "null", "{\"a\":[10,20],\"b\":1}", "{\"a\":{\"k\":3},\"b\":\"k\"}"])
+    }
+}
+
