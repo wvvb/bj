@@ -945,3 +945,69 @@ test "parser fast-path long strings, literals, and compaction" {
         ctrl_nl.push_byte('\n')
         ctrl_nl.push_bytes(b"b\"")
 
+        // Long-prefixed numeric/literal tokens and a multi-document stream.
+        let long_lit = std.bytes.Bytes.with_capacity(5200)
+        long_lit.push_byte('[')
+        i = 0
+        while i < 4088 {
+            long_lit.push_byte(' ')
+            i += 1
+        }
+        long_lit.push_bytes(b"true,1\x00x,false]")
+        let many = std.bytes.Bytes.with_capacity(6000)
+        i = 0
+        while i < 700 {
+            many.push_bytes(b"{\"a\":")
+            many.push_u64(i)
+            many.push_bytes(b"}\n")
+            i += 1
+        }
+
+        let cases: Vec<[u8]> = [
+            long_esc.view_of(),
+            long_utf8.view_of(),
+            bad_utf8.view_of(),
+            ctrl_nl.view_of(),
+            long_lit.view_of(),
+            many.view_of(),
+        ]
+        for inp in cases {
+            let full = pt_run_all(mut h, inp, 0)?
+            for c in chunks {
+                let got = pt_chunked_run(mut h, inp, 0, c)?
+                assert got.view_of() == full.view_of()
+            }
+        }
+
+        // Invalid escape and control diagnostics keep exact positions after
+        // chunk splits.
+        let esc_bad = std.bytes.Bytes.with_capacity(120)
+        esc_bad.push_byte('"')
+        i = 0
+        while i < 100 {
+            esc_bad.push_byte('a')
+            i += 1
+        }
+        esc_bad.push_bytes(b"\\q\"")
+        let e_esc = pt_error_for(mut h, esc_bad.view_of())
+        assert e_esc.message == "Invalid escape"
+        assert e_esc.jq_message() == "Invalid escape at line 1, column 104"
+        assert e_esc.offset == 104 && !e_esc.at_eof
+        for c in [1u64, 7, 64, 100] {
+            let got = pt_chunked_run(mut h, esc_bad.view_of(), 0, c)?
+            assert got.view_of() == b"ERR:Invalid escape at line 1, column 104\n"
+        }
+        let e_nl = pt_error_for(mut h, b"\"a\nb\"")
+        assert e_nl.jq_message() == "Invalid string: control characters from U+0000 through U+001F must be escaped at line 2, column 2"
+        let e_long_nl = pt_error_for(mut h, ctrl_nl.view_of())
+        assert e_long_nl.message == "Invalid string: control characters from U+0000 through U+001F must be escaped"
+        assert e_long_nl.line == 2 && e_long_nl.column == 2 && e_long_nl.offset == 4094
+        let e_unterm = pt_error_for(mut h, b"\"abcdef")
+        assert e_unterm.jq_message() == "Unfinished string at EOF at line 1, column 7"
+        let e_sep = pt_error_for(mut h, b"   \n\t  [1,\n  2 3]")
+        assert e_sep.jq_message() == "Expected separator between values at line 3, column 6"
+        let e_num = pt_error_for(mut h, b"[1,\n2e]")
+        assert e_num.jq_message() == "Invalid numeric literal at line 2, column 3"
+        let e_lit = pt_error_for(mut h, b"[true,\n fals]")
+        assert e_lit.jq_message() == "Invalid literal at line 2, column 6"
+
