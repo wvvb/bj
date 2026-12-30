@@ -411,3 +411,84 @@ priv fn make_capture(
 
 /// Builds one jq match object from the current region (zero-width and normal
 /// layouts differ in jq's field insertion order and capture offsets).
+priv fn build_match(
+    mut h: bj.value.Heap,
+    input_bytes: [u8],
+    rg: bj.ffi.onig.Region,
+    keys: Keys,
+    name_vals: [bj.value.Val],
+    beg_cp: u64,
+    end_cp: u64,
+    beg_cur: CpCursor,
+) -> bj.value.Val needs { bj.ffi.onig.Onig } {
+    let nr_i = bj.ffi.onig.Onig.bj_onig_region_num_regs(rg)
+    let nr = if nr_i > 1 { nr_i.to_u64() } else { 1 }
+    let beg0 = bj.ffi.onig.Onig.bj_onig_region_beg(rg, 0)
+    let end0 = bj.ffi.onig.Onig.bj_onig_region_end(rg, 0)
+    let caps = bj.value.ArrayBuilder.new()
+    if beg0 == end0 {
+        let idx = beg_cp
+        let i: u64 = 1
+        while i < nr {
+            let bi = bj.ffi.onig.Onig.bj_onig_region_beg(rg, i.to_i32())
+            let nv = if i < name_vals.len() { name_vals[i] } else { bj.value.Val.Null }
+            if bi == -1 {
+                let cap = make_capture(
+                    mut h,
+                    keys,
+                    bj.value.num(-1.0),
+                    0,
+                    bj.value.Val.Null,
+                    nv,
+                    true,
+                )
+                bj.value.ArrayBuilder.push(mut caps, cap)
+            } else {
+                let empty = bj.value.string_from_str(mut h, "")
+                let cap = make_capture(
+                    mut h,
+                    keys,
+                    bj.value.num(idx.to_f64()),
+                    0,
+                    empty,
+                    nv,
+                    true,
+                )
+                bj.value.ArrayBuilder.push(mut caps, cap)
+            }
+            i += 1
+        }
+        let caps_val = bj.value.array_finish(mut h, caps)
+        let ob = bj.value.ObjectBuilder.new()
+        put(mut ob, h, keys.offset, bj.value.num(idx.to_f64()))
+        put(mut ob, h, keys.length, bj.value.num(0.0))
+        put(mut ob, h, keys.string, bj.value.string_from_str(mut h, ""))
+        put(mut ob, h, keys.captures, caps_val)
+        return bj.value.object_finish(mut h, ob)
+    }
+    let idx = beg_cp
+    let end_idx = end_cp
+    let length = if end_idx >= idx { end_idx - idx } else { 0 }
+    let full = bj.value.string_from_bytes(mut h, input_bytes[beg0.to_u64()..end0.to_u64()])
+    let anchor = beg_cur
+    let cap_cur = beg_cur
+    let i: u64 = 1
+    while i < nr {
+        let bi = bj.ffi.onig.Onig.bj_onig_region_beg(rg, i.to_i32())
+        let ei = bj.ffi.onig.Onig.bj_onig_region_end(rg, i.to_i32())
+        let nv = if i < name_vals.len() { name_vals[i] } else { bj.value.Val.Null }
+        if bi == ei {
+            if bi == -1 {
+                let cap = make_capture(
+                    mut h,
+                    keys,
+                    bj.value.num(-1.0),
+                    0,
+                    bj.value.Val.Null,
+                    nv,
+                    true,
+                )
+                bj.value.ArrayBuilder.push(mut caps, cap)
+            } else {
+                let (ci, next_cur) = cp_lookup(input_bytes, cap_cur, anchor, bi.to_u64())
+                cap_cur = next_cur
