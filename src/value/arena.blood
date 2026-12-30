@@ -2837,3 +2837,68 @@ pub fn cmp(h: Heap, a: Val, b: Val) -> Ordering needs { bj.ffi.decnumber.DecNumb
                         .Need(ca, cb, cd, frame) => {
                             frames.push(frame)
                             cur_a = ca
+                            cur_b = cb
+                            cur_d = cd
+                        }
+                    }
+                } else if r == 7 {
+                    if cur_d + 1 > MAX_DEPTH {
+                        result = .TooDeep
+                        have_result = true
+                    } else {
+                        let na = object_node_of(h, cur_a)
+                        let nb = object_node_of(h, cur_b)
+                        let ea = sorted_object_entries(h, na)
+                        let eb = sorted_object_entries(h, nb)
+                        let ea_off = list_ea.len()
+                        let i: u64 = 0
+                        while i < ea.len() {
+                            list_ea.push(ea[i])
+                            i += 1
+                        }
+                        let eb_off = list_eb.len()
+                        i = 0
+                        while i < eb.len() {
+                            list_eb.push(eb[i])
+                            i += 1
+                        }
+                        let step = cmp_keys_step(
+                            h, ea_off, eb_off, na, nb,
+                            ea.len(), eb.len(), 0, cur_d, list_ea, list_eb,
+                        )
+                        match step {
+                            .Done(code) => {
+                                // Both key lists are empty here (equal-length
+                                // non-empty lists descend; unequal lengths
+                                // return a sign), so values loop is empty too.
+                                result = code
+                                have_result = true
+                            }
+                            .Need(ca, cb, cd, frame) => {
+                                frames.push(frame)
+                                cur_a = ca
+                                cur_b = cb
+                                cur_d = cd
+                            }
+                        }
+                    }
+                } else {
+                    result = .Equal
+                    have_result = true
+                }
+            }
+        } else {
+            if frames.len() == 0 {
+                match result {
+                    .TooDeep => fail ValueError.ComparisonTooDeep,
+                    .Less => return .Less,
+                    .Equal => return .Equal,
+                    .Greater => return .Greater,
+                }
+            }
+            let fi = frames.len() - 1
+            let frame = frames[fi]
+            frames.truncate(fi)
+            match frame {
+                .Arr { a: fa, b: fb, i, depth } => {
+                    if result == .Equal {
