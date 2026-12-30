@@ -2256,3 +2256,79 @@ priv fn builder_locate_small(b: ObjectBuilder, h: Heap, key_bytes: [u8]) -> Opti
     .None
 }
 
+// Indexed lookup: entries' hashes are valid once the builder index exists.
+priv fn builder_locate_indexed(b: ObjectBuilder, h: Heap, key_bytes: [u8], hash: u64) -> Option<(u64, u64)> {
+    let mask = b.index.len() - 1
+    let bucket = hash & mask
+    let steps: u64 = 0
+    while steps < b.index.len() {
+        let slot = b.index.get_cloned(bucket) ?? INDEX_EMPTY
+        if slot == INDEX_EMPTY {
+            return .None
+        }
+        if slot != INDEX_DELETED && slot < b.entries.len() {
+            let e = builder_entry_at(b, slot)
+            if e.alive && e.hash == hash && string_eq_bytes(h, e.key, key_bytes) {
+                return .Some((slot, bucket))
+            }
+        }
+        bucket = (bucket + 1) & mask
+        steps += 1
+    }
+    .None
+}
+
+// Computes hashes for all live entries once, when a builder first crosses
+// HASH_THRESHOLD (triggered by entries.len(), including tombstones).
+priv fn hash_builder_live_entries(mut b: ObjectBuilder, h: Heap) {
+    let i: u64 = 0
+    while i < b.entries.len() {
+        let e = builder_entry_at(b, i)
+        if e.alive {
+            let kb = str_bytes_or_empty(h, e.key)
+            b.entries[i].hash = hash_bytes(h, kb)
+        }
+        i += 1
+    }
+}
+
+priv fn promote_builder_index(mut b: ObjectBuilder, h: Heap) {
+    hash_builder_live_entries(mut b, h)
+    rebuild_builder_index(mut b, h)
+}
+
+// Rebuilds an existing index using already-valid entry hashes.
+priv fn rebuild_builder_index(mut b: ObjectBuilder, h: Heap) {
+    b.index.clear()
+    if b.entries.len() <= HASH_THRESHOLD {
+        return
+    }
+    let buckets: u64 = 32
+    let want = if b.live * 2 > 32 { b.live * 2 } else { 32 }
+    while buckets < want {
+        buckets = buckets * 2
+    }
+    let i: u64 = 0
+    while i < buckets {
+        b.index.push(INDEX_EMPTY)
+        i += 1
+    }
+    let mask = buckets - 1
+    let j: u64 = 0
+    while j < b.entries.len() {
+        let e = builder_entry_at(b, j)
+        if e.alive {
+            let bucket = e.hash & mask
+            loop {
+                let slot = b.index.get_cloned(bucket) ?? INDEX_EMPTY
+                if slot == INDEX_EMPTY || slot == INDEX_DELETED {
+                    b.index[bucket] = j
+                    break
+                }
+                bucket = (bucket + 1) & mask
+            }
+        }
+        j += 1
+    }
+}
+
