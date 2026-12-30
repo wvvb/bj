@@ -615,3 +615,65 @@ pub fn match_impl_cached(
             let rg = cache.rg
             let beg0 = bj.ffi.onig.Onig.bj_onig_region_beg(rg, 0)
             let end0 = bj.ffi.onig.Onig.bj_onig_region_end(rg, 0)
+            let beg0_u = beg0.to_u64()
+            let end0_u = end0.to_u64()
+            let (beg_cp, after_beg) = cp_advance(input_bytes.view_of(), cp_cursor, beg0_u)
+            let (end_cp, after_end) = cp_advance(input_bytes.view_of(), after_beg, end0_u)
+            cp_cursor = after_end
+            if !keys_ready {
+                keys.offset = bj.value.string_from_str(mut h, "offset")
+                keys.length = bj.value.string_from_str(mut h, "length")
+                keys.string = bj.value.string_from_str(mut h, "string")
+                keys.captures = bj.value.string_from_str(mut h, "captures")
+                keys.name = bj.value.string_from_str(mut h, "name")
+                keys_ready = true
+            }
+            let mv = build_match(
+                mut h,
+                input_bytes.view_of(),
+                rg,
+                keys,
+                name_vals.view_of(),
+                beg_cp,
+                end_cp,
+                after_beg,
+            )
+            bj.value.ArrayBuilder.push(mut matches, mv)
+            if beg0 == end0 {
+                start = end0_u + 1
+            } else {
+                start = end0_u
+            }
+            if !opts.global || start > input_len {
+                running = false
+            }
+        } else if pos == -1 {
+            running = false
+        } else {
+            let no_einfo = bj.ffi.onig.ErrorInfo { enc: 0, par: 0, par_end: 0 }
+            search_error = regex_error(pos, no_einfo)
+            search_failed = true
+            running = false
+        }
+    }
+    if search_failed {
+        return .Err(search_error)
+    }
+    .Ok(bj.value.array_finish(mut h, matches))
+}
+
+/// Stateless jq 1.8.2 `f_match`: `_match_impl(re; modifiers; testmode)`.
+/// Uses a temporary cache cleared on all returns, keeping the direct/native
+/// API unchanged for callers that do not own a VM.
+pub fn match_impl(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    regex: bj.value.Val,
+    modifiers: bj.value.Val,
+    testmode: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let cache = RegexCache.new()
+    let result = match_impl_cached(mut h, mut cache, input, regex, modifiers, testmode)
+    cache.clear()
+    result
+}
