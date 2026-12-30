@@ -123,3 +123,71 @@ test "vm indexing, each, slices and optional" {
     }
 }
 
+test "vm range and backtracking generators" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run("range(3)", "null") == "V:0;1;2|DONE"
+        assert vmt_run("[range(3)]", "null") == "V:[0,1,2]|DONE"
+        assert vmt_run("range(0;5;2)", "null") == "V:0;2;4|DONE"
+        assert vmt_run("[limit(3; range(10))]", "null") == "V:[0,1,2]|DONE"
+        assert vmt_run("[first(range(5)), last(range(5))]", "null") == "V:[0,4]|DONE"
+        assert vmt_run("reduce .[] as $$x (0; . + $$x)", "[1,2,3,4]") == "V:10|DONE"
+        assert vmt_run("reduce empty as $$x (7; . + 1)", "null") == "V:7|DONE"
+        assert vmt_run("reduce .[] as $$x (0; . + $$x, . - $$x)", "[1,2]") == "V:-3|DONE"
+        assert vmt_run("[foreach .[] as $$x (0; . + $$x)]", "[1,2,3]") == "V:[1,3,6]|DONE"
+        assert vmt_run("[foreach .[] as $$x (0; . + $$x; . * 2)]", "[1,2,3]") == "V:[2,6,12]|DONE"
+        assert vmt_run("[.[] | . + 1]", "[]") == "V:[]|DONE"
+    }
+}
+
+test "vm try/catch, errors and downstream wrapping" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run("try error(\"x\") catch .", "null") == "V:\"x\"|DONE"
+        assert vmt_run("try error(null) catch \"caught\"", "null") == "V:\"caught\"|DONE"
+        assert vmt_run("try (1 + \"x\") catch .", "null") == "V:\"number (1) and string (\\\"x\\\") cannot be added\"|DONE"
+        assert vmt_run("try error catch .", "null") == "V:null|DONE"
+        assert vmt_run("1, error(\"e\"), 2", "null") == "V:1|ERR:e:1"
+        assert vmt_run("try (1, error(\"e\"), 2) catch .", "null") == "V:1;\"e\"|DONE"
+        assert vmt_run("\"foo\" | try ((try . catch \"caught too much\") | error) catch \"caught just right\"", "null") == "V:\"caught just right\"|DONE"
+        assert vmt_run("try (try error(\"inner\") catch \"inner catch \\(.)\") catch \"outer catch \\(.)\"", "null") == "V:\"inner catch inner\"|DONE"
+        assert vmt_run("try ((try error(\"inner\") catch \"inner catch \\(.)\")|error) catch \"outer catch \\(.)\"", "null") == "V:\"outer catch inner catch inner\"|DONE"
+        assert vmt_run("try (error({a:1})) catch .a", "null") == "V:1|DONE"
+    }
+}
+
+test "vm path expressions and assignments" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run("path(.)", "{\"a\":1}") == "V:[]|DONE"
+        assert vmt_run("path(.a.b)", "{\"a\":{\"b\":1}}") == "V:[\"a\",\"b\"]|DONE"
+        assert vmt_run("path(.[])", "[1,2]") == "V:[0];[1]|DONE"
+        assert vmt_run(".a = 5", "{}") == "V:{\"a\":5}|DONE"
+        assert vmt_run(".a |= . + 1", "{\"a\":1}") == "V:{\"a\":2}|DONE"
+        assert vmt_run(".a += 2", "{\"a\":1}") == "V:{\"a\":3}|DONE"
+        assert vmt_run(".[] += 2", "[1,3]") == "V:[3,5]|DONE"
+        assert vmt_run("del(.a)", "{\"a\":1,\"b\":2}") == "V:{\"b\":2}|DONE"
+        assert vmt_run(".[] |= . * 2", "[1,2]") == "V:[2,4]|DONE"
+        assert vmt_run(".[] |= select(. % 2 == 0)", "[0,1,2,3,4,5]") == "V:[0,2,4]|DONE"
+        assert vmt_run("del(.[1], .[-2:3])", "[0,1,2,3]") == "V:[0,3]|DONE"
+        assert vmt_run(".foo[2].bar = 1", "{\"foo\":[11]}") == "V:{\"foo\":[11,null,{\"bar\":1}]}|DONE"
+        assert vmt_run("getpath([\"a\",\"b\"]) |= 5", "{\"a\":{\"b\":0}}") == "V:{\"a\":{\"b\":5}}|DONE"
+        assert vmt_run("path(getpath([\"a\",\"b\"]))", "{\"a\":{\"b\":1}}") == "V:[\"a\",\"b\"]|DONE"
+        assert vmt_run("try ((map(select(.a == 1))[].a) |= .+1) catch .", "[{\"a\":0},{\"a\":1}]") == "V:\"Invalid path expression near attempt to iterate through [{\\\"a\\\":1}]\"|DONE"
+        assert vmt_run("try (def x: reverse; x=10) catch .", "[0,1,2]") == "V:\"Invalid path expression with result [2,1,0]\"|DONE"
+        assert vmt_run("try (path(.a | map(select(.b == 0)))) catch .", "{\"a\":[{\"b\":0}]}") == "V:\"Invalid path expression with result [{\\\"b\\\":0}]\"|DONE"
+    }
+}
+
+test "vm labels, closures, parameters, recursion and TCO" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run("label $$out | 1, break $$out, 2", "null") == "V:1|DONE"
+        assert vmt_run("[label $$here | .[] | if . > 1 then break $$here else . end]", "[1,2,3]") == "V:[1]|DONE"
+        assert vmt_run("def f(x): x, x; [f(1)]", "null") == "V:[1,1]|DONE"
+        assert vmt_run("def f($$x): $$x + .; 10 | f(3)", "null") == "V:13|DONE"
+        assert vmt_run("1 as $$x | $$x + 2", "null") == "V:3|DONE"
+        assert vmt_run("def f(g): . + 1 | g; 5 | f(. * 2)", "null") == "V:12|DONE"
+        assert vmt_run("def r($$n): if $$n <= 0 then 0 else r($$n - 1) end; r(5000)", "null") == "V:0|DONE"
+        assert vmt_run("def f($$n): if $$n <= 0 then 0 else ($$n, f($$n - 1)) end; [f(3)]", "null") == "V:[3,2,1,0]|DONE"
+        assert vmt_run("def r($$n; $$acc): if $$n <= 0 then $$acc else r($$n - 1; $$acc + $$n) end; r(100; 0)", "null") == "V:5050|DONE"
+        assert vmt_run("reduce range(5) as $$x (0; . + $$x)", "null") == "V:10|DONE"
+    }
+}
+
