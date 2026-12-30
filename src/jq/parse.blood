@@ -837,3 +837,69 @@ priv fn object_const_vec(mut pool: bj.jq.ops.ConstPool, keys: Vec<str>, slots: V
     }
 }
 
+priv fn copy_object_entries(h: bj.value.Heap, obj: bj.value.Val, mut ob: bj.value.ObjectBuilder) {
+    let n = bj.value.object_len(h, obj) ?? 0
+    let i: u64 = 0
+    while i < n {
+        let k = bj.value.object_key_at(h, obj, i) ?? bj.value.Val.Null
+        let v = bj.value.object_value_at(h, obj, i) ?? bj.value.Val.Null
+        match (try bj.value.object_builder_set(mut ob, h, k, v)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        i += 1
+    }
+}
+
+priv fn merge_object_slots(mut pool: bj.jq.ops.ConstPool, a_slot: u64, b_slot: u64) -> u64 {
+    let ob = bj.value.ObjectBuilder.new()
+    copy_object_entries(pool.heap, val_const(pool, a_slot), mut ob)
+    copy_object_entries(pool.heap, val_const(pool, b_slot), mut ob)
+    let obj = bj.value.object_finish(mut pool.heap, ob)
+    pool.add(obj)
+}
+
+/// Port of parser.y `gen_loc_object`.
+priv fn loc_object(mut pool: bj.jq.ops.ConstPool, lf: bj.jq.locfile.LocFile, loc: bj.jq.locfile.Location) -> u64 {
+    let line = lf.get_line(loc.start) + 1
+    let file_slot = add_str_const(mut pool, lf.fname)
+    let line_slot = pool.add_number(line.to_f64())
+    let ks: [str; 2] = ["file", "line"]
+    let ids: [u64; 2] = [file_slot, line_slot]
+    object_const_from(mut pool, ks, ids)
+}
+
+/// check_object_key from parser.y: Some(message) when the block is a
+/// constant whose kind is not string.
+priv fn check_object_key(
+    arena: bj.jq.ir.IrArena,
+    pool: bj.jq.ops.ConstPool,
+    k: bj.jq.ir.Block,
+) -> Option<str> needs { bj.ffi.decnumber.DecNumber } {
+    if !bj.jq.ir.block_is_const(arena, k) {
+        return .None
+    }
+    match bj.jq.ir.block_const_kind(arena, pool, k) {
+        .Some(kind) => {
+            if kind == .String {
+                return .None
+            }
+            let v = bj.jq.ir.block_const(arena, pool, k) ?? bj.value.Val.Null
+            let kn = bj.value.type_name(v)
+            let dumped = bj.jq.ops.dump_trunc(pool.heap, v, 30)
+            .Some("Cannot use ${kn} (${dumped}) as object key")
+        }
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Code-generation helpers ported from parser.y / compile.c
+// ---------------------------------------------------------------------------
+
+priv fn make_lambdas(mut arena: bj.jq.ir.IrArena, a: bj.jq.ir.Block, b: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    let la = gen_lambda(mut arena, a)
+    let lb = gen_lambda(mut arena, b)
+    bj.jq.ir.block_join(mut arena, la, lb)
+}
+
