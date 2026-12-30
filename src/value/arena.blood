@@ -571,3 +571,73 @@ pub fn Heap.reset_to(mut h: Heap, m: HeapMark) {
     reset_to_with_policy(mut h, m, default_shrink_policy())
 }
 
+priv fn reset_to_with_policy(mut h: Heap, m: HeapMark, pol: ShrinkPolicy) {
+    let current = Heap.mark(h)
+    let target = clamp_mark(m, h.pin, current)
+    let doc_bytes = Heap.byte_len(h)
+    let cap_bytes = Heap.byte_cap(h)
+    let (shrink, next_streak) = shrink_decision(cap_bytes, doc_bytes, h.small_streak, pol)
+    h.small_streak = next_streak
+    h.str_bytes.truncate(target.str_bytes)
+    h.str_meta.truncate(target.str_meta)
+    h.array_nodes.truncate(target.array_nodes)
+    h.array_backings.truncate(target.array_backings)
+    h.array_vals.truncate(target.array_vals)
+    h.array_grow.truncate(target.array_grow)
+    h.array_chunks.truncate(target.array_chunks)
+    h.array_dirs.truncate(target.array_dirs)
+    h.obj_nodes.truncate(target.obj_nodes)
+    h.obj_entries.truncate(target.obj_entries)
+    h.obj_chunks.truncate(target.obj_chunks)
+    h.obj_dirs.truncate(target.obj_dirs)
+    h.obj_index.truncate(target.obj_index)
+    h.dec_meta.truncate(target.dec_meta)
+    h.dec_words.truncate(target.dec_words)
+    h.dec_raw.truncate(target.dec_raw)
+    if shrink {
+        shrink_arena(mut h, target, pol)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small value helpers
+// ---------------------------------------------------------------------------
+
+pub fn null() -> Val {
+    Val.Null
+}
+
+pub fn bool_val(b: bool) -> Val {
+    if b {
+        Val.True
+    } else {
+        Val.False
+    }
+}
+
+pub fn num(x: f64) -> Val {
+    Val.Num(x)
+}
+
+pub fn kind(v: Val) -> Kind {
+    match v {
+        .Null => .Null,
+        .False | .True => .Boolean,
+        .Num(_) | .Dec(_) => .Number,
+        .Str(_) => .String,
+        .Arr(_) => .Array,
+        .Obj(_) => .Object,
+    }
+}
+
+pub fn type_name(v: Val) -> str {
+    match v {
+        .Null => "null",
+        .False | .True => "boolean",
+        .Num(_) | .Dec(_) => "number",
+        .Str(_) => "string",
+        .Arr(_) => "array",
+        .Obj(_) => "object",
+    }
+}
+
