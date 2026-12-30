@@ -1698,3 +1698,60 @@ priv fn bind_alternation_matchers(
     bind_matcher(mut arena, preamble, tail)
 }
 
+priv fn gen_destructure(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    var: bj.jq.ir.Block,
+    matchers: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let body2 = body
+    let top = bj.jq.ir.gen_noop()
+    if body2.first != bj.jq.ir.NONE && bj.jq.ir.inst_op(arena, body2.first) == .Top {
+        let t = bj.jq.ir.block_take(mut arena, mut body2)
+        top = bj.jq.ir.inst_block(t)
+    }
+    let var2 = var
+    if matchers.first != bj.jq.ir.NONE && bj.jq.ir.inst_op(arena, matchers.first) == .DestructureAlt {
+        let d = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+        bj.jq.ir.block_append(mut arena, mut var2, d)
+    } else {
+        let d = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+        top = bj.jq.ir.block_join(mut arena, top, d)
+    }
+    let sub = bj.jq.ir.gen_subexp(mut arena, var2)
+    let pop = bj.jq.ir.gen_op_simple(mut arena, .Pop)
+    let bound = bind_alternation_matchers(mut arena, mut pool, matchers, body2)
+    let r = bj.jq.ir.block_join(mut arena, top, sub)
+    r = bj.jq.ir.block_join(mut arena, r, pop)
+    bj.jq.ir.block_join(mut arena, r, bound)
+}
+
+priv fn gen_reduce(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    source: bj.jq.ir.Block,
+    matcher: bj.jq.ir.Block,
+    init: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let res_var = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "reduce")
+    let dupn = bj.jq.ir.gen_op_simple(mut arena, .Dupn)
+    let load = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, res_var)
+    let inner = bj.jq.ir.block_join(mut arena, load, body)
+    let store = bj.jq.ir.gen_op_bound(mut arena, .Storev, res_var)
+    inner = bj.jq.ir.block_join(mut arena, inner, store)
+    let bound = bind_alternation_matchers(mut arena, mut pool, matcher, inner)
+    let backtrack = bj.jq.ir.gen_op_simple(mut arena, .Backtrack)
+    let loop_blk = bj.jq.ir.block_join(mut arena, dupn, source)
+    loop_blk = bj.jq.ir.block_join(mut arena, loop_blk, bound)
+    loop_blk = bj.jq.ir.block_join(mut arena, loop_blk, backtrack)
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let r = bj.jq.ir.block_join(mut arena, dup, init)
+    r = bj.jq.ir.block_join(mut arena, r, res_var)
+    r = bj.jq.ir.block_join(mut arena, r, bj.jq.ir.gen_op_target(mut arena, .Fork, loop_blk))
+    r = bj.jq.ir.block_join(mut arena, r, loop_blk)
+    let out = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, res_var)
+    bj.jq.ir.block_join(mut arena, r, out)
+}
+
