@@ -1540,3 +1540,65 @@ priv fn try_fast_builtin(
     }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn stack_top_physical(vm: Vm) -> bool {
+    let n = vm.data_stack.len()
+    if n == 0 || vm.data_top == NONE32 || vm.data_top.to_u64() + 1 != n {
+        return false
+    }
+    vm.data_stack[n - 1].seq + 1 == vm.phys_count
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stack_top2_physical(vm: Vm) -> bool {
+    let n = vm.data_stack.len()
+    if n < 2 || vm.data_top == NONE32 || vm.data_top.to_u64() + 1 != n {
+        return false
+    }
+    vm.data_stack[n - 1].seq + 1 == vm.phys_count &&
+        vm.data_stack[n - 2].seq + 2 == vm.phys_count
+}
+
+/// Runs the VM until the next yield, error, halt or exhaustion.
+@overflow(wrap)
+pub fn Vm.next(
+    mut vm: Vm,
+    mut heap: bj.value.Heap,
+    mut io: bj.jq.native.IoState,
+) -> Next needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let first_pc = stack_restore(mut vm)
+    if first_pc == NONE {
+        if vm.has_error {
+            let e = VmError { payload: vm.err_value, wrap: vm.err_wrap }
+            clear_error(mut vm)
+            return .Error(e)
+        }
+        if vm.halted {
+            return .Halted
+        }
+        return .Done
+    }
+    let pc = first_pc
+    let backtracking = !vm.initial_execution
+    vm.initial_execution = false
+    if vm.halted {
+        if vm.debug_trace {
+            vm.trace_buf.push_str("\t<halted>\n")
+        }
+        return .Halted
+    }
+    let tracing = vm.debug_trace
+    let op_func = current_func(vm)
+    let base = if op_func < vm.cache.func_base.len() {
+        vm.cache.func_base[op_func]
+    } else {
+        0
+    }
+    let flen = if op_func < vm.cache.func_len.len() {
+        vm.cache.func_len[op_func].to_u64()
+    } else {
+        0
+    }
+
