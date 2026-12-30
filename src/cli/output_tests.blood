@@ -188,3 +188,68 @@ test "append_result raw, ascii, raw-output0 and join" {
         assert ot_matches(r7, true)
         assert out.view_of() == b"null\n"
 
+        out.clear()
+        let r8 = ot_append_json(mut out, mut h, b"false", cfg_raw)
+        assert ot_matches(r8, true)
+        assert out.view_of() == b"false\n"
+
+        // --raw-output0 implies raw string output, no LF, trailing NUL.
+        let cfg_raw0 = ot_cfg(bj.json.PrintOptions.new(), false, false, false, true, false)
+        out.clear()
+        let r9 = ot_append_json(mut out, mut h, b"\"abc\"", cfg_raw0)
+        assert ot_matches(r9, false)
+        assert out.view_of() == b"abc\x00"
+
+        out.clear()
+        out.push_bytes(b"pre")
+        let r10 = ot_append_json(mut out, mut h, b"\"a\\u0000b\"", cfg_raw0)
+        assert ot_is_nul_err(r10)
+        assert out.view_of() == b"pre"
+
+        out.clear()
+        let r11 = ot_append_json(mut out, mut h, b"1", cfg_raw0)
+        assert ot_matches(r11, false)
+        assert out.view_of() == b"1\x00"
+
+        out.clear()
+        let r12 = ot_append_json(mut out, mut h, b"null", cfg_raw0)
+        assert ot_matches(r12, true)
+        assert out.view_of() == b"null\x00"
+
+        out.clear()
+        let r13 = ot_append_json(mut out, mut h, b"false", cfg_raw0)
+        assert ot_matches(r13, true)
+        assert out.view_of() == b"false\x00"
+
+        out.clear()
+        let r14 = ot_append_json(mut out, mut h, b"{\"a\":[1]}", cfg_raw0)
+        assert ot_matches(r14, false)
+        assert out.view_of() == b"{\n  \"a\": [\n    1\n  ]\n}\x00"
+
+        // -a wins over raw-output0 NUL rejection: ASCII dump then NUL.
+        out.clear()
+        let cfg_a_raw0 = ot_cfg(ascii_print, false, false, false, true, false)
+        let r15 = ot_append_json(mut out, mut h, b"\"a\\u0000b\"", cfg_a_raw0)
+        assert ot_matches(r15, false)
+        assert out.view_of() == b"\"a\\u0000b\"\x00"
+
+        // -j: raw output and no trailing newline.
+        out.clear()
+        let cfg_join = ot_cfg(compact, false, false, true, false, false)
+        let j1 = ot_append_json(mut out, mut h, b"\"a\"", cfg_join)
+        assert ot_matches(j1, false)
+        let j2 = ot_append_json(mut out, mut h, b"\"b\"", cfg_join)
+        assert ot_matches(j2, false)
+        assert out.view_of() == b"ab"
+
+        out.clear()
+        let j3 = ot_append_json(mut out, mut h, b"1", cfg_join)
+        assert ot_matches(j3, false)
+        assert out.view_of() == b"1"
+
+        out.clear()
+        let cfg_join_ascii = ot_cfg(ascii_print, true, false, true, false, false)
+        let j4 = ot_append_json(mut out, mut h, b"\"\xc3\xa9\"", cfg_join_ascii)
+        assert ot_matches(j4, false)
+        assert out.view_of() == b"\"\\u00e9\""
+
