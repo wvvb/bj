@@ -903,3 +903,68 @@ priv fn make_lambdas(mut arena: bj.jq.ir.IrArena, a: bj.jq.ir.Block, b: bj.jq.ir
     bj.jq.ir.block_join(mut arena, la, lb)
 }
 
+priv fn gen_binop(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    a: bj.jq.ir.Block,
+    b: bj.jq.ir.Block,
+    op: bj.jq.ops.BinOp,
+) -> bj.jq.ir.Block needs { bj.ffi.decnumber.DecNumber } {
+    if bj.jq.ir.block_is_single(a) && bj.jq.ir.block_is_const(arena, a) &&
+        bj.jq.ir.block_is_single(b) && bj.jq.ir.block_is_const(arena, b) {
+        match bj.jq.ir.block_const(arena, pool, a) {
+            .Some(ja) => match bj.jq.ir.block_const(arena, pool, b) {
+                .Some(jb) => {
+                    match bj.jq.ops.apply_binop(mut pool.heap, op, ja, jb) {
+                        .Ok(v) => {
+                            let slot = pool.add(v)
+                            return bj.jq.ir.gen_const(mut arena, slot)
+                        }
+                        .Err(msg) => {
+                            let slot = add_str_const(mut pool, msg)
+                            return bj.jq.ir.gen_error(mut arena, slot)
+                        }
+                    }
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    let fname = match op {
+        .Plus => "_plus",
+        .Minus => "_minus",
+        .Multiply => "_multiply",
+        .Divide => "_divide",
+        .Mod => "_mod",
+        .Equal => "_equal",
+        .NotEqual => "_notequal",
+        .Less => "_less",
+        .Greater => "_greater",
+        .LessEq => "_lesseq",
+        .GreaterEq => "_greatereq",
+    }
+    let args = make_lambdas(mut arena, a, b)
+    gen_call(mut arena, fname, args)
+}
+
+priv fn gen_format(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    a: bj.jq.ir.Block,
+    fmt: str,
+) -> bj.jq.ir.Block {
+    let slot = add_str_const(mut pool, fmt)
+    let body = bj.jq.ir.gen_const(mut arena, slot)
+    let lam = gen_lambda(mut arena, body)
+    let call = gen_call(mut arena, "format", lam)
+    bj.jq.ir.block_join(mut arena, a, call)
+}
+
+priv fn gen_index(mut arena: bj.jq.ir.IrArena, obj: bj.jq.ir.Block, key: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    let sub = bj.jq.ir.gen_subexp(mut arena, key)
+    let c = bj.jq.ir.block_join(mut arena, sub, obj)
+    let idx = bj.jq.ir.gen_op_simple(mut arena, .Index)
+    bj.jq.ir.block_join(mut arena, c, idx)
+}
+
