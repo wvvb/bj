@@ -834,3 +834,61 @@ priv fn link_block(
     (bj.jq.bind.block_drop_unreferenced(mut arena, joined), 0)
 }
 
+// ---------------------------------------------------------------------------
+// Public load_program
+// ---------------------------------------------------------------------------
+
+pub fn load_program(
+    source: [u8],
+    fname: str,
+    opts: LinkOptions,
+) -> LinkedProgram needs { bj.ffi.decnumber.DecNumber, std.sys.Env, std.sys.Fs } {
+    let arena = bj.jq.ir.IrArena.new()
+    let pool = bj.jq.ops.ConstPool.new()
+    let errors = bj.jq.locfile.CompileErrors.new()
+    let main_lf = bj.jq.locfile.LocFile.new(fname, source)
+    let program = bj.jq.parse.parse_into(mut arena, mut pool, mut errors, main_lf, false, 0)
+    let module_locfiles = Vec.new<bj.jq.locfile.LocFile>()
+    if errors.count() > 0 {
+        return LinkedProgram {
+            arena,
+            consts: pool,
+            program: bj.jq.ir.gen_noop(),
+            errors,
+            main_locfile: main_lf,
+            module_locfiles,
+        }
+    }
+    if !bj.jq.bind.block_has_main(arena, program) {
+        errors.report_unknown(main_lf, "Top-level program not given (try \".\")")
+        return LinkedProgram {
+            arena,
+            consts: pool,
+            program: bj.jq.ir.gen_noop(),
+            errors,
+            main_locfile: main_lf,
+            module_locfiles,
+        }
+    }
+    let start_program = program
+    match get_home() {
+        .Some(home) => {
+            let keys = Vec.new<str>()
+            let vals = Vec.new<u64>()
+            keys.push("optional")
+            vals.push(pool.add_bool(true))
+            keys.push("search")
+            let hb = std.bytes.of_str(home)
+            vals.push(pool.add_string(hb.view_of()))
+            keys.push("is_data")
+            vals.push(pool.add_bool(false))
+            keys.push("relpath")
+            vals.push(pool.add_string(b""))
+            let meta_slot = match pool.add_object_ids(keys.view_of(), vals.view_of()) {
+                .Ok(s) => s,
+                .Err(_) => match pool.add_array_ids(b"") {
+                    .Ok(s) => s,
+                    .Err(_) => 0,
+                },
+            }
+            let dep_id = bj.jq.ir.new_inst(mut arena, .Deps)
