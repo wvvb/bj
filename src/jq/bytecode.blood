@@ -347,3 +347,64 @@ priv fn dump_operation_into(
             }
             out.push(" ")
             out.push(name)
+            out.push(":")
+            push_u64_dec(mut out, idx.to_u64())
+            if level != 0 {
+                out.push("^")
+                push_u64_dec(mut out, level.to_u64())
+            }
+            i += 1
+        }
+    } else if op == .CallBuiltin {
+        let fidx = code_at(code, pc_after_imm)
+        let name = match p.cfuncs.get_view(fidx.to_u64()) {
+            .Some(c) => c.name.clone(),
+            .None => "",
+        }
+        out.push(" ")
+        out.push(name)
+    } else if (info.flags & bj.jq.ir.OP_HAS_BRANCH) != 0 {
+        let target = pc_after_imm + imm.to_u64()
+        out.push(" ")
+        push_pad4(mut out, target)
+    } else if (info.flags & bj.jq.ir.OP_HAS_CONSTANT) != 0 {
+        let slot = match p.funcs.get_view(func_id) {
+            .Some(f) => f.constants.get_cloned(imm.to_u64()) ?? bj.jq.ir.NONE,
+            .None => bj.jq.ir.NONE,
+        }
+        let text = if slot == bj.jq.ir.NONE {
+            "null"
+        } else {
+            p.consts.dump_compact(slot) ?? "null"
+        }
+        out.push(" ")
+        out.push(text)
+    } else if (info.flags & bj.jq.ir.OP_HAS_VARIABLE) != 0 {
+        let v = code_at(code, pc_after_imm)
+        let level_func = getlevel_func(p, func_id, imm.to_u64())
+        let name = match p.funcs.get_view(level_func) {
+            .Some(f) => f.locals.get_cloned(v.to_u64()) ?? "",
+            .None => "",
+        }
+        out.push(" $")
+        out.push(name)
+        out.push(":")
+        push_u64_dec(mut out, v.to_u64())
+        if imm != 0 {
+            out.push("^")
+            push_u64_dec(mut out, imm.to_u64())
+        }
+    } else {
+        out.push(" ")
+        std.text.push_i64(mut out, imm.to_i64())
+    }
+}
+
+/// Formats one instruction at `op_pc` exactly like `bytecode.c
+/// dump_operation` (used by VM debug tracing).
+pub fn dump_operation(p: Program, func_id: u64, op_pc: u64) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let out = ""
+    dump_operation_into(p, func_id, op_pc, mut out)
+    out
+}
+
