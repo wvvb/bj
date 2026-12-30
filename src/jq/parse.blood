@@ -1,0 +1,62 @@
+/// jq 1.8.2 parser, parser.y semantic actions and compile.c parser-time
+/// code-generation helpers.
+///
+/// Public API (namespace `bj.jq.parse`):
+/// * `ParseResult` fields: `arena` (`bj.jq.ir.IrArena`), `consts`
+///   (`bj.jq.ops.ConstPool`), `program` (`bj.jq.ir.Block`), `errors`
+///   (`bj.jq.locfile.CompileErrors`), `locfile` (`bj.jq.locfile.LocFile`).
+///   `error_count`, `is_ok`, `messages`, `summary` query the collected
+///   diagnostics; the CLI appends `CompileErrors.summary()` itself.
+/// * `parse(source, fname)` / `parse_str(source, fname)`: top-level program
+///   parse (jq_parse) over a fresh arena/pool.
+/// * `parse_library(source, fname)` / `parse_library_str(source, fname)`:
+///   library parse (jq_parse_library); a program containing a main expression
+///   reports jq's exact (double-prefixed) diagnostic.
+/// * `parse_with_locfile(lf, library)` and
+///   `parse_into(arena, consts, errors, lf, library, locfile_id)`: reuse an
+///   existing arena/const pool/error collector (`locfile_id` is stored on
+///   instructions as their locfile id; parse_with_locfile uses 0).
+///
+/// The grammar driver ports the LALR(1) tables and error-recovery algorithm
+/// from jq 1.8.2's Bison-generated `parser.c` (`yypact`/`yytable`/
+/// `yysyntax_error`/`yyerrlab1`), so syntax diagnostics, expected-token lists
+/// and the error recovery paths asserted by upstream tests match exactly.
+/// Parsing is iterative (explicit stacks); no Blood recursion scales with
+/// source nesting. Lexer errors are reported at token locations through
+/// `CompileErrors.report` and the token continues through the parser with a
+/// null payload, mirroring jq's `yylex` wrapper.
+namespace bj.jq.parse
+
+priv const YYFINAL: i32 = 31
+priv const YYLAST: i32 = 1226
+priv const YYNTOKENS: i32 = 70
+priv const YYNNTS: i32 = 30
+priv const YYNRULES: i32 = 168
+priv const YYNSTATES: i32 = 312
+priv const YYPACT_NINF: i32 = -146
+priv const YYTABLE_NINF: i32 = -154
+
+// Bison 3.8.2 parser tables from jq 1.8.2 src/parser.c, stored directly as
+// signed 16-bit const arrays in .rodata (no runtime hex decode).
+priv const TBL_YYTRANSLATE: [i16; 304] = [
+    0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 69, 57, 2, 2, 64, 65, 55, 53, 49, 54, 60, 56,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 63, 62, 51, 50, 52, 59,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 61, 2, 66, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 67, 48, 68, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 58,
+]
+
