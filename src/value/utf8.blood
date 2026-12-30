@@ -194,3 +194,54 @@ pub fn valid_utf8_codepoint_len(bytes: [u8]) -> u64 {
     len - cont
 }
 
+/// Byte offset of the `cp_index`-th codepoint (0-based). Returns len for
+/// `cp_index == codepoint_len(bytes)` and None beyond that.
+pub fn byte_offset_of_codepoint(bytes: [u8], cp_index: u64) -> Option<u64> {
+    let pos = 0u64
+    let count = 0u64
+    let len = bytes.len()
+    while count < cp_index {
+        if pos >= len {
+            return .None
+        }
+        let d = next(bytes, pos) ?? Decoded { codepoint: -1, next: len }
+        pos = d.next
+        count += 1
+    }
+    .Some(pos)
+}
+
+/// Codepoint index of a byte offset. Returns None when the offset is past the
+/// end or splits a multibyte sequence.
+pub fn codepoint_index_of_byte(bytes: [u8], byte_offset: u64) -> Option<u64> {
+    let len = bytes.len()
+    if byte_offset > len {
+        return .None
+    }
+    let pos = 0u64
+    let count = 0u64
+    while pos < byte_offset {
+        let d = next(bytes, pos) ?? Decoded { codepoint: -1, next: len }
+        pos = d.next
+        if pos > byte_offset {
+            return .None
+        }
+        count += 1
+    }
+    .Some(count)
+}
+
+/// View of the bytes between codepoint indices `start_cp` and `end_cp` (both
+/// clamped only by the caller; returns None when out of range or start > end).
+pub fn codepoint_slice(bytes: [u8], start_cp: u64, end_cp: u64) -> Option<[u8]> {
+    if start_cp > end_cp {
+        return .None
+    }
+    let a = byte_offset_of_codepoint(bytes, start_cp)
+    let b = byte_offset_of_codepoint(bytes, end_cp)
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(bytes[x..y]),
+        _ => .None,
+    }
+}
+
