@@ -722,3 +722,44 @@ test "fastplan state reset and fallback" {
         assert p2.is_none()
         let st2 = FastState.start(bj.value.Val.Null)
         match st2.next(p2, mut heap, c2.program.consts) {
+            .Fallback => assert true,
+            _ => assert false,
+        }
+        // Stream resumption yields one element per next().
+        let c3 = fpt_compile(".[] | . + 1")
+        assert c3.is_ok()
+        let p3 = recognize(c3.program)
+        let st3 = FastState.start(fpt_json(mut heap, "[1,2]"))
+        match st3.next(p3, mut heap, c3.program.consts) {
+            .Value(v) => assert bj.jq.ops.dump_compact(heap, v) == "2",
+            _ => assert false,
+        }
+        match st3.next(p3, mut heap, c3.program.consts) {
+            .Value(v) => assert bj.jq.ops.dump_compact(heap, v) == "3",
+            _ => assert false,
+        }
+        match st3.next(p3, mut heap, c3.program.consts) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        // Constant cache is cleared on reset so cloned strings reload into the
+        // fresh document heap after Heap.reset.
+        let c4 = fpt_compile("@csv")
+        assert c4.is_ok()
+        let p4 = recognize(c4.program)
+        bj.value.Heap.reset(mut heap)
+        let st4 = FastState.start(fpt_json(mut heap, "[1,2]"))
+        match st4.next(p4, mut heap, c4.program.consts) {
+            .Value(v) => assert bj.jq.ops.dump_compact(heap, v) == "\"1,2\"",
+            _ => assert false,
+        }
+        bj.value.Heap.reset(mut heap)
+        st4.reset(fpt_json(mut heap, "[3,4]"))
+        match st4.next(p4, mut heap, c4.program.consts) {
+            .Value(v) => assert bj.jq.ops.dump_compact(heap, v) == "\"3,4\"",
+            _ => assert false,
+        }
+    }
+}
+
+
