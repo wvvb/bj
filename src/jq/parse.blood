@@ -2004,3 +2004,68 @@ priv fn act_top(
         let args = make_lambdas(mut arena, at_blk(blocks, base, 1), at_blk(blocks, base, 3))
         return sem_blk(gen_call(mut arena, "_modify", args))
     } else if rule >= 22 && rule <= 37 {
+        // 22 +/-0, 24 -/1, 26 */2, 28 //3, 29 %/4; updates interleaved.
+        let op_kind: bj.jq.ops.BinOp = if rule == 22 || rule == 23 {
+            .Plus
+        } else if rule == 24 || rule == 25 {
+            .Minus
+        } else if rule == 26 || rule == 27 {
+            .Multiply
+        } else if rule == 28 || rule == 30 {
+            .Divide
+        } else if rule == 29 || rule == 31 {
+            .Mod
+        } else if rule == 32 {
+            .Equal
+        } else if rule == 33 {
+            .NotEqual
+        } else if rule == 34 {
+            .Less
+        } else if rule == 35 {
+            .Greater
+        } else if rule == 36 {
+            .LessEq
+        } else {
+            .GreaterEq
+        }
+        let is_update = rule == 23 || rule == 25 || rule == 27 || rule == 30 || rule == 31
+        let is_cmp = rule == 32 || rule == 33 || rule == 34 || rule == 35 || rule == 36 || rule == 37
+        if is_update {
+            return sem_blk(gen_update(mut arena, mut pool, at_blk(blocks, base, 1), at_blk(blocks, base, 3), op_kind))
+        }
+        let _ = is_cmp
+        return sem_blk(gen_binop(mut arena, mut pool, at_blk(blocks, base, 1), at_blk(blocks, base, 3), op_kind))
+    }
+    sem_blk(bj.jq.ir.gen_noop())
+}
+
+// ---------------------------------------------------------------------------
+// Semantic actions: Import..ElseBody (39..59)
+// ---------------------------------------------------------------------------
+
+priv fn act_import_func(
+    rule: i32,
+    base: u64,
+    blocks: Vec<bj.jq.ir.Block>,
+    texts: Vec<str>,
+    nulls: Vec<bool>,
+    locs: Vec<bj.jq.locfile.Location>,
+    yyloc: bj.jq.locfile.Location,
+    prev_text: str,
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    lf: bj.jq.locfile.LocFile,
+    locfile_id: i64,
+) -> SemOut needs { bj.ffi.decnumber.DecNumber } {
+    let _ = nulls
+    let _ = yyloc
+    let _ = locfile_id
+    if rule == 39 {
+        return sem_blk(at_blk(blocks, base, 1))
+    } else if rule == 40 {
+        let q = at_blk(blocks, base, 2)
+        if !bj.jq.ir.block_is_const(arena, q) {
+            errors.report(lf, at_loc(locs, base, 2), "Module metadata must be constant")
+            return sem_blk(bj.jq.ir.gen_noop())
+        }
