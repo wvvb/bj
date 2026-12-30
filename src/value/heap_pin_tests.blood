@@ -668,3 +668,79 @@ test "heap reset_to gradual shrink streak and reset behavior" {
     assert Heap.byte_cap(h) == shrunk_cap
 }
 
+test "heap byte_len and byte_cap account for all arena vectors" {
+    let h = Heap.new()
+    assert Heap.byte_len(h) == 0u64
+    assert Heap.byte_cap(h) == 0u64
+    let s = string_from_str(mut h, "abc")
+    let l1 = Heap.byte_len(h)
+    let c1 = Heap.byte_cap(h)
+    assert l1 > 0u64
+    assert c1 >= l1
+    let a = array_from_slice(mut h, [num(1.0), num(2.0)])
+    let k = string_from_str(mut h, "k")
+    let o = object_set(mut h, object_new(mut h), k, num(3.0))?
+    let l2 = Heap.byte_len(h)
+    let c2 = Heap.byte_cap(h)
+    assert l2 > l1
+    assert c2 >= c1
+    assert c2 >= l2
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+    let i: u64 = 0
+    while i < 200 {
+        let _x = string_from_str(mut h, "xxxxxxxxxxxxxxxx")
+        i += 1
+    }
+    let l3 = Heap.byte_len(h)
+    let c3 = Heap.byte_cap(h)
+    assert l3 > base_len
+    assert c3 > c2
+    Heap.reset_to(mut h, pin)
+    assert Heap.byte_len(h) == base_len
+    assert Heap.byte_cap(h) >= base_len
+    assert hp_str(h, s) == "abc"
+    assert hp_arr_num(h, a, 1) == 2.0
+    assert hp_get_num(h, o, k) == 3.0
+}
+
+test "mark and reset_to preserve pinned dec literals across cycles" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let fast = num_literal(mut h, b"12345")?
+        let blob = num_literal(mut h, b"1.5e1000")?
+        let pin = Heap.pin(mut h)
+        let pin_meta = h.dec_meta.len()
+        let pin_words = h.dec_words.len()
+        let pin_raw = h.dec_raw.len()
+        let base_len = Heap.byte_len(h)
+        assert pin_words > 0u64
+        assert pin_raw >= 4u64
+        let cycle: u64 = 0
+        while cycle < 6 {
+            let s = "lit"
+            std.text.push_u64(mut s, cycle)
+            let _unused = string_from_str(mut h, s)
+            let efast = num_literal(mut h, b"987654")?
+            let eblob = num_literal(mut h, b"2.5e1000")?
+            let nfast = num_neg(mut h, fast)?
+            let nblob = num_neg(mut h, blob)?
+            assert hp_token(h, efast)? == "987654"
+            assert hp_token(h, eblob)? == "2.5E+1000"
+            assert hp_token(h, nfast)? == "-12345"
+            assert hp_token(h, nblob)? == "-1.5E+1000"
+            assert hp_token(h, fast)? == "12345"
+            assert hp_token(h, blob)? == "1.5E+1000"
+            Heap.reset_to(mut h, pin)
+            assert Heap.mark(h) == pin
+            assert h.dec_meta.len() == pin_meta
+            assert h.dec_words.len() == pin_words
+            assert h.dec_raw.len() == pin_raw
+            assert Heap.byte_len(h) == base_len
+            assert hp_token(h, fast)? == "12345"
+            assert hp_token(h, blob)? == "1.5E+1000"
+            assert num_cmp(h, fast, num(12345.0))? == .Equal
+            cycle += 1
+        }
+    }
+}
