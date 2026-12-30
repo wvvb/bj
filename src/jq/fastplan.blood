@@ -1119,3 +1119,59 @@ priv fn if_layout(
         let cur = q + 1
         let e_pc: u64 = 0
         let found = false
+        let scanning = true
+        while scanning && cur < clen {
+            let raw = code_at(p, fid, cur)
+            if raw == OP_SUBEXP_BEGIN {
+                mut_depth += 1
+            } else if raw == OP_SUBEXP_END {
+                mut_depth -= 1
+                if mut_depth == 0 {
+                    e_pc = cur
+                    found = true
+                    break
+                }
+            }
+            let step = match p.funcs.get_view(fid) {
+                .Some(f) => bj.jq.bytecode.bytecode_operation_length(f.code.view_of(), cur),
+                .None => return .None,
+            }
+            if step == 0 {
+                return .None
+            }
+            cur += step
+        }
+        if !found {
+            return .None
+        }
+        if e_pc + 3 > clen {
+            return .None
+        }
+        if code_at(p, fid, e_pc + 1) != OP_POP || code_at(p, fid, e_pc + 2) != OP_JUMP_F {
+            return .None
+        }
+        cond_kind = 2
+        cond_imm = 0
+        cond_start = q + 1
+        cond_end = e_pc
+        jf = e_pc + 2
+    } else {
+        return .None
+    }
+    if jf + 2 > clen {
+        return .None
+    }
+    if code_at(p, fid, jf) != OP_JUMP_F {
+        return .None
+    }
+    let else_pop = jf + 2 + code_at(p, fid, jf + 1).to_u64()
+    if else_pop >= clen || else_pop < 2 {
+        return .None
+    }
+    if code_at(p, fid, else_pop) != OP_POP {
+        return .None
+    }
+    let truthy_pop = jf + 2
+    if truthy_pop >= clen || code_at(p, fid, truthy_pop) != OP_POP {
+        return .None
+    }
