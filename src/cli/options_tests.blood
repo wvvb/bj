@@ -628,3 +628,62 @@ test "options args and jsonargs modes" {
     }
 }
 
+test "options named args, duplicates and validation" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Fs.Empty } {
+        let o = ot_ok(["-n", "--arg", "foo", "1", "--argjson", "bar", "2"])
+        assert o.null_input
+        assert o.program.is_none()
+        assert o.named.len() == 2
+        let n0 = o.named.get_cloned(0) ?? ot_named_const()
+        assert n0.name == "foo"
+        assert n0.kind == .Str
+        assert n0.value == "1"
+        let n1 = o.named.get_cloned(1) ?? ot_named_const()
+        assert n1.name == "bar"
+        assert n1.kind == .Json
+        assert n1.value == "2"
+
+        let optval = ot_ok(["--arg", "a", "-n"])
+        assert !optval.null_input
+        assert optval.named.len() == 1
+        let ov = optval.named.get_cloned(0) ?? ot_named_const()
+        assert ov.name == "a"
+        assert ov.value == "-n"
+
+        let ws = ot_ok(["--argjson", "a", " 1 ", "--arg", "b", "x"])
+        let w0 = ws.named.get_cloned(0) ?? ot_named_const()
+        assert w0.kind == .Json
+        assert w0.value == " 1 "
+        let w1 = ws.named.get_cloned(1) ?? ot_named_const()
+        assert w1.kind == .Str
+
+        let edge = ot_ok(["--argjson", "a", "01", "--argjson", "b", "NaN", "--argjson", "c", "\"\\u00ff\""])
+        assert edge.named.len() == 3
+        let e0 = edge.named.get_cloned(0) ?? ot_named_const()
+        assert e0.value == "01"
+
+        let dups = ot_ok(["--arg", "a", "first", "--arg", "a", "second", "--argjson", "b", "1", "--argjson", "b", "bad", "--arg", "c", "3"])
+        assert dups.named.len() == 3
+        let d0 = dups.named.get_cloned(0) ?? ot_named_const()
+        assert d0.name == "a"
+        assert d0.value == "first"
+        let d1 = dups.named.get_cloned(1) ?? ot_named_const()
+        assert d1.name == "b"
+        assert d1.kind == .Json
+        assert d1.value == "1"
+        let d2 = dups.named.get_cloned(2) ?? ot_named_const()
+        assert d2.name == "c"
+        assert d2.value == "3"
+
+        let cross1 = ot_ok(["--arg", "a", "hello", "--argjson", "a", "{bad"])
+        assert cross1.named.len() == 1
+        let c1 = cross1.named.get_cloned(0) ?? ot_named_const()
+        assert c1.kind == .Str
+        assert c1.value == "hello"
+
+        let cross2 = ot_ok(["--argjson", "a", "1", "--arg", "a", "two"])
+        assert cross2.named.len() == 1
+        let c2 = cross2.named.get_cloned(0) ?? ot_named_const()
+        assert c2.kind == .Json
+        assert c2.value == "1"
+
