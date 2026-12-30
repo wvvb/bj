@@ -58,3 +58,80 @@ test "parser incremental values, chunk splits, and eof" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = bj.value.Heap.new()
 
+        let p = Parser.new()
+        p.feed(b"1 2")
+        match p.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"1"
+            }
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p.finish()
+        match p.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"2"
+            }
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
+        // Empty and whitespace-only streams.
+        let p2 = Parser.new()
+        p2.finish()
+        match p2.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        let p3 = Parser.new()
+        p3.feed(b" \t\r\n")
+        match p3.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p3.finish()
+        match p3.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
+        // Literal token split across chunks, flushed by finish.
+        let p4 = Parser.new()
+        p4.feed(b"tr")
+        match p4.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p4.feed(b"ue")
+        match p4.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p4.finish()
+        match p4.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"true"
+            }
+            _ => assert false,
+        }
+        match p4.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
