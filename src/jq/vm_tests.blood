@@ -307,3 +307,57 @@ test "vm persistent aliasing, slices, concat and backtracking collect" {
     }
 }
 
+test "vm wide object iteration, path updates and batch deletion order" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run(".[] | . + 1", "{\"a\":1,\"b\":2,\"c\":3}") == "V:2;3;4|DONE"
+        assert vmt_run(".[]", "{\"a\":1,\"b\":2,\"c\":3}") == "V:1;2;3|DONE"
+        assert vmt_run("reduce range(40) as $$i ({}; .[\"k\\($$i)\"] = $$i) | .k10 |= . + 1 | [.k10, .k0, .k39, keys_unsorted[0], keys_unsorted[-1], length]", "null") ==
+            "V:[11,0,39,\"k0\",\"k39\",40]|DONE"
+        assert vmt_run("reduce range(40) as $$i ({}; .[\"k\\($$i)\"] = $$i) | .a = 5 | .k10 |= . + 1 | [.a, .k10, .k11, .k0, keys_unsorted[0], keys_unsorted[-1], (keys_unsorted|length)]", "null") ==
+            "V:[5,11,11,0,\"k0\",\"a\",41]|DONE"
+        assert vmt_run("reduce range(40) as $$i ({}; .[\"k\\($$i)\"] = $$i) | del(.k0,.k39) | [length, .k1, .k38, keys_unsorted[0], keys_unsorted[-1]]", "null") ==
+            "V:[38,1,38,\"k1\",\"k38\"]|DONE"
+        assert vmt_run("del(.a,.b)", "{\"a\":1,\"b\":2,\"c\":3,\"d\":4}") == "V:{\"c\":3,\"d\":4}|DONE"
+        assert vmt_run("reduce range(25) as $$i ({}; .[\"k\\($$i)\"] = $$i) | to_entries | [.[0].key, .[24].key, length]", "null") ==
+            "V:[\"k0\",\"k24\",25]|DONE"
+        assert vmt_run("reduce range(25) as $$i ({}; .[\"k\\($$i)\"] = $$i) | with_entries(.value += 1) | [.k0, .k24, keys_unsorted[0], keys_unsorted[-1], length]", "null") ==
+            "V:[1,25,\"k0\",\"k24\",25]|DONE"
+    }
+}
+
+test "vm numeric fast paths, literal decimals and range max caching" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run("[range(0; 2.5)]", "null") == "V:[0,1,2]|DONE"
+        assert vmt_run("[range(-2; 1.5)]", "null") == "V:[-2,-1,0,1]|DONE"
+        assert vmt_run("[range(2.5; -1)]", "null") == "V:[]|DONE"
+        assert vmt_run("[range(0;5;2)]", "null") == "V:[0,2,4]|DONE"
+        assert vmt_run("reduce range(0; 2.5) as $$x (0; . + $$x)", "null") == "V:3|DONE"
+        assert vmt_run("[1.5 + 2.5, 3 - 0.5, 2 * 3]", "null") == "V:[4,2.5,6]|DONE"
+        assert vmt_run("[1 == 1.0, 1 != 2, 1e400 == 1e401, 1e400 != 1e401]", "null") ==
+            "V:[true,true,false,true]|DONE"
+        assert vmt_run("[nan < 1, nan > 1, nan <= 1, nan >= 1, nan == nan, nan != nan]", "null") ==
+            "V:[true,false,true,false,false,true]|DONE"
+        assert vmt_run("[-0 == 0, -0 < 0, 0 < -0]", "null") == "V:[true,false,false]|DONE"
+    }
+}
+
+test "vm fork-stack backtracking, in-place stack ops and try/path restore" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run("[(1,2) + (10,20)]", "null") == "V:[11,12,21,22]|DONE"
+        assert vmt_run("[(1,2) as $$x | ($$x, $$x + 10)]", "null") == "V:[1,11,2,12]|DONE"
+        assert vmt_run("[range(3) as $$i | range($$i)]", "null") == "V:[0,0,1]|DONE"
+        assert vmt_run("[(true,false) | if . then 1 else 2 end]", "null") == "V:[1,2]|DONE"
+        assert vmt_run("{a: (1,2)}", "null") == "V:{\"a\":1};{\"a\":2}|DONE"
+        assert vmt_run("[try (1, 2) catch .]", "null") == "V:[1,2]|DONE"
+        assert vmt_run("[try (1, error(\"x\")) catch .]", "null") == "V:[1,\"x\"]|DONE"
+        assert vmt_run("[try (range(2)) catch .]", "null") == "V:[0,1]|DONE"
+        assert vmt_run("[try (1 + (2,3)) catch .]", "null") == "V:[3,4]|DONE"
+        assert vmt_run("try (range(3) | if . == 1 then error(\"x\") else . end) catch .", "null") ==
+            "V:0;\"x\"|DONE"
+        assert vmt_run("[label $$out | range(10) | if . == 3 then break $$out else . end]", "null") ==
+            "V:[0,1,2]|DONE"
+        assert vmt_run("[path(.a[])]", "{\"a\":[1,2]}") == "V:[[\"a\",0],[\"a\",1]]|DONE"
+        assert vmt_run("reduce (1,2,3) as $$x (0; . + $$x)", "null") == "V:6|DONE"
+    }
+}
+
