@@ -135,3 +135,67 @@ test "parser incremental values, chunk splits, and eof" {
             _ => assert false,
         }
 
+        // String split across chunks, including a split surrogate pair.
+        let p5 = Parser.new()
+        p5.feed(b"\"ab")
+        match p5.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p5.feed(b"cd\"")
+        match p5.next(mut h) {
+            .Value(v) => {
+                assert (bj.value.string_len(h, v) ?? 0) == 4
+            }
+            _ => assert false,
+        }
+        p5.finish()
+        match p5.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
+        let p6 = Parser.new()
+        p6.feed(b"\"\\uD83D")
+        match p6.next(mut h) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        p6.feed(b"\\uDCA9\"")
+        match p6.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"\"\xF0\x9F\x92\xA9\""
+            }
+            _ => assert false,
+        }
+
+        // Adjacent top-level values need no delimiter; a quote starts the
+        // next parse state even when the previous scalar was just emitted.
+        let p7 = Parser.new()
+        p7.feed(b"1\"a\"")
+        match p7.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"1"
+            }
+            _ => assert false,
+        }
+        match p7.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"\"a\""
+            }
+            _ => assert false,
+        }
+        p7.finish()
+        match p7.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+    }
+}
+
