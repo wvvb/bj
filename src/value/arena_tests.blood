@@ -1145,3 +1145,63 @@ test "persistent object level2 directory updates and appends" {
         assert vt_token(h, object_get(h, o4, k4097) ?? null())? == "4097"
         assert object_get(h, o3, k4097).is_none()
 
+        let k100 = string_from_str(mut h, "v100")
+        let k3000 = string_from_str(mut h, "v3000")
+        let o5 = object_set(mut h, o4, k100, num(100100.0))?
+        let o6 = object_set(mut h, o5, k3000, num(300300.0))?
+        assert vt_token(h, object_get(h, o6, k100) ?? null())? == "100100"
+        assert vt_token(h, object_get(h, o6, k3000) ?? null())? == "300300"
+        assert vt_token(h, object_get(h, o4, k100) ?? null())? == "100"
+        assert vt_token(h, object_get(h, o4, k3000) ?? null())? == "3000"
+        assert vt_token(h, object_get(h, o5, k3000) ?? null())? == "3000"
+        assert (object_len(h, o6) ?? 0u64) == 4098u64
+    }
+}
+
+test "persistent object directory transition from 64 to 65 chunks" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let pair = vt_build_object(mut h, 2048, "t")?
+        let flat = pair.0
+        let keys = pair.1
+        let k0 = string_from_str(mut h, "t0")
+        let base = object_set(mut h, flat, k0, num(0.0))?
+        assert (object_len(h, base) ?? 0u64) == 2048u64
+        assert vt_token(h, object_get(h, base, keys[2047]) ?? null())? == "2047"
+
+        let k2048 = string_from_str(mut h, "t2048")
+        let next = object_set(mut h, base, k2048, num(2048.0))?
+        assert (object_len(h, base) ?? 0u64) == 2048u64
+        assert (object_len(h, next) ?? 0u64) == 2049u64
+        assert vt_token(h, object_get(h, next, k2048) ?? null())? == "2048"
+        assert object_get(h, base, k2048).is_none()
+        assert vt_token(h, object_get(h, base, keys[2047]) ?? null())? == "2047"
+        assert vt_token(h, object_get(h, next, keys[2047]) ?? null())? == "2047"
+        assert vt_token(h, object_get(h, next, keys[0]) ?? null())? == "0"
+        assert vt_string(h, object_key_at(h, next, 2048) ?? null()) == "t2048"
+
+        let k1500 = string_from_str(mut h, "t1500")
+        let next2 = object_set(mut h, next, k1500, num(150000.0))?
+        assert vt_token(h, object_get(h, next, k1500) ?? null())? == "1500"
+        assert vt_token(h, object_get(h, next2, k1500) ?? null())? == "150000"
+        assert vt_token(h, object_get(h, next2, k2048) ?? null())? == "2048"
+
+        let k2049 = string_from_str(mut h, "t2049")
+        let next3 = object_set(mut h, next2, k2049, num(2049.0))?
+        assert (object_len(h, next3) ?? 0u64) == 2050u64
+        assert vt_token(h, object_get(h, next3, k2049) ?? null())? == "2049"
+        assert object_get(h, next2, k2049).is_none()
+    }
+}
+
+test "object_delete_keys batch preserve order and identity" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let pair = vt_build_object(mut h, 20, "d")?
+        let o = pair.0
+        let k1 = string_from_str(mut h, "d1")
+        let k3 = string_from_str(mut h, "d3")
+        let k5 = string_from_str(mut h, "d5")
+        let k7 = string_from_str(mut h, "d7")
+        let km = string_from_str(mut h, "missing")
+
