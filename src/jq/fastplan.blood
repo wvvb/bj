@@ -2977,3 +2977,47 @@ priv fn eval_expr(
                     .Zero => return .Fallback,
                     .One(v) => bj.value.ArrayBuilder.push(mut ob, v),
                 }
+                i += 1
+            }
+            .One(bj.value.array_finish(mut heap, ob))
+        }
+        .Format { arg, fmt_slot } => {
+            let aout = eval_expr(plan, mut s, mut heap, consts, arg, input)
+            match aout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(v) => {
+                    let fmtv = match materialize_const(mut s, mut heap, consts, fmt_slot) {
+                        .Some(x) => x,
+                        .None => return .Fallback,
+                    }
+                    if bj.value.kind(fmtv) != .String {
+                        return .Fallback
+                    }
+                    let fbuf = bj.jq.native_util.copy_string_bytes(heap, fmtv)
+                    match bj.jq.formats.format_value(mut heap, v, fbuf.view_of()) {
+                        .Ok(x) => .One(x),
+                        .Err(msg) => error_from_str(mut heap, msg),
+                    }
+                }
+            }
+        }
+        .IfElse { cond, then, alt } => {
+            let cout = eval_expr(plan, mut s, mut heap, consts, cond, input)
+            match cout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(cv) => {
+                    if bj.value.is_truthy(cv) {
+                        eval_expr(plan, mut s, mut heap, consts, then, input)
+                    } else {
+                        eval_expr(plan, mut s, mut heap, consts, alt, input)
+                    }
+                }
+            }
+        }
+        .Select { pred, base } => {
+            let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
+            match bout {
