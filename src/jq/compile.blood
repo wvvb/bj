@@ -920,3 +920,67 @@ pub fn CompileResult.messages(r: CompileResult) -> [str] {
     r.errors.messages()
 }
 
+pub fn CompileResult.summary(r: CompileResult) -> str {
+    r.errors.summary()
+}
+
+/// jq 1.8.2 `jq_compile` / `jq_compile_args` equivalent for module-free
+/// programs. Takes a parsed program, preserves its parse errors, applies
+/// top-level dead-code pruning, binds builtins (embedded prelude + bytecoded
+/// + C table), compiles bytecode iteratively and runs TCO optimize.
+/// The final `jq: N compile error(s)` summary is not appended here.
+pub fn jq_compile(
+    move parsed: bj.jq.parse.ParseResult,
+    args: CompileArgs,
+) -> CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let bj.jq.parse.ParseResult { arena, consts, program, errors, locfile } = move parsed
+    if errors.count() > 0 {
+        let prog = bj.jq.bytecode.Program {
+            funcs: Vec.new<bj.jq.bytecode.Bytecode>(),
+            root: bj.jq.ir.NONE,
+            cfuncs: Vec.new<bj.jq.bytecode.CFunc>(),
+            consts,
+        }
+        return CompileResult { program: prog, errors, locfile }
+    }
+    if !bj.jq.bind.block_has_main(arena, program) {
+        errors.report_unknown(locfile, "Top-level program not given (try \".\")")
+        let prog = bj.jq.bytecode.Program {
+            funcs: Vec.new<bj.jq.bytecode.Bytecode>(),
+            root: bj.jq.ir.NONE,
+            cfuncs: Vec.new<bj.jq.bytecode.CFunc>(),
+            consts,
+        }
+        return CompileResult { program: prog, errors, locfile }
+    }
+    let pruned = bj.jq.bind.block_drop_unreferenced(mut arena, program)
+    let bj.jq.builtins.BuiltinsBind {
+        program: bound,
+        locfile: builtin_lf,
+        prelude_loaded: _,
+        builtins_list_built: _,
+    } = bj.jq.builtins.builtins_bind_outcome(mut arena, mut consts, mut errors, pruned)
+    if errors.count() > 0 {
+        let prog = bj.jq.bytecode.Program {
+            funcs: Vec.new<bj.jq.bytecode.Bytecode>(),
+            root: bj.jq.ir.NONE,
+            cfuncs: Vec.new<bj.jq.bytecode.CFunc>(),
+            consts,
+        }
+        return CompileResult { program: prog, errors, locfile }
+    }
+    let locfiles = Vec.new<bj.jq.locfile.LocFile>()
+    locfiles.push(locfile.clone())
+    match builtin_lf {
+        .Some(lf) => locfiles.push(lf),
+        .None => {}
+    }
+    let funcs = Vec.new<bj.jq.bytecode.Bytecode>()
+    let cfuncs = Vec.new<bj.jq.bytecode.CFunc>()
+    let added = compile_tree(
+        mut arena,
+        mut consts,
+        mut errors,
+        locfiles,
+        args,
+        bound,
