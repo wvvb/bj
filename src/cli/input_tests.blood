@@ -513,3 +513,73 @@ test "input stdin via Stdio.Capture" {
     }
 }
 
+test "input seq mode via files and slurp" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let seqcfg = InputConfig.new()
+        seqcfg.seq = true
+        it_write_bytes("/empty", b"")?
+        let shtest = std.bytes.Bytes.new()
+        shtest.push_bytes(b"1\x1e2 3\n[0,1\x1e[4,5]true\"ab\"{\"c\":4\x1e{}{\"d\":5,\"e\":6\"\x1efalse\n")
+        it_write_bytes("/seq", shtest.view_of())?
+        assert it_summary(seqcfg, ["/seq"])? ==
+            "V:2\nV:3\nIE:Truncated value at line 2, column 5\nV:[4,5]\nV:true\nV:\"ab\"\nIE:Truncated value at line 2, column 25\nV:{}\nIE:Truncated value at line 2, column 41\nV:false\nFAIL:0\n"
+
+        it_write_bytes("/abandon", b"\"foo")?
+        assert it_summary(seqcfg, ["/abandon"])? ==
+            "IE:Unfinished abandoned text at EOF at line 1, column 4\nFAIL:0\n"
+        it_write_bytes("/truncnum", b"\x1e1")?
+        assert it_summary(seqcfg, ["/truncnum"])? ==
+            "IE:Potentially truncated top-level numeric value at EOF at line 1, column 2\nFAIL:0\n"
+
+        // --seq -s: errors ignored, values collected; EOF error then [].
+        let sseq = InputConfig.new()
+        sseq.seq = true
+        sseq.slurp = true
+        it_write_bytes("/seq2", b"\x1e1 \x1e2 ")?
+        assert it_summary(sseq, ["/seq2"])? == "V:[1,2]\nFAIL:0\n"
+        it_write_bytes("/empty", b"")?
+        assert it_summary(sseq, ["/empty"])? ==
+            "IE:Unfinished abandoned text at EOF at line 1, column 0\nV:[]\nFAIL:0\n"
+
+        // --seq --stream with newline recovery.
+        let sstream = InputConfig.new()
+        sstream.seq = true
+        sstream.stream = true
+        sstream.stream_errors = true
+        it_write_bytes("/sstream", b"\x1e[1,]\x1e[2]")?
+        assert it_summary(sstream, ["/sstream"])? ==
+            "V:[[0],1]\nV:[\"Expected another array element at line 1, column 5 (need RS to resync)\",[1]]\nV:[[0],2]\nV:[[0]]\nFAIL:0\n"
+
+        // --seq -s --stream slurps events; empty seq yields [] after error.
+        let ssstream = InputConfig.new()
+        ssstream.seq = true
+        ssstream.slurp = true
+        ssstream.stream = true
+        it_write_bytes("/ssstream", b"\x1e1 ")?
+        assert it_summary(ssstream, ["/ssstream"])? == "V:[[[],1]]\nFAIL:0\n"
+        assert it_summary(ssstream, ["/empty"])? ==
+            "IE:Unfinished abandoned text at EOF at line 1, column 0\nV:[]\nFAIL:0\n"
+    }
+}
+
+test "input streaming events and stream-errors recovery" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let scfg = InputConfig.new()
+        scfg.stream = true
+        it_write_text("/obj", "{\"a\":[1,2],\"b\":{},\"c\":[],\"d\":null}")?
+        assert it_summary(scfg, ["/obj"])? ==
+            "V:[[\"a\",0],1]\nV:[[\"a\",1],2]\nV:[[\"a\",1]]\nV:[[\"b\"],{}]\nV:[[\"c\"],[]]\nV:[[\"d\"],null]\nV:[[\"d\"]]\nFAIL:0\n"
+
+        let ecfg = InputConfig.new()
+        ecfg.stream = true
+        ecfg.stream_errors = true
+        it_write_text("/errlines", "[1,]\n[2]\n")?
+        assert it_summary(ecfg, ["/errlines"])? ==
+            "V:[[0],1]\nV:[\"Expected another array element at line 1, column 4\",[1]]\nV:[[0],2]\nV:[[0]]\nFAIL:0\n"
+        // Error event discards the rest of that fgets chunk, then continues
+        // with the next file since each file is its own chunk boundary.
+        it_write_text("/e1", "[1,]")?
+        it_write_text("/e2", "[2]\n")?
+        assert it_summary(ecfg, ["/e1", "/e2"])? ==
+            "V:[[0],1]\nV:[\"Expected another array element at line 1, column 4\",[1]]\nV:[[0],2]\nV:[[0]]\nFAIL:0\n"
+
