@@ -439,3 +439,68 @@ test "json valid parse+serialize differential corpus ({len(valid)} cases x {MODE
     }}
 }}
 
+test "json valid corpus chunked feeding ({len(valid)} cases, 1-byte and varied)" {{
+    provide {{ bj.ffi.decnumber.DecNumber }} {{
+        let h = bj.value.Heap.new()
+        let lines = VALID_CORPUS.split("\\n")
+        let count: u64 = 0
+        for line in lines {{
+            if line.len() > 0 {{
+                let parts = line.split(" ")
+                let input_b = corpus_unhex(parts[0])
+                let expected = corpus_unhex(parts[1])
+                let s: u8 = 1
+                while s <= 2 {{
+                    let res = corpus_parse_chunked(mut h, input_b, s, corpus_options(0))?
+                    assert !res.has_error
+                    assert res.out.view_of() == expected.view_of()
+                    s += 1
+                }}
+                count += 1
+            }}
+        }}
+        assert count == {len(valid)}u64
+    }}
+}}
+
+test "json invalid parse error differential corpus ({len(invalid)} cases x 3 strategies)" {{
+    provide {{ bj.ffi.decnumber.DecNumber }} {{
+        let h = bj.value.Heap.new()
+        let lines = ERROR_CORPUS.split("\\n")
+        let count: u64 = 0
+        for line in lines {{
+            if line.len() > 0 {{
+                let parts = line.split(" ")
+                assert parts.len() == 8u64
+                let input_b = corpus_unhex(parts[0])
+                let expected_out = corpus_unhex(parts[1])
+                let expected_base = corpus_unhex(parts[2]).to_str()?
+                let expected_full = corpus_unhex(parts[3]).to_str()?
+                let expected_line = corpus_hex_u64(parts[4])
+                let expected_col = corpus_hex_u64(parts[5])
+                let expected_has_pos = corpus_hex_u64(parts[6]) != 0
+                let expected_eof = corpus_hex_u64(parts[7]) != 0
+                let s: u8 = 0
+                while s <= 2 {{
+                    let res = corpus_parse_chunked(mut h, input_b, s, corpus_options(0))?
+                    assert res.has_error
+                    assert res.out.view_of() == expected_out.view_of()
+                    assert res.error_message == expected_base
+                    assert res.error_jq == expected_full
+                    assert res.error_line == expected_line
+                    assert res.error_column == expected_col
+                    assert res.error_has_pos == expected_has_pos
+                    assert res.error_at_eof == expected_eof
+                    s += 1
+                }}
+                count += 1
+            }}
+        }}
+        assert count == {len(invalid)}u64
+    }}
+}}
+'''
+out_path = Path("src/json/corpus_tests.blood")
+out_path.write_text(code)
+print(f"wrote {out_path}: {len(valid)} valid cases x {MODE_COUNT} modes, {len(invalid)} invalid cases")
+PY
