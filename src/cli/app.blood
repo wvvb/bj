@@ -1,0 +1,62 @@
+/// jq 1.8.2 CLI application core: option dispatch, compile ARGS injection,
+/// input loop and exit-status mapping (`main.c`).
+///
+/// Public helpers (`final_exit_code`, `format_runtime_error`,
+/// `halt_number_to_i32`, `build_compile_args`, `OutputBuffer`) are pure and
+/// covered by `app_tests.blood`; `run(args)` is the full CLI entry point used
+/// by `bj.main`.
+namespace bj.cli.app
+
+pub const JQ_OK: i32 = 0
+pub const JQ_OK_NULL_KIND: i32 = -1
+pub const JQ_ERROR_SYSTEM: i32 = 2
+pub const JQ_ERROR_COMPILE: i32 = 3
+pub const JQ_OK_NO_OUTPUT: i32 = -4
+pub const JQ_ERROR_UNKNOWN: i32 = 5
+
+priv fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.os.env_bytes(name) {
+        .Some(b) => .Some(std.text.from_utf8_lossy(b.view_of())),
+        .None => .None,
+    }
+}
+
+/// Maps an I/O error kind to the C `strerror`-style text used by jq.
+priv fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory"
+        .Denied => "Permission denied"
+        .NotDir => "Not a directory"
+        .IsDir => "Is a directory"
+        .NotPermitted => "Operation not permitted"
+        .Exists => "File exists"
+        .NotEmpty => "Directory not empty"
+        .BrokenPipe => "Broken pipe"
+        .TimedOut => "Operation timed out"
+        .WouldBlock => "Resource temporarily unavailable"
+        .Invalid => "Invalid argument"
+        .UnexpectedEof => "Unexpected end of file"
+        other => other.message()
+    }
+}
+
+priv fn write_stderr_bytes(bytes: [u8]) needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_err_bytes(bytes)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn write_stderr_text(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    write_stderr_bytes(b.view_of())
+}
+
+priv fn write_stdout_text(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    match (try std.sys.Stdio.write_out(b.view_of())) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
