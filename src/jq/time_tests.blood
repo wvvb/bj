@@ -56,3 +56,73 @@ priv fn tt_run(src: str, input_json: str) -> str needs { bj.ffi.decnumber.DecNum
                 outs.push(s)
             }
             .Done => {
+                done = "DONE"
+                running = false
+            }
+            .Error(e) => {
+                done = "ERR"
+                err_text = tt_err_text(heap, e)
+                err_wrap = e.wrap
+                running = false
+            }
+            .Halted => {
+                done = "HALT"
+                running = false
+            }
+        }
+    }
+    if done == "ERR" {
+        return "V:${outs}|ERR:${err_text}:${err_wrap}"
+    }
+    if done == "HALT" {
+        return "V:${outs}|HALT"
+    }
+    "V:${outs}|DONE"
+}
+
+test "now returns microsecond-resolution epoch number" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let t = now_val()
+        assert bj.value.kind(t) == .Number
+        let x = match t {
+            .Num(v) => v,
+            _ => 0.0,
+        }
+        assert x > 1600000000.0
+        assert x < 4000000000.0
+        assert tt_run("now | type", "null") == "V:\"number\"|DONE"
+        assert tt_run("now | trunc | type", "null") == "V:\"number\"|DONE"
+    }
+}
+
+test "gmtime and localtime arrays, fractional seconds and errors" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert tt_run("1425599507 | gmtime", "null")
+            == "V:[2015,2,5,23,51,47,4,63]|DONE"
+        assert tt_run("1425599507.25 | gmtime", "null")
+            == "V:[2015,2,5,23,51,47.25,4,63]|DONE"
+        assert tt_run("-1.5 | gmtime", "null")
+            == "V:[1969,11,31,23,59,59.5,3,364]|DONE"
+        assert tt_run("-0.5 | gmtime", "null")
+            == "V:[1970,0,1,0,0,0.5,4,0]|DONE"
+        assert tt_run("nan | gmtime", "null")
+            == "V:[1970,0,1,0,0,null,4,0]|DONE"
+        assert tt_run("nan | gmtime | .[5] | isnan", "null")
+            == "V:true|DONE"
+        assert tt_run("try (\"x\" | gmtime) catch .", "null")
+            == "V:\"gmtime() requires numeric inputs\"|DONE"
+        assert tt_run("try (\"x\" | localtime) catch .", "null")
+            == "V:\"localtime() requires numeric inputs\"|DONE"
+        assert tt_run("try (infinite | gmtime) catch .", "null")
+            == "V:\"error converting number of seconds since epoch to datetime\"|DONE"
+        assert tt_run("try (1e17 | gmtime) catch .", "null")
+            == "V:\"error converting number of seconds since epoch to datetime\"|DONE"
+        assert tt_run("1e15 | gmtime", "null")
+            == "V:[31690708,6,5,1,46,40,0,186]|DONE"
+        assert tt_run("0 | localtime | length", "null") == "V:8|DONE"
+        assert tt_run("1425599507.25 | localtime | length", "null") == "V:8|DONE"
+        assert tt_run("1425599507 | strflocaltime(\"%s\")", "null")
+            == "V:\"1425599507\"|DONE"
+    }
+}
+
