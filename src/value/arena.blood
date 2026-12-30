@@ -839,3 +839,50 @@ priv fn array_alloc_dir(mut h: Heap) -> u64 {
     off
 }
 
+priv fn array_copy_dir(mut h: Heap, src_off: u64) -> u64 {
+    let dst = array_alloc_dir(mut h)
+    if src_off != DIR_EMPTY {
+        let i: u64 = 0
+        while i < DIR_FANOUT {
+            let v = h.array_dirs.get_cloned(src_off + i) ?? DIR_EMPTY
+            h.array_dirs[dst + i] = v
+            i += 1
+        }
+    }
+    dst
+}
+
+priv fn array_chunk_id(h: Heap, root_off: u64, chunk_count: u64, c: u64) -> u64 {
+    if chunk_count <= DIR_FANOUT {
+        h.array_dirs.get_cloned(root_off + c) ?? DIR_EMPTY
+    } else {
+        let group = c / DIR_FANOUT
+        let leaf = h.array_dirs.get_cloned(root_off + group) ?? DIR_EMPTY
+        if leaf == DIR_EMPTY {
+            return DIR_EMPTY
+        }
+        h.array_dirs.get_cloned(leaf + (c % DIR_FANOUT)) ?? DIR_EMPTY
+    }
+}
+
+priv fn array_backing_get(h: Heap, backing: ArrayBacking, pos: u64) -> Option<Val> {
+    if pos >= backing.len {
+        return .None
+    }
+    match backing.layout {
+        .Flat => h.array_vals.get_cloned(backing.off + pos),
+        .Grow => h.array_grow.get_cloned(backing.off + pos),
+        .Chunked => {
+            let chunks = (backing.len + CHUNK_SIZE - 1) / CHUNK_SIZE
+            let c = pos / CHUNK_SIZE
+            let s = pos % CHUNK_SIZE
+            let cid = array_chunk_id(h, backing.off, chunks, c)
+            if cid == DIR_EMPTY {
+                .None
+            } else {
+                h.array_chunks.get_cloned(cid * CHUNK_SIZE + s)
+            }
+        }
+    }
+}
+
