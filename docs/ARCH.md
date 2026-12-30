@@ -426,3 +426,57 @@ Implemented under `src/jq/`:
   import/include metadata and library mode. Code-generation helpers match
   `parser.y` + `compile.c`: `gen_index`/`gen_index_opt`/`gen_slice_index`,
   constant folding via `bj.jq.ops.apply_binop` (`LOADK` or `ERRORK` with exact
+  message), `gen_format`, `gen_definedor[_assign]`, `gen_update`, `gen_both`,
+  `gen_cond`/`gen_condbranch`/`gen_and`/`gen_or`/`gen_try`/`gen_label`,
+  `gen_collect` + const-array collapse, `gen_const_object` collapse (exact
+  `PUSHK_UNDER`/`SUBEXP_BEGIN LOADK SUBEXP_END`/`INSERT` recognition),
+  `gen_reduce`/`gen_foreach`, `gen_dictpair`, `gen_function` (regular params
+  converted to `CLOSURE_PARAM` with `gen_var_binding`, reverse-formal binding,
+  self-binding), `gen_module`/`gen_import`/`gen_import_meta` (object constants
+  with jq's key order), `gen_loc_object`, `gen_destructure[_alt]`,
+  `gen_array_matcher`/`gen_object_matcher`, `check_object_key`
+  (`Cannot use <kind> (<dump>) as object key` with 30-byte truncation),
+  `gen_location` and error-location failures. Driver/actions/binding are
+  iterative (no Blood recursion on nesting or block depth).
+- Public API (`bj.jq.parse`): `ParseResult { arena: IrArena, consts:
+  ConstPool, program: Block, errors: CompileErrors, locfile: LocFile }` with
+  `error_count()`, `is_ok()`, `messages()`, `summary()`. Entry points:
+  `parse(source: [u8], fname: str)` / `parse_str(source: str, fname: str)`,
+  `parse_library(...)` / `parse_library_str(...)` (jq_parse_library;
+  a main expression reports jq's exact double-prefixed `jq: error: jq: error:
+  library should only have function definitions, not a main expression`),
+  `parse_with_locfile(move lf: LocFile, library: bool)` and
+  `parse_into(arena, consts, errors, lf, library, locfile_id) -> Block` for
+  reusing an arena/const pool/error collector (and recording a caller-chosen
+  locfile id). On parse errors `program` is empty (`gen_noop`), matching
+  `jq_parse`; error text is formatted via `CompileErrors.report`/`locfile`
+  and the CLI summary is left to the caller.
+- `parse_tests.blood` covers API/result helpers, `parse_into` reuse, binding
+  assertions (filter params, `$` value params, self-recursion, cross-closure
+  binding, shadowing, unreferenced-def dropping), IR fingerprints and
+  constant-folding/object/array/string/slice/format shapes, import/include/
+  module metadata constants and `$__loc__` line/name values, deep nesting
+  (1000 nested parens and arrays), and 65 exact diagnostic probes from the
+  reference binary (syntax/semantic/lexer errors, recovery locations and
+  messages). `parse_corpus_tests.blood` is generated deterministically by
+  `scripts/gen-parse-cases.sh` from `.ref/jq-1.8.2` and
+  `tests/upstream/{jq,man,onig,manonig,base64,uri,optional}.test`: all 860
+  normal programs parse with 0 errors; 19 `%%FAIL` cases are classified into
+  16 parse-phase cases whose messages match the reference byte-for-byte and 3
+  later-phase cases (`. as $foo | break $foo`,
+  `. as $foo | [$foo, $bar]`, `import "syntaxerror" as e; .`) whose main
+  parse succeeds with the expected later compile/binding/module-load errors
+  recorded in the generated data for M2b/M2c; the 17 clean library modules
+  under `tests/upstream/modules` parse via `parse_library` and the broken
+  `syntaxerror/syntaxerror.jq` yields the exact upstream location error.
+  Committed tests never invoke the reference binary.
+- Deviations/notes: the dynamic parser stacks do not enforce Bison's
+  `YYMAXDEPTH = 10000` `memory exhausted` cap (deeper nesting parses instead;
+  1000-level nesting is covered); folded-away instructions remain as orphans
+  in `IrArena` because the arena has no free list (block links/traversal match
+  jq and M2b ignores unreachable instructions); parser constant slots are not
+  deduplicated (jq likewise stores constants per instruction, while this
+  arena keeps one `ConstPool` slot per created constant).
+
+## Bytecode compiler (M2b1)
+
