@@ -1,0 +1,76 @@
+#!/bin/sh -x
+
+. "${0%/*}/setup" "$@"
+
+msys=false
+mingw=false
+sunos=false
+case "$(uname -s)" in
+MSYS*)  msys=true;;
+MINGW*) mingw=true;;
+SunOS*) sunos=true;;
+esac
+
+JQ_NO_B=$JQ
+JQ="$JQ -b"
+
+# On Solaris, GNU tools are available in /usr/gnu. This script should prefer
+# them over the native tools, because the native versions may lack some
+# command-line options the script relies on.
+$sunos && PATH="/usr/gnu/bin:$PATH"
+
+PATH=$JQBASEDIR:$PATH $JQBASEDIR/tests/jq-f-test.sh > /dev/null
+
+SHELL=/bin/sh
+export SHELL
+
+unset JQ_COLORS
+unset NO_COLOR
+
+if [ -f "$JQBASEDIR/.libs/libinject_errors.so" ]; then
+  # Do some simple error injection tests to check that we're handling
+  # I/O errors correctly.
+  (
+  libinject=$JQBASEDIR/.libs/libinject_errors.so
+  cd $d
+  LD_PRELOAD=$libinject $JQ . /dev/null
+  touch fail_read
+  LD_PRELOAD=$libinject $JQ . fail_read && exit 2
+  touch fail_close
+  LD_PRELOAD=$libinject $JQ . fail_close && exit 2
+  true
+  )
+fi
+
+printf 'a\0b\nc\0d\ne' > $d/input
+$VALGRIND $Q $JQ -Rse '. == "a\u0000b\nc\u0000d\ne"' $d/input
+$VALGRIND $Q $JQ -Rne '[inputs] == ["a\u0000b", "c\u0000d", "e"]' $d/input
+
+## Test constant folding
+nref=$($VALGRIND $Q $JQ -n --debug-dump-disasm '"foo"' | wc -l)
+for exp in '1+1' '1-1' '2*3' '9/3' '9%3' '9==3' '9!=3' \
+  '9<3' '9>3' '9<=3' '9>=3' '1+2*3-4/5%6' '"foo" + "bar"'; do
+  n=$($VALGRIND $Q $JQ -n --debug-dump-disasm "$exp" | wc -l)
+  if [ $n -ne $nref ]; then
+    echo "Constant expression folding didn't work: $exp"
+    exit 1
+  fi
+done
+
+## Test JSON sequence support
+cat > $d/expected <<EOF
+jq: ignoring parse error: Truncated value at line 2, column 5
+jq: ignoring parse error: Truncated value at line 2, column 25
+jq: ignoring parse error: Truncated value at line 2, column 41
+EOF
+printf '1\0362 3\n[0,1\036[4,5]true"ab"{"c":4\036{}{"d":5,"e":6"\036false\n'|$VALGRIND $Q $JQ -ces --seq '. == [2,3,[4,5],true,"ab",{},false]' > /dev/null 2> $d/out
+cmp $d/out $d/expected
+
+cat > $d/expected <<EOF
+jq: ignoring parse error: Truncated value at line 2, column 5
+jq: ignoring parse error: Truncated value at line 2, column 25
+jq: ignoring parse error: Truncated value at line 3, column 1
+EOF
+printf '1\0362 3\n[0,1\036[4,5]true"ab"{"c":4\036{}{"d":5,"e":6"false\n\036null'|$VALGRIND $Q $JQ -ces --seq '. == [2,3,[4,5],true,"ab",{},null]' > /dev/null 2> $d/out
+cmp $d/out $d/expected
+
