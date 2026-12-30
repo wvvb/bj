@@ -3028,3 +3028,58 @@ priv enum ContainsStep {
     Need(Val, Val, u64, ContainsFrame),
 }
 
+priv fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    let nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    let hlen = hay.len()
+    if nlen > hlen {
+        return false
+    }
+    std.bytes.find(hay, 0, hlen, needle) < hlen
+}
+
+priv fn contains_obj_step(h: Heap, a: Val, b: Val, i: u64, child_depth: u64) -> ContainsStep {
+    let nb = object_node_of(h, b)
+    if i >= nb.len {
+        return .Done(.Yes)
+    }
+    if child_depth > MAX_DEPTH {
+        return .Done(.Deep)
+    }
+    let eb = object_entry_rel(h, nb, i)
+    match object_get(h, a, eb.key) {
+        .None => .Done(.No),
+        .Some(av) => .Need(av, eb.value, child_depth, ContainsFrame.Obj {
+            a,
+            b,
+            next_i: i + 1,
+            child_depth,
+        }),
+    }
+}
+
+priv fn contains_arr_step(h: Heap, a: Val, b: Val, bi: u64, ai: u64, child_depth: u64) -> ContainsStep {
+    let nb = array_node_of(h, b)
+    if bi >= nb.len {
+        return .Done(.Yes)
+    }
+    let na = array_node_of(h, a)
+    if ai >= na.len {
+        return .Done(.No)
+    }
+    if child_depth > MAX_DEPTH {
+        return .Done(.Deep)
+    }
+    let ea = array_get(h, a, ai) ?? Val.Null
+    let eb = array_get(h, b, bi) ?? Val.Null
+    .Need(ea, eb, child_depth, ContainsFrame.Arr {
+        a,
+        b,
+        bi,
+        next_ai: ai + 1,
+        child_depth,
+    })
+}
+
