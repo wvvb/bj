@@ -312,3 +312,75 @@ test "parser IR code generation: folding, constants, locations and metadata" {
         assert pt_fp("@json") ==
             "TOP\nCALL_JQ #format na=1\nARGS\n  CLOSURE_CREATE #@lambda nf=0\n  SUB\n    LOADK \"json\"\n"
 
+        // $__loc__
+        let lr = parse_str("$$__loc__", "<top-level>")
+        assert lr.is_ok()
+        let lc = bj.jq.ir.inst_next(lr.arena, lr.program.first)
+        assert bj.jq.ir.inst_op(lr.arena, lc) == .Loadk
+        assert pt_program_const(lr, lc) == "{\"file\":\"<top-level>\",\"line\":1}"
+        let lr2 = parse_str("\n$$__loc__", "<top-level>")
+        let lc2 = bj.jq.ir.inst_next(lr2.arena, lr2.program.first)
+        assert pt_program_const(lr2, lc2) == "{\"file\":\"<top-level>\",\"line\":2}"
+        let lr3 = parse_str("$$__loc__", "foo.jq")
+        let lc3 = bj.jq.ir.inst_next(lr3.arena, lr3.program.first)
+        assert pt_program_const(lr3, lc3) == "{\"file\":\"foo.jq\",\"line\":1}"
+        let lr4 = parse_str("{$$__loc__}", "<top-level>")
+        let lc4 = bj.jq.ir.inst_next(lr4.arena, lr4.program.first)
+        assert bj.jq.ir.inst_op(lr4.arena, lc4) == .Loadk
+        assert pt_program_const(lr4, lc4) == "{\"__loc__\":{\"file\":\"<top-level>\",\"line\":1}}"
+
+        // $$$$var private LOADVN hack (four literal dollars + var)
+        let hr = parse(b"$$$$v", "<top-level>")
+        assert hr.is_ok()
+        let hv = bj.jq.ir.inst_next(hr.arena, hr.program.first)
+        assert bj.jq.ir.inst_op(hr.arena, hv) == .Loadvn
+        assert bj.jq.ir.inst_symbol(hr.arena, hv) == "v"
+        assert bj.jq.ir.inst_any_unbound(hr.arena, hv) == 1
+        assert bj.jq.ir.inst_bound_by(hr.arena, hv) == bj.jq.ir.NONE
+        let hloc = bj.jq.ir.inst_location(hr.arena, hv)
+        assert hloc.start == 0 && hloc.end == 5
+        assert bj.jq.ir.inst_locfile_id(hr.arena, hv) == 0
+
+        // import / include / module metadata constants
+        let ir1 = parse_str("import \"a\" as x; .", "<top-level>")
+        assert ir1.is_ok()
+        let d1 = ir1.program.first
+        assert bj.jq.ir.inst_op(ir1.arena, d1) == .Deps
+        assert pt_program_const(ir1, d1) == "{\"as\":\"x\",\"is_data\":false,\"relpath\":\"a\"}"
+        let ir2 = parse_str("import \"a\" as $$x; .", "<top-level>")
+        let d2 = ir2.program.first
+        assert pt_program_const(ir2, d2) == "{\"as\":\"x\",\"is_data\":true,\"relpath\":\"a\"}"
+        let ir3 = parse_str("include \"a\"; .", "<top-level>")
+        let d3 = ir3.program.first
+        assert pt_program_const(ir3, d3) == "{\"is_data\":false,\"relpath\":\"a\"}"
+        let ir4 = parse_str("import \"a\" as x {\"m\":1}; .", "<top-level>")
+        let d4 = ir4.program.first
+        assert pt_program_const(ir4, d4) == "{\"m\":1,\"as\":\"x\",\"is_data\":false,\"relpath\":\"a\"}"
+        let mr = parse_str("module {\"k\":1}; .", "<top-level>")
+        let m1 = mr.program.first
+        assert bj.jq.ir.inst_op(mr.arena, m1) == .Modulemeta
+        assert pt_program_const(mr, m1) == "{\"k\":1}"
+
+        // slice/index and object fallback IR shapes
+        let sr = parse_str(".[1:2]", "<top-level>")
+        assert sr.is_ok()
+        let mut_cur = bj.jq.ir.inst_next(sr.arena, sr.program.first)
+        let mut_kinds = ""
+        while mut_cur != bj.jq.ir.NONE {
+            mut_kinds.push(bj.jq.ir.op_name(bj.jq.ir.inst_op(sr.arena, mut_cur)))
+            mut_kinds.push(",")
+            mut_cur = bj.jq.ir.inst_next(sr.arena, mut_cur)
+        }
+        assert mut_kinds == "PUSHK_UNDER,PUSHK_UNDER,PUSHK_UNDER,INSERT,PUSHK_UNDER,PUSHK_UNDER,INSERT,INDEX,"
+        let or = parse_str("{a:1, b:.}", "<top-level>")
+        assert or.is_ok()
+        let o0 = bj.jq.ir.inst_next(or.arena, or.program.first)
+        assert bj.jq.ir.inst_op(or.arena, o0) == .PushkUnder
+        assert pt_program_const(or, o0) == "{}"
+        assert pt_fp("\"a\\(1+2)b\"") ==
+            "TOP\nCALL_JQ #_plus na=2\nARGS\n  CLOSURE_CREATE #@lambda nf=0\n  SUB\n    CALL_JQ #_plus na=2\n    ARGS\n      CLOSURE_CREATE #@lambda nf=0\n      SUB\n        LOADK \"a\"\n      CLOSURE_CREATE #@lambda nf=0\n      SUB\n        LOADK 3\n        CALL_JQ #format na=1\n        ARGS\n          CLOSURE_CREATE #@lambda nf=0\n          SUB\n            LOADK \"text\"\n  CLOSURE_CREATE #@lambda nf=0\n  SUB\n    LOADK \"b\"\n"
+        assert pt_fp(". as [$$a] ?// [$$b] ?// $$c | $$a") ==
+            "TOP\nSUBEXP_BEGIN\nDUP\nSUBEXP_END\nPOP\nDUP\nLOADK null\nSTOREV #a\nDUP\nLOADK null\nSTOREV #b\nDUP\nLOADK null\nSTOREV #c\nDESTRUCTURE_ALT\nDUP\nPUSHK_UNDER 0\nINDEX\nSTOREVN #a\nPOP\nJUMP\nDESTRUCTURE_ALT\nDUP\nPUSHK_UNDER 0\nINDEX\nSTOREVN #b\nPOP\nJUMP\nSTOREV #c\nLOADV #a\n"
+    }
+}
+
