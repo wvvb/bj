@@ -1,0 +1,69 @@
+namespace bj.value
+
+priv fn hp_token(h: Heap, v: Val) -> str needs { bj.ffi.decnumber.DecNumber } fails { ValueError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    format_number(h, v, mut out)?
+    out.to_str()?
+}
+
+priv fn hp_str(h: Heap, v: Val) -> str {
+    match (try string_to_str(h, v)) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn hp_num(v: Val) -> f64 {
+    match v {
+        .Num(x) => x,
+        _ => -999999.0,
+    }
+}
+
+priv fn hp_is_null(v: Val) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn hp_build_object(mut h: Heap, n: u64, prefix: str) -> (Val, Vec<Val>) fails { ValueError } {
+    let ob = ObjectBuilder.new()
+    let keys = Vec.with_capacity<Val>(n)
+    let i: u64 = 0
+    while i < n {
+        let s = prefix.clone()
+        std.text.push_u64(mut s, i)
+        let k = string_from_str(mut h, s)
+        keys.push(k)
+        object_builder_set(mut ob, h, k, num(i.to_f64()))?
+        i += 1
+    }
+    let o = object_finish(mut h, ob)
+    (o, keys)
+}
+
+priv fn hp_get_num(h: Heap, obj: Val, key: Val) -> f64 {
+    hp_num(object_get(h, obj, key) ?? Val.Null)
+}
+
+priv fn hp_arr_num(h: Heap, arr: Val, i: u64) -> f64 {
+    hp_num(array_get(h, arr, i) ?? Val.Null)
+}
+
+test "heap mark and reset_to preserve prefix identity across nested cycles" {
+    let h = Heap.new()
+    let s0 = string_from_str(mut h, "root")
+    let a0 = array_from_slice(mut h, [num(1.0), num(2.0)])
+    let a0_full = array_slice(mut h, a0, 0, 2)?
+    let k0 = string_from_str(mut h, "k")
+    let empty_obj = object_new(mut h)
+    let o0 = object_set(mut h, empty_obj, k0, num(3.0))?
+    let pin = Heap.pin(mut h)
+    assert Heap.pin_mark(h) == pin
+    assert Heap.mark(h) == pin
+    let base_len = Heap.byte_len(h)
+    let base_cap = Heap.byte_cap(h)
+    assert base_len > 0u64
+    assert base_cap >= base_len
+
