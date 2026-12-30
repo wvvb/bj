@@ -491,3 +491,65 @@ priv fn emit_function(
                 let aidx = bj.jq.ir.inst_intval(arena, abinder)
                 code.push(u16_of(aidx.to_i64() + 4096))
                 arg = bj.jq.ir.inst_next(arena, arg)
+            }
+        } else if (info.flags & bj.jq.ir.OP_HAS_CONSTANT) != 0 &&
+            (info.flags & bj.jq.ir.OP_HAS_VARIABLE) != 0 {
+            // STORE_GLOBAL: constant index, level, var index
+            let cidx = constants.len()
+            code.push(u16_of(cidx.to_i64()))
+            match bj.jq.ir.inst_constant(arena, cur) {
+                .Some(slot) => constants.push(slot),
+                .None => constants.push(bj.jq.ir.NONE),
+            }
+            let binder = bj.jq.ir.inst_bound_by(arena, cur)
+            let level = nesting_level(funcs, arena, func_id, binder)
+            code.push(level)
+            let var = bj.jq.ir.inst_intval(arena, binder)
+            code.push(u16_of(var.to_i64()))
+            if var.to_i64() > maxvar {
+                maxvar = var.to_i64()
+            }
+        } else if (info.flags & bj.jq.ir.OP_HAS_CONSTANT) != 0 {
+            let cidx = constants.len()
+            code.push(u16_of(cidx.to_i64()))
+            match bj.jq.ir.inst_constant(arena, cur) {
+                .Some(slot) => constants.push(slot),
+                .None => constants.push(bj.jq.ir.NONE),
+            }
+        } else if (info.flags & bj.jq.ir.OP_HAS_VARIABLE) != 0 {
+            let binder = bj.jq.ir.inst_bound_by(arena, cur)
+            let level = nesting_level(funcs, arena, func_id, binder)
+            code.push(level)
+            let var = bj.jq.ir.inst_intval(arena, binder)
+            code.push(u16_of(var.to_i64()))
+            if var.to_i64() > maxvar {
+                maxvar = var.to_i64()
+            }
+        } else if (info.flags & bj.jq.ir.OP_HAS_BRANCH) != 0 {
+            let target = bj.jq.ir.inst_target(arena, cur)
+            let tpos: i64 = if target == bj.jq.ir.NONE {
+                0
+            } else {
+                bj.jq.ir.inst_bytecode_pos(arena, target).to_i64()
+            }
+            // `code.len()` is now op_index + 1; jq writes
+            // target_bytecode_pos - (op_index + 2).
+            let pc_after_op: i64 = code.len().to_i64()
+            let diff = tpos - (pc_after_op + 1)
+            code.push(u16_of(diff))
+        } else {
+            // Any remaining immediate opcode (none in jq 1.8.2); preserve
+            // its declared operand width without trapping.
+            let extra = info.length - 1
+            let k: i32 = 0
+            while k < extra {
+                code.push(0)
+                k += 1
+            }
+        }
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+    let nlocals: u64 = if maxvar < 0 { 1 } else { (maxvar + 2).to_u64() }
+    (code, constants, nlocals)
+}
+
