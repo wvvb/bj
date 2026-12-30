@@ -126,3 +126,64 @@ pub fn validate_relpath(relpath: str) -> Result<(), str> {
             }
             prev = comp
             have_prev = true
+            if slash < 0 {
+                done = true
+            } else {
+                let su = slash.to_u64()
+                if su + 1 == n {
+                    // Trailing separator: jv_string_split appends "".
+                    if have_prev && prev == "" {
+                        return .Err("module names must not have equal consecutive components: ${relpath}")
+                    }
+                    // Note: the component just pushed was the one before the
+                    // trailing separator's empty component; compare empty
+                    // with the component before it (already `prev` above).
+                    done = true
+                } else {
+                    p = su + 1
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// POSIX `dirname` semantics for module origins.
+pub fn dirname(path: str) -> str {
+    let n = path.len()
+    if n == 0 {
+        return "."
+    }
+    let end = n
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let slash: i64 = -1
+    let i: u64 = 0
+    while i < end {
+        if path.byte(i) == '/' {
+            slash = i.to_i64()
+        }
+        i += 1
+    }
+    if slash < 0 {
+        return "."
+    }
+    let e = slash.to_u64()
+    if e == 0 {
+        return "/"
+    }
+    let e2 = e
+    while e2 > 1 && path.byte(e2 - 1) == '/' {
+        e2 -= 1
+    }
+    path[0..e2].clone()
+}
+
+priv fn env_str(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.os.env_bytes(name) {
+        .Some(b) => .Some(std.text.from_utf8_lossy(b.view_of())),
+        .None => .None,
+    }
+}
+
