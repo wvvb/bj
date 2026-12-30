@@ -142,3 +142,71 @@ def run_version(path: Path) -> str:
     out = p.stdout.decode(errors="replace").strip() or p.stderr.decode(errors="replace").strip()
     return out
 
+
+def probe_ours(path: Path) -> tuple[bool, str]:
+    """Return (ready, detail). Nonzero probe exit means CLI is not ready yet."""
+    try:
+        p = subprocess.run(
+            [str(path), "-n", "1"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+    except OSError as exc:
+        raise BenchError(f"failed to run ours probe: {exc}") from exc
+    if p.returncode != 0:
+        return False, f"probe exit {p.returncode}"
+    if p.stdout.strip() != b"1":
+        raise BenchError(
+            f"ours probe ./jq -n 1 exited 0 but printed {p.stdout!r} "
+            f"(expected b'1\\n'); stderr={p.stderr.decode(errors='replace')!r}"
+        )
+    return True, "ok"
+
+
+def parse_bsd_time_rss(stderr: str) -> Optional[int]:
+    m = re.search(r"^\s*(\d+)\s+maximum resident set size\s*$", stderr, re.MULTILINE)
+    return int(m.group(1)) if m else None
+
+
+def parse_gnu_time_rss(stderr: str) -> Optional[int]:
+    m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", stderr)
+    return int(m.group(1)) * 1024 if m else None
+
+
+def _time_command(cmd: list[str]) -> tuple[list[str], bool]:
+    time_bin = "/usr/bin/time"
+    if not os.path.exists(time_bin):
+        raise BenchError("--rss requested but /usr/bin/time is not available")
+    if sys.platform == "darwin":
+        return [time_bin, "-l", *cmd], True
+    return [time_bin, "-v", *cmd], False
+
+
+def run_timed(cmd: list[str], want_rss: bool) -> tuple[float, Optional[int]]:
+    """Run cmd, return (wall_ms, peak_rss_bytes or None). Raises RunError."""
+    stderr_text = ""
+    if want_rss:
+        wrapped, is_bsd = _time_command(cmd)
+        t0 = time.perf_counter()
+        p = subprocess.run(
+            wrapped,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        ms = (time.perf_counter() - t0) * 1000.0
+        stderr_text = p.stderr.decode(errors="replace")
+        if p.returncode != 0:
+            raise RunError(
+                f"exit {p.returncode} (wrapped with /usr/bin/time): {stderr_text.strip()[:2000]}"
+            )
+        rss = parse_bsd_time_rss(stderr_text) if is_bsd else parse_gnu_time_rss(stderr_text)
+        if rss is None:
+            raise BenchError(
+                "--rss: could not parse peak RSS from /usr/bin/time output:\n"
+                f"{stderr_text[:1000]}"
+            )
+        return ms, rss
+
