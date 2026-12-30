@@ -1859,3 +1859,67 @@ pub fn Vm.next(
                                 if idx != NONE && idx < vm.frame_vars.len() {
                                     vm.frame_vars[idx] = na
                                 }
+                                Flow.Continue
+                            }
+                            .Err(_) => {
+                                set_error_msg(mut vm, mut heap, "Array index too large")
+                                Flow.Backtrack
+                            }
+                        }
+                    }
+                    OP_INSERT => {
+                        let stktop = stack_pop(mut vm)
+                        let v = stack_pop(mut vm)
+                        let k = stack_pop(mut vm)
+                        let objv = stack_pop(mut vm)
+                        if match k {
+                            .Str(_) => true,
+                            _ => false,
+                        } {
+                            match (try bj.value.object_set(mut heap, objv, k, v)) {
+                                .Ok(no) => {
+                                    stack_push(mut vm, no)
+                                    stack_push(mut vm, stktop)
+                                    Flow.Continue
+                                }
+                                .Err(_) => {
+                                    set_error_msg(mut vm, mut heap, "Object too big")
+                                    Flow.Backtrack
+                                }
+                            }
+                        } else {
+                            let kname = bj.value.type_name(k)
+                            let kd = bj.jq.ops.dump_trunc(heap, k, 30)
+                            set_error_msg(mut vm, mut heap, "Cannot use ${kname} (${kd}) as object key")
+                            Flow.Backtrack
+                        }
+                    }
+                    OP_INDEX | OP_INDEX_OPT => {
+                        let opt = raw == OP_INDEX_OPT
+                        let t = stack_pop(mut vm)
+                        let k = stack_pop(mut vm)
+                        if !path_intact(vm, heap, t) {
+                            let kd = bj.jq.ops.dump_trunc(heap, k, 30)
+                            let td = bj.jq.ops.dump_trunc(heap, t, 30)
+                            set_error_msg(
+                                mut vm,
+                                mut heap,
+                                "Invalid path expression near attempt to access element ${kd} of ${td}",
+                            )
+                            Flow.Backtrack
+                        } else {
+                            match bj.jq.vops.jv_get(mut heap, t, k) {
+                                .Ok(v) => {
+                                    path_append(mut vm, k, v)
+                                    stack_push(mut vm, v)
+                                    Flow.Continue
+                                }
+                                .Err(e) => {
+                                    if opt {
+                                        Flow.Backtrack
+                                    } else {
+                                        let ev = bj.value.string_from_str(mut heap, e)
+                                        set_error(mut vm, ev)
+                                        Flow.Backtrack
+                                    }
+                                }
