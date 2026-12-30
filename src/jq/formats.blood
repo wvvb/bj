@@ -43,3 +43,87 @@ priv fn b64_digit(c: u8) -> i32 {
     }
 }
 
+/// jq `escape_string` for @csv, @tsv, @html and @sh. NUL always becomes
+/// `\0` (`lookup[0] = "\\0"` in builtin.c); other ASCII mappings differ.
+priv fn escape_into(raw: [u8], mut out: std.bytes.Bytes, mode: u8) {
+    let i: u64 = 0
+    let n = raw.len()
+    let run: u64 = 0
+    while i < n {
+        let c = raw[i]
+        if c == 0 {
+            if i > run {
+                out.push_bytes(raw[run..i])
+            }
+            out.push_byte('\\')
+            out.push_byte('0')
+            run = i + 1
+        } else if mode == 0 {
+            // csv: only `"` is doubled
+            if c == '"' {
+                if i > run {
+                    out.push_bytes(raw[run..i])
+                }
+                out.push_byte('"')
+                out.push_byte('"')
+                run = i + 1
+            }
+        } else if mode == 1 {
+            // tsv: tab, cr, lf, backslash
+            if c == '\t' {
+                if i > run {
+                    out.push_bytes(raw[run..i])
+                }
+                out.push_byte('\\')
+                out.push_byte('t')
+                run = i + 1
+            } else if c == '\r' {
+                if i > run {
+                    out.push_bytes(raw[run..i])
+                }
+                out.push_byte('\\')
+                out.push_byte('r')
+                run = i + 1
+            } else if c == '\n' {
+                if i > run {
+                    out.push_bytes(raw[run..i])
+                }
+                out.push_byte('\\')
+                out.push_byte('n')
+                run = i + 1
+            } else if c == '\\' {
+                if i > run {
+                    out.push_bytes(raw[run..i])
+                }
+                out.push_byte('\\')
+                out.push_byte('\\')
+                run = i + 1
+            }
+        } else if mode == 2 {
+            // html
+            if c == '&' {
+                if i > run {
+                    out.push_bytes(raw[run..i])
+                }
+                out.push_bytes(b"&amp;")
+                run = i + 1
+            } else if c == '<' {
+                if i > run {
+                    out.push_bytes(raw[run..i])
+                }
+                out.push_bytes(b"&lt;")
+                run = i + 1
+            } else if c == '>' {
+                if i > run {
+                    out.push_bytes(raw[run..i])
+                }
+                out.push_bytes(b"&gt;")
+                run = i + 1
+            } else if c == '\'' {
+                if i > run {
+                    out.push_bytes(raw[run..i])
+                }
+                out.push_bytes(b"&apos;")
+                run = i + 1
+            } else if c == '"' {
+                if i > run {
