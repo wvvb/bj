@@ -63,3 +63,66 @@ pub fn LinkedProgram.error_count(l: LinkedProgram) -> u64 {
     l.errors.count()
 }
 
+pub fn LinkedProgram.is_ok(l: LinkedProgram) -> bool {
+    l.errors.is_empty()
+}
+
+pub fn LinkedProgram.messages(l: LinkedProgram) -> [str] {
+    l.errors.messages()
+}
+
+pub fn LinkedProgram.summary(l: LinkedProgram) -> str {
+    l.errors.summary()
+}
+
+// ---------------------------------------------------------------------------
+// Path validation, dirname, home, realpath
+// ---------------------------------------------------------------------------
+
+pub fn validate_relpath(relpath: str) -> Result<(), str> {
+    let n = relpath.len()
+    let i: u64 = 0
+    while i < n {
+        if relpath.byte(i) == 0 {
+            return .Err("Module path contains a NUL byte")
+        }
+        i += 1
+    }
+    i = 0
+    while i < n {
+        if relpath.byte(i) == '\\' {
+            let msg = "Modules must be named by relative paths using '/', not '"
+            msg.push("\\")
+            msg.push("' (")
+            msg.push(relpath)
+            msg.push(")")
+            return .Err(msg)
+        }
+        i += 1
+    }
+    // jv_string_split(name, "/") components, including trailing empty pieces.
+    let prev = ""
+    let have_prev = false
+    if n > 0 {
+        let p: u64 = 0
+        let done = false
+        while !done && p < n {
+            let slash: i64 = -1
+            let j = p
+            while j < n {
+                if relpath.byte(j) == '/' {
+                    slash = j.to_i64()
+                    break
+                }
+                j += 1
+            }
+            let comp_end = if slash >= 0 { slash.to_u64() } else { n }
+            let comp: str = relpath[p..comp_end].clone()
+            if comp == ".." {
+                return .Err("Relative paths to modules may not traverse to parent directories (${relpath})")
+            }
+            if have_prev && comp == prev {
+                return .Err("module names must not have equal consecutive components: ${relpath}")
+            }
+            prev = comp
+            have_prev = true
