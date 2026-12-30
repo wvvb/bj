@@ -188,3 +188,57 @@ priv fn parse_json_sized(
     let display_len = if seen_nul { nul_at } else { srcb.len() }
     let display = std.text.from_utf8_lossy(srcb.view_of()[0..display_len])
 
+    let p = bj.json.Parser.new()
+    p.feed(srcb.view_of())
+    p.finish()
+    let has_value = false
+    let value = bj.value.Val.Null
+    let base = ""
+    match p.next(mut h) {
+        .Value(v) => {
+            value = v
+            has_value = true
+        }
+        .Error(e) => {
+            base = e.jq_message()
+        }
+        .NeedMore => {
+            base = "Expected JSON value"
+        }
+        .Eof => {
+            base = "Expected JSON value"
+        }
+    }
+    if has_value {
+        match p.next(mut h) {
+            .Value(_) => {
+                base = "Unexpected extra JSON values"
+                has_value = false
+            }
+            .Error(e) => {
+                base = e.jq_message()
+                has_value = false
+            }
+            .NeedMore => {}
+            .Eof => {}
+        }
+    }
+    if has_value {
+        return .Ok(value)
+    }
+    .Err("${base} (while parsing '${display}')")
+}
+
+priv fn math_num(
+    h: bj.value.Heap,
+    v: bj.value.Val,
+) -> Result<f64, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(v) != .Number {
+        return .Err(bj.jq.native_util.type_error(h, v, "number required"))
+    }
+    match (try bj.value.num_to_f64(h, v)) {
+        .Ok(x) => .Ok(x),
+        .Err(_) => .Ok(0.0),
+    }
+}
+
