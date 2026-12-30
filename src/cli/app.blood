@@ -855,3 +855,76 @@ pub fn run(args: [str]) -> u8 needs {
     let input_state = bj.cli.input.InputState.new(in_cfg, opts.files.view_of())
     vm.set_input(move input_state)
 
+    let heap = bj.value.Heap.new()
+    let ret: i32 = JQ_OK_NO_OUTPUT
+    let last_result: i32 = -1
+    if opts.null_input {
+        ret = process_value(
+            mut vm,
+            mut heap,
+            mut io,
+            bj.value.Val.Null,
+            out_cfg,
+            opts.unbuffered,
+            mut out,
+        )
+    } else {
+        let looping = true
+        while looping {
+            if vm.input_failure_count() != 0 {
+                looping = false
+            } else {
+                let outcome = vm.input_next(mut heap)
+                drain_top_input_errors(mut vm)
+                match outcome {
+                    .Value(v) => {
+                        ret = process_value(
+                            mut vm,
+                            mut heap,
+                            mut io,
+                            v,
+                            out_cfg,
+                            opts.unbuffered,
+                            mut out,
+                        )
+                        if ret <= 0 && ret != JQ_OK_NO_OUTPUT {
+                            last_result = if ret != JQ_OK_NULL_KIND { 1 } else { 0 }
+                        }
+                        if vm.is_halted() {
+                            looping = false
+                        } else {
+                            bj.value.Heap.reset(mut heap)
+                        }
+                    }
+                    .ParseError(msg) => {
+                        write_stderr_text("jq: parse error: ")
+                        write_stderr_text(msg)
+                        write_stderr_text("\n")
+                        ret = JQ_ERROR_UNKNOWN
+                        looping = false
+                    }
+                    .IgnoredParseError(msg) => {
+                        write_stderr_text("jq: ignoring parse error: ")
+                        write_stderr_text(msg)
+                        write_stderr_text("\n")
+                    }
+                    .Eof => {
+                        looping = false
+                    }
+                }
+            }
+        }
+    }
+    if vm.input_failure_count() != 0 {
+        ret = JQ_ERROR_SYSTEM
+    }
+    out.flush()
+    if out.failed {
+        write_stderr_text("jq: error: writing output failed: ")
+        write_stderr_text(out.error)
+        write_stderr_text("\n")
+        ret = JQ_ERROR_SYSTEM
+    }
+    vm.close_input()
+    final_exit_code(ret, opts.exit_status, last_result)
+}
