@@ -1869,3 +1869,68 @@ pub fn object_set(mut h: Heap, obj: Val, key: Val, value: Val) -> Val fails { Va
             h.obj_nodes.push(ObjectNode {
                 entry_off: 0,
                 len: node.len,
+                index_off: node.index_off,
+                index_len: node.index_len,
+                chunked: true,
+                dir_off: new_dir,
+            })
+            return Val.Obj(new_node)
+        }
+        let hash = if indexed { lookup_hash } else { hash_bytes(h, kb) }
+        let new_len = node.len + 1
+        if new_len > MAX_CHUNKED_ENTRIES {
+            return object_node_to_flat_append(mut h, node, key, value, hash)
+        }
+        let appended = object_chunked_append(mut h, node, key, value, hash)
+        let new_dir = appended.0
+        let pre = ObjectNode {
+            entry_off: 0,
+            len: new_len,
+            index_off: node.index_off,
+            index_len: node.index_len,
+            chunked: true,
+            dir_off: new_dir,
+        }
+        let idx = object_index_insert(mut h, pre, hash, node.index_off, node.index_len)
+        let new_node = h.obj_nodes.len()
+        h.obj_nodes.push(ObjectNode {
+            entry_off: 0,
+            len: new_len,
+            index_off: idx.0,
+            index_len: idx.1,
+            chunked: true,
+            dir_off: new_dir,
+        })
+        return Val.Obj(new_node)
+    }
+    // Flat object: small objects keep the flat copy path; larger ones promote.
+    if has_rel {
+        if node.len >= PROMOTE_LEN && node.len <= MAX_CHUNKED_ENTRIES {
+            let built = object_flat_to_chunked(
+                mut h, node, true, rel, value, false, Val.Null, Val.Null,
+            )
+            let new_dir = built.0
+            let new_len = built.1
+            let pre = ObjectNode {
+                entry_off: 0,
+                len: new_len,
+                index_off: node.index_off,
+                index_len: node.index_len,
+                chunked: true,
+                dir_off: new_dir,
+            }
+            let idx_off = node.index_off
+            let idx_len = node.index_len
+            if !flat_index_reusable(node) {
+                let idx = build_chunked_object_index(mut h, pre)
+                idx_off = idx.0
+                idx_len = idx.1
+            }
+            let new_node = h.obj_nodes.len()
+            h.obj_nodes.push(ObjectNode {
+                entry_off: 0,
+                len: new_len,
+                index_off: idx_off,
+                index_len: idx_len,
+                chunked: true,
+                dir_off: new_dir,
