@@ -36,6 +36,11 @@ static void bj_onig_ensure_init(void) {
   pthread_once(&bj_onig_once, bj_onig_init_once);
 }
 
+const char* bj_onig_version(void) {
+  bj_onig_ensure_init();
+  return bj_onig_version_buf;
+}
+
 OnigRegex bj_onig_compile(const unsigned char* pattern, size_t len,
                           unsigned int options, int* err,
                           OnigErrorInfo* einfo) {
