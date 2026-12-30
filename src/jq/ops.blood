@@ -428,3 +428,72 @@ pub fn binop_plus(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Res
     .Err(type_error2(h, a, b, "cannot be added"))
 }
 
+priv fn object_merge(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> {
+    let ob = bj.value.ObjectBuilder.new()
+    let alen = bj.value.object_len(h, a) ?? 0
+    let i: u64 = 0
+    while i < alen {
+        let k = bj.value.object_key_at(h, a, i) ?? bj.value.Val.Null
+        let v = bj.value.object_value_at(h, a, i) ?? bj.value.Val.Null
+        match (try bj.value.object_builder_set(mut ob, h, k, v)) {
+            .Ok(_) => {}
+            .Err(_) => return .Err("Object too big"),
+        }
+        i += 1
+    }
+    let blen = bj.value.object_len(h, b) ?? 0
+    let j: u64 = 0
+    while j < blen {
+        let k = bj.value.object_key_at(h, b, j) ?? bj.value.Val.Null
+        let v = bj.value.object_value_at(h, b, j) ?? bj.value.Val.Null
+        match (try bj.value.object_builder_set(mut ob, h, k, v)) {
+            .Ok(_) => {}
+            .Err(_) => return .Err("Object too big"),
+        }
+        j += 1
+    }
+    .Ok(bj.value.object_finish(mut h, ob))
+}
+
+pub fn binop_minus(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ka = bj.value.kind(a)
+    let kb = bj.value.kind(b)
+    if ka == .Number && kb == .Number {
+        return .Ok(bj.value.num(num_f64(h, a) - num_f64(h, b)))
+    }
+    if ka == .Array && kb == .Array {
+        let alen = bj.value.array_len(h, a) ?? 0
+        let blen = bj.value.array_len(h, b) ?? 0
+        let out = bj.value.ArrayBuilder.new()
+        if alen >= 8 && blen >= 8 && alen * blen >= 64 {
+            // Scalar index shares exact jv_equal semantics: native/literal
+            // numbers compare by f64 against native numbers, so Num lookups
+            // use canonical f64 keys; literal x still falls back to the exact
+            // decNumber comparison below.
+            let has_null = false
+            let has_false = false
+            let has_true = false
+            let nums = Set.new<u64>()
+            let strs = Set.new<str>()
+            let index_ok = true
+            let j: u64 = 0
+            while j < blen && index_ok {
+                let y = bj.value.array_get(h, b, j) ?? bj.value.Val.Null
+                match y {
+                    .Null => {
+                        has_null = true
+                    }
+                    .False => {
+                        has_false = true
+                    }
+                    .True => {
+                        has_true = true
+                    }
+                    .Num(f) => {
+                        if !std.f64.is_nan(f) {
+                            let norm = if f == 0.0 { 0.0 } else { f }
+                            nums.insert(std.f64.to_bits(norm))
+                        }
+                    }
+                    .Dec(_) => {
+                        match (try bj.value.num_to_f64(h, y)) {
