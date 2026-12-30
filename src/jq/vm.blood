@@ -480,6 +480,40 @@ pub fn Vm.close_input(mut vm: Vm) needs { std.sys.Fs } {
 /// Finds every constant-pool slot referenced by executable bytecode so
 /// pinning never misses a lazily-loaded constant.
 priv fn collect_used_consts(p: bj.jq.bytecode.Program) -> Vec<bool> {
+    let used = Vec.new<bool>()
+    let n = p.consts.len()
+    let i: u64 = 0
+    while i < n {
+        used.push(false)
+        i += 1
+    }
+    let nf = p.funcs.len()
+    let fid: u64 = 0
+    while fid < nf {
+        match p.funcs.get_view(fid) {
+            .Some(f) => {
+                let code = f.code.view_of()
+                let clen = f.code.len()
+                let pc: u64 = 0
+                while pc < clen {
+                    let raw = code[pc]
+                    let wants = match bj.jq.bytecode.code_op(raw) {
+                        .Some(.Loadk) => true,
+                        .Some(.PushkUnder) => true,
+                        .Some(.StoreGlobal) => true,
+                        .Some(.Errork) => true,
+                        _ => false,
+                    }
+                    if wants && pc + 1 < clen {
+                        let imm = code[pc + 1].to_u64()
+                        match f.constants.get_cloned(imm) {
+                            .Some(slot) => {
+                                if slot < used.len() {
+                                    used[slot] = true
+                                }
+                            }
+                            .None => {}
+                        }
 }
 
 /// Releases cached Oniguruma regexes and the reusable region. Call once before
