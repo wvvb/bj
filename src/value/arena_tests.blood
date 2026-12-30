@@ -186,3 +186,81 @@ test "object builder order, update, tombstone delete, reinsert" {
     assert vt_string(h, k2[1]) == "c"
     assert object_get(h, o2, kb).is_none()
 
+    object_builder_set(mut b, h, kb, num(30.0))?
+    assert ObjectBuilder.len(b) == 3
+    let o3 = object_finish(mut h, b)
+    let k3 = object_keys_unsorted(h, o3) ?? Vec.new<Val>()
+    assert k3.len() == 3
+    assert vt_string(h, k3[0]) == "a"
+    assert vt_string(h, k3[1]) == "c"
+    assert vt_string(h, k3[2]) == "b"
+    assert (vt_token(h, object_get(h, o3, kb) ?? null())?) == "30"
+    // Earlier snapshot is unchanged.
+    assert (object_len(h, o2) ?? 0u64) == 2u64
+    }
+}
+
+test "persistent object set/delete and sorted keys" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let h = Heap.new()
+    let b = ObjectBuilder.new()
+    let kb = string_from_str(mut h, "b")
+    let ka = string_from_str(mut h, "a")
+    let ke = string_from_bytes(mut h, b"\xC3\xA9")
+    let kz = string_from_str(mut h, "z")
+    let kaa = string_from_str(mut h, "aa")
+    object_builder_set(mut b, h, kb, num(2.0))?
+    object_builder_set(mut b, h, ka, num(1.0))?
+    object_builder_set(mut b, h, ke, num(5.0))?
+    object_builder_set(mut b, h, kz, num(4.0))?
+    object_builder_set(mut b, h, kaa, num(3.0))?
+    let o = object_finish(mut h, b)
+    let sorted = object_keys_sorted(h, o) ?? Vec.new<Val>()
+    assert sorted.len() == 5
+    assert vt_string(h, sorted[0]) == "a"
+    assert vt_string(h, sorted[1]) == "aa"
+    assert vt_string(h, sorted[2]) == "b"
+    assert vt_string(h, sorted[3]) == "z"
+    assert vt_string(h, sorted[4]) == "é"
+
+    let o2 = object_set(mut h, o, kb, num(20.0))?
+    assert (vt_token(h, object_get(h, o, kb) ?? null())?) == "2"
+    assert (vt_token(h, object_get(h, o2, kb) ?? null())?) == "20"
+    assert (object_len(h, o2) ?? 0u64) == 5u64
+    let u2 = object_keys_unsorted(h, o2) ?? Vec.new<Val>()
+    assert vt_string(h, u2[0]) == "b"
+    assert vt_string(h, u2[1]) == "a"
+
+    let kc = string_from_str(mut h, "c")
+    let o3 = object_set(mut h, o2, kc, num(6.0))?
+    let u3 = object_keys_unsorted(h, o3) ?? Vec.new<Val>()
+    assert u3.len() == 6
+    assert vt_string(h, u3[5]) == "c"
+
+    let o4 = object_delete(mut h, o3, ka)?
+    assert (object_len(h, o4) ?? 0u64) == 5u64
+    let u4 = object_keys_unsorted(h, o4) ?? Vec.new<Val>()
+    assert vt_string(h, u4[0]) == "b"
+    assert vt_string(h, u4[1]) == "é"
+    let o5 = object_delete(mut h, o4, ka)?
+    assert (object_len(h, o5) ?? 0u64) == 5u64
+    let o6 = object_set(mut h, o5, ka, num(11.0))?
+    let u6 = object_keys_unsorted(h, o6) ?? Vec.new<Val>()
+    assert u6.len() == 6
+    assert vt_string(h, u6[5]) == "a"
+    assert vt_string(h, u4[0]) == "b"
+    // direct lookup by bytes
+    match object_get_bytes(h, o6, b"a") {
+        .Some(v) => assert vt_token(h, v)? == "11",
+        .None => assert false,
+    }
+    assert object_get_bytes(h, o6, b"missing").is_none()
+    // wrong-kind lookups fail softly
+    assert object_get(h, null(), ka).is_none()
+    let bad = try object_set(mut h, o, num(1.0), num(0.0))
+    assert match bad { .Err(e) => e == ValueError.NotString, .Ok(_) => false }
+    let bad2 = try object_set(mut h, num(1.0), ka, num(0.0))
+    assert match bad2 { .Err(e) => e == ValueError.NotObject, .Ok(_) => false }
+    }
+}
+
