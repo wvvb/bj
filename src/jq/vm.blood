@@ -1268,3 +1268,84 @@ priv fn fast_num_pair(
     }
 }
 
+/// Exact `jv_cmp` ordering for non-deep values (matches `bj.value.cmp`,
+/// including the NaN-left/NaN-right quirk); `None` falls back to native.
+priv fn fast_order_values(
+    heap: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Option<Ordering> {
+    let ra = fast_rank_val(a)
+    let rb = fast_rank_val(b)
+    if ra != rb {
+        if ra < rb {
+            return .Some(.Less)
+        }
+        return .Some(.Greater)
+    }
+    if ra < 4 {
+        return .Some(.Equal)
+    }
+    if ra == 4 {
+        let fa = match bj.value.fast_num_f64(heap, a) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let fb = match bj.value.fast_num_f64(heap, b) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if std.f64.is_nan(fa) {
+            return .Some(.Less)
+        }
+        if std.f64.is_nan(fb) {
+            return .Some(.Greater)
+        }
+        return bj.value.fast_num_cmp_inline(heap, a, b)
+    }
+    if ra == 5 {
+        let ab = bj.value.string_bytes(heap, a) ?? b""
+        let bb = bj.value.string_bytes(heap, b) ?? b""
+        return .Some(std.bytes.cmp(ab, bb))
+    }
+    .None
+}
+
+/// Exact `jv_equal` for scalars/numbers/strings; `None` falls back for
+/// arrays/objects or blob-only literals.
+priv fn fast_equal_values(
+    heap: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Option<bool> {
+    let ra = fast_rank_val(a)
+    let rb = fast_rank_val(b)
+    if ra != rb {
+        return .Some(false)
+    }
+    if ra < 4 {
+        return .Some(true)
+    }
+    if ra == 4 {
+        return match bj.value.fast_num_cmp_inline(heap, a, b) {
+            .Some(o) => .Some(o == .Equal),
+            .None => .None,
+        }
+    }
+    if ra == 5 {
+        let ab = bj.value.string_bytes(heap, a) ?? b""
+        let bb = bj.value.string_bytes(heap, b) ?? b""
+        return .Some(std.bytes.cmp(ab, bb) == .Equal)
+    }
+    .None
+}
+
+@inline(always)
+priv fn fast_bool_val(b: bool) -> bj.value.Val {
+    if b {
+        bj.value.Val.True
+    } else {
+        bj.value.Val.False
+    }
+}
+
