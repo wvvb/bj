@@ -447,3 +447,67 @@ test "parser grammar corner probes" {
             r#"def f(a; b): a | b; f(1; 2)"#,
             r#"reduce .[] as $x (0; . + $x)"#,
             r#"reduce .[] as [$a, $b] (0; . + $a + $b)"#,
+            r#"foreach .[] as $x (0; . + $x; .)"#,
+            r#"foreach .[] as $x (0; . + $x)"#,
+            r#"label $out | . , break $out"#,
+            r#". as [$a] ?// [$b] ?// $c | $a"#,
+            r#"include "a"; import "b" as c; import "d" as $e; ."#,
+            r#"module {"a": 1, "b": 2}; ."#,
+            r#"module {"a": 1}; def f: .;"#,
+            r#"$$$$v"#,
+            r#".."#,
+            r#"[try . catch .]"#,
+            r#"[.[] | . as $x | $x]"#,
+        ]
+        let i: u64 = 0
+        while i < ok_cases.len() {
+            let r = parse_str(ok_cases[i], "<top-level>")
+            assert r.is_ok()
+            i += 1
+        }
+        let lib = parse_library_str(r#"module {"a":1}; include "x"; def f: 1;"#, "lib.jq")
+        assert lib.is_ok()
+    }
+}
+
+test "parser syntax, semantic and lexer diagnostics match reference" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert pt_errors(r#"{1+2:3}"#) == r#"jq: error: syntax error, unexpected LITERAL at <top-level>, line 1, column 2:
+    {1+2:3}
+     ^
+jq: error: May need parentheses around object key expression at <top-level>, line 1, column 2:
+    {1+2:3}
+     ^^^"#
+        assert pt_errors(r#"{a:1 b:2}"#) == r#"jq: error: syntax error, unexpected IDENT, expecting '}' at <top-level>, line 1, column 6:
+    {a:1 b:2}
+         ^
+jq: error: May need parentheses around object key expression at <top-level>, line 1, column 2:
+    {a:1 b:2}
+     ^^^^^"#
+        assert pt_errors(r#"{(0):1}"#) == r#"jq: error: Cannot use number (0) as object key at <top-level>, line 1, column 3:
+    {(0):1}
+      ^"#
+        assert pt_errors(r#"{non_const:., (0):1}"#) == r#"jq: error: Cannot use number (0) as object key at <top-level>, line 1, column 16:
+    {non_const:., (0):1}
+                   ^"#
+        assert pt_errors(r#". as {(true):$foo} | $foo"#) == r#"jq: error: Cannot use boolean (true) as object key at <top-level>, line 1, column 8:
+    . as {(true):$foo} | $foo
+           ^^^^"#
+        assert pt_errors(r#"{(1):1}"#) == r#"jq: error: Cannot use number (1) as object key at <top-level>, line 1, column 3:
+    {(1):1}
+      ^"#
+        assert pt_errors(r#"{([]):1}"#) == r#"jq: error: Cannot use array ([]) as object key at <top-level>, line 1, column 3:
+    {([]):1}
+      ^^"#
+        assert pt_errors(r#"{(null):1}"#) == r#"jq: error: Cannot use null (null) as object key at <top-level>, line 1, column 3:
+    {(null):1}
+      ^^^^"#
+        assert pt_errors(r#"{(false):1}"#) == r#"jq: error: Cannot use boolean (false) as object key at <top-level>, line 1, column 3:
+    {(false):1}
+      ^^^^^"#
+        assert pt_errors(r#"{(1e100):1}"#) == r#"jq: error: Cannot use number (1E+100) as object key at <top-level>, line 1, column 3:
+    {(1e100):1}
+      ^^^^^"#
+        assert pt_errors(r#"{([1,2]):1}"#) == r#"jq: error: Cannot use array ([1,2]) as object key at <top-level>, line 1, column 3:
+    {([1,2]):1}
+      ^^^^^"#
