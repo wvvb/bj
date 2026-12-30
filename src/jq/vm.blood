@@ -2051,3 +2051,67 @@ pub fn Vm.next(
                         let old_value_at_path = vm.value_at_path
                         stack_push(mut vm, nest_v)
                         stack_push(mut vm, old_value_at_path)
+                        stack_push(mut vm, v)
+                        vm.path_is_array = true
+                        vm.path.clear()
+                        vm.value_at_path = v
+                        vm.subexp_nest = 0
+                        Flow.Continue
+                    }
+                    OP_PATH_END => {
+                        let v = stack_pop(mut vm)
+                        if !path_intact(vm, heap, v) {
+                            let d = bj.jq.ops.dump_trunc(heap, v, 30)
+                            set_error_msg(mut vm, mut heap, "Invalid path expression with result ${d}")
+                            Flow.Backtrack
+                        } else {
+                            let old_value = stack_pop(mut vm)
+                            let old_nest_v = stack_pop(mut vm)
+                            let old_nest_f = num_to_f64(heap, old_nest_v)
+                            let old_nest: u32 = if old_nest_f < 0.0 {
+                                0
+                            } else if old_nest_f > 4294967295.0 {
+                                4294967295
+                            } else {
+                                old_nest_f.to_u32()
+                            }
+                            let path_val = path_as_val(mut heap, vm)
+                            let old_path = stack_pop(mut vm)
+                            restore_path(mut vm, heap, old_path)
+                            let sp_data = vm.data_top
+                            let sp_frame = vm.curr_frame
+                            stack_push(mut vm, path_val)
+                            stack_save(mut vm, op_index, sp_data, sp_frame)
+                            stack_push(mut vm, path_val)
+                            vm.subexp_nest = old_nest
+                            vm.value_at_path = old_value
+                            Flow.Continue
+                        }
+                    }
+                    OP_TRY_BEGIN => {
+                        let sp_data = vm.data_top
+                        let sp_frame = vm.curr_frame
+                        stack_save(mut vm, op_index, sp_data, sp_frame)
+                        pc += 1
+                        Flow.Continue
+                    }
+                    OP_TRY_END => {
+                        let sp_data = vm.data_top
+                        let sp_frame = vm.curr_frame
+                        stack_save(mut vm, op_index, sp_data, sp_frame)
+                        Flow.Continue
+                    }
+                    OP_FORK | OP_DESTRUCTURE_ALT => {
+                        let sp_data = vm.data_top
+                        let sp_frame = vm.curr_frame
+                        stack_save(mut vm, op_index, sp_data, sp_frame)
+                        pc += 1
+                        Flow.Continue
+                    }
+                    OP_BACKTRACK => Flow.Backtrack,
+                    OP_CALL_BUILTIN => {
+                        let nargs_u = code_at(vm.cache, base, flen, pc).to_u32()
+                        let cidx = code_at(vm.cache, base, flen, pc + 1).to_u64()
+                        pc += 2
+                        let nargs = nargs_u.to_u64()
+                        if nargs < 1 || nargs > 4 {
