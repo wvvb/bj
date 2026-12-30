@@ -737,3 +737,64 @@ priv fn compile_tree(
                             p_run = false
                         } else {
                             let cidx = funcs[child_id].nclosures
+                            bj.jq.ir.set_inst_intval(mut arena, pcur, cidx.to_i32())
+                            bj.jq.ir.set_inst_compiled(mut arena, pcur, child_id + 1)
+                            let psym = bj.jq.ir.inst_symbol(arena, pcur)
+                            funcs[child_id].params.push(psym)
+                            funcs[child_id].nclosures = cidx + 1
+                            pcur = bj.jq.ir.inst_next(arena, pcur)
+                        }
+                    }
+                    let child_block = bj.jq.ir.inst_subfn(arena, cur)
+                    let (cexp, cerrs) = expand_block(
+                        mut arena,
+                        mut pool,
+                        mut errors,
+                        locfiles,
+                        args,
+                        mut env_cache,
+                        child_block,
+                    )
+                    let cret = bj.jq.ir.gen_op_simple(mut arena, .Ret)
+                    let cb = bj.jq.ir.block_join(mut arena, cexp, cret)
+                    frames.push(CompileFrame {
+                        func_id: child_id,
+                        phase: 0,
+                        b: cb,
+                        scan: cb.first,
+                        errors: cerrs,
+                        pos: 0,
+                        var_idx: 0,
+                    })
+                    launched = true
+                }
+            }
+            frames[fi].scan = scan
+            frames[fi].errors = errs
+            if !launched {
+                frames[fi].phase = 2
+            } else {
+                // Parent frame's errors were updated above before child push.
+            }
+            continue
+        }
+        // phase 2: emit when no errors, then pop and deliver errors.
+        if frame.errors == 0 {
+            let (code, constants, nlocals) = emit_function(funcs, arena, frame.func_id, frame.b)
+            funcs[frame.func_id].code = code
+            funcs[frame.func_id].constants = constants
+            funcs[frame.func_id].nlocals = nlocals
+        }
+        let done = frame
+        frames.truncate(fi)
+        if frames.len() == 0 {
+            root_errors = done.errors
+            running = false
+        } else {
+            let pi = frames.len() - 1
+            frames[pi].errors += done.errors
+        }
+    }
+    root_errors
+}
+
