@@ -58,3 +58,58 @@ pub struct RegexCache {
     clock: u64,
 }
 
+pub fn RegexCache.new() -> RegexCache {
+    RegexCache {
+        entries: Vec.new<CachedRegex>(),
+        rg: bj.ffi.onig.empty_region(),
+        region_ready: false,
+        clock: 0,
+    }
+}
+
+/// Number of cached compiled regexes (bounded by 64).
+pub fn RegexCache.len(cache: RegexCache) -> u64 {
+    cache.entries.len()
+}
+
+/// Frees every cached compiled regex and the reusable region, and resets the
+/// cache. Call before dropping a VM to release C resources.
+pub fn RegexCache.clear(mut cache: RegexCache) needs { bj.ffi.onig.Onig } {
+    let n = cache.entries.len()
+    let i: u64 = 0
+    while i < n {
+        let re = cache.entries[i].regex
+        if !re.is_null() {
+            bj.ffi.onig.Onig.onig_free(re)
+        }
+        i += 1
+    }
+    cache.entries.clear()
+    if cache.region_ready {
+        bj.ffi.onig.Onig.bj_onig_region_free(mut cache.rg)
+        cache.rg = bj.ffi.onig.empty_region()
+        cache.region_ready = false
+    }
+    cache.clock = 0
+}
+
+/// Advances a codepoint cursor from `cur` to `target` (same byte/codepoint
+/// semantics as the former `utf8.next` loop, but SIMD-counts the slice and
+/// handles targets that land inside a multibyte sequence by finishing that
+/// codepoint exactly like the scalar loop did).
+priv fn cp_advance(bytes: [u8], cur: CpCursor, target: u64) -> (u64, CpCursor) {
+    let len = bytes.len()
+    let pos = cur.byte_pos
+    if target <= pos || pos >= len {
+        return (cur.cp_pos, cur)
+    }
+    let limit = if target < len { target } else { len }
+    let count = cur.cp_pos + bj.value.utf8.valid_utf8_codepoint_len(bytes[pos..limit])
+    let next_pos = limit
+    let p = next_pos
+    while p < len && (bytes[p] & 0xC0) == 0x80 {
+        p += 1
+    }
+    (count, CpCursor { byte_pos: p, cp_pos: count })
+}
+
