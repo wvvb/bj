@@ -111,3 +111,91 @@ test "input raw lines, NUL, CRLF, empty, blank lines" {
     }
 }
 
+test "input raw UTF-8 4096-byte fgets boundaries" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let pre = std.bytes.Bytes.with_capacity(4096)
+        let i: u64 = 0
+        while i < 4090 {
+            pre.push_byte('x')
+            i += 1
+        }
+        // 4090 x + 3-byte euro + newline: backtrack pulls 2 extra bytes.
+        let u1 = std.bytes.Bytes.with_capacity(4094)
+        u1.push_bytes(pre.view_of())
+        u1.push_bytes(b"\xe2\x82\xac\n")
+        it_write_bytes("/u1", u1.view_of())?
+        // 4090 x + invalid 0xFF + newline: invalid byte sanitized.
+        let u2 = std.bytes.Bytes.with_capacity(4092)
+        u2.push_bytes(pre.view_of())
+        u2.push_bytes(b"\xff\n")
+        it_write_bytes("/u2", u2.view_of())?
+        // 4090 x + incomplete lead E2 + newline: fread consumes newline,
+        // E2 sanitized, current_line never sees the newline (line stays 0).
+        let u3 = std.bytes.Bytes.with_capacity(4092)
+        u3.push_bytes(pre.view_of())
+        u3.push_bytes(b"\xe2\n")
+        it_write_bytes("/u3", u3.view_of())?
+        // Long lines 4091 and 4095 bytes + newline.
+        let l1 = std.bytes.Bytes.with_capacity(4092)
+        i = 0
+        while i < 4091 {
+            l1.push_byte('y')
+            i += 1
+        }
+        l1.push_byte('\n')
+        it_write_bytes("/l1", l1.view_of())?
+        let l2 = std.bytes.Bytes.with_capacity(4096)
+        i = 0
+        while i < 4095 {
+            l2.push_byte('z')
+            i += 1
+        }
+        l2.push_byte('\n')
+        it_write_bytes("/l2", l2.view_of())?
+
+        let cfg = it_raw_config()
+        let h = bj.value.Heap.new()
+
+        let s1 = InputState.new(cfg, ["/u1"])
+        match s1.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4093
+                        assert bs[0] == 'x'
+                        assert bs[4089] == 'x'
+                        assert bs[4090] == 0xE2
+                        assert bs[4091] == 0x82
+                        assert bs[4092] == 0xAC
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s1.current_line() == Option.Some(1)
+        assert s1.current_position() == "/u1:1"
+        match s1.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s1.close()
+
+        let s2 = InputState.new(cfg, ["/u2"])
+        match s2.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4093
+                        assert bs[4090] == 0xEF
+                        assert bs[4091] == 0xBF
+                        assert bs[4092] == 0xBD
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s2.current_line() == Option.Some(1)
+        s2.close()
+
