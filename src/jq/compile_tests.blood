@@ -179,3 +179,58 @@ test "constant folding keeps constant-expression disassembly line count" {
     }
 }
 
+test "compile preserves parse errors and reports missing main" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let r = bj.jq.parse.parse_str("{", "bad.jq")
+        let pmsg = r.errors.message(0) ?? ""
+        let pcount = r.errors.count()
+        let psum = r.summary()
+        let args = CompileArgs.new()
+        args.use_process_env(false)
+        let cr = jq_compile(move r, args)
+        assert !cr.is_ok()
+        assert cr.error_count() == pcount
+        assert (cr.errors.message(0) ?? "") == pmsg
+        assert cr.summary() == psum
+        assert !cr.program.is_valid()
+
+        let r2 = bj.jq.parse.parse_str("def f: 1;", "<top-level>")
+        assert r2.is_ok()
+        let args2 = CompileArgs.new()
+        args2.use_process_env(false)
+        let cr2 = jq_compile(move r2, args2)
+        assert !cr2.is_ok()
+        assert cr2.error_count() == 1
+        assert (cr2.errors.message(0) ?? "") ==
+            "jq: error: Top-level program not given (try \".\")"
+        assert cr2.summary() == "jq: 1 compile error"
+        assert !cr2.program.is_valid()
+    }
+}
+
+test "compile-time named args, last-wins and parameter shadowing" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let r = bj.jq.parse.parse_str("$$foo", "<top-level>")
+        let args = CompileArgs.new()
+        args.use_process_env(false)
+        args.add_named_str(mut r.consts, "foo", "first")
+        args.add_named_str(mut r.consts, "foo", "second")
+        let cr = jq_compile(move r, args)
+        assert cr.is_ok()
+        let dis = bj.jq.bytecode.dump_disassembly(cr.program, 0)
+        assert dis == "0000 TOP\n0001 LOADK \"second\"\n0003 RET\n"
+        assert !dis.contains("first")
+
+        // Parameter binding wins over an unbound global of the same name.
+        let r2 = bj.jq.parse.parse_str("def f($$x): $$x; f(\"local\")", "<top-level>")
+        let args2 = CompileArgs.new()
+        args2.use_process_env(false)
+        args2.add_named_str(mut r2.consts, "x", "global")
+        let cr2 = jq_compile(move r2, args2)
+        assert cr2.is_ok()
+        let dis2 = bj.jq.bytecode.dump_disassembly(cr2.program, 0)
+        assert !dis2.contains("global")
+        assert dis2.contains("LOADK \"local\"")
+    }
+}
+
