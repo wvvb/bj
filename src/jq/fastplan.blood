@@ -52,3 +52,59 @@ pub enum KeyAggKind {
     MaxBy,
 }
 
+/// Flat expression node; child fields are indices into `FastPlan.exprs`.
+/// `FieldStr.slot` is the `Program.consts` slot of the string key;
+/// `FieldIdx.idx` is a strict child expression evaluated on the same input as
+/// the base (the key expression is evaluated before the base, matching jq's
+/// operand error order); `Format.fmt_slot` is the constant format string;
+/// `ArrayLit.start/len` slices `FastPlan.arg_exprs`.
+@derive(Copy, Eq)
+pub enum FastExpr {
+    Identity,
+    Const { slot: u64 },
+    FieldStr { base: u32, slot: u64, opt: bool },
+    FieldIdx { base: u32, idx: u32, opt: bool },
+    Unary { op: FastUnOp, arg: u32 },
+    Binary { op: FastBinOp, lhs: u32, rhs: u32 },
+    ArrayLit { start: u32, len: u32 },
+    Format { arg: u32, fmt_slot: u64 },
+    IfElse { cond: u32, then: u32, alt: u32 },
+    Select { pred: u32, base: u32 },
+}
+
+@derive(Copy, Eq)
+pub enum PlanKind {
+    None,
+    Single { expr: u32 },
+    EachStream { opt: bool, has_select: bool, pred: u32, body: u32 },
+    MapCollect { opt: bool, has_select: bool, pred: u32, body: u32 },
+    CountWhere { opt: bool, pred: u32 },
+    ReduceEach { opt: bool, init_slot: u64, op: FastBinOp, elem_expr: u32, defer_binop_err: bool },
+    KeyedArrayOp { kind: KeyAggKind, key_expr: u32 },
+}
+
+pub struct FastPlan {
+    pub kind: PlanKind,
+    pub exprs: Vec<FastExpr>,
+    pub arg_exprs: Vec<u32>,
+}
+
+pub fn FastPlan.none() -> FastPlan {
+    FastPlan {
+        kind: .None,
+        exprs: Vec.new<FastExpr>(),
+        arg_exprs: Vec.new<u32>(),
+    }
+}
+
+pub fn FastPlan.is_none(p: FastPlan) -> bool {
+    match p.kind {
+        .None => true,
+        _ => false,
+    }
+}
+
+pub fn FastPlan.expr_count(p: FastPlan) -> u64 {
+    p.exprs.len()
+}
+
