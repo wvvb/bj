@@ -69,3 +69,58 @@ test "locate EOF locations from skipped whitespace and multiline clipping" {
         "jq: error: boom at <top-level>, line 1, column 2:\n    abc\n     ^^"
 }
 
+test "locate preserves tabs, CRLF bytes and UTF-8 byte columns" {
+    let top = "<top-level>"
+    let lf_crlf = LocFile.new(top, b"if\r\n")
+    assert locate_error(lf_crlf, lt_loc(2, 4), "syntax error, unexpected end of file") ==
+        "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 3:\n    if\r\n      ^"
+    let lf_tab = LocFile.new(top, b"if\t ")
+    assert locate_error(lf_tab, lt_loc(2, 4), "syntax error, unexpected end of file") ==
+        "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 3:\n    if\t \n      ^^"
+    let lf_utf = LocFile.from_str(top, "\"é\\v\"")
+    assert locate_error(lf_utf, lt_loc(3, 5), "Invalid escape at line 1, column 4 (while parsing '\"\\v\"')") ==
+        "jq: error: Invalid escape at line 1, column 4 (while parsing '\"\\v\"') at <top-level>, line 1, column 4:\n    \"é\\v\"\n       ^^"
+    let lf_empty_line = LocFile.new(top, b"a\n\nb")
+    assert locate_error(lf_empty_line, lt_loc(2, 3), "boom") ==
+        "jq: error: boom at <top-level>, line 2, column 1:\n    \n    ^"
+}
+
+test "locate matches reference compile errors" {
+    let top = "<top-level>"
+    let lf_esc = LocFile.new(top, b"\"a\\v\"")
+    assert locate_error(lf_esc, lt_loc(2, 4), "Invalid escape at line 1, column 4 (while parsing '\"\\v\"')") ==
+        "jq: error: Invalid escape at line 1, column 4 (while parsing '\"\\v\"') at <top-level>, line 1, column 3:\n    \"a\\v\"\n      ^^"
+    let lf_esc_multi = LocFile.new(top, b"\"a\n\\v\"")
+    assert locate_error(lf_esc_multi, lt_loc(3, 5), "Invalid escape at line 1, column 4 (while parsing '\"\\v\"')") ==
+        "jq: error: Invalid escape at line 1, column 4 (while parsing '\"\\v\"') at <top-level>, line 2, column 1:\n    \\v\"\n    ^^"
+    let lf_undef = LocFile.new(top, b"$a::b")
+    assert locate_error(lf_undef, lt_loc(0, 5), "$$a::b is not defined") ==
+        "jq: error: $$a::b is not defined at <top-level>, line 1, column 1:\n    $$a::b\n    ^^^^^"
+    let lf_quote = LocFile.new(top, b"\"abc")
+    assert locate_error(lf_quote, lt_loc(1, 4), "syntax error, unexpected end of file, expecting QQSTRING_TEXT or QQSTRING_INTERP_START or QQSTRING_END") ==
+        "jq: error: syntax error, unexpected end of file, expecting QQSTRING_TEXT or QQSTRING_INTERP_START or QQSTRING_END at <top-level>, line 1, column 2:\n    \"abc\n     ^^^"
+}
+
+test "compile error collector ordering, count and summary" {
+    let lf = LocFile.from_str("<top-level>", "if\n")
+    let errs = CompileErrors.new()
+    assert errs.is_empty()
+    CompileErrors.report(mut errs, lf, lt_loc(2, 3), "syntax error, unexpected end of file")
+    assert errs.count() == 1
+    let first = CompileErrors.message(errs, 0) ?? ""
+    assert first == "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 3:\n    if\n      ^"
+    CompileErrors.report_unknown(mut errs, lf, "Top-level program not given (try \".\")")
+    CompileErrors.push_located(mut errs, lf, Location.unknown(), "other")
+    CompileErrors.push(mut errs, "jq: error: manual")
+    assert errs.count() == 4
+    assert (CompileErrors.message(errs, 1) ?? "") == "jq: error: Top-level program not given (try \".\")"
+    assert (CompileErrors.message(errs, 2) ?? "") == "jq: error: other"
+    assert (CompileErrors.message(errs, 3) ?? "") == "jq: error: manual"
+    assert CompileErrors.message(errs, 4).is_none()
+    assert CompileErrors.messages(errs).len() == 4
+    assert CompileErrors.messages(errs)[3] == "jq: error: manual"
+    assert errs.summary() == "jq: 4 compile errors"
+    assert summary_line(1) == "jq: 1 compile error"
+    assert summary_line(2) == "jq: 2 compile errors"
+    assert summary_line(0) == "jq: 0 compile error"
+}
