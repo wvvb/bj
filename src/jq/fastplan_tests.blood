@@ -690,3 +690,35 @@ test "fastplan number semantics and deepish arrays" {
     }
 }
 
+test "fastplan state reset and fallback" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
+        let c = fpt_compile("map(. * 2)")
+        assert c.is_ok()
+        let plan = recognize(c.program)
+        assert !plan.is_none()
+        let heap = bj.value.Heap.new()
+        let st = FastState.start(fpt_json(mut heap, "[1,2]"))
+        match st.next(plan, mut heap, c.program.consts) {
+            .Value(v) => assert bj.jq.ops.dump_compact(heap, v) == "[2,4]",
+            _ => assert false,
+        }
+        match st.next(plan, mut heap, c.program.consts) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        bj.value.Heap.reset(mut heap)
+        st.reset(fpt_json(mut heap, "[3]"))
+        match st.next(plan, mut heap, c.program.consts) {
+            .Value(v) => assert bj.jq.ops.dump_compact(heap, v) == "[6]",
+            _ => assert false,
+        }
+        match st.next(plan, mut heap, c.program.consts) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        let c2 = fpt_compile("try . catch 1")
+        assert c2.is_ok()
+        let p2 = recognize(c2.program)
+        assert p2.is_none()
+        let st2 = FastState.start(bj.value.Val.Null)
+        match st2.next(p2, mut heap, c2.program.consts) {
