@@ -152,3 +152,65 @@ Skipped from upstream copy: C fuzz harnesses `jq_fuzz_compile.c`,
 
 ### How the runners work
 
+- Every `.test` runner sources `setup`, which:
+  - computes `JQTESTDIR` (runner's directory) and `JQBASEDIR` (`$JQTESTDIR/..`);
+  - defaults `JQ=${JQ:-$JQBASEDIR/jq}`;
+  - exports `LC_ALL=C`, optionally wraps commands with Valgrind when
+    `ENABLE_VALGRIND` is set (off here);
+  - sets `mods=$JQTESTDIR/modules`;
+  - creates a temp dir `d` and cleans it on exit;
+  - honors `TRACE_TESTS` (`set -x`).
+- `jqtest`, `mantest`, `onigtest`, `manonigtest`, `base64test`, `uritest`,
+  `optionaltest` run:
+  `$JQ -L "$mods" --run-tests <test file>`.
+  `mantest` additionally sets `PAGER=less`; `manonigtest` uses
+  `$JQBASEDIR/tests/manonig.test`.
+- `utf8test` loops over lengths, checks `-rn`, `-nef`, `-jn`, `-Rse`
+  round-trips of multibyte UTF-8.
+- `shtest` exercises CLI/streaming/module/error/color/env/halt/timezone/
+  indentation/arg handling and invokes `tests/jq-f-test.sh` via PATH
+  (`PATH=$JQBASEDIR:$PATH`) and tests `tests/modules` relative `-L` paths
+  from `cd "$JQBASEDIR"`, plus `$HOME/.jq` module loading with
+  `modules/home1`/`modules/home2`, `JQ_COLORS`, `NO_COLOR`, `TZ`, and
+  `--debug-dump-disasm` constant folding.
+- `--run-tests` file format (see `src/jq_test.c` in upstream):
+  - comment/blank lines skipped (leading spaces/tabs allowed before `#`);
+  - normal test: line 1 = jq program, line 2 = JSON input, following
+    non-blank lines = expected JSON results (one per line) until blank/comment;
+  - failing-program tests: `%%FAIL` or `%%FAIL IGNORE MSG` marker line, then
+    program line, then optional expected error-message continuation lines until
+    blank/comment (`%%FAIL` compares concatenated expected message prefix;
+    `IGNORE MSG` checks compile failure only);
+  - `--run-tests` accepts test files, `--skip N`, `--take N`;
+  - each run also executes built-in state tests after file tests:
+    `run_jq_start_state_tests`, `run_jq_compile_args_tests`,
+    `run_jq_recompile_tests`, `run_jq_exhaust_and_reuse_tests`, and
+    `run_jq_pthread_tests` (non-Windows);
+  - output lines include `Test #N: '<program>' at line number L`,
+    failure messages, and summary `P of T tests passed (B malformed, S skipped)`;
+    exit 1 if any fail, exit 2 if `--skip` runs past EOF.
+
+### Staging in `scripts/run-upstream-tests.sh`
+
+Upstream runners assume the repo layout `$ROOT/tests/...` and a `jq`
+executable at `$ROOT/jq` for `jq-f-test.sh`. Our tests live in
+`tests/upstream/`. The script builds a temporary staging root with
+`$stage/tests/<entry>` symlinks to every `tests/upstream/*` entry and
+`$stage/jq` symlinked to the `JQ` binary, then runs each runner from
+`$stage`. Per-suite logs go to `target/upstream-logs/<suite>.log`. With the
+M0 stub, all 9 suites fail fast with exit 2 (expected). Pointing `JQ` at
+`.ref/jq-1.8.2` yields 9/9 PASS, confirming the harness wiring.
+
+## Verification gates
+
+- M0: `blood check`, `blood test`, `blood build -o jq`, `./jq --version`,
+  upstream runner reaches binary and fails cleanly with stub, reference
+  binary reports `jq-1.8.2`, `/tmp/jq-1.8.2` exists at tag.
+- M1–M2: differential tests vs `.ref/jq-1.8.2`; unit tests per module;
+  no regressions in upstream runners as they come online.
+- M3: all upstream suites exit 0 unchanged; `--run-tests` built-in tests
+  pass.
+- M4: benchmark harness with recorded before/after vs reference; no
+  behavior changes.
+- M5: opt-in flag tests; default paths unchanged; full upstream suite still
+  green.
