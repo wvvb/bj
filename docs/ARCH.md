@@ -961,3 +961,57 @@ plus `f_match_name_iter`) and the `builtin.jq` regex builtins built on it
   match) with identical results. Date/time builtins, `modulemeta` stderr
   diagnostics, and full CLI remain deferred as before.
 
+## Date/time builtins (M2c2b)
+
+Implemented all jq 1.8.2 date/time builtins (`now`, `gmtime`, `localtime`,
+`mktime`, `strftime`, `strflocaltime`, `strptime`) with exact port of
+`builtin.c` (`f_now/f_gmtime/f_localtime/f_mktime/f_strftime/f_strflocaltime/
+f_strptime`, `jv2tm`, `tm2jv`, `my_mktime`, `set_tm_wday`, `set_tm_yday`).
+User-approved libc boundary: platform time/locale calls live in a tiny C shim;
+all builtin semantics, field conversion, arrays and errors stay in Blood.
+
+- `vendor/time/bj_time.c` (platform `struct tm` hidden; eight int32 fields in
+  tm order = year-1900, mon, mday, hour, min, sec, wday, yday):
+  - `bj_time_setlocale()` calls `setlocale(LC_ALL, "")` (jq `main.c` startup).
+  - `bj_time_now()` uses `gettimeofday` (fallback `time(NULL)`), returning
+    epoch seconds with microsecond fraction.
+  - `bj_time_gmtime` / `bj_time_localtime` wrap `gmtime_r` / `localtime_r`,
+    returning success or range failure without leaking `struct tm`.
+  - `bj_time_mktime_utc` fills `struct tm`, runs jq's two-step UTC
+    normalization/mktime (`timegm`, with a portable `TZ=UTC` mktime fallback
+    for POSIX platforms lacking `timegm`), returns epoch seconds.
+  - `bj_time_format_utc` runs jv2tm UTC normalization, saves `TZ`, sets
+    `TZ=UTC` + `tzset()`, calls `strftime`, restores the original `TZ` (or
+    unsets it) + `tzset()`, and returns the byte count (or -1). This matches
+    jq's macOS timezone workaround for `%z`/`%Z`.
+  - `bj_time_format_local` fills `struct tm` with `tm_isdst = -1`, runs
+    `mktime` normalization, then local `strftime`.
+  - `bj_time_strptime` wraps `strptime` with sentinel `tm_wday=8/tm_yday=367`,
+    jq's exact failure rule (`*end != '\0' && !isspace(*end)`), macOS
+    unconditional `set_tm_wday`/`set_tm_yday` recomputation (conditional
+    sentinel path on other POSIX), and returns consumed byte offset or -1.
+  - Only libc is linked (no new shared dependencies); the only heap allocation
+    is the saved `TZ` string, freed on every success path.
+- `package.blood`: adds `vendor/time/bj_time.c` and eight `ffi.symbols`
+  entries (`bj_time_setlocale`, `bj_time_now`, `bj_time_gmtime`,
+  `bj_time_localtime`, `bj_time_mktime_utc`, `bj_time_format_utc`,
+  `bj_time_format_local`, `bj_time_strptime`); no raw libc symbols in Blood.
+- `src/ffi/time.blood`: `extern service Time` with the eight thin wrappers;
+  no `@repr(C)` structs needed (scalar/i64/f64 returns and caller slices).
+- `src/jq/time.blood` (`bj.jq.time`):
+  - `gmtime_val`/`localtime_val`: type errors (`gmtime() requires numeric
+    inputs` / `localtime() requires numeric inputs`), `time_t` truncation with
+    fractional `fsecs - floor(fsecs)` preserved in element 5 (including
+    negative values and NaN -> NaN element dumping as `null`), range failure
+    `error converting number of seconds since epoch to datetime`.
+  - `mktime_val`: array/parsed input errors, missing trailing fields default
+    0, non-number/NaN rejection, year subtracts 1900 before saturating
+    f64->i32 conversion, UTC timegm result with jq's `-1` -> `invalid gmtime
+    representation` and `-2` -> `mktime not supported on this platform` checks.
+  - `strftime_val` (`local` flag selects strflocaltime): number input first
+    runs gmtime/localtime, array input defers field parsing; format type is
+    checked before array fields (matching jq's error order), NUL-truncated
+    format bytes, `strlen(fmt)+100` buffer (no growth; overflow/timeout maps
+    to `<name>/1: unknown system failure`), exact parsed/format errors.
+    Number NaN reaches the parsed-datetime error after format check; infinite
+    number yields gmtime/localtime conversion failure first.
