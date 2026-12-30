@@ -3100,3 +3100,45 @@ priv fn eval_map_collect(
     .One(bj.value.array_finish(mut heap, ob))
 }
 
+priv fn eval_count_where(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    opt: bool,
+    pred: u32,
+) -> Out needs { bj.ffi.decnumber.DecNumber } {
+    let container = s.input
+    let ck = bj.value.kind(container)
+    if ck != .Array && ck != .Object {
+        if opt {
+            return .One(bj.value.num(0.0))
+        }
+        return .Err(cannot_iterate_val(mut heap, container))
+    }
+    let count: u64 = 0
+    let idx: u64 = 0
+    let looping = true
+    while looping {
+        let len = container_len(heap, container, ck)
+        if idx >= len {
+            looping = false
+        } else {
+            let elem = container_value(heap, container, ck, idx)
+            idx += 1
+            let pout = eval_expr(plan, mut s, mut heap, consts, pred, elem)
+            match pout {
+                .Fallback => return .Fallback,
+                .Err(x) => return .Err(x),
+                .Zero => {}
+                .One(pv) => {
+                    if bj.value.is_truthy(pv) {
+                        count += 1
+                    }
+                }
+            }
+        }
+    }
+    .One(bj.value.num(count.to_f64()))
+}
+
