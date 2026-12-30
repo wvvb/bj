@@ -1,0 +1,78 @@
+namespace bj.value
+
+priv fn vt_string(h: Heap, v: Val) -> str {
+    match (try string_to_str(h, v)) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn vt_token(h: Heap, v: Val) -> str needs { bj.ffi.decnumber.DecNumber } fails { ValueError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    format_number(h, v, mut out)?
+    out.to_str()?
+}
+
+priv fn vt_lit(mut h: Heap, lit: [u8]) -> Val needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    num_literal(mut h, lit)?
+}
+
+priv fn vt_nest(mut h: Heap, n: u64) -> Val {
+    let cur: Val = array_new(mut h)
+    let i: u64 = 0
+    while i < n {
+        let one: [Val; 1] = [cur]
+        cur = array_from_slice(mut h, one)
+        i += 1
+    }
+    cur
+}
+
+priv fn vt_build_object(mut h: Heap, n: u64, prefix: str) -> (Val, Vec<Val>) fails { ValueError } {
+    let ob = ObjectBuilder.new()
+    let keys = Vec.with_capacity<Val>(n)
+    let i: u64 = 0
+    while i < n {
+        let s = prefix.clone()
+        std.text.push_u64(mut s, i)
+        let k = string_from_str(mut h, s)
+        keys.push(k)
+        object_builder_set(mut ob, h, k, num(i.to_f64()))?
+        i += 1
+    }
+    let o = object_finish(mut h, ob)
+    (o, keys)
+}
+
+test "strings sanitize, preserve NUL, and borrow bytes" {
+    let h = Heap.new()
+    let s1 = string_from_str(mut h, "hello")
+    assert (string_len(h, s1) ?? 99u64) == 5u64
+    assert vt_string(h, s1) == "hello"
+    let s2 = string_from_bytes(mut h, b"a\x80b")
+    assert (string_len(h, s2) ?? 0u64) == 5u64
+    match string_bytes(h, s2) {
+        .Some(b) => assert b == b"a\xEF\xBF\xBDb",
+        .None => assert false,
+    }
+    assert (string_codepoint_len(h, s2) ?? 0u64) == 3u64
+    let s3 = string_from_bytes(mut h, b"a\x00b")
+    assert (string_len(h, s3) ?? 0u64) == 3u64
+    match string_bytes(h, s3) {
+        .Some(b) => assert b == b"a\x00b",
+        .None => assert false,
+    }
+    let s3s = vt_string(h, s3)
+    assert s3s.len() == 3
+    assert s3s.byte(0) == 'a'
+    assert s3s.byte(1) == 0
+    assert s3s.byte(2) == 'b'
+    let s4 = string_from_bytes(mut h, b"\xC0\xAF")
+    match string_bytes(h, s4) {
+        .Some(b) => assert b == b"\xEF\xBF\xBD\xEF\xBF\xBD",
+        .None => assert false,
+    }
+    assert string_bytes(h, null()).is_none()
+    assert string_len(h, num(1.0)).is_none()
+}
+
