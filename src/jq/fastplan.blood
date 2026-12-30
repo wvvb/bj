@@ -630,3 +630,67 @@ priv fn validate_map_func(p: bj.jq.bytecode.Program, fid: u64) -> bool {
             }
         }
         .None => return false,
+    }
+    if code_at(p, fid, 3) != OP_STOREV || code_at(p, fid, 4) != 0 {
+        return false
+    }
+    let cvar = code_at(p, fid, 5).to_u64()
+    if code_at(p, fid, 6) != OP_FORK {
+        return false
+    }
+    let exit_pc = 6 + 2 + code_at(p, fid, 7).to_u64()
+    if exit_pc != 17 {
+        return false
+    }
+    if code_at(p, fid, 8) != OP_EACH || code_at(p, fid, 9) != OP_CALL_JQ {
+        return false
+    }
+    if code_at(p, fid, 10) != 0 {
+        return false
+    }
+    match resolve_target(p, fid, code_at(p, fid, 11), code_at(p, fid, 12)) {
+        .Some(.Param { owner, idx }) => {
+            if owner != fid || idx != 0 {
+                return false
+            }
+        }
+        _ => return false,
+    }
+    if code_at(p, fid, 13) != OP_APPEND || code_at(p, fid, 14) != 0 || code_at(p, fid, 15).to_u64() != cvar {
+        return false
+    }
+    if code_at(p, fid, 16) != OP_BACKTRACK {
+        return false
+    }
+    if code_at(p, fid, 17) != OP_LOADVN || code_at(p, fid, 18) != 0 || code_at(p, fid, 19).to_u64() != cvar {
+        return false
+    }
+    code_at(p, fid, 20) == OP_RET
+}
+
+priv fn validate_select_func(p: bj.jq.bytecode.Program, fid: u64) -> bool {
+    if func_params_len(p, fid) != 1 || func_nclosures(p, fid) != 1 {
+        return false
+    }
+    if code_len(p, fid) != 19 {
+        return false
+    }
+    if code_at(p, fid, 0) != OP_DUP || code_at(p, fid, 1) != OP_SUBEXP_BEGIN {
+        return false
+    }
+    if code_at(p, fid, 2) != OP_CALL_JQ || code_at(p, fid, 3) != 0 {
+        return false
+    }
+    match resolve_target(p, fid, code_at(p, fid, 4), code_at(p, fid, 5)) {
+        .Some(.Param { owner, idx }) => {
+            if owner != fid || idx != 0 {
+                return false
+            }
+        }
+        _ => return false,
+    }
+    if code_at(p, fid, 6) != OP_SUBEXP_END || code_at(p, fid, 7) != OP_POP {
+        return false
+    }
+    if code_at(p, fid, 8) != OP_JUMP_F {
+        return false
