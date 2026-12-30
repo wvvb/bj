@@ -193,3 +193,49 @@ priv fn fpt_plan(src: str) -> FastPlan needs { bj.ffi.decnumber.DecNumber, std.s
     recognize(c.program)
 }
 
+test "fastplan recognizes expression shapes" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
+        let p = fpt_plan(".")
+        match p.kind {
+            .Single { expr } => match p.exprs.get_cloned(expr.to_u64()) {
+                .Some(.Identity) => assert true,
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let p2 = fpt_plan("42")
+        match p2.kind {
+            .Single { expr } => match p2.exprs.get_cloned(expr.to_u64()) {
+                .Some(.Const { .. }) => assert true,
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let p3 = fpt_plan(".a.b?")
+        match p3.kind {
+            .Single { expr } => match p3.exprs.get_cloned(expr.to_u64()) {
+                .Some(.FieldStr { base, opt, slot: _, .. }) => {
+                    assert opt
+                    match p3.exprs.get_cloned(base.to_u64()) {
+                        .Some(.FieldStr { opt: inner_opt, .. }) => assert !inner_opt,
+                        _ => assert false,
+                    }
+                }
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let p4 = fpt_plan(".a?.b")
+        match p4.kind {
+            .Single { expr } => match p4.exprs.get_cloned(expr.to_u64()) {
+                .Some(.FieldStr { base, opt, .. }) => {
+                    assert !opt
+                    match p4.exprs.get_cloned(base.to_u64()) {
+                        .Some(.FieldStr { opt: inner_opt, .. }) => assert inner_opt,
+                        _ => assert false,
+                    }
+                }
+                _ => assert false,
+            },
+            _ => assert false,
+        }
