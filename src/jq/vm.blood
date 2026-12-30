@@ -846,3 +846,59 @@ priv fn make_closure(mut vm: Vm, level: u32, raw_idx: u32) -> Closure {
     }
 }
 
+/// Port of `frame_push`: creates argument closures relative to the current
+/// `curr_frame`, initializes locals to null, and switches `curr_frame`.
+@overflow(wrap)
+priv fn frame_push(
+    mut vm: Vm,
+    callee: Closure,
+    arg_func: u64,
+    arg_pc: u64,
+    nargs: u64,
+    retdata: u64,
+    retaddr: u64,
+) -> bool {
+    if callee.func.to_u64() >= vm.cache.func_base.len() {
+        return false
+    }
+    if nargs > 4096 {
+        return false
+    }
+    let nlocals = cache_nlocals(vm.cache, callee.func.to_u64())
+    if nlocals > 1000000 {
+        return false
+    }
+    let closures_off = vm.frame_closures.len().to_u32()
+    let vars_off = vm.frame_vars.len().to_u32()
+    let i: u64 = 0
+    while i < nargs {
+        let lraw = cache_code(vm.cache, arg_func, arg_pc + i * 2)
+        let iraw = cache_code(vm.cache, arg_func, arg_pc + i * 2 + 1)
+        let cl = make_closure(mut vm, lraw.to_u32(), iraw.to_u32())
+        vm.frame_closures.push(cl)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < nlocals {
+        vm.frame_vars.push(bj.value.Val.Null)
+        j += 1
+    }
+    let prev_frame = vm.curr_frame
+    let seq = vm.phys_count
+    vm.phys_count = seq + 1
+    vm.frames.push(FrameSlot {
+        seq,
+        prev: prev_frame,
+        env: callee.env,
+        retdata: retdata.to_u32(),
+        retaddr: retaddr.to_u32(),
+        func: callee.func,
+        nclosures: nargs.to_u32(),
+        nlocals: nlocals.to_u32(),
+        closures_off,
+        vars_off,
+    })
+    vm.curr_frame = (vm.frames.len() - 1).to_u32()
+    true
+}
+
