@@ -128,3 +128,63 @@ priv fn binop_out(mut h: bj.value.Heap, r: Result<bj.value.Val, str>) -> NativeO
     }
 }
 
+priv fn copy_and_nul(h: bj.value.Heap, v: bj.value.Val) -> (std.bytes.Bytes, bool) {
+    let out = std.bytes.Bytes.new()
+    let has_nul = false
+    match bj.value.string_bytes(h, v) {
+        .Some(b) => {
+            let i: u64 = 0
+            while i < b.len() {
+                if b[i] == 0 {
+                    has_nul = true
+                }
+                out.push_byte(b[i])
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    (out, has_nul)
+}
+
+priv fn bytes_eq_str(b: [u8], s: str) -> bool {
+    if b.len() != s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != s.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Port of `jv_parse_sized` error formatting: parse exactly one JSON value
+/// and append ` (while parsing '<source>')` to any error message (source
+/// printed up to its first NUL, like C `%.*s`).
+priv fn parse_json_sized(
+    mut h: bj.value.Heap,
+    source: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let srcb = std.bytes.Bytes.new()
+    let nul_at: u64 = 0
+    let seen_nul = false
+    match bj.value.string_bytes(h, source) {
+        .Some(b) => {
+            let i: u64 = 0
+            while i < b.len() {
+                if !seen_nul && b[i] == 0 {
+                    nul_at = i
+                    seen_nul = true
+                }
+                srcb.push_byte(b[i])
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    let display_len = if seen_nul { nul_at } else { srcb.len() }
+    let display = std.text.from_utf8_lossy(srcb.view_of()[0..display_len])
+
