@@ -1,0 +1,54 @@
+namespace bj.ffi.onig
+
+test "onig compiles and matches UTF-8 Perl_NG regex" {
+    provide { Onig } {
+        let pattern = "(h[a-z]+)o"
+        let subject = "say hello wörld"
+        let einfo = ErrorInfo { enc: 0, par: 0, par_end: 0 }
+        let rc: i32 = 0
+        let compiled = Onig.bj_onig_compile(pattern, 0, mut rc, mut einfo)
+        assert rc == 0
+        assert compiled.is_some()
+        let regex = compiled ?? std.ffi.MutPtr.null<u8>()
+
+        let rg = empty_region()
+        Onig.bj_onig_region_init(mut rg)
+        let pos = Onig.bj_onig_search(regex, subject, 0, mut rg)
+        assert pos == 4
+        assert rg.num_regs >= 2
+        let miss_subject = "nothing here"
+        let miss = Onig.bj_onig_search(regex, miss_subject, 0, mut rg)
+        assert miss == -1
+        Onig.bj_onig_region_free(mut rg)
+        Onig.onig_free(regex)
+    }
+}
+
+test "invalid regex reports a compile error" {
+    provide { Onig } {
+        let einfo = ErrorInfo { enc: 0, par: 0, par_end: 0 }
+        let rc: i32 = 0
+        let compiled = Onig.bj_onig_compile("(", 0, mut rc, mut einfo)
+        assert compiled.is_none()
+        assert rc < 0
+        let buf: [u8; 128] = [0; 128]
+        let n = Onig.bj_onig_error_message(rc, einfo, mut buf)
+        assert n > 0
+    }
+}
+
+test "onig reports its version" {
+    provide { Onig } {
+        let v = Onig.onig_version().to_str()?
+        assert v == "6.9.10"
+    }
+}
+
+priv fn ot_u32_le(bytes: [u8], off: u64) -> u64 {
+    let b0 = bytes[off].to_u64()
+    let b1 = bytes[off + 1].to_u64()
+    let b2 = bytes[off + 2].to_u64()
+    let b3 = bytes[off + 3].to_u64()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
