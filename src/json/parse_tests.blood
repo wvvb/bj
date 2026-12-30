@@ -612,3 +612,81 @@ test "parser streaming events match jq" {
     }
 }
 
+test "parser streaming across chunk boundaries" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let p = Parser.new_with_flags(bj.json.PARSE_STREAMING)
+        let out = std.bytes.Bytes.new()
+        let input = b"{\"a\":[1,{\"b\":2}],\"c\":3}"
+        let i: u64 = 0
+        while i < input.len() {
+            p.feed(input[i..i + 1])
+            let looping = true
+            while looping {
+                match p.next(mut h) {
+                    .Value(v) => {
+                        dump(h, v, PrintOptions.compact(), mut out)?
+                        out.push_byte('\n')
+                    }
+                    .NeedMore => { looping = false }
+                    .Eof => { looping = false }
+                    .Error(_) => assert false,
+                }
+            }
+            i += 1
+        }
+        p.finish()
+        let looping = true
+        while looping {
+            match p.next(mut h) {
+                .Value(v) => {
+                    dump(h, v, PrintOptions.compact(), mut out)?
+                    out.push_byte('\n')
+                }
+                .NeedMore => assert false,
+                .Eof => { looping = false }
+                .Error(_) => assert false,
+            }
+        }
+        assert out.view_of() ==
+            b"[[\"a\",0],1]\n[[\"a\",1,\"b\"],2]\n[[\"a\",1,\"b\"]]\n[[\"a\",1]]\n[[\"c\"],3]\n[[\"c\"]]\n"
+    }
+}
+
+test "parser stream-errors events match jq" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let flags = bj.json.PARSE_STREAMING | bj.json.PARSE_STREAM_ERRORS
+        assert pt_run_all(mut h, b"[", flags)?.view_of() ==
+            b"[\"Unfinished JSON term at EOF at line 1, column 1\",[0]]\n"
+        assert pt_run_all(mut h, b"{\"a\":1,\"b\"", flags)?.view_of() ==
+            b"[[\"a\"],1]\n[\"Unfinished JSON term at EOF at line 1, column 10\",[null]]\n"
+        assert pt_run_all(mut h, b"[1,]", flags)?.view_of() ==
+            b"[[0],1]\n[\"Expected another array element at line 1, column 4\",[1]]\n"
+        assert pt_run_all(mut h, b"1 x", flags)?.view_of() ==
+            b"[[],1]\n[\"Invalid numeric literal at EOF at line 1, column 3\",[]]\n"
+        assert pt_run_all(mut h, b"[1,]xxxx\n[2]\n", flags)?.view_of() ==
+            b"[[0],1]\n[\"Expected another array element at line 1, column 4\",[1]]\n"
+        assert pt_run_all(mut h, b"{\"a\":}", flags)?.view_of() ==
+            b"[\"Missing value in key:value pair at line 1, column 6\",[\"a\"]]\n"
+        assert pt_run_all(mut h, b"[1 2]", flags)?.view_of() ==
+            b"[\"Expected separator between values at line 1, column 5\",[0]]\n"
+        assert pt_run_all(mut h, b"\"abc", flags)?.view_of() ==
+            b"[\"Unfinished string at EOF at line 1, column 4\",[]]\n"
+        assert pt_run_all(mut h, b"tru", flags)?.view_of() ==
+            b"[\"Invalid literal at EOF at line 1, column 3\",[]]\n"
+        assert pt_run_all(mut h, b"1e", flags)?.view_of() ==
+            b"[\"Invalid numeric literal at EOF at line 1, column 2\",[]]\n"
+        assert pt_run_all(mut h, b"{\"a\":[1,2", flags)?.view_of() ==
+            b"[[\"a\",0],1]\n[\"Unfinished JSON term at EOF at line 1, column 9\",[\"a\",1]]\n"
+        let p = Parser.new_with_flags(flags)
+        p.feed(b"[1,]")
+        match p.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"[[0],1]"
+            }
+            _ => assert false,
+        }
+        match p.next(mut h) {
