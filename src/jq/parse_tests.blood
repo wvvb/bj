@@ -1,0 +1,71 @@
+namespace bj.jq.parse
+
+priv fn pt_result_errors(r: ParseResult) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let out = ""
+    let i: u64 = 0
+    while i < r.errors.count() {
+        if i > 0 {
+            out.push("\n")
+        }
+        let m = match r.errors.message(i) {
+            .Some(x) => x,
+            .None => "",
+        }
+        out.push(m)
+        i += 1
+    }
+    out
+}
+
+priv fn pt_errors(src: str) -> str needs { bj.ffi.decnumber.DecNumber } {
+    pt_result_errors(parse_str(src, "<top-level>"))
+}
+
+priv fn pt_fp_block(
+    a: bj.jq.ir.IrArena,
+    pool: bj.jq.ops.ConstPool,
+    b: bj.jq.ir.Block,
+    mut out: str,
+    indent: str,
+) needs { bj.ffi.decnumber.DecNumber } {
+    let cur = b.first
+    while cur != bj.jq.ir.NONE {
+        out.push(indent)
+        out.push(bj.jq.ir.op_name(bj.jq.ir.inst_op(a, cur)))
+        match bj.jq.ir.inst_constant(a, cur) {
+            .Some(slot) => {
+                out.push(" ")
+                out.push(pool.dump_compact(slot) ?? "?")
+            }
+            .None => {}
+        }
+        let sym = bj.jq.ir.inst_symbol(a, cur)
+        if sym.len() > 0 {
+            out.push(" #")
+            out.push(sym)
+        }
+        if bj.jq.ir.inst_nformals(a, cur) >= 0 {
+            out.push(" nf=")
+            std.text.push_i64(mut out, bj.jq.ir.inst_nformals(a, cur).to_i64())
+        }
+        if bj.jq.ir.inst_nactuals(a, cur) >= 0 {
+            out.push(" na=")
+            std.text.push_i64(mut out, bj.jq.ir.inst_nactuals(a, cur).to_i64())
+        }
+        out.push("\n")
+        let arg = bj.jq.ir.inst_arglist(a, cur)
+        if arg.first != bj.jq.ir.NONE {
+            out.push(indent)
+            out.push("ARGS\n")
+            pt_fp_block(a, pool, arg, mut out, "${indent}  ")
+        }
+        let sub = bj.jq.ir.inst_subfn(a, cur)
+        if sub.first != bj.jq.ir.NONE {
+            out.push(indent)
+            out.push("SUB\n")
+            pt_fp_block(a, pool, sub, mut out, "${indent}  ")
+        }
+        cur = bj.jq.ir.inst_next(a, cur)
+    }
+}
+
