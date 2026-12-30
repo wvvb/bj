@@ -71,3 +71,82 @@ for x in valid:
         valid_unique.append(x)
 valid = valid_unique
 
+# ---------------- printer modes ----------------
+# (name, ref args, Blood PrintOptions field literal or constructor expr)
+modes = [
+    ("compact", ["-c", "."],
+     "bj.json.PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: false, ascii_only: false }"),
+]
+modes.append(("pretty2", ["--indent", "2", "."],
+              "bj.json.PrintOptions { pretty: true, indent: 2, tab: false, sort_keys: false, ascii_only: false }"))
+for n in range(8):
+    modes.append((f"indent{n}", ["--indent", str(n), "."],
+                  f"bj.json.PrintOptions {{ pretty: true, indent: {n}, tab: false, sort_keys: false, ascii_only: false }}"))
+modes.extend([
+    ("tab", ["--tab", "."],
+     "bj.json.PrintOptions.tabbed()"),
+    ("indent-1", ["--indent", "-1", "."],
+     "bj.json.PrintOptions.from_indent(-1)"),
+    ("compact-sort", ["-c", "-S", "."],
+     "bj.json.PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: false }"),
+    ("pretty2-sort", ["--indent", "2", "-S", "."],
+     "bj.json.PrintOptions { pretty: true, indent: 2, tab: false, sort_keys: true, ascii_only: false }"),
+    ("compact-ascii", ["-c", "-a", "."],
+     "bj.json.PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: false, ascii_only: true }"),
+    ("pretty2-ascii", ["--indent", "2", "-a", "."],
+     "bj.json.PrintOptions { pretty: true, indent: 2, tab: false, sort_keys: false, ascii_only: true }"),
+    ("compact-sort-ascii", ["-c", "-S", "-a", "."],
+     "bj.json.PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: true }"),
+    ("pretty3-sort-ascii", ["--indent", "3", "-S", "-a", "."],
+     "bj.json.PrintOptions { pretty: true, indent: 3, tab: false, sort_keys: true, ascii_only: true }"),
+    ("tab-sort", ["--tab", "-S", "."],
+     "bj.json.PrintOptions { pretty: true, indent: 0, tab: true, sort_keys: true, ascii_only: false }"),
+])
+MODE_COUNT = len(modes)
+
+def hx(b):
+    return b.hex() if b else "-"
+
+valid_lines = []
+for inp in valid:
+    outs = []
+    for name, args, _ in modes:
+        rc, out, err = run_ref(args, inp)
+        if rc != 0 or err:
+            raise SystemExit(f"valid input {inp!r} failed mode {name}: rc={rc} err={err!r}")
+        outs.append(hx(out))
+    valid_lines.append(hx(inp) + " " + " ".join(outs))
+
+# ---------------- invalid corpus inputs ----------------
+invalid = [
+    # BOM failures / malformed prefix
+    b"\xef\xbb1", b"\xef1", b"\xef\xbb\xbf\xef\xbb\xbf1",
+    b"\xef\xbb\xbf \xef\xbb\xbf1",
+    # token/literal forms
+    b"\x00", b" \x00", b"true\x00", b"nu\x00ll", b"tru", b"fals",
+    b"nul", b"nullx", b"truex", b"falsex", b"'x'", b"'", b"t", b"f", b"n",
+    # numeric rejections
+    b"1e", b"1e+", b"1e-", b"-", b"+", b".", b"NaN1", b"NaN10",
+    b"1..2", b"1.2.3", b"0x10", b"1_0", b"1a", b"1e+2.3", b"01x",
+    # values before error / top-level separators
+    b"1 x", b"1,2", b"1]", b"1}", b"1:", b"1[", b"1 2 x",
+    # structure errors
+    b"[", b"{", b"]", b"}", b"[]]", b"{}}", b"[}", b"{]", b"[1,]",
+    b"[1", b"[1,2", b'{"a":1,}', b'{"a":}', b'{"a"', b'{"a":',
+    b'{"a":1', b'{"a",}', b'{"a":1:}', b'{"a"::1}', b'{"a":1 "b":2}',
+    b'{"a":1,2}', b'{"a"}', b"[1 2]", b"[1,2 3]", b'{"a":1,"b":2,}',
+    b"{,}", b'{"a":1}}', b"[[[]]", b'{"a":[1,2}', b'{"a":1]', b"[1}",
+    b'{"a":[}', b"[1:2]", b'{"a" 1}', b"[1,2,3]]", b'{"a":1,"b"}',
+    b'{"a":1,"b":}', b'{"a":1,"b":2}}',
+    # string errors
+    b'"a\x01b"', b'"a\x00b"', b'"a\nb"', b'"a\\q"', b'"a\\u12"',
+    b'"a\\u12g4"', b'"\\uD800"', b'"\\uD800\\u0041"',
+    b'"\\uD800\\uZZZZ"', b'"\\uD800\\u12"', b'"abc', b'"abc\\',
+    b'"ab\ncd', b'"a\\', b'"a\x1fb"', b'"abc\x00"',
+    b'"\\uD800\\uDC00x"',  # valid pair actually; moved below if valid
+    # whitespace / UTF-8 column handling
+    b"\x0c1", b"\x0b1", b"1\x0c2", b"[1\x0c,2]", b"[\xc2\xa01]",
+    # newline/CR/tab error positions
+    b"1e\n", b"[\n1 2]", b"1e\r", b"1e\t", b"\n\n  x",
+    b'"\xc3\xa9" x',
+]
