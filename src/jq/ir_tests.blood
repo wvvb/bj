@@ -125,3 +125,72 @@ test "arena allocation and block append, join, take, take_last" {
     assert block_is_noop(tb)
 }
 
+test "constant blocks, pushk_under and subexp folding" {
+    let pool = bj.jq.ops.ConstPool.new()
+    let sid = pool.add_string(b"hello")
+    let a = IrArena.new()
+    let c = gen_const(mut a, sid)
+    assert block_is_const(a, c)
+    assert block_const_id(a, c) is .Some(_)
+    assert block_const_kind(a, pool, c) is .Some(_)
+    assert block_const(a, pool, c) is .Some(_)
+    let err = gen_error(mut a, sid)
+    assert inst_op(a, err.first) == .Errork
+    assert !block_is_const(a, err)
+    assert inst_constant(a, err.first) is .Some(_)
+    let pk = gen_op_pushk_under(mut a, sid)
+    assert block_is_const(a, pk)
+    assert inst_op(a, pk.first) == .PushkUnder
+    let plain = gen_op_simple(mut a, .Dup)
+    assert !block_is_const(a, plain)
+    assert block_const_id(a, plain).is_none()
+    assert block_const(a, pool, plain).is_none()
+    assert block_const_kind(a, pool, plain).is_none()
+
+    let sub_noop = gen_subexp(mut a, gen_noop())
+    assert inst_op(a, sub_noop.first) == .Dup
+    let sub_const = gen_subexp(mut a, c)
+    assert block_is_single(sub_const)
+    assert inst_op(a, sub_const.first) == .PushkUnder
+    assert inst_constant(a, sub_const.first) is .Some(_)
+    let two = block_join(mut a, gen_op_simple(mut a, .Dup), gen_op_simple(mut a, .Pop))
+    let sub_exp = gen_subexp(mut a, two)
+    assert inst_op(a, sub_exp.first) == .SubexpBegin
+    assert inst_op(a, sub_exp.last) == .SubexpEnd
+    assert block_len(a, sub_exp) == 4
+
+    let k = gen_const(mut a, sid)
+    let v = gen_const(mut a, sid)
+    let dp = gen_dictpair(mut a, k, v)
+    assert inst_op(a, dp.first) == .PushkUnder
+    assert inst_op(a, dp.last) == .Insert
+    assert block_len(a, dp) == 3
+}
+
+test "binding generators, targets, location propagation and gen_both" {
+    let pool = bj.jq.ops.ConstPool.new()
+    let sid = pool.add_string(b"v")
+    let a = IrArena.new()
+    let u = gen_op_unbound(mut a, .Storev, "x")
+    let uid = u.first
+    assert inst_symbol(a, uid) == "x"
+    assert inst_any_unbound(a, uid) == 1
+    assert inst_bound_by(a, uid) == NONE
+    let fresh = gen_op_var_fresh(mut a, .Storev, "y")
+    assert inst_bound_by(a, fresh.first) == fresh.first
+    assert inst_any_unbound(a, fresh.first) == 1
+    assert inst_symbol(a, fresh.first) == "y"
+    let bound = gen_op_bound(mut a, .Loadv, fresh)
+    assert inst_bound_by(a, bound.first) == fresh.first
+    assert inst_any_unbound(a, bound.first) == 0
+    assert inst_symbol(a, bound.first) == "y"
+
+    let tgt = block_join(mut a, gen_op_simple(mut a, .Dup), gen_op_simple(mut a, .Pop))
+    let br = gen_op_target(mut a, .Jump, tgt)
+    assert inst_target(a, br.first) == tgt.last
+    let later = gen_op_targetlater(mut a, .Fork)
+    assert inst_target(a, later.first) == NONE
+    let newt = gen_op_simple(mut a, .Ret)
+    inst_set_target(mut a, br, newt)
+    assert inst_target(a, br.first) == newt.first
+
