@@ -1,0 +1,64 @@
+/// Source files, byte locations and jq 1.8.2 `locfile.c` error formatting.
+///
+/// Public API (namespace `bj.jq.locfile`):
+/// * `Location` (`start`, `end` byte offsets, `Location.unknown()` = (-1,-1)).
+/// * `LocFile.new(fname, source)`, `LocFile.from_str(fname, source)`,
+///   `source_bytes(lf)`, `line_count(lf)`, `get_line(lf, pos)` (0-based line
+///   index, matching `locfile_get_line`).
+/// * `locate(lf, loc, msg)`: exact `locfile_locate` formatting. `msg` is the
+///   already-formatted first line (`jq: error: ...` for known locations, as
+///   jq's own callers pass); an unknown location prepends `jq: error: `.
+/// * `locate_error(lf, loc, msg)`: convenience for parser/compiler messages
+///   that always prepends `jq: error: ` (including unknown locations).
+/// * `CompileErrors`: ordered collector of formatted messages (each string
+///   has no trailing newline, matching the `jq_report_error` callback
+///   payload). The final `jq: N compile error(s)` line is separate via
+///   `summary()`.
+namespace bj.jq.locfile
+
+/// A byte-offset span in a `LocFile`. `start == -1` means unknown.
+@derive(Copy, Eq, Show)
+pub struct Location {
+    pub start: i64
+    pub end: i64
+}
+
+/// The sentinel location used for compiler-generated messages.
+pub fn Location.unknown() -> Location {
+    Location { start: -1, end: -1 }
+}
+
+/// True when this is the unknown (-1,-1) location (jq checks `start == -1`).
+pub fn Location.is_unknown(loc: Location) -> bool {
+    loc.start == -1
+}
+
+/// A source file: name, raw bytes and jq's line-start table.
+pub struct LocFile {
+    pub fname: str,
+    source: std.bytes.Bytes,
+    /// `linemap`: one entry per real line start plus the virtual
+    /// `length + 1` sentinel at index `nlines`.
+    line_starts: Vec<u64>,
+    nlines: u64,
+}
+
+/// Builds a locfile from raw bytes (jq's `locfile_init`).
+pub fn LocFile.new(fname: str, source: [u8]) -> LocFile {
+    let data = std.bytes.Bytes.with_capacity(source.len())
+    data.push_bytes(source)
+    let starts = Vec.new<u64>()
+    starts.push(0)
+    let i: u64 = 0
+    let len = source.len()
+    while i < len {
+        if source[i] == '\n' {
+            starts.push(i + 1)
+        }
+        i += 1
+    }
+    let nlines = starts.len()
+    starts.push(len + 1)
+    LocFile { fname: fname.clone(), source: data, line_starts: starts, nlines }
+}
+
