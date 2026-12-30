@@ -372,3 +372,79 @@ priv fn named_arity_error(which: str) -> CliError {
     die_error(s)
 }
 
+priv struct BadFileContext {
+    which: str,
+    name: str,
+    path: str,
+}
+
+priv fn bad_file_error(ctx: BadFileContext, inner: str) -> CliError {
+    let s = "jq: Bad JSON in --"
+    s.push(ctx.which)
+    s.push(" ")
+    s.push(ctx.name)
+    s.push(" ")
+    s.push(ctx.path)
+    s.push(": ")
+    s.push(inner)
+    s.push("\n")
+    CliError { message: s, exit_code: 2 }
+}
+
+// strtol(..., 10) acceptance with main.c's leading-isspace rejection and
+// -1..7 range. Every rejection uses the same jq diagnostic.
+priv fn parse_indent_value(s: str) -> Option<i64> {
+    let n = s.len()
+    if n == 0 {
+        return .None
+    }
+    let first = s.byte(0)
+    if first == ' ' || first == '\t' || first == '\n' || first == '\r' ||
+        first == '\x0b' || first == '\x0c' {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    if first == '+' || first == '-' {
+        neg = first == '-'
+        i = 1
+    }
+    if i >= n {
+        return .None
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        digits += 1
+        if acc <= 8 {
+            acc = acc * 10 + (c - '0').to_u64()
+            if acc > 8 {
+                acc = 9
+            }
+        } else {
+            acc = 9
+        }
+        i += 1
+    }
+    if digits == 0 {
+        return .None
+    }
+    if neg {
+        if acc == 0 {
+            return .Some(0)
+        }
+        if acc == 1 {
+            return .Some(-1)
+        }
+        return .None
+    }
+    if acc <= 7 {
+        return .Some(acc.to_i64())
+    }
+    .None
+}
+
