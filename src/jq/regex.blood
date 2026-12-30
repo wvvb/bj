@@ -1,0 +1,60 @@
+/// jq 1.8.2 Oniguruma-backed regex builtin `_match_impl/3` (`builtin.c`
+/// `f_match`). Implements `match`/`test`/`capture`/`scan`/`splits`/`sub`/
+/// `gsub` through `builtin.jq`.
+///
+/// `RegexCache` keeps up to 64 compiled regexes keyed by pattern bytes plus
+/// Oniguruma options (global is a loop flag, not part of the compiled regex),
+/// with LRU eviction, cached decoded capture names and one reusable region.
+/// `match_impl_cached` is the VM path; `match_impl` keeps the original
+/// stateless API by using a temporary cache that it clears before returning.
+namespace bj.jq.regex
+
+// Oniguruma option bits (oniguruma.h) used by jq f_match.
+priv const ONIG_OPTION_IGNORECASE: u32 = 1
+priv const ONIG_OPTION_EXTEND: u32 = 2
+priv const ONIG_OPTION_MULTILINE: u32 = 4
+priv const ONIG_OPTION_SINGLELINE: u32 = 8
+priv const ONIG_OPTION_FIND_LONGEST: u32 = 16
+priv const ONIG_OPTION_FIND_NOT_EMPTY: u32 = 32
+priv const ONIG_OPTION_CAPTURE_GROUP: u32 = 256
+priv const CACHE_CAP: u64 = 64
+
+@derive(Copy)
+priv struct ModifierOpts {
+    options: u32
+    global: bool
+}
+
+priv struct Keys {
+    offset: bj.value.Val
+    length: bj.value.Val
+    string: bj.value.Val
+    captures: bj.value.Val
+    name: bj.value.Val
+}
+
+@derive(Copy)
+priv struct CpCursor {
+    byte_pos: u64
+    cp_pos: u64
+}
+
+priv struct CachedRegex {
+    pattern: str
+    options: u32
+    regex: std.ffi.MutPtr<u8>
+    group_slots: u64
+    has_names: bool
+    names: Vec<str>
+    stamp: u64
+}
+
+/// Per-VM compiled-regex LRU cache. Entries store pattern/name text
+/// independent of the document heap so the cache survives `Heap.reset`.
+pub struct RegexCache {
+    entries: Vec<CachedRegex>,
+    rg: bj.ffi.onig.Region,
+    region_ready: bool,
+    clock: u64,
+}
+
