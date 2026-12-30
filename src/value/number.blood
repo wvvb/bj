@@ -139,3 +139,57 @@ priv fn scan_plain_literal(bytes: [u8]) -> PlainScan {
     PlainScan { kind: 3, neg, mag: 0 }
 }
 
+priv fn parse_fast_decimal(bytes: [u8]) -> Option<f64> {
+    match (try std.num.parse_f64_bytes(bytes)) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+}
+
+/// Parses a numeric literal with jq 1.8.2 / decNumberFromString semantics.
+/// Bare NaN (and sNaN) are normalized to a native NaN value; NaN payloads,
+/// whitespace, NUL bytes and malformed literals fail `InvalidNumber`. Finite
+/// literals and infinities preserve their exact decimal coefficient/exponent.
+pub fn num_literal(mut h: Heap, bytes: [u8]) -> Val needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    let len = bytes.len()
+    if len == 0 || len > 999999999 {
+        fail ValueError.InvalidNumber
+    }
+    let scan = scan_plain_literal(bytes)
+    if scan.kind == 1 {
+        let bits: u8 = if scan.neg { DECNEG } else { 0 }
+        let raw_off = h.dec_raw.len()
+        h.dec_raw.push_bytes(bytes)
+        h.dec_meta.push(DecMeta {
+            off: 0,
+            raw_off,
+            val: scan.mag,
+            raw_len: len.to_u32(),
+            words: 0,
+            bits,
+            flags: DF_RAW | DF_FAST_INT,
+        })
+        return Val.Dec(h.dec_meta.len() - 1)
+    }
+    if scan.kind == 2 {
+        match parse_fast_decimal(bytes) {
+            .Some(x) => {
+                let bits: u8 = if scan.neg { DECNEG } else { 0 }
+                let raw_off = h.dec_raw.len()
+                h.dec_raw.push_bytes(bytes)
+                h.dec_meta.push(DecMeta {
+                    off: 0,
+                    raw_off,
+                    val: std.f64.to_bits(x),
+                    raw_len: len.to_u32(),
+                    words: 0,
+                    bits,
+                    flags: DF_RAW | DF_HAS_F64,
+                })
+                return Val.Dec(h.dec_meta.len() - 1)
+            }
+            .None => {}
+        }
+    }
+    let max_units = (len + 2) / 3
+    if max_units < 1 {
