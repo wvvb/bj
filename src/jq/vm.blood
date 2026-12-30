@@ -1730,3 +1730,68 @@ pub fn Vm.next(
                         pc += 1
                         let v = materialize(mut vm, mut heap, op_func, imm) ?? bj.value.Val.Null
                         set_error(mut vm, v)
+                        Flow.Backtrack
+                    }
+                    OP_LOADK => {
+                        let imm = code_at(vm.cache, base, flen, pc).to_u64()
+                        pc += 1
+                        let v = materialize(mut vm, mut heap, op_func, imm) ?? bj.value.Val.Null
+                        if stack_top_physical(vm) {
+                            let li = vm.data_stack.len() - 1
+                            vm.data_stack[li].val = v
+                        } else {
+                            let _ = stack_pop(mut vm)
+                            stack_push(mut vm, v)
+                        }
+                        Flow.Continue
+                    }
+                    OP_GENLABEL => {
+                        let old_label = vm.next_label
+                        if vm.next_label < 0xFFFFFFFFFFFFFFFF {
+                            vm.next_label += 1
+                        }
+                        let ob = bj.value.ObjectBuilder.new()
+                        let key = bj.value.string_from_str(mut heap, "__jq")
+                        let lv = bj.value.Val.Num(old_label.to_f64())
+                        match (try bj.value.object_builder_set(mut ob, heap, key, lv)) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                        let obj = bj.value.object_finish(mut heap, ob)
+                        stack_push(mut vm, obj)
+                        Flow.Continue
+                    }
+                    OP_DUP => {
+                        if stack_top_physical(vm) {
+                            let v = vm.data_stack[vm.data_stack.len() - 1].val
+                            stack_push(mut vm, v)
+                        } else {
+                            let v = stack_pop(mut vm)
+                            stack_push(mut vm, v)
+                            stack_push(mut vm, v)
+                        }
+                        Flow.Continue
+                    }
+                    OP_DUPN => {
+                        let v = stack_popn(mut vm)
+                        stack_push(mut vm, v)
+                        stack_push(mut vm, v)
+                        Flow.Continue
+                    }
+                    OP_DUP2 => {
+                        if stack_top2_physical(vm) {
+                            let v = vm.data_stack[vm.data_stack.len() - 2].val
+                            stack_push(mut vm, v)
+                        } else {
+                            let keep = stack_pop(mut vm)
+                            let v = stack_pop(mut vm)
+                            stack_push(mut vm, v)
+                            stack_push(mut vm, keep)
+                            stack_push(mut vm, v)
+                        }
+                        Flow.Continue
+                    }
+                    OP_SUBEXP_BEGIN => {
+                        if stack_top_physical(vm) {
+                            let v = vm.data_stack[vm.data_stack.len() - 1].val
+                            stack_push(mut vm, v)
