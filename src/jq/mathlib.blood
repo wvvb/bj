@@ -290,3 +290,59 @@ pub fn remainder(x: f64, y: f64) -> f64 {
     std.f64.copysign(rmag, sign_src)
 }
 
+pub fn nextafter(x: f64, y: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+        return std.f64.NAN
+    }
+    if x == y {
+        return y
+    }
+    let bits = std.f64.to_bits(x)
+    let sign = bits & 0x8000000000000000
+    let mag = bits & 0x7FFFFFFFFFFFFFFF
+    if x == 0.0 {
+        let ysign = std.f64.to_bits(y) & 0x8000000000000000
+        return std.f64.from_bits(ysign | 1)
+    }
+    let away = if (sign == 0) { y > x } else { y < x }
+    if away {
+        let new_mag = if mag == 0x7FEFFFFFFFFFFFFF {
+            0x7FF0000000000000
+        } else {
+            mag + 1
+        }
+        std.f64.from_bits(sign | new_mag)
+    } else {
+        let new_mag = if mag <= 1 { 0 } else { mag - 1 }
+        std.f64.from_bits(sign | new_mag)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lanczos gamma / log-gamma
+// ---------------------------------------------------------------------------
+
+priv fn lanczos_sum(z: f64) -> f64 {
+    0.99999999999980993 +
+        676.5203681218851 / (z + 1.0) +
+        -1259.1392167224028 / (z + 2.0) +
+        771.32342877765313 / (z + 3.0) +
+        -176.61502916214059 / (z + 4.0) +
+        12.507343278686905 / (z + 5.0) +
+        -0.13857109526572012 / (z + 6.0) +
+        9.9843695780195716e-6 / (z + 7.0) +
+        1.5056327351493116e-7 / (z + 8.0)
+}
+
+priv fn lgamma_positive(x: f64) -> f64 {
+    if x < 0.5 {
+        let s = std.f64.sin(std.f64.PI * x)
+        return std.f64.ln(std.f64.PI / std.f64.abs(s)) - lgamma_positive(1.0 - x)
+    }
+    let z = x - 1.0
+    let sum = lanczos_sum(z)
+    let t = z + 7.5
+    let half_ln_2pi: f64 = 0.9189385332046727
+    half_ln_2pi + (z + 0.5) * std.f64.ln(t) - t + std.f64.ln(sum)
+}
+
