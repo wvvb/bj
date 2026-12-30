@@ -676,3 +676,73 @@ priv fn builder_from_object(h: bj.value.Heap, a: bj.value.Val) -> Result<bj.valu
     .Ok(ob)
 }
 
+/// Iterative equivalent of `jvp_object_merge_recursive` (jq's C recursion
+/// would overflow a Blood stack at deep nesting; explicit frames keep parity
+/// with the 10000-depth limit).
+priv fn object_merge_recursive(
+    mut h: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Result<bj.value.Val, str> {
+    let root = match builder_from_object(h, a) {
+        .Ok(ob) => ob,
+        .Err(msg) => return .Err(msg),
+    }
+    let blen = bj.value.object_len(h, b) ?? 0
+    let frames = Vec.new<MergeFrame>()
+    frames.push(MergeFrame {
+        ob: root,
+        b,
+        b_len: blen,
+        idx: 0,
+        depth: 0,
+        pending_key: bj.value.Val.Null,
+    })
+    let have_result = false
+    let result_val = bj.value.Val.Null
+    let running = true
+    while running {
+        if have_result {
+            let fi = frames.len() - 1
+            let key = frames[fi].pending_key
+            match (try bj.value.object_builder_set(mut frames[fi].ob, h, key, result_val)) {
+                .Ok(_) => {}
+                .Err(_) => return .Err("Object too big"),
+            }
+            have_result = false
+        }
+        let fi = frames.len() - 1
+        if frames[fi].idx >= frames[fi].b_len {
+            let done = match frames.try_pop() {
+                .Some(f) => f,
+                .None => return .Err("Object too big"),
+            }
+            let merged = bj.value.object_finish(mut h, done.ob)
+            if frames.len() == 0 {
+                return .Ok(merged)
+            }
+            result_val = merged
+            have_result = true
+        } else {
+            let j = frames[fi].idx
+            frames[fi].idx = j + 1
+            let bval = frames[fi].b
+            let key = bj.value.object_key_at(h, bval, j) ?? bj.value.Val.Null
+            let v = bj.value.object_value_at(h, bval, j) ?? bj.value.Val.Null
+            let existing = match (try bj.value.object_builder_get(frames[fi].ob, h, key)) {
+                .Ok(o) => o,
+                .Err(_) => return .Err("Object too big"),
+            }
+            let use_merged = match existing {
+                .Some(e) => bj.value.kind(e) == .Object && bj.value.kind(v) == .Object,
+                .None => false,
+            }
+            if use_merged {
+                let e = existing ?? bj.value.Val.Null
+                let next_depth = frames[fi].depth + 1
+                if next_depth > MAX_OBJECT_MERGE_DEPTH {
+                    return .Err("Object merge too deep")
+                }
+                let child = match builder_from_object(h, e) {
+                    .Ok(ob) => ob,
+                    .Err(msg) => return .Err(msg),
