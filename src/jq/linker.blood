@@ -765,3 +765,72 @@ priv fn link_block(
             .Err(fmsg) => {
                 if !optional {
                     errors.push("jq: error loading data file ${resolved}: ${fmsg}\n")
+                    frames[fi].nerrors += 1
+                }
+                continue
+            }
+            .Ok(raw_bytes) => {
+                let src = bj.value.utf8.sanitize_bytes(raw_bytes.view_of())
+                let id = (module_locfiles.len() + 2).to_i64()
+                let lf = bj.jq.locfile.LocFile.new(resolved, src.view_of())
+                let before = errors.count()
+                let parsed_prog = bj.jq.parse.parse_into(
+                    mut arena,
+                    mut pool,
+                    mut errors,
+                    lf,
+                    true,
+                    id,
+                )
+                let parse_errs = errors.count() - before
+                if parse_errs > 0 {
+                    frames[fi].nerrors += parse_errs.to_i32()
+                    continue
+                }
+                module_locfiles.push(lf)
+                let child_bk = parsed_prog
+                let child_deps_slot = match bj.jq.bind.block_take_imports(mut arena, mut child_bk, mut pool) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        errors.push("jq: error: Deps constant missing\n")
+                        frames[fi].nerrors += 1
+                        continue
+                    }
+                }
+                let entry_idx = entries.len()
+                entries.push(LibEntry {
+                    name: resolved.clone(),
+                    def: bj.jq.ir.gen_noop(),
+                    loading: true,
+                })
+                frames[fi].has_wait = true
+                frames[fi].wait_as = as_name.clone()
+                frames.push(LinkFrame {
+                    deps: extract_deps(pool, child_deps_slot),
+                    bk: child_bk,
+                    origin: .Some(dirname(resolved)),
+                    lib_idx: entry_idx,
+                    nerrors: 0,
+                    force_result: -1,
+                    has_wait: false,
+                    wait_as: "",
+                })
+            }
+        }
+    }
+    if top_result != 0 {
+        return (bj.jq.ir.gen_noop(), top_result)
+    }
+    let libs = bj.jq.ir.gen_noop()
+    let ei: u64 = 0
+    while ei < entries.len() {
+        let def = entries[ei].def
+        if !bj.jq.ir.block_is_const(arena, def) {
+            libs = bj.jq.ir.block_join(mut arena, libs, def)
+        }
+        ei += 1
+    }
+    let joined = bj.jq.ir.block_join(mut arena, libs, top_bk)
+    (bj.jq.bind.block_drop_unreferenced(mut arena, joined), 0)
+}
+
