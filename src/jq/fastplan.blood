@@ -2362,3 +2362,74 @@ priv fn match_explicit_reduce_root(
     })
 }
 
+priv fn match_keyed_call_root(
+    p: bj.jq.bytecode.Program,
+    call: CallDecoded,
+    mut b: Build,
+) -> Option<PlanKind> {
+    if call.nargs != 1 {
+        return .None
+    }
+    let kind = match call.callee {
+        .Func(f) => match validate_keyed_func(p, f) {
+            .Some(k) => k,
+            .None => return .None,
+        },
+        .Param { .. } => return .None,
+    }
+    if (call.arg0_raw & 0x1000) == 0 {
+        return .None
+    }
+    let lam = match call.arg0 {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    let out = match parse_lambda_expr(p, lam, mut b) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if out.optional || out.each_seen {
+        return .None
+    }
+    if !is_scalar_key_expr(p, b, out.expr) {
+        return .None
+    }
+    .Some(PlanKind.KeyedArrayOp { kind, key_expr: out.expr })
+}
+
+priv fn match_map_call_root(
+    p: bj.jq.bytecode.Program,
+    call: CallDecoded,
+    mut b: Build,
+) -> Option<PlanKind> {
+    if call.nargs != 1 {
+        return .None
+    }
+    match call.callee {
+        .Func(f) => {
+            if !validate_map_func(p, f) {
+                return .None
+            }
+        }
+        .Param { .. } => return .None,
+    }
+    if (call.arg0_raw & 0x1000) == 0 {
+        return .None
+    }
+    let lam = match call.arg0 {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    let out = match parse_lambda_expr(p, lam, mut b) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let sp = split_select(b, out.expr)
+    .Some(PlanKind.MapCollect {
+        opt: false,
+        has_select: sp.has,
+        pred: sp.pred,
+        body: sp.body,
+    })
+}
+
