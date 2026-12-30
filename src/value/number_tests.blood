@@ -64,3 +64,59 @@ test "invalid numeric literals" {
     }
 }
 
+test "native formatting basics" {
+    assert fmt_native_value(0.0)? == "0"
+    assert fmt_native_value(-0.0)? == "-0"
+    assert fmt_native_value(1.0)? == "1"
+    assert fmt_native_value(-1.0)? == "-1"
+    assert fmt_native_value(100.0)? == "100"
+    assert fmt_native_value(0.1)? == "0.1"
+    assert fmt_native_value(0.0001)? == "0.0001"
+    assert fmt_native_value(1e-5)? == "1e-05"
+    assert fmt_native_value(1.5e-7)? == "1.5e-07"
+    assert fmt_native_value(1e15)? == "1000000000000000"
+    assert fmt_native_value(999999999999999.0)? == "999999999999999"
+    assert fmt_native_value(-999999999999999.0)? == "-999999999999999"
+    assert fmt_native_value(1e16)? == "1e+16"
+    assert fmt_native_value(1.5e16)? == "15000000000000000"
+    assert fmt_native_value(1.7976931348623157e308)? == "1.7976931348623157e+308"
+    assert fmt_native_value(5e-324)? == "5e-324"
+    assert fmt_native_value(2.2250738585072014e-308)? == "2.2250738585072014e-308"
+    assert fmt_native_value(3.141592653589793)? == "3.141592653589793"
+    assert fmt_native_value(std.f64.NAN)? == "null"
+    assert fmt_native_value(std.f64.INFINITY)? == "1.7976931348623157e+308"
+    assert fmt_native_value(std.f64.NEG_INFINITY)? == "-1.7976931348623157e+308"
+}
+
+test "literal numeric ops" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let a = num_literal(mut h, b"13911860366432393")?
+        let b = num_literal(mut h, b"13911860366432392")?
+        assert num_cmp(h, a, a)? == .Equal
+        assert num_cmp(h, a, b)? == .Greater
+        assert num_cmp(h, b, a)? == .Less
+        assert !num_is_nan(h, a)
+        assert num_is_normal(h, a)
+        assert !num_is_infinite(h, a)
+        assert !num_has_literal(Val.Num(1.0))
+        assert num_has_literal(a)
+        let neg = num_neg(mut h, a)?
+        assert num_has_literal(neg)
+        assert fmt_number_value(h, neg)? == "-13911860366432393"
+        let absneg = num_abs(mut h, neg)?
+        assert fmt_number_value(h, absneg)? == "13911860366432393"
+        let n = num_literal(mut h, b"-0.0")?
+        assert fmt_number_value(h, n)? == "-0.0"
+        assert fmt_number_value(h, num_abs(mut h, n)?)? == "0.0"
+        assert fmt_number_value(h, num_neg(mut h, n)?)? == "0.0"
+        assert num_to_f64(h, a)? == 13911860366432392.0
+    }
+}
+
+priv fn fmt_number_value(h: Heap, v: Val) -> str needs { bj.ffi.decnumber.DecNumber } fails { ValueError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    format_number(h, v, mut out)?
+    out.to_str()?
+}
+
