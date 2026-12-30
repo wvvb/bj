@@ -124,3 +124,58 @@ test "heap mark and reset_to preserve prefix identity across nested cycles" {
     assert Heap.mark(h) == pin
     assert Heap.byte_cap(h) >= base_cap
 
+    // Heap.reset clears all data and resets the pin/streak state.
+    Heap.reset(mut h)
+    assert Heap.mark(h) == zero_mark()
+    assert Heap.pin_mark(h) == zero_mark()
+    assert hp_is_null(Val.Null)
+}
+
+test "pinned arrays keep M4-A in-place paths copy-on-write" {
+    let h = Heap.new()
+    // Build a pinned Grow backing with spare capacity (len 1, cap 2).
+    let empty = array_new(mut h)
+    let p1 = array_push(mut h, empty, num(10.0))?
+    // Build a pinned Grow backing with room for a gap set (len 3, cap 6).
+    let g0 = array_new(mut h)
+    let g1 = array_push(mut h, g0, num(1.0))?
+    let g2 = array_push(mut h, g1, num(2.0))?
+    let g3 = array_push(mut h, g2, num(3.0))?
+    let one = array_from_slice(mut h, [num(20.0)])
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+
+    // array_push must not extend the pinned backing (len 1, cap 2).
+    let p2 = array_push(mut h, p1, num(11.0))?
+    assert (array_len(h, p1) ?? 0u64) == 1u64
+    assert hp_arr_num(h, p1, 0) == 10.0
+    assert (array_len(h, p2) ?? 0u64) == 2u64
+    assert hp_arr_num(h, p2, 1) == 11.0
+    // Ephemeral backing may still use the in-place fast path safely.
+    let p3 = array_push(mut h, p2, num(12.0))?
+    assert (array_len(h, p2) ?? 0u64) == 2u64
+    assert (array_len(h, p3) ?? 0u64) == 3u64
+    assert hp_arr_num(h, p3, 2) == 12.0
+
+    // array_concat must copy rather than write the pinned spare slot.
+    let cat = array_concat(mut h, p1, one)?
+    assert (array_len(h, p1) ?? 0u64) == 1u64
+    assert hp_arr_num(h, p1, 0) == 10.0
+    assert (array_len(h, cat) ?? 0u64) == 2u64
+    assert hp_arr_num(h, cat, 0) == 10.0
+    assert hp_arr_num(h, cat, 1) == 20.0
+
+    // array_set gap fill must not write pinned backing slots.
+    let gap = array_set(mut h, g3, 5, num(7.0))?
+    assert (array_len(h, g3) ?? 0u64) == 3u64
+    assert hp_arr_num(h, g3, 2) == 3.0
+    assert (array_len(h, gap) ?? 0u64) == 6u64
+    assert hp_arr_num(h, gap, 2) == 3.0
+    assert hp_is_null(array_get(h, gap, 3) ?? num(0.0))
+    assert hp_is_null(array_get(h, gap, 4) ?? num(0.0))
+    assert hp_arr_num(h, gap, 5) == 7.0
+    let gap_ep = array_set(mut h, gap, 6, num(8.0))?
+    assert (array_len(h, gap) ?? 0u64) == 6u64
+    assert (array_len(h, gap_ep) ?? 0u64) == 7u64
+    assert hp_arr_num(h, gap_ep, 6) == 8.0
+
