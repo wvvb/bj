@@ -393,3 +393,62 @@ pub fn fast_num_abs_copy(mut h: Heap, v: Val) -> Option<Val> {
     }
 }
 
+// Stored blobs are native decNumber memory images (`@repr(C)` layout:
+// i32 digits at word 0, i32 exponent at word 1, u8 bits in word 2's low byte,
+// first u16 coefficient unit in word 2's high half on little-endian targets).
+// jq's literal abs/negate use decNumberAbs/decNumberMinus, whose zero result
+// is always positive (`-` of a zero literal clears the sign instead of
+// toggling it, e.g. `-0.0` prints `0.0`).
+priv fn dec_blob_is_zero(h: Heap, m: DecMeta) -> bool {
+    if m.words < 3 {
+        return false
+    }
+    let w0 = h.dec_words.get_cloned(m.off) ?? 0
+    let w2 = h.dec_words.get_cloned(m.off + 2) ?? 0
+    let digits = w0.to_i32()
+    let bits = (w2 & 0xFF).to_u8()
+    let lsu0 = (w2 >> 16) & 0xFFFF
+    digits == 1 && lsu0 == 0 && (bits & DECSPECIAL) == 0
+}
+
+priv fn raw_is_zero_at(h: Heap, m: DecMeta) -> bool {
+    let i: u64 = 0
+    let n = m.raw_len.to_u64()
+    while i < n {
+        let b = h.dec_raw.get_cloned(m.raw_off + i) ?? 0
+        if b >= '1' && b <= '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy)
+priv struct RawSignResult {
+    off: u64,
+    len: u64,
+}
+
+// Copies a raw plain literal with its leading sign cleared (mode 0) or
+// toggled (mode 1), preserving digits/point/exponent-free layout exactly.
+priv fn copy_raw_adjusted(mut h: Heap, m: DecMeta, effective_mode: i32) -> RawSignResult {
+    let old_off = m.raw_off
+    let old_len = m.raw_len.to_u64()
+    let had_neg = old_len > 0 && (h.dec_raw.get_cloned(old_off) ?? 0) == '-'
+    let new_off = h.dec_raw.len()
+    h.dec_raw.reserve(old_len + 1)
+    if effective_mode == 1 && !had_neg {
+        h.dec_raw.push_byte('-')
+    }
+    let start = if had_neg { old_off + 1 } else { old_off }
+    let end = old_off + old_len
+    let i: u64 = 0
+    while start + i < end {
+        let b = h.dec_raw.get_cloned(start + i) ?? 0
+        h.dec_raw.push_byte(b)
+        i += 1
+    }
+    RawSignResult { off: new_off, len: h.dec_raw.len() - new_off }
+}
+
