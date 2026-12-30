@@ -2579,3 +2579,79 @@ pub fn equal(h: Heap, a: Val, b: Val) -> bool needs { bj.ffi.decnumber.DecNumber
                     }
                 } else if r == 7 {
                     let same_handle = match (x, y) {
+                        (.Obj(ox), .Obj(oy)) => ox == oy,
+                        _ => false,
+                    }
+                    if !same_handle {
+                        stack.push(EqWork.ObjectItems(x, y, 0, depth + 1))
+                    }
+                }
+                // r < 4: null/false/true are single values once rank matches.
+            }
+            .ArrayItems(x, y, i, child_depth) => {
+                let nx = array_node_of(h, x)
+                if i >= nx.len {
+                    // all elements processed
+                } else {
+                    let ex = array_get(h, x, i) ?? Val.Null
+                    let ey = array_get(h, y, i) ?? Val.Null
+                    stack.push(EqWork.ArrayItems(x, y, i + 1, child_depth))
+                    stack.push(EqWork.Pair(ex, ey, child_depth))
+                }
+            }
+            .ObjectItems(x, y, i, child_depth) => {
+                let nx = object_node_of(h, x)
+                let ny = object_node_of(h, y)
+                if i >= nx.len {
+                    if nx.len != ny.len {
+                        return false
+                    }
+                } else {
+                    let e = object_entry_rel(h, nx, i)
+                    let yv = object_get(h, y, e.key) ?? return false
+                    stack.push(EqWork.ObjectItems(x, y, i + 1, child_depth))
+                    stack.push(EqWork.Pair(e.value, yv, child_depth))
+                }
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum CmpCode {
+    Less,
+    Equal,
+    Greater,
+    TooDeep,
+}
+
+@derive(Copy)
+priv enum CmpFrame {
+    Arr {
+        a: Val,
+        b: Val,
+        i: u64,
+        depth: u64,
+    },
+    Keys {
+        ea_off: u64,
+        eb_off: u64,
+        na: ObjectNode,
+        nb: ObjectNode,
+        len_a: u64,
+        len_b: u64,
+        i: u64,
+        depth: u64,
+    },
+    Vals {
+        ea_off: u64,
+        eb_off: u64,
+        na: ObjectNode,
+        nb: ObjectNode,
+        len: u64,
+        i: u64,
+        depth: u64,
+    },
+}
+
