@@ -2652,3 +2652,67 @@ priv fn run_parser(
             }
         } else {
             let d = tget(TBL_YYDEFACT, state.to_u64())
+            if d == 0 {
+                do_err = true
+            } else {
+                rule = d
+            }
+        }
+        if do_err {
+            let yytok = if yychar == -2 {
+                -2
+            } else if yychar <= 0 {
+                0
+            } else {
+                yychar
+            }
+            if errstatus == 0 {
+                let msg = syntax_error_message(state, yytok)
+                errors.report(lf, look_loc, msg)
+            }
+            erange1 = look_loc
+            if errstatus == 3 {
+                if yychar <= 0 {
+                    if yychar == 0 {
+                        running = false
+                        continue
+                    }
+                } else {
+                    yychar = -2
+                    look_blk = bj.jq.ir.gen_noop()
+                    look_text = ""
+                    look_null = false
+                }
+            }
+            errstatus = 3
+            let found = false
+            let new_state = 0
+            let pop_abort = false
+            while !found && !pop_abort {
+                let yy = tget(TBL_YYPACT, state.to_u64())
+                if yy != YYPACT_NINF {
+                    let j = yy + 1
+                    if j >= 0 && j <= YYLAST && tget(TBL_YYCHECK, j.to_u64()) == 1 {
+                        let v = tget(TBL_YYTABLE, j.to_u64())
+                        if v > 0 {
+                            new_state = v
+                            found = true
+                        }
+                    }
+                }
+                if !found {
+                    if states.len() == 1 {
+                        pop_abort = true
+                    } else {
+                        let top = states.len() - 1
+                        erange1 = locs.get_cloned(top) ?? bj.jq.locfile.Location { start: 0, end: 0 }
+                        states.truncate(top)
+                        blocks.truncate(top)
+                        texts.truncate(top)
+                        nulls.truncate(top)
+                        locs.truncate(top)
+                        state = states.get_cloned(states.len() - 1) ?? 0
+                    }
+                }
+            }
+            if pop_abort {
