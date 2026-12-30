@@ -193,3 +193,73 @@ pub fn num_literal(mut h: Heap, bytes: [u8]) -> Val needs { bj.ffi.decnumber.Dec
     }
     let max_units = (len + 2) / 3
     if max_units < 1 {
+        max_units = 1
+    }
+    let need_bytes = 10 + 2 * max_units
+    let need_words = (need_bytes + 3) / 4
+    let base = h.dec_words.len()
+    let i: u64 = 0
+    while i < need_words {
+        h.dec_words.push(0)
+        i += 1
+    }
+    let out = h.dec_words.slice_mut(base, base + need_words)
+    let rc = bj.ffi.decnumber.parse_literal(bytes, mut out)
+    if rc > 0 {
+        let words = rc.to_u64()
+        h.dec_words.truncate(base + words)
+        let blob = h.dec_words.view_of()[base..base + words]
+        let bits_i = bj.ffi.decnumber.header_bits(blob)
+        let bits = bits_i.to_u8()
+        let raw_off: u64 = 0
+        let raw_len: u32 = 0
+        let flags: u8 = DF_BLOB
+        if scan.kind >= 2 {
+            raw_off = h.dec_raw.len()
+            h.dec_raw.push_bytes(bytes)
+            raw_len = len.to_u32()
+            flags = DF_BLOB | DF_RAW
+        }
+        h.dec_meta.push(DecMeta {
+            off: base,
+            raw_off,
+            val: 0,
+            raw_len,
+            words: words.to_u32(),
+            bits,
+            flags,
+        })
+        return Val.Dec(h.dec_meta.len() - 1)
+    }
+    h.dec_words.truncate(base)
+    if rc == -1 {
+        return Val.Num(std.f64.NAN)
+    }
+    fail ValueError.InvalidNumber
+}
+
+/// Raw IEEE-754 bit identity used by `jv_identical` for native numbers:
+/// `-0` differs from `0`, and NaN payload/sign bits matter.
+pub fn f64_bits_identical(a: f64, b: f64) -> bool {
+    std.f64.to_bits(a) == std.f64.to_bits(b)
+}
+
+/// True for a literal-backed number (`Dec`).
+pub fn num_has_literal(v: Val) -> bool {
+    match v {
+        .Dec(_) => true,
+        _ => false,
+    }
+}
+
+pub fn num_is_nan(h: Heap, v: Val) -> bool {
+    match v {
+        .Num(x) => std.f64.is_nan(x),
+        .Dec(idx) => match dec_meta_at(h, idx) {
+            .Some(m) => (m.bits & (DECNAN | DECSNAN)) != 0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
