@@ -57,3 +57,59 @@ pub fn PrintOptions.tabbed() -> PrintOptions {
     PrintOptions { pretty: true, indent: 0, tab: true, sort_keys: false, ascii_only: false }
 }
 
+/// Mirrors jq's `JV_PRINT_INDENT_FLAGS(n)`: 0..7 selects that many spaces;
+/// any value below 0 or above 7 selects tab indentation. Always pretty.
+pub fn PrintOptions.from_indent(n: i64) -> PrintOptions {
+    if n < 0 || n > 7 {
+        PrintOptions { pretty: true, indent: 0, tab: true, sort_keys: false, ascii_only: false }
+    } else {
+        PrintOptions { pretty: true, indent: n.to_u8(), tab: false, sort_keys: false, ascii_only: false }
+    }
+}
+
+/// jq's color table (`jv_print.c` `DEFAULT_COLORS`), stored as the SGR
+/// parameter text between `ESC [` and `m` so an empty slot emits `ESC [m`.
+pub struct ColorPalette {
+    pub null_code: str
+    pub false_code: str
+    pub true_code: str
+    pub number_code: str
+    pub string_code: str
+    pub array_code: str
+    pub object_code: str
+    pub field_code: str
+}
+
+/// Result of `parse_jq_colors`; `ok == false` is jq's `jq_set_colors`
+/// returning 0 (caller prints `Failed to set $JQ_COLORS` and uses defaults).
+pub struct ColorPaletteResult {
+    pub palette: ColorPalette
+    pub ok: bool
+}
+
+/// jq's built-in color table (not the 60s ANSI defaults).
+pub fn default_palette() -> ColorPalette {
+    ColorPalette {
+        null_code: "0;90",
+        false_code: "0;39",
+        true_code: "0;39",
+        number_code: "0;39",
+        string_code: "0;32",
+        array_code: "1;39",
+        object_code: "1;39",
+        field_code: "1;34",
+    }
+}
+
+/// Mirrors `jq_set_colors` in `jv_print.c` exactly:
+/// * `None` keeps defaults with `ok = true`.
+/// * `Some("")` hits the `num_colors == 0` default-colors branch: defaults,
+///   `ok = true`.
+/// * Slots are colon-separated runs of `[0-9;]`. An empty final slot is
+///   ignored (`"0:"` sets only null; `":"` sets null to empty). An empty
+///   interior slot sets that slot to the empty SGR (`ESC [m`).
+/// * Up to 8 slots are parsed; the loop stops after the 8th slot before
+///   validating anything past it (so `"1:...:7:8bad"` is accepted as slot 7
+///   `"8"` and `"1:...:7:bad"` leaves slot 7 default, both `ok = true`).
+/// * Any invalid character while scanning slots 0..7 rejects the whole spec:
+///   defaults are returned with `ok = false` (jq assigns no slot on failure).
