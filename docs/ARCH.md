@@ -108,3 +108,55 @@ literal storage sized to the literal length (as upstream does with a trailing
   doubles and literal preservation) is the compatibility target; M4 can add
   specialized fast paths for escaped string scanning and number caching.
 
+## jq language front-end
+
+- **Lexer**: jq tokens, comments (including line continuation), string
+  interpolation `\(...)` (nested parsing), `@format` strings, numeric/ident
+  edge cases, CRLF handling, source locations for diagnostics.
+- **Parser**: jq 1.8.2 grammar and precedence, including:
+  - pipes/comma, `as` bindings, destructuring patterns, `//`, `?`, `try`/
+    `catch`, `reduce`/`foreach`, `if`/`then`/`elif`/`else`/`end`;
+  - definitions (`def`, nested defs, function parameters as filters),
+    recursion, operators with arities;
+  - object/array construction, slice/index/iterate suffixes, optional
+    suffixes, string interpolation;
+  - modules: `module`, `import`, `include`, metadata expressions, search path
+    semantics (`-L`, `~/.jq`, `JQ_LIBRARY_PATH`), circular-import detection,
+    NUL rejection, syntax error formatting (tested by `shtest`).
+- **AST**: typed arena/owned tree with source spans sufficient to reproduce
+  jq error message format and line/column carets.
+- **Compiler**: bytecode compiler modeled on jq's `compile.c` semantics:
+  - filter values/backtracking, generator instructions, closures/environments,
+    path expressions and `path()`/`paths` semantics;
+  - exact arity/parameter limits (max 4095 params/local defs tested in
+    `shtest`), variable/function binding order, shadowing;
+  - constant folding matching jq's behavior (tested via
+    `--debug-dump-disasm` line counts in `shtest`);
+  - module compilation/caching and error reporting.
+- **VM / execution model**: backtracking generator VM modeled on jq's
+  execution model (value stack + fork/backtrack stack + call frames) to
+  preserve exact semantics of `empty`, `error`, `try`, `?`, generators,
+  `reduce`/`foreach`, path tracking, halt/exit codes. Strictly typed Blood
+  structures; explicit operand/backtrack stacks; no recursion in hot loops.
+- **Builtins**:
+  - Blood-native: JSON/type/math/string/array/object operations, I/O/input
+    builtins (`input`, `inputs`, `debug`, `stderr`, `halt`, `halt_error`),
+    date/time (`strftime`, `strptime`, `mktime`, `gmtime`, `localtime`,
+    `now`, TZ/locale behavior), encoding (`base64`, `@base64d`, `@uri`,
+    `@csv`, `@tsv`, `@html`, `@sh`, `@json`, `@text`, `@base32`,
+    `@base32d`), Oniguruma regex builtins, decNumber numeric builtins,
+    streaming/fromstream/tostream helpers.
+  - jq-defined prelude: port jq 1.8.2 `src/builtin.jq` into Blood-embedded
+    jq source compiled through the same front-end, preserving exact error
+    text and behavior (avoid hand-diverging from upstream).
+  - Keep a clear registry mapping jq builtin names/arities to native IDs or
+    prelude definitions.
+- **Fast paths (M4)**: fused plans for common filter shapes (e.g.
+  `.[]`, `.["k"]`, `map(...)`, `select(...)`, `length`, arithmetic chains)
+  with guarded fallback to the generic VM; never change observable behavior.
+
+## CLI module
+
+M3 implements jq 1.8.2's CLI surface in Blood (`src/cli.blood` +
+`src/main.blood`):
+
