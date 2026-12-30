@@ -1354,3 +1354,71 @@ priv fn gen_definedor(
     bj.jq.ir.block_join(mut arena, r, tail)
 }
 
+priv fn gen_condbranch(mut arena: bj.jq.ir.IrArena, iftrue_in: bj.jq.ir.Block, iffalse: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    let iftrue = bj.jq.ir.block_join(mut arena, iftrue_in, bj.jq.ir.gen_op_target(mut arena, .Jump, iffalse))
+    let jf = bj.jq.ir.gen_op_target(mut arena, .JumpF, iftrue)
+    let c = bj.jq.ir.block_join(mut arena, jf, iftrue)
+    bj.jq.ir.block_join(mut arena, c, iffalse)
+}
+
+priv fn gen_and(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    a: bj.jq.ir.Block,
+    b: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let pop_a = bj.jq.ir.gen_op_simple(mut arena, .Pop)
+    let bpart = bj.jq.ir.block_join(mut arena, pop_a, b)
+    let true1 = bj.jq.ir.gen_const(mut arena, pool.add_bool(true))
+    let false1 = bj.jq.ir.gen_const(mut arena, pool.add_bool(false))
+    let inner = gen_condbranch(mut arena, true1, false1)
+    let iftrue = bj.jq.ir.block_join(mut arena, bpart, inner)
+    let pop_b = bj.jq.ir.gen_op_simple(mut arena, .Pop)
+    let false2 = bj.jq.ir.gen_const(mut arena, pool.add_bool(false))
+    let iffalse = bj.jq.ir.block_join(mut arena, pop_b, false2)
+    let cb = gen_condbranch(mut arena, iftrue, iffalse)
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let r = bj.jq.ir.block_join(mut arena, dup, a)
+    bj.jq.ir.block_join(mut arena, r, cb)
+}
+
+priv fn gen_or(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    a: bj.jq.ir.Block,
+    b: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let pop_a = bj.jq.ir.gen_op_simple(mut arena, .Pop)
+    let true1 = bj.jq.ir.gen_const(mut arena, pool.add_bool(true))
+    let iftrue = bj.jq.ir.block_join(mut arena, pop_a, true1)
+    let pop_b = bj.jq.ir.gen_op_simple(mut arena, .Pop)
+    let bpart = bj.jq.ir.block_join(mut arena, pop_b, b)
+    let true2 = bj.jq.ir.gen_const(mut arena, pool.add_bool(true))
+    let false2 = bj.jq.ir.gen_const(mut arena, pool.add_bool(false))
+    let inner = gen_condbranch(mut arena, true2, false2)
+    let iffalse = bj.jq.ir.block_join(mut arena, bpart, inner)
+    let cb = gen_condbranch(mut arena, iftrue, iffalse)
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let r = bj.jq.ir.block_join(mut arena, dup, a)
+    bj.jq.ir.block_join(mut arena, r, cb)
+}
+
+priv fn gen_cond(
+    mut arena: bj.jq.ir.IrArena,
+    cond: bj.jq.ir.Block,
+    iftrue_in: bj.jq.ir.Block,
+    iffalse_in: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let sub = bj.jq.ir.gen_subexp(mut arena, cond)
+    let pop = bj.jq.ir.gen_op_simple(mut arena, .Pop)
+    let condpart = bj.jq.ir.block_join(mut arena, sub, pop)
+    let p1 = bj.jq.ir.gen_op_simple(mut arena, .Pop)
+    let iftrue = bj.jq.ir.block_join(mut arena, p1, iftrue_in)
+    let p2 = bj.jq.ir.gen_op_simple(mut arena, .Pop)
+    let iffalse = bj.jq.ir.block_join(mut arena, p2, iffalse_in)
+    let cb = gen_condbranch(mut arena, iftrue, iffalse)
+    let r = bj.jq.ir.block_join(mut arena, dup, condpart)
+    bj.jq.ir.block_join(mut arena, r, cb)
+}
+
