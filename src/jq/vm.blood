@@ -772,3 +772,77 @@ priv fn frame_level_idx(vm: Vm, level: u32) -> u32 {
     fr
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn local_index(vm: Vm, level: u32, v: u32) -> u64 {
+    let fr_idx = if level == 0 { vm.curr_frame } else { frame_level_idx(vm, level) }
+    if fr_idx == NONE32 || fr_idx.to_u64() >= vm.frames.len() {
+        return NONE
+    }
+    let nlocals = vm.frames[fr_idx.to_u64()].nlocals
+    if v < nlocals {
+        vm.frames[fr_idx.to_u64()].vars_off.to_u64() + v.to_u64()
+    } else {
+        NONE
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn get_local(vm: Vm, level: u32, v: u32) -> bj.value.Val {
+    let idx = local_index(vm, level, v)
+    if idx != NONE && idx < vm.frame_vars.len() {
+        vm.frame_vars[idx]
+    } else {
+        bj.value.Val.Null
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn set_local(mut vm: Vm, level: u32, v: u32, val: bj.value.Val) {
+    let idx = local_index(vm, level, v)
+    if idx != NONE && idx < vm.frame_vars.len() {
+        vm.frame_vars[idx] = val
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn make_closure(mut vm: Vm, level: u32, raw_idx: u32) -> Closure {
+    let fridx = frame_level_idx(vm, level)
+    if fridx == NONE32 || fridx.to_u64() >= vm.frames.len() {
+        if (raw_idx & ARG_NEWCLOSURE_U32) != 0 {
+            return Closure { func: NONE32, env: fridx }
+        }
+        return Closure { func: NONE32, env: NONE32 }
+    }
+    let ffunc = vm.frames[fridx.to_u64()].func
+    if ffunc == NONE32 {
+        if (raw_idx & ARG_NEWCLOSURE_U32) != 0 {
+            return Closure { func: NONE32, env: fridx }
+        }
+        return Closure { func: NONE32, env: NONE32 }
+    }
+    if (raw_idx & ARG_NEWCLOSURE_U32) != 0 {
+        let sub_idx = (raw_idx & ARG_NEWCLOSURE_MASK).to_u64()
+        match cache_subfunction(vm.cache, ffunc.to_u64(), sub_idx) {
+            .Some(target) => Closure { func: target.to_u32(), env: fridx },
+            .None => Closure { func: NONE32, env: fridx },
+        }
+    } else {
+        let idx = raw_idx.to_u64()
+        let nclosures = vm.frames[fridx.to_u64()].nclosures
+        if idx < nclosures.to_u64() {
+            let coff = vm.frames[fridx.to_u64()].closures_off.to_u64() + idx
+            if coff < vm.frame_closures.len() {
+                vm.frame_closures[coff]
+            } else {
+                Closure { func: NONE32, env: NONE32 }
+            }
+        } else {
+            Closure { func: NONE32, env: fridx }
+        }
+    }
+}
+
