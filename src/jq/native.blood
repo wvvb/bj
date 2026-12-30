@@ -447,3 +447,67 @@ pub fn call(
                     i += 1
                 }
                 out_value(bj.value.array_finish(mut h, ob))
+            } else {
+                type_error_out(mut h, input, "has no keys")
+            }
+        }
+        .KeysUnsorted => {
+            let k = bj.value.kind(input)
+            if k == .Object {
+                match bj.value.object_keys_unsorted(h, input) {
+                    .Some(keys) => out_value(bj.value.array_from_slice(mut h, keys.view_of())),
+                    .None => type_error_out(mut h, input, "has no keys"),
+                }
+            } else if k == .Array {
+                let ob = bj.value.ArrayBuilder.new()
+                let n = bj.value.array_len(h, input) ?? 0
+                let i: u64 = 0
+                while i < n {
+                    bj.value.ArrayBuilder.push(mut ob, bj.value.num(i.to_f64()))
+                    i += 1
+                }
+                out_value(bj.value.array_finish(mut h, ob))
+            } else {
+                type_error_out(mut h, input, "has no keys")
+            }
+        }
+        .Has => match bj.jq.vops.jv_has(h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Contains => {
+            if bj.value.kind(input) != bj.value.kind(a0) {
+                type_error2_out(mut h, input, a0, "cannot have their containment checked")
+            } else {
+                match (try bj.value.contains(h, input, a0)) {
+                    .Ok(r) => out_value(bj.value.bool_val(r)),
+                    .Err(_) => out_error_str(mut h, "Containment check too deep"),
+                }
+            }
+        }
+        .Getpath => {
+            match bj.jq.vops.jv_getpath(mut h, input, a0) {
+                .Ok(v) => {
+                    if ctx.path_active && bj.value.identical(h, input, ctx.value_at_path) {
+                        NativeOutcome {
+                            result: .Value(v),
+                            path_update: .Extend { path: a0, value: v },
+                        }
+                    } else {
+                        out_value(v)
+                    }
+                }
+                .Err(e) => out_error_str(mut h, e),
+            }
+        }
+        .Setpath => match bj.jq.vops.jv_setpath(mut h, input, a0, a1) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Delpaths => match bj.jq.vops.jv_delpaths(mut h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Infinite => out_value(bj.value.Val.Num(std.f64.INFINITY)),
+        .Nan => out_value(bj.value.Val.Num(std.f64.NAN)),
+        .Isinfinite => {
