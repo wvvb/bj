@@ -234,3 +234,59 @@ pub fn modf_int(x: f64) -> f64 {
     }
 }
 
+/// Absolute fmod plus the parity of floor(|x|/|y|), for IEEE remainder.
+priv fn fmod_abs_parity(ax: f64, ay: f64) -> (f64, bool) {
+    let ey = exponent_of(ay)
+    let d = ax
+    let parity = false
+    while d >= ay {
+        let ed = exponent_of(d)
+        let shift = ed - ey
+        let sub = ldexp_f64(ay, shift)
+        if sub > d {
+            shift -= 1
+            sub = ldexp_f64(ay, shift)
+        }
+        d = d - sub
+        if shift == 0 {
+            parity = !parity
+        }
+    }
+    (d, parity)
+}
+
+pub fn fmod(x: f64, y: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) || std.f64.is_infinite(x) || y == 0.0 {
+        return std.f64.NAN
+    }
+    if std.f64.is_infinite(y) || x == 0.0 {
+        return x
+    }
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    if ax < ay {
+        return x
+    }
+    let (d, _parity) = fmod_abs_parity(ax, ay)
+    std.f64.copysign(d, x)
+}
+
+pub fn remainder(x: f64, y: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) || std.f64.is_infinite(x) || y == 0.0 {
+        return std.f64.NAN
+    }
+    if std.f64.is_infinite(y) || x == 0.0 {
+        return x
+    }
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    let pr = if ax < ay { (ax, false) } else { fmod_abs_parity(ax, ay) }
+    let rem = pr.0
+    let q_odd = pr.1
+    let half = ay * 0.5
+    let adjust = rem > half || (rem == half && q_odd)
+    let rmag = if adjust { ay - rem } else { rem }
+    let sign_src = if adjust { -x } else { x }
+    std.f64.copysign(rmag, sign_src)
+}
+
