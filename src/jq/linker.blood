@@ -956,3 +956,67 @@ pub fn load_module_meta(
     }
     let raw = match read_raw_bytes(lib_path) {
         .Ok(b) => b,
+        .Err(_) => return .Null,
+    }
+    let src = bj.value.utf8.sanitize_bytes(raw.view_of())
+    let parsed = bj.jq.parse.parse_library(src.view_of(), lib_path)
+    if parsed.errors.count() > 0 {
+        return .Null
+    }
+    let bj.jq.parse.ParseResult { arena, consts, program, errors, locfile } = move parsed
+    let _ = errors
+    let _ = locfile
+    let meta_arena = arena
+    let meta_pool = consts
+    let prog_work = program
+    let meta_slot: Option<u64> = if prog_work.first != bj.jq.ir.NONE &&
+        bj.jq.ir.inst_op(meta_arena, prog_work.first) == .Modulemeta {
+        bj.jq.ir.inst_constant(meta_arena, prog_work.first)
+    } else {
+        .None
+    }
+    let prog = prog_work
+    let deps_slot = match bj.jq.bind.block_take_imports(mut meta_arena, mut prog, mut meta_pool) {
+        .Ok(s) => s,
+        .Err(_) => bj.jq.ir.NONE,
+    }
+    let defs = bj.jq.bind.block_list_funcs(meta_arena, prog, false)
+    let meta_obj = match meta_slot {
+        .Some(slot) => match meta_pool.const_val(slot) {
+            .Some(v) => if bj.value.kind(v) == .Object {
+                bj.value.clone_into(meta_pool.heap, v, mut h)
+            } else {
+                bj.value.object_new(mut h)
+            },
+            .None => bj.value.object_new(mut h),
+        },
+        .None => bj.value.object_new(mut h),
+    }
+    let deps_val = if deps_slot != bj.jq.ir.NONE {
+        match meta_pool.const_val(deps_slot) {
+            .Some(v) => bj.value.clone_into(meta_pool.heap, v, mut h),
+            .None => bj.value.array_new(mut h),
+        }
+    } else {
+        bj.value.array_new(mut h)
+    }
+    let key_deps = bj.value.string_from_str(mut h, "deps")
+    let meta_obj2 = match (try bj.value.object_set(mut h, meta_obj, key_deps, deps_val)) {
+        .Ok(v) => v,
+        .Err(_) => meta_obj,
+    }
+    let ob = bj.value.ArrayBuilder.new()
+    let di: u64 = 0
+    while di < defs.len() {
+        let name = defs.get_cloned(di) ?? ""
+        bj.value.ArrayBuilder.push(mut ob, bj.value.string_from_str(mut h, name))
+        di += 1
+    }
+    let defs_val = bj.value.array_finish(mut h, ob)
+    let key_defs = bj.value.string_from_str(mut h, "defs")
+    let meta_obj3 = match (try bj.value.object_set(mut h, meta_obj2, key_defs, defs_val)) {
+        .Ok(v) => v,
+        .Err(_) => meta_obj2,
+    }
+    .Value(meta_obj3)
+}
