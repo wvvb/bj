@@ -1,0 +1,64 @@
+/// jq 1.8.2 value path/index/slice/get/set/del helpers (`jv_aux.c`).
+///
+/// Public API (namespace `bj.jq.vops`):
+/// * `jv_get(h, t, k) -> Result<Val, str>`: `jv_get` (index, slice,
+///   subsequence indexes, null passthrough, exact error strings).
+/// * `jv_set(h, t, k, v) -> Result<Val, str>`: `jv_set` (object/array
+///   auto-vivification, negative/NaN/too-large index errors, slice splice
+///   assignment, exact error strings).
+/// * `jv_has(h, t, k) -> Result<Val, str>`: `jv_has`.
+/// * `parse_slice(h, j, slice) -> Result<Slice, str>`: `parse_slice`.
+/// * `jv_getpath`, `jv_setpath`, `jv_delpaths`: iterative ports of the
+///   recursive `jv_aux.c` routines with the 10000 path depth limit.
+/// * `jv_dels(h, t, keys)`: sorted-key deletion helper used by `jv_delpaths`.
+///
+/// All functions require the decNumber service (number literals/equality).
+namespace bj.jq.vops
+
+/// Resolved start/end slice bounds (already clamped per `parse_slice`).
+@derive(Copy)
+pub struct Slice {
+    pub start: i64,
+    pub end: i64,
+}
+
+priv const INT32_MIN_I: i64 = -2147483648
+priv const INT32_MAX_I: i64 = 2147483647
+priv const MAX_ARRAY_INDEX_I: i64 = 536870911
+priv const MAX_PATH_DEPTH: u64 = 10000
+priv const TRUNC_BUF: u64 = 30
+
+priv fn num_value(h: bj.value.Heap, v: bj.value.Val) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    match v {
+        .Num(x) => x,
+        .Dec(_) => match (try bj.value.num_to_f64(h, v)) {
+            .Ok(x) => x,
+            .Err(_) => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// C `(int)double` after the INT_MIN/INT_MAX clamps used by `jv_get`/`jv_set`
+/// (truncation toward zero, saturation at the int32 bounds).
+priv fn clamp_i32(x: f64) -> i64 {
+    if x < -2147483648.0 {
+        INT32_MIN_I
+    } else if x > 2147483647.0 {
+        INT32_MAX_I
+    } else {
+        x.to_i64()
+    }
+}
+
+priv fn dump30(h: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    bj.jq.ops.dump_trunc(h, v, TRUNC_BUF)
+}
+
+priv fn cannot_index_msg(h: bj.value.Heap, t: bj.value.Val, k: bj.value.Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let tk = bj.value.type_name(t)
+    let kk = bj.value.type_name(k)
+    let kd = dump30(h, k)
+    "Cannot index ${tk} with ${kk} (${kd})"
+}
+
