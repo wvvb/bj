@@ -118,3 +118,69 @@ priv const READ_CHUNK_MAX: u64 = 4091
 /// semantics (4091 bytes or through the first newline).
 priv const READ_BUF_SIZE: u64 = 262144
 
+pub struct InputState {
+    config: InputConfig,
+    parser: bj.json.Parser,
+    files: Vec<str>,
+    implicit_stdin: bool,
+    curr_file: u64,
+    // Input source (mirrors util.c current_input + FILE buffering).
+    src_kind: u8,
+    src_fd: i32,
+    src_eof: bool,
+    src_error: bool,
+    src_err_msg: str,
+    src_buf: std.bytes.Bytes,
+    src_pos: u64,
+    // Current read_more result.
+    chunk: std.bytes.Bytes,
+    // Reusable scratch accumulator for multi-chunk / slurped raw lines.
+    raw_acc: Vec<u8>,
+    // Position tracking (jq_util_input_get_*).
+    has_current_filename: bool,
+    current_filename_value: str,
+    current_line_value: u64,
+    failures: u64,
+    errors: Vec<str>,
+    // Slurp JSON accumulator; handles live in the caller's Heap.
+    slurp_builders: Vec<bj.value.ArrayBuilder>,
+    parser_finished: bool,
+    all_done: bool,
+}
+
+pub fn InputState.new(config: InputConfig, files: [str]) -> InputState {
+    let fs = Vec.new<str>()
+    let i: u64 = 0
+    while i < files.len() {
+        fs.push(files[i].clone())
+        i += 1
+    }
+    let implicit = fs.len() == 0
+    let s = InputState {
+        parser: bj.json.Parser.new_with_flags(config.parser_flags() | bj.json.PARSE_RECOVER),
+        config: config,
+        files: fs,
+        implicit_stdin: implicit,
+        curr_file: 0,
+        src_kind: SRC_NONE,
+        src_fd: -1,
+        src_eof: false,
+        src_error: false,
+        src_err_msg: "",
+        src_buf: std.bytes.Bytes.with_capacity(READ_BUF_SIZE),
+        src_pos: 0,
+        chunk: std.bytes.Bytes.new(),
+        raw_acc: Vec.new<u8>(),
+        has_current_filename: false,
+        current_filename_value: "",
+        current_line_value: 0,
+        failures: 0,
+        errors: Vec.new<str>(),
+        slurp_builders: Vec.new<bj.value.ArrayBuilder>(),
+        parser_finished: false,
+        all_done: false,
+    }
+    s.slurp_builders.push(bj.value.ArrayBuilder.new())
+    s
+}
+
