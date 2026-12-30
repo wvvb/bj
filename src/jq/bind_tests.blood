@@ -1,0 +1,46 @@
+namespace bj.jq.bind
+
+priv fn bt_closure(mut arena: bj.jq.ir.IrArena, name: str, nformals: i32) -> bj.jq.ir.Block {
+    let id = bj.jq.ir.new_inst(mut arena, .ClosureCreate)
+    bj.jq.ir.set_inst_symbol(mut arena, id, name)
+    bj.jq.ir.set_inst_nformals(mut arena, id, nformals)
+    bj.jq.ir.set_inst_any_unbound(mut arena, id, -1)
+    bj.jq.ir.set_inst_subfn(mut arena, id, bj.jq.ir.gen_noop())
+    bj.jq.ir.set_inst_arglist(mut arena, id, bj.jq.ir.gen_noop())
+    bj.jq.ir.inst_block(id)
+}
+
+test "block_list_funcs preserves order, dedups and omits underscores" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let r = bj.jq.parse.parse_library_str(
+            "def f: 1; def f: 2; def g(x): x; def _h: 1; def _g: 2;",
+            "lib.jq",
+        )
+        assert r.is_ok()
+        let all = block_list_funcs(r.arena, r.program, false)
+        assert all.len() == 4
+        assert (all.get_cloned(0) ?? "") == "f/0"
+        assert (all.get_cloned(1) ?? "") == "g/1"
+        assert (all.get_cloned(2) ?? "") == "_h/0"
+        assert (all.get_cloned(3) ?? "") == "_g/0"
+        let public = block_list_funcs(r.arena, r.program, true)
+        assert public.len() == 2
+        assert (public.get_cloned(0) ?? "") == "f/0"
+        assert (public.get_cloned(1) ?? "") == "g/1"
+        let none = block_list_funcs(r.arena, bj.jq.ir.gen_noop(), false)
+        assert none.len() == 0
+    }
+}
+
+test "block_bind_library prefixes calls and restores binder symbols" {
+    let arena = bj.jq.ir.IrArena.new()
+    let lib = bt_closure(mut arena, "f", 0)
+    let call = bj.jq.ir.gen_op_unbound(mut arena, .CallJq, "m::f")
+    let call_id = call.first
+    let body = bj.jq.ir.inst_block(call_id)
+    let out = block_bind_library(mut arena, lib, body, bj.jq.ir.OP_IS_CALL_PSEUDO, "m")
+    assert out.first == call_id
+    assert bj.jq.ir.inst_bound_by(arena, call_id) == lib.first
+    assert bj.jq.ir.inst_symbol(arena, lib.first) == "f"
+    assert bj.jq.ir.inst_symbol(arena, call_id) == "m::f"
+
