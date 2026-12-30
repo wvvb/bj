@@ -225,3 +225,64 @@ test "strflocaltime errors and UTC-strftime purity" {
     }
 }
 
+test "strptime parsing, wday/yday and trailing text" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert tt_run("\"2015-03-05T23:51:47Z\" | strptime(\"%Y-%m-%dT%H:%M:%SZ\")", "null")
+            == "V:[2015,2,5,23,51,47,4,63]|DONE"
+        assert tt_run("\"2015-03-05T23:51:47Z\" | [strptime(\"%Y-%m-%dT%H:%M:%SZ\") | ., mktime]", "null")
+            == "V:[[2015,2,5,23,51,47,4,63],1425599507]|DONE"
+        assert tt_run("\"2015-03-05T23:51:47Z  \" | strptime(\"%Y-%m-%dT%H:%M:%SZ\")", "null")
+            == "V:[2015,2,5,23,51,47,4,63,\"  \"]|DONE"
+        assert tt_run("\"2015-03-05T23:51:47Z rest\" | strptime(\"%Y-%m-%dT%H:%M:%SZ\")", "null")
+            == "V:[2015,2,5,23,51,47,4,63,\" rest\"]|DONE"
+        assert tt_run("\"2015-03-05T23:51:47Zx\" | try strptime(\"%Y-%m-%dT%H:%M:%SZ\") catch .", "null")
+            == "V:\"date \\\"2015-03-05T23:51:47Zx\\\" does not match format \\\"%Y-%m-%dT%H:%M:%SZ\\\"\"|DONE"
+        assert tt_run("\"bad\" | try strptime(\"%Y\") catch .", "null")
+            == "V:\"date \\\"bad\\\" does not match format \\\"%Y\\\"\"|DONE"
+        assert tt_run("\"x\" | try strptime(\"\") catch .", "null")
+            == "V:\"date \\\"x\\\" does not match format \\\"\\\"\"|DONE"
+        assert tt_run("try (1 | strptime(\"%Y\")) catch .", "null")
+            == "V:\"strptime/1 requires string inputs and arguments\"|DONE"
+        assert tt_run("try (\"x\" | strptime(1)) catch .", "null")
+            == "V:\"strptime/1 requires string inputs and arguments\"|DONE"
+        assert tt_run("\"2015\" | strptime(\"%Y\")", "null")
+            == "V:[2015,0,0,0,0,0,3,-1]|DONE"
+        assert tt_run("\"03\" | strptime(\"%m\")", "null")
+            == "V:[1900,2,0,0,0,0,3,58]|DONE"
+        assert tt_run("\"05\" | strptime(\"%d\")", "null")
+            == "V:[1900,0,5,0,0,0,4,4]|DONE"
+        assert tt_run("\"abc\" | strptime(\"abc\")", "null")
+            == "V:[1900,0,0,0,0,0,6,-1]|DONE"
+        assert tt_run("\"\" | strptime(\"\")", "null")
+            == "V:[1900,0,0,0,0,0,6,-1]|DONE"
+        assert tt_run("\"2015 \" | strptime(\"%Y\")", "null")
+            == "V:[2015,0,0,0,0,0,3,-1,\" \"]|DONE"
+        assert tt_run("\"2015\\u0000x\" | strptime(\"%Y\")", "null")
+            == "V:[2015,0,0,0,0,0,3,-1]|DONE"
+        assert tt_run("\"2015-03\" | try strptime(\"%Y\\u0000-%m\") catch .", "null")
+            == "V:\"date \\\"2015-03\\\" does not match format \\\"%Y\\\"\"|DONE"
+        assert tt_run("\"2024-03-15 5\" | strptime(\"%Y-%m-%d %u\")", "null")
+            == "V:[2024,2,15,0,0,0,5,74]|DONE"
+        assert tt_run("\"2037-02-11T01:02:03Z\" | strptime(\"%Y-%m-%dT%H:%M:%SZ\")", "null")
+            == "V:[2037,1,11,1,2,3,3,41]|DONE"
+    }
+}
+
+test "fromdate, todate and iso8601 prelude wrappers" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert tt_run("\"2015-03-05T23:51:47Z\" | fromdate", "null")
+            == "V:1425599507|DONE"
+        assert tt_run("\"2015-03-05T23:51:47Z\" | fromdateiso8601", "null")
+            == "V:1425599507|DONE"
+        assert tt_run("1425599507 | todate", "null")
+            == "V:\"2015-03-05T23:51:47Z\"|DONE"
+        assert tt_run("1425599507.9 | todateiso8601", "null")
+            == "V:\"2015-03-05T23:51:47Z\"|DONE"
+        assert tt_run("[2015,2,5,23,51,47] | todateiso8601", "null")
+            == "V:\"2015-03-05T23:51:47Z\"|DONE"
+        assert tt_run("\"2038-01-19T03:14:08Z\" | fromdate", "null")
+            == "V:2147483648|DONE"
+        assert tt_run("try (\"bad\" | fromdate) catch .", "null")
+            == "V:\"date \\\"bad\\\" does not match format \\\"%Y-%m-%dT%H:%M:%SZ\\\"\"|DONE"
+    }
+}
