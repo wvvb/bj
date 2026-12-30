@@ -1,0 +1,60 @@
+namespace bj.value.utf8
+
+test "sanitize matches jq replacement rules" {
+    assert sanitize_bytes(b"").view_of() == b""
+    assert sanitize_bytes(b"abc").view_of() == b"abc"
+    assert sanitize_bytes(b"\x80").view_of() == b"\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xC0\xAF").view_of() == b"\xEF\xBF\xBD\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xC2\x41").view_of() == b"\xEF\xBF\xBD\x41"
+    assert sanitize_bytes(b"\xC2").view_of() == b"\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xE0\x80\xAF").view_of() == b"\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xE2\x82").view_of() == b"\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xE2\x82\x41").view_of() == b"\xEF\xBF\xBD\x41"
+    assert sanitize_bytes(b"\xF0\x9F\x92\xA9").view_of() == b"\xF0\x9F\x92\xA9"
+    assert sanitize_bytes(b"\xED\xA0\x80").view_of() == b"\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xED\xBF\xBF").view_of() == b"\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xF4\x90\x80\x80").view_of() == b"\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xF5\x80\x80\x80").view_of() == b"\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xF8").view_of() == b"\xEF\xBF\xBD"
+    assert sanitize_bytes(b"A\x80B\xE2\x82C\xF0\x9F\x92\xA9D").view_of() == b"A\xEF\xBF\xBDB\xEF\xBF\xBDC\xF0\x9F\x92\xA9D"
+    assert sanitize_bytes(b"x\xC0\xAFy").view_of() == b"x\xEF\xBF\xBD\xEF\xBF\xBDy"
+    assert sanitize_bytes(b"\xE0\xA0\x80").view_of() == b"\xE0\xA0\x80"
+    assert sanitize_bytes(b"\xE0\x9F\xBF").view_of() == b"\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xF0\x8F\xBF\xBF").view_of() == b"\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xF4\x8F\xBF\xBF").view_of() == b"\xF4\x8F\xBF\xBF"
+    assert sanitize_bytes(b"\x80\xBF\x80").view_of() == b"\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"
+    assert sanitize_bytes(b"\xC2\x80").view_of() == b"\xC2\x80"
+    assert sanitize_bytes(b"\xDF\xBF").view_of() == b"\xDF\xBF"
+    assert sanitize_bytes(b"\xF0\x9F\x92").view_of() == b"\xEF\xBF\xBD"
+}
+
+test "is_valid agrees with sanitize" {
+    assert is_valid(b"")
+    assert is_valid(b"hello \xC3\xA9 \xF0\x9F\x92\xA9")
+    assert !is_valid(b"\x80")
+    assert !is_valid(b"\xC0\xAF")
+    assert !is_valid(b"\xED\xA0\x80")
+    assert !is_valid(b"\xF4\x90\x80\x80")
+    assert !is_valid(b"\xE2\x82")
+    assert is_valid(b"\xF4\x8F\xBF\xBF")
+    assert !is_valid(b"\xED\xBF\xBF")
+    assert !is_valid(b"\xC2\x41")
+    assert !is_valid(b"\xF0\x9F\x92")
+}
+
+test "next consumes like jvp_utf8_next" {
+    let d0 = next(b"\xE2\x82\x41", 0) ?? Decoded { codepoint: 0, next: 0 }
+    assert d0.codepoint == -1
+    assert d0.next == 2
+    let d1 = next(b"\xE2\x82\x41", d0.next) ?? Decoded { codepoint: 0, next: 0 }
+    assert d1.codepoint == 0x41
+    assert d1.next == 3
+    let d2 = next(b"\xF0\x9F\x92", 0) ?? Decoded { codepoint: 0, next: 0 }
+    assert d2.codepoint == -1
+    assert d2.next == 3
+    assert next(b"abc", 3).is_none()
+    let d3 = next(b"\xF0\x9F\x92\xA9", 0) ?? Decoded { codepoint: 0, next: 0 }
+    assert d3.codepoint == 0x1F4A9
+    assert d3.next == 4
+}
+
