@@ -3160,3 +3160,77 @@ pub fn contains(h: Heap, a: Val, b: Val) -> bool needs { bj.ffi.decnumber.DecNum
                     have_result = true
                 }
             }
+        } else {
+            if frames.len() == 0 {
+                match result {
+                    .Deep => fail ValueError.ContainmentTooDeep,
+                    .Yes => return true,
+                    .No => return false,
+                }
+            }
+            let fi = frames.len() - 1
+            let frame = frames[fi]
+            frames.truncate(fi)
+            match frame {
+                .Obj { a: fa, b: fb, next_i, child_depth } => {
+                    if result == .Deep || result == .No {
+                        // propagate unchanged to the parent
+                    } else {
+                        let step = contains_obj_step(h, fa, fb, next_i, child_depth)
+                        match step {
+                            .Done(code) => {
+                                result = code
+                            }
+                            .Need(ca, cb, cd, nf) => {
+                                frames.push(nf)
+                                cur_a = ca
+                                cur_b = cb
+                                cur_d = cd
+                                have_result = false
+                            }
+                        }
+                    }
+                }
+                .Arr { a: fa, b: fb, bi, next_ai, child_depth } => {
+                    if result == .Deep {
+                        // propagate
+                    } else if result == .No {
+                        let step = contains_arr_step(h, fa, fb, bi, next_ai, child_depth)
+                        match step {
+                            .Done(code) => {
+                                result = code
+                            }
+                            .Need(ca, cb, cd, nf) => {
+                                frames.push(nf)
+                                cur_a = ca
+                                cur_b = cb
+                                cur_d = cd
+                                have_result = false
+                            }
+                        }
+                    } else {
+                        let step = contains_arr_step(h, fa, fb, bi + 1, 0, child_depth)
+                        match step {
+                            .Done(code) => {
+                                result = code
+                            }
+                            .Need(ca, cb, cd, nf) => {
+                                frames.push(nf)
+                                cur_a = ca
+                                cur_b = cb
+                                cur_d = cd
+                                have_result = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match result {
+        .Deep => fail ValueError.ContainmentTooDeep,
+        .Yes => true,
+        .No => false,
+    }
+}
+
