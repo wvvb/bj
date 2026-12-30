@@ -500,3 +500,62 @@ test "options program files and delimiter" {
         assert (d.files.get_cloned(0) ?? "") == "-n"
         assert (d.files.get_cloned(1) ?? "") == "-c"
 
+        let d2 = ot_ok(["--", "-n", "-c"])
+        assert ot_program(d2) == "-n"
+        assert !d2.null_input
+        assert d2.files.len() == 1
+        assert (d2.files.get_cloned(0) ?? "") == "-c"
+
+        let d3 = ot_ok(["-n", "--", "--arg", "x", "y"])
+        assert d3.null_input
+        assert d3.named.len() == 0
+        assert ot_program(d3) == "--arg"
+        assert d3.files.len() == 2
+
+        let d4 = ot_ok(["--", "--"])
+        assert ot_program(d4) == "--"
+        assert d4.files.len() == 0
+
+        let lone = ot_ok(["-", "a"])
+        assert ot_program(lone) == "-"
+        assert lone.files.len() == 1
+        assert (lone.files.get_cloned(0) ?? "") == "a"
+
+        let num = ot_ok(["-1"])
+        assert ot_program(num) == "-1"
+        assert num.files.len() == 0
+
+        let empty = ot_ok(["-n", "--"])
+        assert empty.null_input
+        assert empty.program.is_none()
+        assert empty.files.len() == 0
+    }
+}
+
+test "options args and jsonargs modes" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Fs.Empty } {
+        let a = ot_ok(["-n", "-c", "--args", r#"$ARGS.positional"#, "foo", "bar", "baz"])
+        assert a.null_input
+        assert !a.pretty
+        assert ot_program(a) == r#"$ARGS.positional"#
+        assert a.positional.len() == 3
+        assert a.positional[0].kind == .Str
+        assert a.positional[0].value == "foo"
+        assert a.positional[1].kind == .Str
+        assert a.positional[1].value == "bar"
+        assert a.positional[2].kind == .Str
+        assert a.positional[2].value == "baz"
+        assert a.files.len() == 0
+
+        let j = ot_ok(["-n", "-c", "--jsonargs", r#"$ARGS.positional"#, "null", "true", "[]", "{}"])
+        assert ot_program(j) == r#"$ARGS.positional"#
+        assert j.positional.len() == 4
+        assert j.positional[0].kind == .Json
+        assert j.positional[0].value == "null"
+        assert j.positional[1].kind == .Json
+        assert j.positional[1].value == "true"
+        assert j.positional[2].kind == .Json
+        assert j.positional[2].value == "[]"
+        assert j.positional[3].kind == .Json
+        assert j.positional[3].value == "{}"
+
