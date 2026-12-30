@@ -2716,3 +2716,68 @@ priv fn run_parser(
                 }
             }
             if pop_abort {
+                running = false
+                continue
+            }
+            let errloc = bj.jq.locfile.Location { start: erange1.start, end: look_loc.end }
+            blocks.push(bj.jq.ir.gen_noop())
+            texts.push("")
+            nulls.push(false)
+            locs.push(errloc)
+            states.push(new_state)
+            state = new_state
+            continue
+        }
+        let n = tget(TBL_YYR2, rule.to_u64())
+        let nu = if n < 0 { 0 } else { n.to_u64() }
+        let len = blocks.len()
+        let base = if len >= nu { len - nu } else { 0 }
+        let yyloc = if nu > 0 && len > 0 {
+            let fl = locs.get_cloned(base) ?? bj.jq.locfile.Location { start: 0, end: 0 }
+            let ll = locs.get_cloned(len - 1) ?? bj.jq.locfile.Location { start: 0, end: 0 }
+            bj.jq.locfile.Location { start: fl.start, end: ll.end }
+        } else {
+            let pl = locs.get_cloned(len - 1) ?? bj.jq.locfile.Location { start: 0, end: 0 }
+            bj.jq.locfile.Location { start: pl.end, end: pl.end }
+        }
+        let prev_text = if base > 0 {
+            texts.get_cloned(base - 1) ?? ""
+        } else {
+            ""
+        }
+        let res = apply_action(rule, nu, base, blocks, texts, nulls, locs, yyloc, prev_text, mut arena, mut consts, mut errors, lf, locfile_id)
+        if rule == 2 {
+            let c = bj.jq.ir.block_join(mut arena, at_blk(blocks, base, 1), at_blk(blocks, base, 2))
+            c = bj.jq.ir.block_join(mut arena, c, bj.jq.ir.gen_op_simple(mut arena, .Top))
+            c = bj.jq.ir.block_join(mut arena, c, at_blk(blocks, base, 3))
+            answer = c
+        } else if rule == 3 {
+            let c = bj.jq.ir.block_join(mut arena, at_blk(blocks, base, 1), at_blk(blocks, base, 2))
+            c = bj.jq.ir.block_join(mut arena, c, at_blk(blocks, base, 3))
+            answer = c
+        }
+        let below_idx = if base > 0 { base - 1 } else { 0 }
+        let below_state = states.get_cloned(below_idx) ?? 0
+        let lhs = tget(TBL_YYR1, rule.to_u64()) - YYNTOKENS
+        let pg = tget(TBL_YYPGOTO, lhs.to_u64())
+        let gi = pg + below_state
+        let new_state = if gi >= 0 && gi <= YYLAST && tget(TBL_YYCHECK, gi.to_u64()) == below_state {
+            tget(TBL_YYTABLE, gi.to_u64())
+        } else {
+            tget(TBL_YYDEFGOTO, lhs.to_u64())
+        }
+        blocks.truncate(base)
+        texts.truncate(base)
+        nulls.truncate(base)
+        locs.truncate(base)
+        blocks.push(res.blk)
+        texts.push(res.text)
+        nulls.push(false)
+        locs.push(yyloc)
+        states.truncate(base)
+        states.push(new_state)
+        state = new_state
+    }
+    answer
+}
+
