@@ -2652,3 +2652,66 @@ priv fn match_root_collector_stream(
     })
 }
 
+pub fn recognize(program: bj.jq.bytecode.Program) -> FastPlan {
+    if !program.is_valid() {
+        return FastPlan.none()
+    }
+    if !program_guard(program) {
+        return FastPlan.none()
+    }
+    let root = program.root
+    let clen = code_len(program, root)
+    if clen < 2 {
+        return FastPlan.none()
+    }
+    let start: u64 = if code_at(program, root, 0) == OP_TOP { 1 } else { 0 }
+    let ret = clen - 1
+    if code_at(program, root, ret) != OP_RET || ret < start {
+        return FastPlan.none()
+    }
+    let b = Build.new()
+
+    let red = match_explicit_reduce_root(program, root, start, ret, mut b)
+    match red {
+        .Some(kind) => return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args },
+        .None => {}
+    }
+
+    let special = match_root_call_special(program, root, start, ret, mut b)
+    match special {
+        .Some(kind) => return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args },
+        .None => {}
+    }
+
+    let elen = b.exprs.len()
+    let olen = b.optional.len()
+    let alen = b.args.len()
+    let coll = match_root_collector_stream(program, root, start, ret, mut b)
+    match coll {
+        .Some(kind) => return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args },
+        .None => {}
+    }
+    // Restore builder after collector stream probe if it added expressions.
+    b.exprs.truncate(elen)
+    b.optional.truncate(olen)
+    b.args.truncate(alen)
+
+    let opts = ScanOpts { allow_each: true, x_var: .None }
+    let out = match scan_range(program, root, mut b, start, ret, opts) {
+        .Some(x) => x,
+        .None => return FastPlan.none(),
+    }
+    if out.each_seen {
+        let sp = split_select(b, out.expr)
+        let kind = PlanKind.EachStream {
+            opt: out.each_opt,
+            has_select: sp.has,
+            pred: sp.pred,
+            body: sp.body,
+        }
+        return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args }
+    }
+    let kind = PlanKind.Single { expr: out.expr }
+    FastPlan { kind, exprs: b.exprs, arg_exprs: b.args }
+}
+
