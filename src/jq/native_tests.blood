@@ -159,3 +159,55 @@ test "native keys, keys_unsorted, has, contains" {
     }
 }
 
+test "native getpath, setpath, delpaths and path update" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert nt_eval2(.Getpath, "{\"a\":{\"b\":1}}", "[\"a\",\"b\"]") == "1"
+        assert nt_eval2(.Getpath, "null", "[\"a\"]") == "null"
+        assert nt_eval2(.Getpath, "1", "\"x\"") == "ERR:Path must be specified as an array"
+        assert nt_eval3(.Setpath, "null", "[\"a\"]", "1") == "{\"a\":1}"
+        assert nt_eval3(.Setpath, "[1]", "[-2]", "9") == "ERR:Out of bounds negative array index"
+        assert nt_eval2(.Delpaths, "[1,2,3]", "[[1]]") == "[1,3]"
+        assert nt_eval2(.Delpaths, "[1,2,3]", "[[0,1]]") == "ERR:Cannot delete fields from number"
+
+        // getpath updates path only when the input is identical to
+        // value_at_path and path tracking is active.
+        let h = bj.value.Heap.new()
+        let input = nt_parse(mut h, "{\"a\":[1,2]}")
+        let path = nt_parse(mut h, "[\"a\",0]")
+        let ctx = NativeCtx { path_active: true, value_at_path: input, input_available: false }
+        let args: [bj.value.Val; 1] = [path]
+        let io = IoState.none()
+        let out = call(mut h, .Getpath, input, args, ctx, io)
+        assert nt_result_str(h, out) == "1"
+        match out.path_update {
+            .Extend { path: p, value: v } => {
+                assert nt_dump(h, p) == "[\"a\",0]"
+                assert nt_dump(h, v) == "1"
+            }
+            .None => assert false,
+        }
+        let ctx_off = NativeCtx { path_active: true, value_at_path: bj.value.Val.Null, input_available: false }
+        let out2 = call(mut h, .Getpath, input, args, ctx_off, io)
+        match out2.path_update {
+            .None => assert true,
+            .Extend { .. } => assert false,
+        }
+    }
+}
+
+test "native numeric predicates and constants" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert nt_eval1(.Infinite, "null") == "1.7976931348623157e+308"
+        assert nt_eval1(.Nan, "null") == "null"
+        assert nt_eval1(.Isinfinite, "1e999") == "true"
+        assert nt_eval1(.Isinfinite, "1") == "false"
+        assert nt_eval1(.Isinfinite, "\"x\"") == "false"
+        assert nt_eval1(.Isnan, "1") == "false"
+        assert nt_eval1(.Isnormal, "0") == "false"
+        assert nt_eval1(.Isnormal, "1") == "true"
+        assert nt_eval1(.Isnormal, "1e-320") == "false"
+        assert nt_eval1(.Isnormal, "1e999") == "false"
+        assert nt_eval1(.Isnormal, "\"x\"") == "false"
+        assert nt_eval1(.HaveDecnum, "null") == "true"
+        assert nt_eval1(.HaveLiteralNumbers, "null") == "true"
+
