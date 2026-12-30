@@ -871,3 +871,65 @@ priv enum OrderOp {
     GreaterEq,
 }
 
+priv fn order_binop(h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val, op: OrderOp) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.value.cmp(h, a, b)) {
+        .Ok(ord) => {
+            let res = match op {
+                .Less => ord == .Less,
+                .Greater => ord == .Greater,
+                .LessEq => ord != .Greater,
+                .GreaterEq => ord != .Less,
+            }
+            .Ok(bj.value.bool_val(res))
+        }
+        .Err(_) => .Err("Comparison too deep"),
+    }
+}
+
+pub fn binop_less(h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    order_binop(h, a, b, .Less)
+}
+
+pub fn binop_greater(h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    order_binop(h, a, b, .Greater)
+}
+
+pub fn binop_lesseq(h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    order_binop(h, a, b, .LessEq)
+}
+
+pub fn binop_greatereq(h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    order_binop(h, a, b, .GreaterEq)
+}
+
+/// Dispatches one `BinOp`; used by parser constant folding.
+pub fn apply_binop(mut h: bj.value.Heap, op: BinOp, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    match op {
+        .Plus => binop_plus(mut h, a, b),
+        .Minus => binop_minus(mut h, a, b),
+        .Multiply => binop_multiply(mut h, a, b),
+        .Divide => binop_divide(mut h, a, b),
+        .Mod => binop_mod(mut h, a, b),
+        .Equal => binop_equal(h, a, b),
+        .NotEqual => binop_notequal(h, a, b),
+        .Less => binop_less(h, a, b),
+        .Greater => binop_greater(h, a, b),
+        .LessEq => binop_lesseq(h, a, b),
+        .GreaterEq => binop_greatereq(h, a, b),
+    }
+}
+
+/// jq `f_negate`: number negation (literal-preserving), exact type error.
+pub fn negate(mut h: bj.value.Heap, v: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(v) != .Number {
+        return .Err(type_error(h, v, "cannot be negated"))
+    }
+    match v {
+        .Num(x) => .Ok(bj.value.num(-x)),
+        .Dec(_) => match (try bj.value.num_neg(mut h, v)) {
+            .Ok(r) => .Ok(r),
+            .Err(_) => .Err(type_error(h, v, "cannot be negated")),
+        },
+        _ => .Err(type_error(h, v, "cannot be negated")),
+    }
+}
