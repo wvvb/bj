@@ -1963,3 +1963,60 @@ priv fn scan_range(
                         if nargs != 2 || stack.len() < 2 {
                             return .None
                         }
+                        let varg = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                        let vfmt = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                        let arg = match tok_expr(p, mut b, varg) { .Some(x) => x, .None => return .None }
+                        let arg_opt = tok_opt(b, varg)
+                        let fslot = match vfmt {
+                            .Raw(slot) => {
+                                let fv = match p.consts.const_val(slot) { .Some(v) => v, .None => return .None }
+                                if bj.value.kind(fv) != .String {
+                                    return .None
+                                }
+                                slot
+                            }
+                            .E(_) => return .None,
+                        }
+                        let eid = b_add(mut b, .Format { arg: arg, fmt_slot: fslot }, arg_opt)
+                        stack.push(.E(eid))
+                    }
+                    _ => {
+                        return .None
+                    }
+                }
+                pc += 3
+            }
+            .CallJq | .TailCallJq => {
+                if pc + 2 > end {
+                    return .None
+                }
+                let is_tail = op == .TailCallJq
+                let nargs = code_at(p, fid, pc + 1).to_u64()
+                let total = 2 + 2 * (1 + nargs)
+                if pc + total > end {
+                    return .None
+                }
+                let callee = resolve_target(p, fid, code_at(p, fid, pc + 2), code_at(p, fid, pc + 3))
+                let callee_fid = match callee {
+                    .Some(.Func(x)) => x,
+                    _ => return .None,
+                }
+                if nargs == 0 && validate_not_func(p, callee_fid) {
+                    if stack.len() == 0 {
+                        return .None
+                    }
+                    let vt = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                    let arg = match tok_expr(p, mut b, vt) { .Some(x) => x, .None => return .None }
+                    let arg_opt = tok_opt(b, vt)
+                    let eid = b_add(mut b, .Unary { op: .Not, arg: arg }, arg_opt)
+                    stack.push(.E(eid))
+                } else if nargs == 1 && validate_select_func(p, callee_fid) {
+                    let arg_raw = code_at(p, fid, pc + 5)
+                    if (arg_raw & 0x1000) == 0 {
+                        return .None
+                    }
+                    let arg_t = resolve_target(p, fid, code_at(p, fid, pc + 4), arg_raw)
+                    let pred_fid = match arg_t {
+                        .Some(.Func(x)) => x,
+                        _ => return .None,
+                    }
