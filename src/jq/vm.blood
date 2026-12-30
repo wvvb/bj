@@ -181,3 +181,88 @@ priv struct ProgramCache {
     cfunc_native: Vec<Option<bj.jq.builtins.NativeBuiltin>>,
 }
 
+priv fn build_program_cache(p: bj.jq.bytecode.Program) -> ProgramCache {
+    let nfuncs = p.funcs.len()
+    let code = Vec.new<u16>()
+    let func_base = Vec.new<u64>()
+    let func_len = Vec.new<u32>()
+    let func_nlocals = Vec.new<u64>()
+    let const_base = Vec.new<u64>()
+    let const_len = Vec.new<u32>()
+    let const_slots = Vec.new<u64>()
+    let sub_base = Vec.new<u64>()
+    let sub_len = Vec.new<u32>()
+    let sub_slots = Vec.new<u64>()
+    let i: u64 = 0
+    while i < nfuncs {
+        func_base.push(code.len())
+        let nlocals: u64 = 0
+        let cb = const_slots.len()
+        let sb = sub_slots.len()
+        let clen: u64 = 0
+        match p.funcs.get_view(i) {
+            .Some(f) => {
+                nlocals = f.nlocals
+                let k: u64 = 0
+                let flen = f.code.len()
+                while k < flen {
+                    code.push(f.code.get_cloned(k) ?? 0)
+                    k += 1
+                }
+                clen = f.code.len()
+                let ci: u64 = 0
+                let cn = f.constants.len()
+                while ci < cn {
+                    const_slots.push(f.constants.get_cloned(ci) ?? bj.jq.ir.NONE)
+                    ci += 1
+                }
+                let si: u64 = 0
+                let sn = f.subfunctions.len()
+                while si < sn {
+                    sub_slots.push(f.subfunctions.get_cloned(si) ?? bj.jq.ir.NONE)
+                    si += 1
+                }
+            }
+            .None => {}
+        }
+        func_len.push(clen.to_u32())
+        func_nlocals.push(nlocals)
+        const_base.push(cb)
+        const_len.push((const_slots.len() - cb).to_u32())
+        sub_base.push(sb)
+        sub_len.push((sub_slots.len() - sb).to_u32())
+        i += 1
+    }
+    let const_vals = Vec.new<bj.value.Val>()
+    let pi: u64 = 0
+    let pn = p.consts.len()
+    while pi < pn {
+        const_vals.push(p.consts.const_val(pi) ?? bj.value.Val.Null)
+        pi += 1
+    }
+    let cfunc_native = Vec.new<Option<bj.jq.builtins.NativeBuiltin>>()
+    let ci: u64 = 0
+    let cn = p.cfuncs.len()
+    while ci < cn {
+        match p.cfuncs.get_view(ci) {
+            .Some(c) => cfunc_native.push(c.native),
+            .None => cfunc_native.push(.None),
+        }
+        ci += 1
+    }
+    ProgramCache {
+        code,
+        func_base,
+        func_len,
+        func_nlocals,
+        const_base,
+        const_len,
+        const_slots,
+        const_vals,
+        sub_base,
+        sub_len,
+        sub_slots,
+        cfunc_native,
+    }
+}
+
