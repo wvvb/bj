@@ -381,3 +381,69 @@ test "structural equality and jq array offset quirk" {
         let nan = std.f64.from_bits(0x7FF8000000000000)
         assert !equal(h, num(nan), num(nan))?
 
+        let l1 = vt_lit(mut h, b"1")?
+        let l2 = vt_lit(mut h, b"1")?
+        let lbig = vt_lit(mut h, b"13911860366432393")?
+        let lbig2 = vt_lit(mut h, b"13911860366432392")?
+        assert equal(h, l1, num(1.0))?
+        assert equal(h, l1, l2)?
+        assert !equal(h, lbig, lbig2)?
+        assert equal(h, lbig, num(13911860366432392.0))?
+        let ls1 = string_from_str(mut h, "abc")
+        let ls2 = string_from_str(mut h, "abc")
+        let ls3 = string_from_str(mut h, "abd")
+        assert equal(h, ls1, ls2)?
+        assert !equal(h, ls1, ls3)?
+
+        let ab = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab, num(1.0))
+        ArrayBuilder.push(mut ab, num(2.0))
+        ArrayBuilder.push(mut ab, num(3.0))
+        let arr = array_finish(mut h, ab)
+        let ab2 = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab2, num(1.0))
+        ArrayBuilder.push(mut ab2, num(2.0))
+        ArrayBuilder.push(mut ab2, num(3.0))
+        let arr2 = array_finish(mut h, ab2)
+        assert equal(h, arr, arr2)?
+        let sl0 = array_slice(mut h, arr, 0, 2)?
+        let sl1 = array_slice(mut h, arr, 1, 3)?
+        // jq 1.8.2 jvp_equal's array shortcut compares pointer + size but not
+        // offset, so equal-length slices of the same backing compare equal.
+        assert equal(h, sl0, sl1)?
+        let other_ab = ArrayBuilder.new()
+        ArrayBuilder.push(mut other_ab, num(1.0))
+        ArrayBuilder.push(mut other_ab, num(2.0))
+        let other = array_finish(mut h, other_ab)
+        assert equal(h, sl0, other)?
+        let other_ab2 = ArrayBuilder.new()
+        ArrayBuilder.push(mut other_ab2, num(2.0))
+        ArrayBuilder.push(mut other_ab2, num(3.0))
+        let other2 = array_finish(mut h, other_ab2)
+        assert !equal(h, sl0, other2)?
+
+        let kb1 = ObjectBuilder.new()
+        let a1 = string_from_str(mut h, "a")
+        let b1 = string_from_str(mut h, "b")
+        object_builder_set(mut kb1, h, a1, num(1.0))?
+        object_builder_set(mut kb1, h, b1, num(2.0))?
+        let ob1 = object_finish(mut h, kb1)
+        let kb2 = ObjectBuilder.new()
+        let b2 = string_from_str(mut h, "b")
+        let a2 = string_from_str(mut h, "a")
+        object_builder_set(mut kb2, h, b2, num(2.0))?
+        object_builder_set(mut kb2, h, a2, num(1.0))?
+        let ob2 = object_finish(mut h, kb2)
+        assert equal(h, ob1, ob2)?
+        let kb3 = ObjectBuilder.new()
+        let a3 = string_from_str(mut h, "a")
+        let b3 = string_from_str(mut h, "b")
+        let c3 = string_from_str(mut h, "c")
+        object_builder_set(mut kb3, h, a3, num(1.0))?
+        object_builder_set(mut kb3, h, b3, num(2.0))?
+        object_builder_set(mut kb3, h, c3, num(3.0))?
+        let ob3 = object_finish(mut h, kb3)
+        assert !equal(h, ob1, ob3)?
+    }
+}
+
