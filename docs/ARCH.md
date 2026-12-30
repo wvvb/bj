@@ -855,3 +855,44 @@ Implemented under `src/jq/` plus CLI/runner wiring:
 - Tests: `src/jq/linker_tests.blood` (6 tests, MemFs/Env.Test/DecNumber,
   no host IO or reference binary): exact `validate_relpath` errors,
   `dirname`/defaults/`jq_realpath` (symlink + missing), module import/include
+  binding order, shadowing, namespaced/data(raw+parsed) imports, relative
+  `./`, `$ORIGIN`, `~/` home auto-include and `~/.jq` directory, third
+  search candidate, missing/circular/syntax/library-main/bad-data/module
+  locfile compile errors, modulemeta via the full runner, and direct
+  `IoState` attr dispatch. Existing test files updated only to provide
+  `std.sys.Fs.Empty` where native/vm/test runner now require Fs.
+- Verification (final): `blood check` ok, `blood test` 172/172 passing
+  (166 prior + 6 linker), `blood lint` 0 findings, `blood build -o jq` ok,
+  `./jq --version` -> `jq-1.8.2`. Upstream: `jq.test` with `-L
+  tests/upstream/modules` passes 536 of 551 (1 malformed) with all remaining
+  15 failures date/time only (`strftime`/`strflocaltime`/`mktime`/`gmtime`/
+  `strptime` lines 1845-1897 and 2550 + line-2552 input cascade);
+  `base64.test` 10/10; `uri.test` 20/20; `man.test` 228/231 with
+  `PAGER=less` (remaining 3 date/strptime; 226/231 without PAGER).
+  Reference-derived probe files (modulemeta object/error parity, import
+  binding/shadow/raw data, optional imports, cycles, bad JSON data, missing
+  module/syntax/library-main errors, search list realpath/symlink/missing,
+  candidate resolution) produced byte-identical stdout (and stderr except
+  the known modulemeta parser-error stderr deviation and reference built-in
+  self-test tail).
+- Deviations/risks: (1) `modulemeta` on a module whose library parse fails
+  returns `null` like jq but does not write the parser diagnostics to stderr
+  because `native.call` has no stderr callback/service; (2) `--run-tests`
+  leaves `PROGRAM_ORIGIN`/`JQ_ORIGIN` unset exactly like `jq_test.c`; normal
+  CLI origin wiring (`origin_from_arg0`) awaits M3 CLI compilation since
+  current main still only supports `--run-tests`/`--version`; (3) module/
+  data files are read with a 1 GiB bounded regular-file reader (same limit
+  as the runner) rather than unbounded `fread` chunks; (4) on the exotic
+  case where an earlier dependency error exists before a later circular
+  import aborts a context, our compile summary count is the collected
+  message count rather than jq's return-1 override; standard cases match;
+  (5) iterative linker uses `Fs.resolve`/`stat_follow_os` instead of C
+  `realpath`/`stat`, verified equivalent for existing/missing/directory/
+  symlink/candidate cases probed.
+
+## Regex builtin (M2c2a)
+
+Implemented jq 1.8.2's Oniguruma-backed `_match_impl/3` (`builtin.c` `f_match`
+plus `f_match_name_iter`) and the `builtin.jq` regex builtins built on it
+(`match`, `test`, `capture`, `scan`, `splits`, `split`, `sub`, `gsub`):
+
