@@ -1523,3 +1523,66 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
             if captured {
                 return .Value(cap_val)
             }
+            // After one whitespace byte the token is flushed and no value can
+            // become ready, so the rest of the whitespace run skips directly.
+            let start = p.head
+            let i = start
+            let saw_nl = false
+            while i < len {
+                let b = data[i]
+                if !is_json_ws(b) {
+                    break
+                }
+                if b == '\n' {
+                    saw_nl = true
+                }
+                i += 1
+            }
+            if i > start {
+                if !saw_nl {
+                    p.column += i - start
+                } else {
+                    let j = start
+                    while j < i {
+                        if data[j] == '\n' {
+                            p.line += 1
+                            p.column = 0
+                        } else {
+                            p.column += 1
+                        }
+                        j += 1
+                    }
+                }
+                p.head = i
+                p.offset += i - start
+            }
+            continue
+        }
+        if ch == '"' {
+            advance_char(mut p, ch)
+            p.last_ch_was_ws = false
+            if lit_pending {
+                match accept_value(mut p, lit_val, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+                lit_pending = false
+            } else if p.token.len() > 0 {
+                match check_literal(mut p, mut h, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+            }
+            let captured = false
+            let cap_val = bj.value.Val.Null
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            p.in_string = true
+            p.escaped = false
+            match check_done_plain(mut p) {
+                .Some(v) => {
