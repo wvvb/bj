@@ -1,0 +1,62 @@
+/// Hand-written jq 1.8.2 lexer (`src/lexer.l`) with start-condition stack,
+/// byte offsets and exact lexer diagnostics.
+///
+/// Public API (namespace `bj.jq.lex`):
+/// * `TokenKind`: every terminal (`Eof`, `InvalidCharacter`, `Ident`, `Field`,
+///   `Binding`, `Literal`, `Format`, all keyword/operator tokens, char tokens,
+///   `QqString*`). `token_display_name(kind)` returns the Bison `yytname`
+///   spelling used in `syntax error, unexpected X` messages.
+/// * `Token` (`kind`, `loc`, `text`, `error`):
+///   - `text` is the payload for `Ident` (name), `Field` (name without `.`),
+///     `Binding` (name without `$`, may contain `::`), `Literal` (raw numeric
+///     text; `""` on lexer error), `Format` (name without `@`), and
+///     `QqStringText` (decoded/sanitized string; `""` on lexer error).
+///   - `error` is `Some(raw_message)` for invalid numeric literals and invalid
+///     QQSTRING escapes, matching jq's `yylex` wrapper `FAIL`: the token is
+///     still returned with a null payload, and lexing continues.
+/// * `Lexer.new(source bytes)`, `Lexer.from_str(source)`,
+///   `Lexer.from_locfile(locfile)`, `Lexer.next()`.
+///   `next` handles whitespace/comments/comments with backslash-newline and
+///   `\`-CRLF continuations, bracket state tracking (mismatched closers return
+///   `InvalidCharacter` without popping), string interpolation stacks, raw
+///   UTF-8 sanitization (`jv_string_sized`) and escape chunks validated by the
+///   JSON string parser (`jv_parse_sized`). EOF locations follow flex/Bison:
+///   the `yylloc` of the last matched rule (including skipped whitespace and
+///   comment pieces), or `{1,1}` when no rule ever matched.
+namespace bj.jq.lex
+
+/// Every jq grammar terminal.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Eof,
+    InvalidCharacter,
+    Ident,
+    Field,
+    Binding,
+    Literal,
+    Format,
+    Rec,
+    SetMod,
+    Eq,
+    Neq,
+    DefinedOr,
+    As,
+    Def,
+    Module,
+    Import,
+    Include,
+    If,
+    Then,
+    Else,
+    Elif,
+    Reduce,
+    Foreach,
+    End,
+    And,
+    Or,
+    Try,
+    Catch,
+    Label,
+    Break,
+    Loc,
+    SetPipe,
