@@ -121,3 +121,66 @@ priv fn lt_eval(src: str, input_json: str, opts: LinkOptions) -> str needs { bj.
     "V:${outs}|DONE"
 }
 
+priv fn lt_test_opts(lib_dirs: [str]) -> bj.jq.run_tests.TestOptions {
+    let dirs = Vec.new<str>()
+    let i: u64 = 0
+    while i < lib_dirs.len() {
+        dirs.push(lib_dirs[i].clone())
+        i += 1
+    }
+    bj.jq.run_tests.TestOptions {
+        verbose: false,
+        skip: -1,
+        take: -1,
+        lib_dirs: dirs,
+    }
+}
+
+test "linker validate_relpath exact errors" {
+    assert lt_err_text("") == ""
+    assert lt_err_text("a") == ""
+    assert lt_err_text("a/b") == ""
+    assert lt_err_text("a//b") == ""
+    assert lt_err_text("a/./b") == ""
+    assert lt_err_text("/a") == ""
+    assert lt_err_text("a/") == ""
+    assert lt_err_text("a\u{0}b") == "Module path contains a NUL byte"
+    assert lt_err_text("a\\b") ==
+        "Modules must be named by relative paths using '/', not '\\' (a\\b)"
+    assert lt_err_text("../x") ==
+        "Relative paths to modules may not traverse to parent directories (../x)"
+    assert lt_err_text("..") ==
+        "Relative paths to modules may not traverse to parent directories (..)"
+    assert lt_err_text("a/..") ==
+        "Relative paths to modules may not traverse to parent directories (a/..)"
+    assert lt_err_text("a/a") ==
+        "module names must not have equal consecutive components: a/a"
+    assert lt_err_text("/") ==
+        "module names must not have equal consecutive components: /"
+    assert lt_err_text("a//") ==
+        "module names must not have equal consecutive components: a//"
+}
+
+test "linker dirname defaults and jq_realpath" {
+    assert dirname("/a/b/c.jq") == "/a/b"
+    assert dirname("/a") == "/"
+    assert dirname("/") == "/"
+    assert dirname("a/b") == "a"
+    assert dirname("a") == "."
+    assert dirname("") == "."
+    assert dirname("a//b") == "a"
+    let d = default_search_list()
+    assert d.len() == 3
+    assert (d.get_cloned(0) ?? "") == "~/.jq"
+    assert (d.get_cloned(1) ?? "") == "$$ORIGIN/../lib/jq"
+    assert (d.get_cloned(2) ?? "") == "$$ORIGIN/../lib"
+    provide { std.sys.MemFs } {
+        lt_dir("/mods")?
+        lt_write("/mods/file.jq", "def f: 1;")?
+        assert jq_realpath("/mods//file.jq") == "/mods/file.jq"
+        assert jq_realpath("/mods/missing.jq") == "/mods/missing.jq"
+        std.sys.Fs.symlink("/mods/file.jq", "/mods/link.jq")?
+        assert jq_realpath("/mods/link.jq") == "/mods/file.jq"
+    }
+}
+
