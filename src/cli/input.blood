@@ -244,3 +244,65 @@ pub fn InputState.current_line(s: InputState) -> Option<u64> {
     .Some(s.current_line_value)
 }
 
+/// Releases the open file descriptor (if any) and marks the state exhausted.
+pub fn InputState.close(mut s: InputState) needs { std.sys.Fs } {
+    close_source(mut s)
+    s.chunk.clear()
+    s.all_done = true
+}
+
+priv fn close_source(mut s: InputState) needs { std.sys.Fs } {
+    if s.src_kind == SRC_FILE {
+        let fd = std.os.from_raw(s.src_fd)
+        std.sys.Fs.close_quiet(move fd)
+        s.src_fd = -1
+    }
+    s.src_kind = SRC_NONE
+    s.src_eof = false
+    s.src_error = false
+    s.src_err_msg = ""
+    s.src_buf.clear()
+    s.src_pos = 0
+}
+
+priv fn reason_of_kind(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "No such file or directory"
+        .Denied => "Permission denied"
+        .NotDir => "Not a directory"
+        .IsDir => "Is a directory"
+        .NotPermitted => "Operation not permitted"
+        .Exists => "File exists"
+        .NotEmpty => "Directory not empty"
+        .BrokenPipe => "Broken pipe"
+        .TimedOut => "Operation timed out"
+        .WouldBlock => "Resource temporarily unavailable"
+        .Invalid => "Invalid argument"
+        .UnexpectedEof => "Unexpected end of file"
+        other => other.message()
+    }
+}
+
+priv fn reason_of(e: std.sys.IoError) -> str {
+    reason_of_kind(e.kind)
+}
+
+// ---------------------------------------------------------------------------
+// File loaders (`jv_load_file`)
+// ---------------------------------------------------------------------------
+
+/// Reads a whole file; error matches `jv_load_file`: `Could not open <path>:
+/// <reason>` with directory reported as `It's a directory`.
+pub fn read_all_file(path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read_regular_bounded(path, 1073741824)) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => {
+            let reason = match e.kind {
+                .IsDir => "It's a directory",
+                _ => reason_of(e),
+            }
+            .Err("Could not open ${path}: ${reason}")
+        }
+    }
+}
+
