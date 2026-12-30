@@ -572,3 +572,68 @@ priv struct LinkFrame {
     wait_as: str
 }
 
+priv fn link_block(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    mut module_locfiles: Vec<bj.jq.locfile.LocFile>,
+    start_program: bj.jq.ir.Block,
+    opts: LinkOptions,
+) -> (bj.jq.ir.Block, i32) needs { bj.ffi.decnumber.DecNumber, std.sys.Fs, std.sys.Env } {
+    let program_work = start_program
+    let deps_slot = match bj.jq.bind.block_take_imports(mut arena, mut program_work, mut pool) {
+        .Ok(s) => s,
+        .Err(_) => {
+            errors.push("jq: error: Deps constant missing\n")
+            return (bj.jq.ir.gen_noop(), 1)
+        }
+    }
+    let base_paths = Vec.new<str>()
+    let bi: u64 = 0
+    while bi < opts.library_paths.len() {
+        base_paths.push(opts.library_paths.get_cloned(bi) ?? "")
+        bi += 1
+    }
+    let jq_origin: Option<str> = opts.jq_origin.clone()
+    let prog_origin: Option<str> = opts.prog_origin.clone()
+    let entries = Vec.new<LibEntry>()
+    let frames = Vec.new<LinkFrame>()
+    frames.push(LinkFrame {
+        deps: extract_deps(pool, deps_slot),
+        bk: program_work,
+        origin: prog_origin,
+        lib_idx: bj.jq.ir.NONE,
+        nerrors: 0,
+        force_result: -1,
+        has_wait: false,
+        wait_as: "",
+    })
+    let top_bk = bj.jq.ir.gen_noop()
+    let top_result: i32 = 0
+    let running = true
+    while running {
+        let fi = frames.len() - 1
+        let deps_empty = frames[fi].deps.is_empty()
+        if deps_empty {
+            let frame = match (try frames.pop()) {
+                .Ok(f) => f,
+                .Err(_) => break,
+            }
+            let result = frame.nerrors
+            if frame.force_result >= 0 {
+                result = frame.force_result
+            }
+            let bound_def = frame.bk
+            if frame.lib_idx != bj.jq.ir.NONE {
+                bound_def = bj.jq.bind.block_bind_self(mut arena, bound_def, bj.jq.ir.OP_IS_CALL_PSEUDO)
+                entries[frame.lib_idx].def = bound_def
+                entries[frame.lib_idx].loading = false
+            }
+            if frames.len() == 0 {
+                top_bk = bound_def
+                top_result = result
+                running = false
+            } else {
+                let pi = frames.len() - 1
+                frames[pi].nerrors += result
+                if frames[pi].has_wait {
