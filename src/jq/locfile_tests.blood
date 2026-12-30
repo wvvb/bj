@@ -1,0 +1,71 @@
+namespace bj.jq.locfile
+
+priv fn lt_loc(start: i64, end: i64) -> Location {
+    Location { start, end }
+}
+
+priv fn lf_loc_get(lf: LocFile) -> u64 {
+    lf.get_line(8)
+}
+
+test "locfile line map and get_line semantics" {
+    let lf = LocFile.new("<top-level>", b"if\n")
+    assert line_count(lf) == 2
+    assert get_line(lf, 0) == 0
+    assert get_line(lf, 1) == 0
+    assert get_line(lf, 2) == 0
+    assert get_line(lf, 3) == 1
+    assert get_line(lf, 4) == 1
+    let lf2 = LocFile.from_str("x", "a\nbb\nccc")
+    assert line_count(lf2) == 3
+    assert get_line(lf2, 0) == 0
+    assert get_line(lf2, 1) == 0
+    assert get_line(lf2, 2) == 1
+    assert get_line(lf2, 4) == 1
+    assert get_line(lf2, 5) == 2
+    assert get_line(lf2, 8) == 2
+    assert source_bytes(lf2) == b"a\nbb\nccc"
+    assert line_count(LocFile.from_str("e", "")) == 1
+    assert lf.length() == 3
+    assert lf2.length() == 8
+    assert lf.get_line(3) == 1
+    assert lf_loc_get(lf2) == 2
+}
+
+test "locate known and unknown messages" {
+    let lf = LocFile.new("<top-level>", b"if")
+    let err = Location { start: 0, end: 2 }
+    assert locate_error(lf, err, "syntax error, unexpected end of file") ==
+        "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 1:\n    if\n    ^^"
+    assert locate(lf, err, "jq: error: syntax error, unexpected end of file") ==
+        "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 1:\n    if\n    ^^"
+    let unk = Location.unknown()
+    assert unk.is_unknown()
+    assert locate(lf, unk, "Top-level program not given (try \".\")") ==
+        "jq: error: Top-level program not given (try \".\")"
+    assert locate_error(lf, unk, "Top-level program not given (try \".\")") ==
+        "jq: error: Top-level program not given (try \".\")"
+}
+
+test "locate EOF locations from skipped whitespace and multiline clipping" {
+    let top = "<top-level>"
+    let lf_nl = LocFile.new(top, b"if\n")
+    assert locate_error(lf_nl, lt_loc(2, 3), "syntax error, unexpected end of file") ==
+        "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 3:\n    if\n      ^"
+    let lf_sp = LocFile.new(top, b"if ")
+    assert locate_error(lf_sp, lt_loc(2, 3), "syntax error, unexpected end of file") ==
+        "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 3:\n    if \n      ^"
+    let lf_pipe = LocFile.new(top, b".foo |")
+    assert locate_error(lf_pipe, lt_loc(5, 6), "syntax error, unexpected end of file") ==
+        "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 6:\n    .foo |\n         ^"
+    let lf_multi = LocFile.new(top, b"1 +\n  )")
+    assert locate_error(lf_multi, lt_loc(6, 7), "syntax error, unexpected INVALID_CHARACTER") ==
+        "jq: error: syntax error, unexpected INVALID_CHARACTER at <top-level>, line 2, column 3:\n      )\n      ^"
+    let lf_cross = LocFile.new(top, b"abc\ndefgh")
+    assert locate_error(lf_cross, lt_loc(2, 9), "boom") ==
+        "jq: error: boom at <top-level>, line 1, column 3:\n    abc\n      ^"
+    let lf_last = LocFile.new(top, b"abc")
+    assert locate_error(lf_last, lt_loc(1, 3), "boom") ==
+        "jq: error: boom at <top-level>, line 1, column 2:\n    abc\n     ^^"
+}
+
