@@ -278,3 +278,38 @@ test "libbj compile args and config validation" {
         assert ct_text(bad4.err) == "libbj: invalid compile config: args must be an object\n"
         let bad5 = ct_compile(".", r#"{"positional":{}}"#)
         assert ct_text(bad5.err) == "libbj: invalid compile config: positional must be an array\n"
+        let bad6 = ct_compile(".", r#"{"library_paths":[1]}"#)
+        assert ct_text(bad6.err) == "libbj: invalid compile config: library_paths must be an array of strings\n"
+        let bad7 = ct_compile(".", r#"{"jq_origin":1}"#)
+        assert ct_text(bad7.err) == "libbj: invalid compile config: jq_origin must be a string or null\n"
+        let bad8 = ct_compile(".", r#"{"prog_origin":true}"#)
+        assert ct_text(bad8.err) == "libbj: invalid compile config: prog_origin must be a string or null\n"
+        let bad9 = ct_compile(".", "{} {}")
+        assert ct_text(bad9.err) == "libbj: invalid compile config: trailing data\n"
+        let bad10 = ct_compile(".", "{\"args\":{}}")
+        assert bad10.status == STATUS_OK
+
+        // NUL in filter.
+        let nul_filter = b"1\x00+1"
+        let co_nul = compile_program(nul_filter, b"", b"")
+        assert co_nul.status == STATUS_INVALID_ARGUMENT
+        assert co_nul.program == 0
+        assert ct_text(co_nul.err) == "jq: program file contains NUL bytes\n"
+
+        // Compile errors and filename reporting.
+        let bad_filt = ct_compile("if . then 1", "")
+        assert bad_filt.status == STATUS_COMPILE && bad_filt.program == 0
+        let bads = ct_text(bad_filt.err)
+        assert bads.contains("jq: error: syntax error")
+        assert bads.ends_with("jq: 2 compile errors\n")
+        let fbytes = std.bytes.of_str("if . then 1")
+        let fname = std.bytes.of_str("prog.jq")
+        let cfgbytes = std.bytes.of_str("")
+        let named = compile_program(fbytes.view_of(), fname.view_of(), cfgbytes.view_of())
+        assert named.status == STATUS_COMPILE
+        assert ct_text(named.err).contains("prog.jq")
+
+        assert free_program(co.program) == STATUS_OK
+        assert free_program(co2.program) == STATUS_OK
+        assert free_program(co3.program) == STATUS_OK
+        assert free_program(bad10.program) == STATUS_OK
