@@ -1247,34 +1247,34 @@ priv fn try_depth_block(
     }
     let bad_at: u32 = width
     let malformed = false
-    let d = f.depth
-    let cursor: u32 = 0u32
-    while cursor < width {
-        let bp = first_bit_ge(brackets, cursor, width)
-        let mp = first_bit_ge(outside_bs, cursor, width)
+    while rem != 0u32 {
+        let bp = rem.trailing_zeros()
         if mp < bp {
-            check_active_size(mut f, abs_base + mp.to_u64() + 1u64)
-            mark_malformed(mut f)
-            return true
-        }
-        if bp == width {
+            bad_at = mp
+            malformed = true
             break
         }
         let bit = 1u32 << bp
-        if (open_active & bit) != 0u32 {
-            f.depth += 1u32
+        if (bc.open_active & bit) != 0u32 {
+            d += 1u32
         } else {
-            if f.depth > 0u32 {
-                f.depth -= 1u32
+            if d > 0u32 {
+                d -= 1u32
             }
-            if f.depth == 0u32 {
-                // Restore state and let process_masks handle document close.
-                f.depth = d
+            if d == 0u32 {
+                // Depth was only kept in the local; f.depth still holds the
+                // original entry depth for process_masks to rescan.
                 return false
             }
         }
-        cursor = bp + 1u32
+        rem = rem & (rem - 1u32)
     }
+    if !malformed && mp < width {
+        bad_at = mp
+        malformed = true
+    }
+    if malformed {
+        f.depth = d
     // No malformed byte and depth stayed > 0 throughout: no document
     // boundary or primitive state can change, only string/escape state.
     let top: u32 = (inside_after >> (width - 1u32)) & 1u32
