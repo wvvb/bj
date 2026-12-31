@@ -1174,7 +1174,7 @@ priv fn make_closure(cp: CompiledProgram, mut st: VmState, level: u32, raw_idx: 
         }
         return Closure { func: NONE32, env: NONE32 }
     }
-    let ffunc = vm.frames[fridx.to_u64()].func
+    let ffunc = st.frames[fridx.to_u64()].func
     if ffunc == NONE32 {
         if (raw_idx & ARG_NEWCLOSURE_U32) != 0 {
             return Closure { func: NONE32, env: fridx }
@@ -1183,17 +1183,17 @@ priv fn make_closure(cp: CompiledProgram, mut st: VmState, level: u32, raw_idx: 
     }
     if (raw_idx & ARG_NEWCLOSURE_U32) != 0 {
         let sub_idx = (raw_idx & ARG_NEWCLOSURE_MASK).to_u64()
-        match cache_subfunction(vm.cache, ffunc.to_u64(), sub_idx) {
+        match cache_subfunction(cp.cache, ffunc.to_u64(), sub_idx) {
             .Some(target) => Closure { func: target.to_u32(), env: fridx },
             .None => Closure { func: NONE32, env: fridx },
         }
     } else {
         let idx = raw_idx.to_u64()
-        let nclosures = vm.frames[fridx.to_u64()].nclosures
+        let nclosures = st.frames[fridx.to_u64()].nclosures
         if idx < nclosures.to_u64() {
-            let coff = vm.frames[fridx.to_u64()].closures_off.to_u64() + idx
-            if coff < vm.frame_closures.len() {
-                vm.frame_closures[coff]
+            let coff = st.frames[fridx.to_u64()].closures_off.to_u64() + idx
+            if coff < st.frame_closures.len() {
+                st.frame_closures[coff]
             } else {
                 Closure { func: NONE32, env: NONE32 }
             }
@@ -1207,7 +1207,8 @@ priv fn make_closure(cp: CompiledProgram, mut st: VmState, level: u32, raw_idx: 
 /// `curr_frame`, initializes locals to null, and switches `curr_frame`.
 @overflow(wrap)
 priv fn frame_push(
-    mut vm: Vm,
+    cp: CompiledProgram,
+    mut st: VmState,
     callee: Closure,
     arg_func: u64,
     arg_pc: u64,
@@ -1215,18 +1216,18 @@ priv fn frame_push(
     retdata: u64,
     retaddr: u64,
 ) -> bool {
-    if callee.func.to_u64() >= vm.cache.func_base.len() {
+    if callee.func.to_u64() >= cp.cache.func_base.len() {
         return false
     }
     if nargs > 4096 {
         return false
     }
-    let nlocals = cache_nlocals(vm.cache, callee.func.to_u64())
+    let nlocals = cache_nlocals(cp.cache, callee.func.to_u64())
     if nlocals > 1000000 {
         return false
     }
-    let closures_off = vm.frame_closures.len().to_u32()
-    let vars_off = vm.frame_vars.len().to_u32()
+    let closures_off = st.frame_closures.len().to_u32()
+    let vars_off = st.frame_vars.len().to_u32()
     let i: u64 = 0
     while i < nargs {
         let lraw = cache_code(vm.cache, arg_func, arg_pc + i * 2)
