@@ -3098,6 +3098,70 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 let consumed = fr.end - start
                 p.head = fr.end
                 p.offset = p.offset + consumed
+                p.line = fr.line
+                p.column = p.offset - fr.line_start
+                p.last_ch_was_ws = false
+                return .Value(fr.val)
+            }
+            if fr.kind == 2 {
+                p.fast_active = false
+                p.fast_depth = 0
+                p.fast_need_key = false
+                p.fast_pending = false
+                p.fast_pending_val = bj.value.Val.Null
+                let consumed = fr.end - start
+                p.head = fr.end
+                p.offset = p.offset + consumed
+                p.line = fr.line
+                p.column = p.offset - fr.line_start
+                p.last_ch_was_ws = true
+                compact_buf(mut p)
+                return .NeedMore
+            }
+            if fr.kind == 0 {
+                // Hand the partially built value/staging state to the
+                // canonical slow parser at the anomaly position.
+                fast_state_to_slow(mut p, fr)
+                let keep = fr.end
+                if p.retain_input {
+                    p.head = keep
+                } else {
+                    if keep > 0 {
+                        p.input.consume(keep)
+                    }
+                    p.head = 0
+                }
+                let abs_end = fr.end + abs_delta
+                p.offset = abs_end
+                p.line = fr.line
+                p.column = abs_end - fr.line_start
+                p.last_ch_was_ws = false
+                return next_plain(mut p, mut h)
+            }
+            // kinds 3 (rewind to incomplete token start) and 4 (pause at end)
+            if fr.kind == 3 {
+                let keep = fr.end
+                if p.retain_input {
+                    p.head = keep
+                } else {
+                    if keep > 0 {
+                        p.input.consume(keep)
+                    }
+                    p.head = 0
+                }
+                let abs_at = fr.end + abs_delta
+                p.offset = abs_at
+                p.line = fr.line
+                p.column = abs_at - fr.line_start
+                p.last_ch_was_ws = false
+            } else {
+                let abs_end = fr.end + abs_delta
+                p.head = fr.end
+                p.offset = abs_end
+                p.line = fr.line
+                p.column = abs_end - fr.line_start
+                p.last_ch_was_ws = false
+                compact_buf(mut p)
         return next_plain(mut p, mut h)
     }
     let scanning = true
