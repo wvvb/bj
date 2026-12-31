@@ -1,0 +1,440 @@
+/// Input buffer boundary, preload_stdin and resume_file tests.
+namespace bj.cli.input
+
+test "input stdin large streams across read buffer boundaries" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+
+        let raw_in = std.bytes.Bytes.with_capacity(270020)
+        it_fill_repeat(mut raw_in, 'a', 270000)
+        raw_in.push_byte('\n')
+        raw_in.push_str("tail\n")
+        std.sys.Stdio.Capture.feed(raw_in.view_of())
+        let s = InputState.new(it_raw_config(), [])
+        match s.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 270000
+                        assert bs[0] == 'a'
+                        assert bs[269999] == 'a'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s.current_filename() == Option.Some("<stdin>")
+        assert s.current_line() == Option.Some(1)
+        match s.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => assert bs == b"tail",
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s.current_line() == Option.Some(2)
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s.close()
+
+        let jstr = std.bytes.Bytes.with_capacity(270010)
+        jstr.push_byte('"')
+        it_fill_repeat(mut jstr, 'z', 270000)
+        jstr.push_byte('"')
+        jstr.push_byte('\n')
+        std.sys.Stdio.Capture.feed(jstr.view_of())
+        let sj = InputState.new(it_json_config(), [])
+        match sj.next(mut h) {
+            .Value(v) => {
+                assert bj.value.string_len(h, v) == Option.Some(270000)
+            }
+            _ => assert false,
+        }
+        assert sj.current_line() == Option.Some(1)
+        match sj.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        sj.close()
+
+        let many = std.bytes.Bytes.with_capacity(6000)
+        let mi: u64 = 0
+        while mi < 3000 {
+            many.push_str("1 ")
+            mi += 1
+        }
+        std.sys.Stdio.Capture.feed(many.view_of())
+        let sm = InputState.new(it_json_config(), [])
+        let count: u64 = 0
+        let running = true
+        while running {
+            match sm.next(mut h) {
+                .Value(v) => {
+                    assert bj.value.kind(v) == .Number
+                    count += 1
+                }
+                .Eof => running = false,
+                _ => assert false,
+            }
+        }
+        assert count == 3000
+        sm.close()
+    }
+}
+
+test "input source buffer compaction retains unread suffix and capacity" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let s = InputState.new(it_json_config(), [])
+        s.src_buf.clear()
+        let cap0 = s.src_buf.cap()
+        assert cap0 >= 262144
+        s.src_buf.push_bytes(b"0123456789")
+        s.src_pos = 4
+        src_compact(mut s)
+        assert s.src_pos == 0
+        assert s.src_buf.view_of() == b"456789"
+        assert s.src_buf.cap() == cap0
+        s.close()
+    }
+}
+
+test "input preload_stdin replays prefix before underlying stdin" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+        std.sys.Stdio.Capture.feed_text("z\n")
+        let s = InputState.new(it_raw_config(), [])
+        let pre = std.bytes.Bytes.with_capacity(2)
+        pre.push_str("xy")
+        s.preload_stdin(move pre, false, .None)
+        match s.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => assert bs == b"xyz",
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s.close()
+
+        // JSON prefix split in the middle of an object.
+        std.sys.Stdio.Capture.feed_text("1}\n")
+        let s5 = InputState.new(it_json_config(), [])
+        let pre5 = std.bytes.Bytes.with_capacity(5)
+        pre5.push_str("{\"a\":")
+        s5.preload_stdin(move pre5, false, .None)
+        match s5.next(mut h) {
+            .Value(v) => assert bj.jq.ops.dump_compact(h, v) == "{\"a\":1}",
+            _ => assert false,
+        }
+        match s5.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s5.close()
+    }
+}
+
+test "input preload_stdin eof and error semantics" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+        std.sys.Stdio.Capture.feed_text("SHOULD_NOT_READ\n")
+        let s2 = InputState.new(it_raw_config(), [])
+        let pre2 = std.bytes.Bytes.with_capacity(3)
+        pre2.push_bytes(b"a\nb")
+        s2.preload_stdin(move pre2, true, .None)
+        match s2.next(mut h) {
+            .Value(v) => assert (bj.value.string_bytes(h, v) ?? b"") == b"a",
+            _ => assert false,
+        }
+        match s2.next(mut h) {
+            .Value(v) => assert (bj.value.string_bytes(h, v) ?? b"") == b"b",
+            _ => assert false,
+        }
+        match s2.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s2.close()
+
+        let s4 = InputState.new(it_raw_config(), [])
+        let pre4 = std.bytes.Bytes.with_capacity(6)
+        pre4.push_bytes(b"before\n")
+        s4.preload_stdin(move pre4, false, .Some("Input/output error"))
+        match s4.next(mut h) {
+            .Value(v) => assert (bj.value.string_bytes(h, v) ?? b"") == b"before",
+            _ => assert false,
+        }
+        match s4.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        assert s4.failure_count() == 1
+        assert s4.take_error() == Option.Some("jq: error: Input/output error")
+        s4.close()
+    }
+}
+
+test "input preload_stdin applies only to stdin after files" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+        it_write_text("/pre_file", "one\ntwo\n")?
+        std.sys.Stdio.Capture.feed_text("post\n")
+        let s3 = InputState.new(it_raw_config(), ["/pre_file", "-"])
+        let pre3 = std.bytes.Bytes.with_capacity(3)
+        pre3.push_bytes(b"pre\n")
+        s3.preload_stdin(move pre3, false, .None)
+        let got = Vec.new<str>()
+        let running = true
+        while running {
+            match s3.next(mut h) {
+                .Value(v) => got.push(std.text.from_utf8_lossy(bj.value.string_bytes(h, v) ?? b"")),
+                .Eof => running = false,
+                _ => assert false,
+            }
+        }
+        assert got.len() == 4
+        assert got[0] == "one"
+        assert got[1] == "two"
+        assert got[2] == "pre"
+        assert got[3] == "post"
+        s3.close()
+    }
+}
+
+priv fn it_dump_value(
+    mut h: bj.value.Heap,
+    v: bj.value.Val,
+) -> str needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    let b = std.bytes.Bytes.new()
+    bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "input resume_file continues JSON at line-aligned offset exactly" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = "{\"a\":1}\n{\"a\":2}\n{\n  \"a\": 3,\n  \"b\": [1,2]\n}\n{\"a\":4}\n"
+        it_write_text("/resume_a.json", text)?
+        let prefix = "{\"a\":1}\n{\"a\":2}\n"
+        let h = bj.value.Heap.new()
+        let sfull = InputState.new(it_json_config(), ["/resume_a.json"])
+        let full_vals = ""
+        let full_pos = ""
+        let full_suffix_pos = ""
+        let fi: u64 = 0
+        let running = true
+        while running {
+            match sfull.next(mut h) {
+                .Value(v) => {
+                    full_vals.push(it_dump_value(mut h, v)?)
+                    full_vals.push("\n")
+                    let pos = sfull.current_position()
+                    full_pos.push(pos)
+                    full_pos.push("\n")
+                    if fi >= 2 {
+                        full_suffix_pos.push(pos)
+                        full_suffix_pos.push("\n")
+                    }
+                    fi += 1
+                }
+                .Eof => running = false,
+                .ParseError(m) => {
+                    full_vals.push("PE:")
+                    full_vals.push(m)
+                    full_vals.push("\n")
+                    running = false
+                }
+                .IgnoredParseError(m) => {
+                    full_vals.push("IE:")
+                    full_vals.push(m)
+                    full_vals.push("\n")
+                }
+            }
+        }
+        sfull.close()
+        assert fi == 4
+
+        let sres = InputState.new(it_json_config(), ["/resume_a.json"])
+        sres.resume_file(prefix.len(), 3, 0, 2)
+        assert sres.current_line() == Option.Some(2)
+        let res_vals = ""
+        let res_pos = ""
+        let rr = true
+        while rr {
+            match sres.next(mut h) {
+                .Value(v) => {
+                    res_vals.push(it_dump_value(mut h, v)?)
+                    res_vals.push("\n")
+                    res_pos.push(sres.current_position())
+                    res_pos.push("\n")
+                }
+                .Eof => rr = false,
+                .ParseError(m) => {
+                    res_vals.push("PE:")
+                    res_vals.push(m)
+                    res_vals.push("\n")
+                    rr = false
+                }
+                .IgnoredParseError(m) => {
+                    res_vals.push("IE:")
+                    res_vals.push(m)
+                    res_vals.push("\n")
+                }
+            }
+        }
+        sres.close()
+        assert res_vals == "{\"a\":3,\"b\":[1,2]}\n{\"a\":4}\n"
+        assert res_pos == full_suffix_pos
+
+        // Parse error line/column parity: prefix then malformed at line 5.
+        let bad = "1\n2\n3\n4\n{\n \"x\": }\n"
+        it_write_text("/resume_bad.json", bad)?
+        let sb = InputState.new(it_json_config(), ["/resume_bad.json"])
+        let seq_msg = ""
+        let seen: u64 = 0
+        let sb_running = true
+        while sb_running {
+            match sb.next(mut h) {
+                .Value(_) => {
+                    seen += 1
+                }
+                .ParseError(m) => {
+                    seq_msg = m
+                    sb_running = false
+                }
+                .IgnoredParseError(_) => {}
+                .Eof => sb_running = false,
+            }
+        }
+        sb.close()
+        assert seen == 4
+        let sb2 = InputState.new(it_json_config(), ["/resume_bad.json"])
+        sb2.resume_file(8, 5, 0, 4)
+        let res_msg = ""
+        match sb2.next(mut h) {
+            .ParseError(m) => res_msg = m,
+            _ => assert false,
+        }
+        assert res_msg == seq_msg
+        sb2.close()
+
+        // Resume at EOF offset yields immediate Eof.
+        let send = InputState.new(it_json_config(), ["/resume_bad.json"])
+        send.resume_file(bad.len(), 7, 0, 6)
+        match send.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        send.close()
+    }
+}
+
+test "input resume_file long lines and >4091 byte chunk positions" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let long = "{\"id\":1,\"s\":\""
+        let k: u64 = 0
+        while k < 5000 {
+            long.push_byte('x')
+            k += 1
+        }
+        long.push("\"}\n")
+        let mid = "{\"id\":2,\"t\":\""
+        let k2: u64 = 0
+        while k2 < 4300 {
+            mid.push_byte('y')
+            k2 += 1
+        }
+        mid.push("\"}\n")
+        let tail = "{\"id\":3}\n{\"id\":4}\n"
+        let all = ""
+        all.push(long)
+        all.push(mid)
+        all.push(tail)
+        it_write_text("/resume_long.json", all)?
+
+        let h = bj.value.Heap.new()
+        let sf = InputState.new(it_json_config(), ["/resume_long.json"])
+        let seq_vals = ""
+        let seq_suffix_pos = ""
+        let fi: u64 = 0
+        let run = true
+        while run {
+            match sf.next(mut h) {
+                .Value(v) => {
+                    seq_vals.push(it_dump_value(mut h, v)?)
+                    seq_vals.push("\n")
+                    if fi >= 2 {
+                        seq_suffix_pos.push(sf.current_position())
+                        seq_suffix_pos.push("\n")
+                    }
+                    fi += 1
+                }
+                .Eof => run = false,
+                _ => assert false,
+            }
+        }
+        sf.close()
+        assert fi == 4
+
+        let off = long.len() + mid.len()
+        let sr = InputState.new(it_json_config(), ["/resume_long.json"])
+        sr.resume_file(off, 3, 0, 2)
+        assert sr.current_line() == Option.Some(2)
+        let res_vals = ""
+        let res_pos = ""
+        let rr = true
+        while rr {
+            match sr.next(mut h) {
+                .Value(v) => {
+                    res_vals.push(it_dump_value(mut h, v)?)
+                    res_vals.push("\n")
+                    res_pos.push(sr.current_position())
+                    res_pos.push("\n")
+                }
+                .Eof => rr = false,
+                _ => assert false,
+            }
+        }
+        sr.close()
+        assert res_vals == "{\"id\":3}\n{\"id\":4}\n"
+        assert res_pos == seq_suffix_pos
+        // Long-line suffix positions after resume cannot be observed from the
+        // prefix here; add an error-position parity check at a long line.
+        let badlong = long.clone()
+        badlong.push("{\n \"x\": }\n")
+        it_write_text("/resume_badlong.json", badlong)?
+        let sf2 = InputState.new(it_json_config(), ["/resume_badlong.json"])
+        let m1 = ""
+        let r1 = true
+        while r1 {
+            match sf2.next(mut h) {
+                .Value(_) => {}
+                .ParseError(m) => {
+                    m1 = m
+                    r1 = false
+                }
+                .Eof => r1 = false,
+                .IgnoredParseError(_) => {}
+            }
+        }
+        sf2.close()
+        let sr2 = InputState.new(it_json_config(), ["/resume_badlong.json"])
+        sr2.resume_file(long.len(), 2, 0, 1)
+        let m2 = ""
+        match sr2.next(mut h) {
+            .ParseError(m) => m2 = m,
+            _ => assert false,
+        }
+        assert m2 == m1
+        sr2.close()
+    }
+}
