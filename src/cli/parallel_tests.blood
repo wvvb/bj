@@ -2658,3 +2658,43 @@ test "parallel general stripe Resume fields and clean prefix output" {
             j += 1
         }
         pt_write_bytes("/st_resume.json", lines.into_vec())?
+        let c = pt_compile(".id")
+        assert c.is_ok()
+        let cp = bj.jq.vm.CompiledProgram.new(move c.program)
+        let files = match preflight_files(["/st_resume.json"]) {
+            .Some(f) => f,
+            .None => assert false,
+        }
+        let cfg_out = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+        let opts = ParallelOptions { exit_status: false, debug_dump_disasm: false }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        match run_files_projected_with_stripe_config(
+            move cp,
+            files,
+            4,
+            cfg_out,
+            opts,
+            bj.jq.native.IoState.none(),
+            bj.json.project.ProjectionPlan.none(),
+            cfg,
+        ) {
+            .Resume {
+                cp: cp_back,
+                offset,
+                parser_line,
+                parser_col,
+                current_line,
+                ret,
+                last_result,
+            } => {
+                assert bj.jq.vm.CompiledProgram.is_valid(cp_back)
+                assert offset > 0u64
+                assert offset <= prefix_len
+                assert parser_col == 0u64
+                assert parser_line == current_line + 1u64
+                assert current_line > 0u64
+                assert ret == 0
+                let _ = last_result
+                let out = std.sys.Stdio.Capture.stdout_bytes()
+                assert out.len() > 0
