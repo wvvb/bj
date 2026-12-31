@@ -159,3 +159,27 @@ fn session_parse_error_sets_info_and_stderr() {
     assert!(String::from_utf8_lossy(&stderr).contains("jq: parse error:"));
     assert_eq!(info.err_len as usize, stderr.len());
     assert_eq!(info.out_len as usize, stdout.len());
+    assert_eq!(session.exit_code().unwrap(), 5);
+    assert!(session.info().unwrap().had_parse_error);
+}
+
+#[test]
+fn drop_many_programs_and_sessions() {
+    for i in 0..64u32 {
+        let program = Program::compile("map(.id)").unwrap();
+        let opts = EvalOptions::default().compact();
+        let input = format!("[{{\"id\":{i}}}]");
+        let out = program.eval(input.as_bytes(), &opts).unwrap();
+        assert_eq!(out.stdout_lossy(), format!("[{i}]\n"));
+        {
+            let mut session = program.session(&opts).unwrap();
+            session.feed(b"[").unwrap();
+            // Drop an unfinished session without EOF.
+        }
+        {
+            let mut session = program.session(&opts).unwrap();
+            session.feed_eof(input.as_bytes()).unwrap();
+            // Drop without draining output.
+        }
+    }
+}
