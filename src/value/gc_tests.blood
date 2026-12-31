@@ -1264,3 +1264,43 @@ test "compact_ephemeral randomized values preserve semantics and sharing" {
             pool.push(oo2)
             pool.push(oo3)
             pool.push(big_obj)
+            pool.push(k1)
+            pool.push(k3)
+
+            // Unreachable garbage.
+            let gi: u64 = 0
+            while gi < 70 {
+                let _g = array_from_slice(mut h, [string_from_str(mut h, "random-garbage-padding-padding-padding"), num(gi.to_f64())])
+                let _go = object_set(mut h, object_new(mut h), string_from_str(mut h, "g"), _g)?
+                gi += 1
+            }
+
+            let roots = Vec.new<Val>()
+            let nroots: u64 = 10
+            let r_i: u64 = 0
+            while r_i < nroots {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                let pick = (state >> 32) % pool.len()
+                roots.push(pool[pick])
+                r_i += 1
+            }
+            // Snapshot order, offsets, and pair relations before compaction.
+            let dumps = Vec.new<str>()
+            let offs = Vec.new<u64>()
+            let ri: u64 = 0
+            while ri < roots.len() {
+                dumps.push(gc_dump(h, roots[ri]))
+                offs.push(array_offset(h, roots[ri]))
+                ri += 1
+            }
+            let ids = Vec.new<u8>()
+            let eqs = Vec.new<u8>()
+            let cmps = Vec.new<u8>()
+            let ai: u64 = 0
+            while ai < roots.len() {
+                let aj: u64 = 0
+                while aj < roots.len() {
+                    let va = roots[ai]
+                    let vb = roots[aj]
+                    if identical(h, va, vb) { ids.push(1) } else { ids.push(0) }
+                    let eqv = match (try equal(h, va, vb)) {
