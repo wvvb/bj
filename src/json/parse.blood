@@ -2176,6 +2176,70 @@ priv fn fast_cleanup_scratch(mut p: Parser) {
 priv fn fast_value(val: bj.value.Val, pos: u64, line: u64, line_start: u64) -> FastResult {
     FastResult {
         kind: 1, val, end: pos, line, line_start,
+        depth: 0, need_key: false, pending: false,
+    }
+}
+
+@inline
+priv fn fast_ws_only(pos: u64, line: u64, line_start: u64) -> FastResult {
+    FastResult {
+        kind: 2, val: bj.value.Val.Null, end: pos, line, line_start,
+        depth: 0, need_key: false, pending: false,
+    }
+}
+
+@inline
+priv fn fast_rewind(
+    pos: u64, line: u64, line_start: u64, depth: u64, need_key: bool,
+) -> FastResult {
+    FastResult {
+        kind: 3, val: bj.value.Val.Null, end: pos, line, line_start,
+        depth, need_key, pending: false,
+    }
+}
+
+@inline
+priv fn fast_pause(
+    pos: u64, line: u64, line_start: u64, depth: u64,
+    need_key: bool, pending: bool, val: bj.value.Val,
+) -> FastResult {
+    FastResult {
+        kind: 4, val, end: pos, line, line_start,
+        depth, need_key, pending,
+    }
+}
+
+@inline
+priv fn fast_anomaly(
+    pos: u64, line: u64, line_start: u64, depth: u64,
+    need_key: bool, pending: bool, val: bj.value.Val,
+) -> FastResult {
+    FastResult {
+        kind: 0, val, end: pos, line, line_start,
+        depth, need_key, pending,
+    }
+}
+
+/// Checks a reserved-word literal at `pos`: 0 = mismatch/anomaly, 1 = complete
+/// with a following token terminator, 2 = slice ends before completion/delimiter.
+@inline
+priv fn fast_word_state(data: [u8], pos: u64, len: u64, w: [u8]) -> u8 {
+    let n = w.len()
+    let i: u64 = 0
+    while i < n {
+        if pos + i >= len {
+            return 2
+        }
+        if data[pos + i] != w[i] {
+            return 0
+        }
+        i += 1
+    }
+    if pos + n >= len {
+        return 2
+    }
+    if is_json_token_term(data[pos + n]) {
+        return 1
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
