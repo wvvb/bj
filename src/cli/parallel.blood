@@ -2316,7 +2316,70 @@ priv fn process_raw_batch(
                         let v = bj.value.string_from_bytes(mut heap, pv[i..chunk_end - 1u64])
                         exec_doc(
                             cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
-        offset: batch.start_abs + e.offset,
+                            names[seg.file_idx], cur_line,
+                            mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+                        )
+                    }
+                } else {
+                    raw_append_sanitized(mut acc_bytes, pv[i..chunk_end])
+                    have_acc = true
+                }
+                i = chunk_end
+            }
+        }
+        last_seg_fi = seg.file_idx
+        last_seg_line = cur_line
+        seg_i += 1
+    }
+    if is_final && !exec.stop_now && have_acc {
+        bj.value.Heap.reset_to(mut heap, mark)
+        let last_idx = names.len() - 1u64
+        let pos_fi = last_idx
+        let pos_line = if last_seg_fi == last_idx { last_seg_line } else { 0u64 }
+        let v = bj.value.string_from_bytes(mut heap, acc_bytes.view_of())
+        acc_bytes.clear()
+        exec_doc(
+            cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+            names[pos_fi], pos_line,
+            mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+        )
+    }
+    WorkResult {
+        kind: RESULT_BATCH,
+        seq: seq,
+        set_ret: exec.set_ret,
+        ret: exec.ret,
+        set_last: exec.set_last,
+        last_result: exec.last_result,
+        fatal: exec.fatal,
+        replay_eof: false,
+        replay_err: .None,
+        flush_out: flush_out,
+        token: BufferToken {
+            payload: payload,
+            out: batch_out,
+            err: batch_err,
+            segments: segments,
+        },
+    }
+}
+
+priv fn process_seq_batch(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    mark: bj.value.HeapMark,
+    mut scratch: bj.json.DumpScratch,
+    mut io: bj.jq.native.IoState,
+    mut batch: WorkBatch,
+    cfg: bj.cli.output.OutputConfig,
+    names: [str],
+    needs_pos: bool,
+    stop: std.sync.Atomic<bool>,
+    mut parser: bj.json.Parser,
+) -> WorkResult needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
         at_eof: e.at_eof,
         has_position: e.has_position,
         resync: e.resync,
