@@ -2265,6 +2265,34 @@ priv fn gc_collect_state(mut st: VmState, mut heap: bj.value.Heap) {
             st.side_effects[sy].value = bj.value.Val.Null
         } else {
             st.side_effects[sy].value = remapped[side_base + (sy - st.side_effect_pos)]
+        }
+        sy += 1
+    }
+    let cy: u64 = 0
+    let cr: u64 = const_base
+    while cy < st.const_cache.len() {
+        let cs = st.const_cache[cy]
+        if cs.ready {
+            st.const_cache[cy] = ConstSlot { ready: true, val: remapped[cr] }
+            cr += 1
+        }
+        cy += 1
+    }
+    st.fast_input = remapped[fast_idx]
+    // FastState is inactive while the canonical loop runs; drop any stale
+    // per-document handles so no old-heap index can survive the heap swap.
+    st.fast_state.reset(bj.value.Val.Null)
+
+    let live = bj.value.Heap.ephemeral_bytes(heap)
+    let doubled = std.u64.saturating_mul(live, 2)
+    if doubled > st.gc_threshold_bytes {
+        st.gc_trigger_bytes = doubled
+    } else {
+        st.gc_trigger_bytes = st.gc_threshold_bytes
+    }
+    st.gc_collections = std.u64.saturating_add(st.gc_collections, 1)
+}
+
 /// Shared execution loop for sequential Vm.next and worker exec_next.
 /// `dispatch` performs the full native builtin call (host IO policy); the
 /// engine itself needs only decNumber and Oniguruma.
