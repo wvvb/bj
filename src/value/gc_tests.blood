@@ -1027,3 +1027,42 @@ test "compact_ephemeral keeps pinned chunked prefixes and reset_to semantics" {
         let slice_chunk = array_slice(mut h, pca, 5, 15)?
         let eo = object_set(mut h, pco, string_from_str(mut h, "e"), num(77.0))?
         let eo2 = object_set(mut h, eo, pkeys[1], num(222.0))?
+        let roots = Vec.new<Val>()
+        roots.push(es)
+        roots.push(ea2)
+        roots.push(slice_flat)
+        roots.push(slice_chunk)
+        roots.push(eo2)
+        let before_len = Heap.byte_len(h)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let nes = out[0]
+        let nea2 = out[1]
+        let nsf = out[2]
+        let nsc = out[3]
+        let neo2 = out[4]
+
+        // Pinned prefix mark unchanged, values/indices work.
+        assert Heap.pin_mark(h) == pin
+        assert Heap.byte_len(h) >= base_len
+        assert Heap.byte_len(h) < before_len
+        assert (gc_token(h, Val.Num(0.0))?) == "0"
+        assert gc_str(h, pstr) == "pin"
+        assert gc_num(object_get(h, pco, pkeys[0]) ?? Val.Null) == 111.0
+        assert gc_num(object_get(h, pco, pkeys[39]) ?? Val.Null) == 39.0
+        assert gc_arr_get_num(h, pca, 5) == 555.0
+        assert gc_arr_get_num(h, pca, 39) == 39.0
+
+        // Ephemeral values preserved with sharing against pinned backing.
+        assert gc_str(h, nes) == "ephemeral"
+        assert (array_len(h, nea2) ?? 0u64) == 4u64
+        assert gc_arr_get_num(h, nea2, 3) == 44.0
+        assert gc_arr_get_num(h, nea2, 1) == 2.0
+        assert array_offset(h, nsf) == 1u64
+        let nsf2 = array_slice(mut h, pa, 1, 3)?
+        assert identical(h, nsf, nsf2)
+        assert gc_arr_get_num(h, nsf, 1) == 3.0
+        assert array_offset(h, nsc) == 5u64
+        let nsc2 = array_slice(mut h, pca, 5, 15)?
+        assert identical(h, nsc, nsc2)
+        assert gc_arr_get_num(h, nsc, 0) == 555.0
+        assert gc_arr_get_num(h, nsc, 9) == 14.0
