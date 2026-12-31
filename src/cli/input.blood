@@ -1413,3 +1413,37 @@ pub fn validate_canonical_file(path: str) -> CanonicalCheck needs { std.sys.Fs }
     if !ok {
         return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
     }
+    canon_finish(mut cs)
+}
+
+/// Validates `[start, end)` of a file as complete canonical compact values.
+/// `allow_no_final_newline` is true for the final range of a file.
+pub fn validate_canonical_range(
+    path: str,
+    start: u64,
+    end: u64,
+    allow_no_final_newline: bool,
+) -> CanonicalCheck needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return CanonicalCheck { status: CANON_IO, needs_final_newline: false },
+    }
+    let cs = canon_state_new()
+    let buf = std.bytes.Bytes.with_capacity(READ_BUF_SIZE)
+    let pos = start
+    let ok = true
+    while ok && pos < end {
+        let want = if end - pos < READ_BUF_SIZE { end - pos } else { READ_BUF_SIZE }
+        buf.clear()
+        match (try std.sys.Fs.read_at(fd, pos, want, mut buf)) {
+            .Ok(n) => {
+                if n == 0 {
+                    ok = false
+                } else if !canon_feed(mut cs, buf.view_of()) {
+                    ok = false
+                } else {
+                    pos += n
+                }
+            }
+            .Err(_) => {
+                std.sys.Fs.close_quiet(move fd)
