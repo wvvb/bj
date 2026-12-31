@@ -506,3 +506,76 @@ test "tier1a consumption boundaries and chunks" {
             .Emitted { falsy, .. } => assert !falsy,
             _ => assert false,
         }
+
+        // Non-zero start offset for Tier 1A: consumed is relative to start.
+        let pref = b"XYZ  {\"a\":9} tail"
+        out.clear()
+        match scan_field_chain(proj, pref, 3, mut out, c) {
+            .Emitted { consumed, .. } => {
+                assert consumed == 9
+                assert out.view_of() == b"9"
+            }
+            _ => assert false,
+        }
+
+        // Every proper prefix of a valid doc must not complete.
+        let full = b"{\"a\":{\"b\":\"xy\"},\"c\":[1,2]}"
+        let (plan2, consts2) = pjt_plan_for(".a.b")
+        let proj2 = plan2.projection(consts2)
+        let k: u64 = 0
+        while k < full.len() - 1 {
+            out.clear()
+            let r = scan_field_chain(proj2, full[0..k], 0, mut out, c)
+            match r {
+                .Emitted { .. } => assert false,
+                .Value { .. } => assert false,
+                _ => {}
+            }
+            assert out.len() == 0
+            k += 1
+        }
+        out.clear()
+        let rfull = scan_field_chain(proj2, full, 0, mut out, c)
+        match rfull {
+            .Emitted { consumed, .. } => assert consumed == full.len(),
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1B tests
+// ---------------------------------------------------------------------------
+
+test "tier1b single array and arithmetic" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let (plan, consts) = pjt_plan_for("[.id,.name]")
+        assert pjt_check_materialize(plan, consts, b"{\"id\":1,\"name\":\"x\"}", true)
+        assert pjt_check_materialize(plan, consts, b"{\"id\":1,\"name\":\"x\",\"extra\":{\"a\":[1,2]}}", true)
+        assert pjt_check_materialize(plan, consts, b"{\"name\":\"x\",\"id\":1,\"extra\":9}", true)
+        assert pjt_check_materialize(plan, consts, b"{\"id\":1,\"extra\":true}", true)
+        assert pjt_check_materialize(plan, consts, b"{}", true)
+        assert pjt_check_materialize(plan, consts, b"{\"id\":1,\"id\":2}", true)
+        assert pjt_check_materialize(plan, consts, b"{\"id\":1,\"name\":\"a\",\"name\":\"b\"}", true)
+        assert pjt_check_materialize(plan, consts, b"{\"id\":\"s\",\"name\":null}", true)
+        assert !pjt_check_materialize(plan, consts, b"{\"id\":1,\"name\":\"x\",\"bad\":01}", false)
+        assert !pjt_check_materialize(plan, consts, b"{\"id\":1,\"name\":\"x\",\"bad\":x}", false)
+        assert !pjt_check_materialize(plan, consts, b"{\"id\":1,\"name\":\"x\",}", false)
+
+        // Sparse object shape: only projected keys survive.
+        let proj = plan.projection(consts)
+        let hs = bj.value.Heap.new()
+        match materialize(proj, b"{\"id\":7,\"name\":\"n\",\"extra\":9}", 0, mut hs) {
+            .Value { consumed, value } => {
+                assert consumed == 29
+                assert bj.jq.ops.dump_compact(hs, value) == "{\"id\":7,\"name\":\"n\"}"
+            }
+            _ => assert false,
+        }
+
+        let (padd, cadd) = pjt_plan_for(".a + .b")
+        assert pjt_check_materialize(padd, cadd, b"{\"a\":1,\"b\":2}", true)
+        assert pjt_check_materialize(padd, cadd, b"{\"a\":1.5,\"b\":2,\"z\":[]}", true)
+        assert pjt_check_materialize(padd, cadd, b"{\"a\":null,\"b\":2}", true)
+        assert pjt_check_materialize(padd, cadd, b"{\"a\":1}", true)
+        assert pjt_check_materialize(padd, cadd, b"{\"a\":\"x\",\"b\":\"y\"}", true)
