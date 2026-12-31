@@ -1317,3 +1317,23 @@ test "line framer 4091 chunk/backtrack boundaries and file resets" {
     let cfg = LineFramerConfig { target_batch_bytes: 100000u64, max_single_line_bytes: 100000u64 }
     let pre = std.bytes.Bytes.new()
     let i: u64 = 0
+    while i < 4090u64 {
+        pre.push_byte('x')
+        i += 1
+    }
+    // 4090 x + E2 + newline: backtrack pulls the newline, ending the chunk
+    // with '\n' (no saw_nl line increment) and closing the raw line.
+    let d1 = std.bytes.Bytes.with_capacity(4092)
+    d1.push_bytes(pre.view_of())
+    d1.push_bytes(b"\xe2\n")
+    let (s1, _) = lft_collect(cfg, [d1.view_of()])
+    assert s1.len() == 1
+    assert s1[0].start == 0
+    assert s1[0].end == 4092
+    assert s1[0].docs == 1
+    assert s1[0].newline_terminated
+
+    // Chunk-boundary invariance: feed the same bytes one byte at a time.
+    let f1 = LineFramer.new(cfg)
+    let out1 = Vec.new<LineSpan>()
+    let bi: u64 = 0
