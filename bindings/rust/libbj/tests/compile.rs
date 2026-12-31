@@ -61,3 +61,24 @@ fn named_and_positional_args_are_available() {
     let out = program.eval(b"null", &compact()).unwrap();
     assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr_lossy());
     assert_eq!(
+        out.stdout_lossy(),
+        "[\"world\",\"42\",{\"k\":[1,2]},\"world\",\"42\",{\"k\":[1,2]},\"first\",{\"p\":true}]\n"
+    );
+}
+
+#[test]
+fn build_configuration_is_available() {
+    let program = Program::compile("$JQ_BUILD_CONFIGURATION | type").unwrap();
+    let out = program.eval(b"null", &compact()).unwrap();
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr_lossy());
+    assert_eq!(out.stdout_lossy(), "\"string\"\n");
+}
+
+#[test]
+fn filename_option_compiles_and_runs() {
+    let opts = CompileOptions::default().filename("filter.jq");
+    let program = Program::compile_with(".", &opts).unwrap();
+    let out = program.eval(b"1", &compact()).unwrap();
+    assert_eq!(out.stdout, b"1\n");
+}
+
