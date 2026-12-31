@@ -238,3 +238,38 @@ test "gc vm state roots all fields with identity and pinned prefix" {
 
         // Adaptive trigger: next = max(floor, live_bytes * 2), and start()
         // resets the adaptive trigger back to the configured floor.
+        VmState.set_gc_threshold(mut st, 1024)
+        st.gc_trigger_bytes = 1024
+        let big_s = "0123456789"
+        let bi: u64 = 0
+        while bi < 2000 {
+            big_s.push("0123456789")
+            bi += 1
+        }
+        st.fast_input = bj.value.string_from_str(mut h, big_s)
+        gc_collect_state(mut st, mut h)
+        let live_after = bj.value.Heap.ephemeral_bytes(h)
+        assert live_after > 1024u64
+        assert st.gc_trigger_bytes == live_after * 2u64
+        VmState.set_gc_threshold(mut st, 1000000)
+        gc_collect_state(mut st, mut h)
+        assert st.gc_trigger_bytes == 1000000u64
+        st.gc_trigger_bytes = 123
+        st.gc_check_ticks = 77
+        let c0 = gcv_compile(".")
+        assert c0.is_ok()
+        let cp0 = CompiledProgram.new(move c0.program)
+        VmState.start(mut st, cp0, bj.value.Val.Null)
+        assert st.gc_trigger_bytes == 1000000u64
+        assert st.gc_check_ticks == 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker exec_next GC behavior
+// ---------------------------------------------------------------------------
+
+struct GcvWorkerRun {
+    out: str,
+    collections: u64,
+    final_ep: u64,
