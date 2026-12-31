@@ -607,3 +607,22 @@ test "vm faststart pinned reuse toggles fallbacks and side effects" {
         let in2 = vwt_parse(mut hk, "1")
         VmState.start(mut stk, cpk, in2)
         assert VmState.fast_plan_active(stk)
+        assert vwt_drain_current(cpk, mut stk, mut hk, mut iok) == "ERR:Cannot iterate over number (1)"
+        assert !VmState.fast_plan_active(stk)
+        match exec_next(cpk, mut stk, mut hk, mut iok) {
+            .Done => {}
+            _ => assert false,
+        }
+        bj.value.Heap.reset_to(mut hk, mk)
+        assert bj.value.Heap.byte_len(hk) == pin_k
+        let in3 = vwt_parse(mut hk, "[{\"a\":5},{\"a\":4}]")
+        VmState.start(mut stk, cpk, in3)
+        assert VmState.fast_plan_active(stk)
+        assert vwt_drain_current(cpk, mut stk, mut hk, mut iok) == "[{\"a\":4},{\"a\":5}]"
+        VmState.clear_regex_cache(mut stk)
+
+        // Stale constant slot forces a pre-output fallback to canonical replay.
+        let cs = vwt_compile(".")
+        assert cs.is_ok()
+        let cps = CompiledProgram.new(move cs.program)
+        let exprs = Vec.new<bj.jq.fastplan.FastExpr>()
