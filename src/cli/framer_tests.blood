@@ -931,3 +931,44 @@ priv fn ft_seed_cases() -> Vec<std.bytes.Bytes> {
     cases.push(ft_make_case(b"[] \"unterminated"))
     cases.push(ft_make_case(b"1\x00x"))
     cases.push(ft_make_case(b"NaN\x00y"))
+    cases
+}
+
+test "framer feed chunk invariance across curated streams" {
+    let def = FramerConfig.new()
+    let cases = ft_seed_cases()
+    for inp in cases {
+        ft_assert_chunk_invariant(inp.view_of(), def)
+        ft_assert_chunk_invariant(inp.view_of(), ft_cfg(7u64, 100000u64))
+        ft_assert_chunk_invariant(inp.view_of(), ft_cfg(0u64, 3u64))
+    }
+}
+
+test "framer feed chunk invariance on long strings and escapes" {
+    // Long string crossing SIMD blocks and feed boundaries with alternating
+    // backslash runs and escaped quotes at every block edge.
+    let b = std.bytes.Bytes.with_capacity(4200)
+    b.push_byte('"')
+    let i: u64 = 0
+    while i < 4000u64 {
+        if i % 11u64 == 0u64 {
+            b.push_byte('\\')
+            b.push_byte('"')
+        } else if i % 7u64 == 0u64 {
+            b.push_bytes(b"\\\\")
+        } else {
+            b.push_byte('a')
+        }
+        i += 1
+    }
+    // Odd backslash run at EOF inside the string => incomplete.
+    b.push_byte('\\')
+    let cfg = ft_cfg(64u64, 100000u64)
+    let full = scan_all(b.view_of(), cfg)
+    assert full.flags.incomplete_tail
+    ft_assert_chunk_invariant(b.view_of(), cfg)
+
+    // Valid long string with even trailing backslash before closing quote.
+    let b2 = std.bytes.Bytes.with_capacity(4200)
+    b2.push_byte('"')
+    i = 0
