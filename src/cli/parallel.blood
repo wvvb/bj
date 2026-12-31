@@ -655,3 +655,40 @@ priv fn process_batch(
                     } else {
                         batch.start_abs
                     }
+                    bj.jq.vm.VmState.start(mut vmst, cp, v)
+                    let doc_ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+                    let ev_running = true
+                    let doc_halted = false
+                    let cancelled = false
+                    while ev_running {
+                        if stop.load(std.sync.Ordering.Relaxed) {
+                            cancelled = true
+                            ev_running = false
+                        } else {
+                        match bj.jq.vm.exec_next(cp, mut vmst, mut heap, mut io) {
+                            .Value(rv) => {
+                                match bj.cli.app.append_result_fields(
+                                    mut scratch,
+                                    mut batch_out,
+                                    heap,
+                                    rv,
+                                    cfg,
+                                ) {
+                                    .Ok(falsy) => {
+                                        let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
+                                        if raw && bj.value.kind(rv) == .String {
+                                            doc_ret = bj.cli.app.JQ_OK
+                                        } else if falsy {
+                                            doc_ret = bj.cli.app.JQ_OK_NULL_KIND
+                                        } else {
+                                            doc_ret = bj.cli.app.JQ_OK
+                                        }
+                                    }
+                                    .Err(_) => {
+                                        let lineval = lc.runtime_line(batch, p_abs)
+                                        let pos = make_position(filename, lineval)
+                                        let msgb = bj.value.string_from_str(
+                                            mut heap,
+                                            "Cannot dump a string containing NUL with --raw-output0 option",
+                                        )
+                                        let er = bj.cli.app.format_runtime_error(heap, pos, msgb)
