@@ -1,0 +1,67 @@
+/// Sequential bulk reader for default JSON mode over regular files.
+///
+/// Reads files sequentially into one reusable buffer (initially 256 KiB,
+/// growing only to hold the current document), concatenating files as a
+/// continuous JSON stream exactly like `InputState`. Documents are processed
+/// with the selective projection scanners when the program's `ProjectionPlan`
+/// is eligible, and with the borrowed-slice canonical parser
+/// (`Parser.parse_slice_step`) otherwise. All non-projected or rejected
+/// documents are parsed from the same byte offset with the canonical parser,
+/// seeded with exact stream and per-file coordinates.
+namespace bj.cli.bulk
+
+pub const BULK_READ_SIZE: u64 = 262144
+pub const BULK_LOOKAHEAD: u64 = 4091
+pub const BULK_FLUSH_CHARS: u64 = 262144
+
+pub enum BulkItem {
+    Emitted { ret: i32, last_result: i32, count: u64 },
+    Value { value: bj.value.Val, file_idx: u64 },
+    ParseError(str),
+    IoError(str),
+    Eof,
+}
+
+@derive(Copy)
+priv struct BulkSeg {
+    buf_off: u64,
+    len: u64,
+    file_idx: u64,
+    file_abs_start: u64,
+    nl_before: u64,
+    line_start_before: u64,
+    file_done: bool,
+}
+
+pub struct BulkReader {
+    files: Vec<str>,
+    plan: bj.json.project.ProjectionPlan,
+    emit_opts: bj.json.project.EmitOptions,
+    no_lf: bool,
+    raw_output0: bool,
+    buf: std.bytes.Bytes,
+    buf_stream_abs: u64,
+    pos: u64,
+    segs: Vec<BulkSeg>,
+    next_file: u64,
+    cur_file_open: bool,
+    cur_fd_raw: i32,
+    cur_file_idx: u64,
+    cur_file_read_pos: u64,
+    cur_file_size: u64,
+    cur_file_done: bool,
+    cur_file_nl: u64,
+    cur_file_line_start: u64,
+    eof_stream: bool,
+    bom_len: u64,
+    bom_skipped: bool,
+    stream_nl_discarded: u64,
+    stream_line_start_discarded: u64,
+    io_err: Option<str>,
+    parser: bj.json.Parser,
+    lc_seg: u64,
+    lc_local_pos: u64,
+    lc_nl: u64,
+    lc_last_nl_local: u64,
+    gs_local_pos: u64,
+    gs_nl: u64,
