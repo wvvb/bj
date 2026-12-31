@@ -159,6 +159,15 @@ test "parallel direct runner Done and giant single-doc fallback" {
         match run(move cp, "/small.json", 4, cfg, opts) {
             .Done(rc) => assert rc == 0,
             .Fallback { cp: _, replay: _, replay_eof: _, replay_err: _ } => assert false,
+            .Resume {
+                cp: _,
+                offset: _,
+                parser_line: _,
+                parser_col: _,
+                current_line: _,
+                ret: _,
+                last_result: _,
+            } => assert false,
         }
         assert std.sys.Stdio.Capture.stdout_text()? == "1\n2\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
@@ -173,6 +182,15 @@ test "parallel direct runner Done and giant single-doc fallback" {
         match run(move cpb, "/badbom.json", 4, cfg, optsb) {
             .Done(_) => assert false,
             .Fallback { cp: cp_back, replay: _, replay_eof: _, replay_err: _ } => assert bj.jq.vm.CompiledProgram.is_valid(cp_back),
+            .Resume {
+                cp: _,
+                offset: _,
+                parser_line: _,
+                parser_col: _,
+                current_line: _,
+                ret: _,
+                last_result: _,
+            } => assert false,
         }
         assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
 
@@ -202,6 +220,15 @@ test "parallel direct runner Done and giant single-doc fallback" {
             .Fallback { cp: cp_back, replay: _, replay_eof: _, replay_err: _ } => {
                 assert bj.jq.vm.CompiledProgram.is_valid(cp_back)
             }
+            .Resume {
+                cp: _,
+                offset: _,
+                parser_line: _,
+                parser_col: _,
+                current_line: _,
+                ret: _,
+                last_result: _,
+            } => assert false,
         }
         assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
     }
@@ -1551,3 +1578,19 @@ test "parallel projection plans, fallback categories and parser reuse" {
         assert rr.err.len() > 0
     }
 }
+
+test "parallel framer single-segment batches, BOM and mixed segments" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // > batch target single file: mixed multiline objects, CRLF, escaped
+        // newlines and a trailing document without a final newline.
+        let data = std.bytes.Bytes.with_capacity(180000)
+        let i: u64 = 0
