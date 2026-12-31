@@ -41,3 +41,19 @@ int main() {
     uint8_t out[64];
     bj_eval_info info;
     rc = bj_program_eval(prog, reinterpret_cast<const uint8_t *>(input),
+                         std::strlen(input), &opts, out, sizeof out, err,
+                         sizeof err, &info);
+    if (rc != BJ_OK || info.out_len != 2 || info.err_len != 0 ||
+        info.exit_code != 0 || out[0] != '5' || out[1] != '\n') {
+        std::fprintf(stderr, "eval failed rc=%d out_len=%llu\n", rc,
+                     static_cast<unsigned long long>(info.out_len));
+        bj_program_free(prog);
+        return 4;
+    }
+    if (bj_program_free(prog) != BJ_OK) {
+        std::fprintf(stderr, "free failed\n");
+        return 5;
+    }
+    std::printf("libbj_cpp_test: OK\n");
+    return 0;
+}
