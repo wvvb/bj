@@ -3965,19 +3965,76 @@ priv fn eval_expr(
                             error_from_str(mut heap, msg)
                         }
                     }
+                }
             }
-            let lam = match c1.arg0 {
-                .Some(.Func(x)) => x,
-                _ => return .None,
+        }
+        .Binary { op, lhs, rhs } => {
+            // jq compiles binary operands right-first; preserve that error order.
+            let rout = eval_expr(plan, mut s, mut heap, consts, rhs, input)
+            match rout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(rv) => {
+                    let lout = eval_expr(plan, mut s, mut heap, consts, lhs, input)
+                    match lout {
+                        .Fallback => .Fallback,
+                        .Err(x) => .Err(x),
+                        .Zero => .Zero,
+                        .One(lv) => match fast_binary(mut heap, op, lv, rv) {
+                            .Ok(v) => .One(v),
+                            .Err(msg) => error_from_str(mut heap, msg),
+                        }
+                    }
+                }
             }
-            let out = match parse_lambda_expr(p, lam, mut b) {
-                .Some(x) => x,
-                .None => return .None,
+        }
+        .ArrayLit { start, len } => {
+            let n = len.to_u64()
+            if n <= 8 {
+                let vals: [bj.value.Val; 8] = [bj.value.Val.Null; 8]
+                let i: u64 = 0
+                while i < n {
+                    let eid = match plan.arg_exprs.get_cloned(start.to_u64() + i) {
+                        .Some(x) => x,
+                        .None => return .Fallback,
+                    }
+                    let out = eval_expr(plan, mut s, mut heap, consts, eid, input)
+                    match out {
+                        .Fallback => return .Fallback,
+                        .Err(x) => return .Err(x),
+                        .Zero => return .Fallback,
+                        .One(v) => vals[i] = v,
+                    }
+                    i += 1
+                }
+                return .One(bj.value.array_from_slice(mut heap, vals[0..n]))
             }
-            if out.optional || out.each_seen {
-                return .None
+            let ob = bj.value.ArrayBuilder.new()
+            let i: u64 = 0
+            while i < n {
+                let eid = match plan.arg_exprs.get_cloned(start.to_u64() + i) {
+                    .Some(x) => x,
+                    .None => return .Fallback,
+                }
+                let out = eval_expr(plan, mut s, mut heap, consts, eid, input)
+                match out {
+                    .Fallback => return .Fallback,
+                    .Err(x) => return .Err(x),
+                    .Zero => return .Fallback,
+                    .One(v) => bj.value.ArrayBuilder.push(mut ob, v),
+                }
+                i += 1
             }
-            let add_f = match c2.callee {
+            .One(bj.value.array_finish(mut heap, ob))
+        }
+        .Format { arg, fmt_slot, fmt } => {
+            if fmt == .Csv || fmt == .Tsv {
+                match plan.exprs.get_cloned(arg.to_u64()) {
+                    .Some(.ArrayLit { start, len }) => {
+                        if len.to_u64() <= 8 {
+                            return eval_fused_csv(
+                                plan,
                 .Func(x) => x,
                 .Param { .. } => return .None,
             }
