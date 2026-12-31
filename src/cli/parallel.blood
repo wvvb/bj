@@ -514,6 +514,24 @@ pub fn clone_io(src: bj.jq.native.IoState) -> bj.jq.native.IoState {
     let env = Vec.with_capacity<str>(src.env_entries.len())
     let ei: u64 = 0
     while ei < src.env_entries.len() {
+        env.push(src.env_entries.get_cloned(ei) ?? "")
+        ei += 1
+    }
+    bj.jq.native.IoState {
+        has_input: src.has_input,
+        has_debug: src.has_debug,
+        has_stderr: src.has_stderr,
+        search_list: search,
+        has_prog_origin: src.has_prog_origin,
+        prog_origin: src.prog_origin.clone(),
+        has_jq_origin: src.has_jq_origin,
+        jq_origin: src.jq_origin.clone(),
+        has_input_filename: src.has_input_filename,
+        input_filename: src.input_filename.clone(),
+        has_input_line_number: src.has_input_line_number,
+        input_line_number: src.input_line_number,
+        has_env: src.has_env,
+        env_entries: env,
     }
 }
 
@@ -525,9 +543,16 @@ pub fn clone_io(src: bj.jq.native.IoState) -> bj.jq.native.IoState {
 priv struct BatchSlot {
     start: u64,
     end: u64,
+    nl_count: u64,
+    last_nl_abs: u64,
+    has_nl: bool,
+    flush_out: bool,
 }
 
 priv struct FramerState {
+    files: ParallelFiles,
+    mode: u8,
+    stdin_mode: u8,
     pending: std.bytes.Bytes,
     pending_abs: u64,
     open_start: u64,
@@ -538,9 +563,46 @@ priv struct FramerState {
     bom_len: u64,
     sent_batches: u64,
     seq: u64,
+    src_start: Vec<u64>,
+    src_end: Vec<u64>,
+    src_nl: Vec<u64>,
+    src_line_start: Vec<u64>,
+    src_cursor: u64,
+    json_framer: bj.cli.framer.Framer,
+    raw_framer: bj.cli.framer.LineFramer,
+    seq_framer: bj.cli.framer.SeqFramer,
+    stdin_ranges_start: Vec<u64>,
+    stdin_ranges_end: Vec<u64>,
+    stdin_eof: bool,
+    stdin_err: Option<str>,
+    stdin_consumed_eof: bool,
+    poll: Option<std.sys.Poller>,
+    held_nl: u64,
+    held_last: u64,
+    held_has: bool,
+    flush_next: bool,
 }
 
-priv fn FramerState.new() -> FramerState {
+priv fn FramerState.new(move files: ParallelFiles, mode: u8, stdin_mode: u8) -> FramerState {
+    let target = files.batch_target
+    let n = files.names.len()
+    let src_start = Vec.with_capacity<u64>(n)
+    let src_end = Vec.with_capacity<u64>(n)
+    let src_nl = Vec.with_capacity<u64>(n)
+    let src_line_start = Vec.with_capacity<u64>(n)
+    let fi: u64 = 0
+    while fi < n {
+        src_start.push(u64.MAX)
+        src_end.push(0u64)
+        src_nl.push(0u64)
+        src_line_start.push(0u64)
+        fi += 1
+    }
+    let json_framer = bj.cli.framer.Framer.new(bj.cli.framer.FramerConfig {
+        target_batch_bytes: target,
+        max_single_doc_bytes: bj.cli.framer.DEFAULT_MAX_SINGLE_DOC_BYTES,
+    })
+    let raw_framer = bj.cli.framer.LineFramer.new(bj.cli.framer.LineFramerConfig {
     FramerState {
         pending: std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES + 32768),
         pending_abs: 0,
