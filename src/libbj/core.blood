@@ -408,3 +408,40 @@ priv fn parse_compile_config(
     config_json: [u8],
     mut config_heap: bj.value.Heap,
 ) -> Result<CompileConfig, str> needs { bj.ffi.decnumber.DecNumber } {
+    if config_json.len() == 0 {
+        return .Ok(default_compile_config())
+    }
+    let parser = bj.json.Parser.new()
+    parser.feed(config_json)
+    parser.finish()
+    let root = match (parser.next(mut config_heap)) {
+        .Value(v) => v,
+        .Error(e) => return .Err(e.jq_message()),
+        .NeedMore => return .Err("incomplete JSON"),
+        .Eof => return .Err("expected object"),
+    }
+    match (parser.next(mut config_heap)) {
+        .Eof => {}
+        .Value(_) => return .Err("trailing data"),
+        .Error(e) => return .Err(e.jq_message()),
+        .NeedMore => return .Err("incomplete JSON"),
+    }
+    if bj.value.kind(root) != .Object {
+        return .Err("expected object")
+    }
+    let config = default_compile_config()
+    let n = bj.value.object_len(config_heap, root) ?? 0
+    let i: u64 = 0
+    while i < n {
+        match bj.value.object_entry_at(config_heap, root, i) {
+            .Some(pair) => {
+                let key = match bj.value.string_bytes(config_heap, pair.0) {
+                    .Some(b) => std.text.from_utf8_lossy(b),
+                    .None => "",
+                }
+                let val = pair.1
+                if key == "args" {
+                    if bj.value.kind(val) != .Object {
+                        return .Err("args must be an object")
+                    }
+                    let an = bj.value.object_len(config_heap, val) ?? 0
