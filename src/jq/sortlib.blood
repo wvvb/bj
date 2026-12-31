@@ -452,7 +452,66 @@ priv fn generic_cmp(
             } else if cra == 5 {
                 let ab = bj.value.string_bytes(h, cur_a) ?? b""
                 let bb = bj.value.string_bytes(h, cur_b) ?? b""
-    input: bj.value.Val,
+                result = std.bytes.cmp(ab, bb)
+                have_result = true
+            } else if cra == 6 {
+                let na = bj.value.array_len(h, cur_a) ?? 0
+                let nb = bj.value.array_len(h, cur_b) ?? 0
+                if na == 0 || nb == 0 {
+                    if na == 0 && nb == 0 {
+                        result = .Equal
+                    } else if nb == 0 {
+                        result = .Greater
+                    } else {
+                        result = .Less
+                    }
+                    have_result = true
+                } else {
+                    let ea = bj.value.array_get(h, cur_a, 0) ?? bj.value.Val.Null
+                    let eb = bj.value.array_get(h, cur_b, 0) ?? bj.value.Val.Null
+                    scratch.frames.push(CmpFrame.Arr {
+                        a: cur_a,
+                        b: cur_b,
+                        i: 1,
+                        depth: cur_d,
+                    })
+                    cur_a = ea
+                    cur_b = eb
+                    cur_d = cur_d + 1
+                }
+            } else {
+                if cur_d + 1 > MAX_DEPTH {
+                    return .Err("Comparison too deep")
+                }
+                let ea_off = scratch.list_a.len()
+                load_sorted_object(h, cur_a, mut scratch)
+                let len_a = scratch.sort_buf.len()
+                let ai: u64 = 0
+                while ai < len_a {
+                    scratch.list_a.push(scratch.sort_buf[ai])
+                    ai += 1
+                }
+                let eb_off = scratch.list_b.len()
+                load_sorted_object(h, cur_b, mut scratch)
+                let len_b = scratch.sort_buf.len()
+                let bi: u64 = 0
+                while bi < len_b {
+                    scratch.list_b.push(scratch.sort_buf[bi])
+                    bi += 1
+                }
+                if len_a == 0 || len_b == 0 {
+                    if len_a == 0 && len_b == 0 {
+                        result = .Equal
+                    } else if len_b == 0 {
+                        result = .Greater
+                    } else {
+                        result = .Less
+                    }
+                    have_result = true
+                } else {
+                    let pa = scratch.list_a[ea_off]
+                    let pb = scratch.list_b[eb_off]
+                    scratch.frames.push(CmpFrame.Keys {
     keys: bj.value.Val,
 ) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
     let n = bj.value.array_len(h, input) ?? 0
