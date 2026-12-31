@@ -1,0 +1,34 @@
+/// Lazy compacting GC integration tests for VmState/VM (M4-GC-B).
+namespace bj.jq.vm
+
+priv fn gcv_compile(src: str) -> bj.jq.compile.CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+priv fn gcv_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let bytes = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(bytes.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn gcv_str(h: bj.value.Heap, v: bj.value.Val) -> str {
+    match (try bj.value.string_to_str(h, v)) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn gcv_dump(h: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    bj.jq.ops.dump_compact(h, v)
+}
+
+test "gc vm state roots all fields with identity and pinned prefix" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let h = bj.value.Heap.new()
