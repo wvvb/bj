@@ -797,3 +797,76 @@ test "tier1b partial chunks and heap rollback" {
 
         // Final partial slice returns NeedMore; full returns Value.
         let hc = bj.value.Heap.new()
+        match materialize(proj, b"{\"id\":1,\"name\":", 0, mut hc) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        let hd = bj.value.Heap.new()
+        match materialize(proj, doc, 0, mut hd) {
+            .Value { consumed, .. } => assert consumed == doc.len(),
+            _ => assert false,
+        }
+
+        // Leading whitespace + non-zero start offset: consumed is relative to
+        // start and includes skipped leading whitespace.
+        let prefixed = b"PREFIX  {\"id\":7,\"name\":\"n\"} tail"
+        let he = bj.value.Heap.new()
+        match materialize(proj, prefixed, 6, mut he) {
+            .Value { consumed, value } => {
+                assert consumed == 21
+                assert bj.jq.ops.dump_compact(he, value) == "{\"id\":7,\"name\":\"n\"}"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "projection differential generated docs" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let (pa, ca) = pjt_plan_for(".a")
+        let (pab, cab) = pjt_plan_for(".a.b")
+        let (pobj, cobj) = pjt_plan_for("[.id,.name]")
+        let (psel, csel) = pjt_plan_for(".[] | select(.active) | .id")
+        let ca_opts = EmitOptions.new()
+        let raw_opts = EmitOptions { raw_output: true, ascii_only: false, join_output: false, raw_output0: false, color: false }
+
+        let atoms: [str; 10] = [
+            "1", "2.5", "-0", "true", "false", "null", "\"x\"", "\"hé\"",
+            "\"a\\nb\"", "[1,2]",
+        ]
+        let keys: [str; 5] = ["\"a\"", "\"b\"", "\"id\"", "\"name\"", "\"active\""]
+        let seed: u64 = 0x1234ABCD
+        let n: u64 = 0
+        while n < 80 {
+            // deterministic LCG
+            seed = pjt_lcg(seed)
+            let pick_a = (seed >> 33) % atoms.len()
+            seed = pjt_lcg(seed)
+            let pick_k = (seed >> 33) % keys.len()
+            let b = std.bytes.Bytes.with_capacity(96)
+            b.push_byte('{')
+            b.push_str(keys[pick_k])
+            b.push_byte(':')
+            b.push_str(atoms[pick_a])
+            if n % 2 == 0 {
+                b.push_byte(',')
+                b.push_bytes(b"\"id\":")
+                b.push_str(atoms[pick_a])
+            }
+            if n % 3 == 0 {
+                b.push_byte(',')
+                b.push_bytes(b"\"active\":")
+                if n % 2 == 0 {
+                    b.push_bytes(b"true")
+                } else {
+                    b.push_bytes(b"false")
+                }
+                b.push_byte(',')
+                b.push_bytes(b"\"id\":")
+                b.push_bytes(b"3")
+            }
+            if n % 5 == 0 {
+                b.push_byte(',')
+                b.push_bytes(b"\"b\":{\"c\":[true,false,null]}")
+            }
+            if n % 7 == 0 {
