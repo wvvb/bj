@@ -2847,52 +2847,37 @@ priv fn process_batch(
                                                 "Cannot dump a string containing NUL with --raw-output0 option",
                                             )
                                             let er = bj.cli.app.format_runtime_error(heap, pos, msgb)
-                                            batch.start_abs
-                                        }
-                                        let lineval = lc.runtime_line(batch, p_abs)
-                                        let pos = make_position(filename, lineval)
-                                        let msgb = bj.value.string_from_str(
-                                            mut heap,
-                                            "Cannot dump a string containing NUL with --raw-output0 option",
-                                        )
-                                        let er = bj.cli.app.format_runtime_error(heap, pos, msgb)
-                                        batch_err.push_bytes(er.view_of())
-                                        doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
-                                        ev_running = false
-                                    }
-                                }
-                            }
-                            .Done => {
-                                ev_running = false
-                            }
-                            .Error(e) => {
-                                let rem = bj.json.Parser.remaining(parser)
-                                let consumed_fed = if total_fed >= rem { total_fed - rem } else { 0 }
-                                let stream_scan = if consumed_fed > guard { consumed_fed - guard } else { 0 }
-                                let p_abs: u64 = if stream_scan > 0 {
-                                    batch.start_abs + stream_scan - 1
-                                } else {
-                                    batch.start_abs
-                                }
-                                let lineval = lc.runtime_line(batch, p_abs)
-                                let pos = make_position(filename, lineval)
-                                let er = bj.cli.app.format_runtime_error(heap, pos, e.payload)
-                                batch_err.push_bytes(er.view_of())
-                                doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
-                                ev_running = false
-                            }
-                            .Halted => {
-                                match bj.jq.vm.VmState.exit_code(vmst) {
-                                    .None => doc_ret = bj.cli.app.JQ_OK,
-                                    .Some(code) => {
-                                        if bj.value.kind(code) == .Number {
-                                            doc_ret = bj.cli.app.halt_number_to_i32(heap, code)
-                                        } else {
+                                            batch_err.push_bytes(er.view_of())
                                             doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                                            ev_running = false
                                         }
                                     }
                                 }
-                                match bj.jq.vm.VmState.error_message(vmst) {
+                                .Done => {
+                                    ev_running = false
+                                }
+                                .Error(e) => {
+                                    let rem2 = bj.json.Parser.remaining(parser)
+                                    let consumed2 = if total_fed >= rem2 { total_fed - rem2 } else { 0 }
+                                    let scan2 = if consumed2 > guard { consumed2 - guard } else { 0 }
+                                    let p_err: u64 = if scan2 > 0 {
+                                        start_abs + scan2 - 1
+                                    } else {
+                                        start_abs
+                                    }
+                                    let (fi, lineval) = lc.position(
+                                        start_abs,
+                                        bj.json.Parser.buffered_bytes(parser)[guard..guard + payload_len],
+                                        segments,
+                                        p_err,
+                                    )
+                                    let pos = make_position(names[fi].clone(), lineval)
+                                    let er = bj.cli.app.format_runtime_error(heap, pos, e.payload)
+                                    batch_err.push_bytes(er.view_of())
+                                    doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                                    ev_running = false
+                                }
+                                .Halted => {
                                     .Some(msg) => {
                                         let eb = std.bytes.Bytes.new()
                                         bj.cli.output.append_halt_error(mut eb, heap, msg)
