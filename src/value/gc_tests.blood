@@ -473,3 +473,42 @@ test "compact_ephemeral preserves array_offset 65536 slice quirk" {
         while i < 5 {
             assert gc_arr_get_num(h, nb, i) == (65535 + i).to_f64()
             i += 1
+        }
+        // Slice staying below the 16-bit offset boundary shares the backing.
+        let still = array_slice(mut h, nb, 0, 5)?
+        assert identical(h, nb, still)
+        let start0 = array_slice(mut h, nb, 0, 1)?
+        assert array_offset(h, start0) == 65535u64
+        assert gc_arr_get_num(h, start0, 0) == 65535.0
+        // Crossing 65536 materializes a fresh backing (offset 0, distinct id).
+        let over1 = array_slice(mut h, nb, 1, 5)?
+        let over2 = array_slice(mut h, nb, 1, 5)?
+        assert array_offset(h, over1) == 0u64
+        assert (array_len(h, over1) ?? 0u64) == 4u64
+        assert !identical(h, over1, over2)
+        let j: u64 = 0
+        while j < 4 {
+            assert gc_arr_get_num(h, over1, j) == (65536 + j).to_f64()
+            j += 1
+        }
+    }
+}
+
+test "compact_ephemeral drops uncovered backing slots between shared slices" {
+    let h = Heap.new()
+    let ab = ArrayBuilder.new()
+    let i: u64 = 0
+    while i < 600 {
+        if i < 2 || i >= 598 {
+            ArrayBuilder.push(mut ab, string_from_str(mut h, "kept-slot-string"))
+        } else {
+            let gs = string_from_str(mut h, "unreachable-middle-signature-padding-padding-padding")
+            ArrayBuilder.push(mut ab, gs)
+        }
+        i += 1
+    }
+    let big = array_finish(mut h, ab)
+    let s1 = array_slice(mut h, big, 0, 2)?
+    let s2 = array_slice(mut h, big, 598, 600)?
+    let before_strings = h.str_meta.len()
+    let before_len = Heap.byte_len(h)
