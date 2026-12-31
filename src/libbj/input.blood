@@ -253,3 +253,32 @@ priv fn pull_chunk(mut s: InputSource) -> ChunkPull {
         let chunk = take_chunk_prefix(mut s, n)
         return .Chunk(chunk)
     }
+    let missing = utf8_missing_at_end(s.pending.view_of()[head..head + READ_CHUNK_MAX])
+    if s.eof {
+        let extra_max = n - READ_CHUNK_MAX
+        let extra = if missing < extra_max { missing } else { extra_max }
+        let chunk = take_chunk_prefix(mut s, READ_CHUNK_MAX + extra)
+        return .Chunk(chunk)
+    }
+    let need = READ_CHUNK_MAX + missing
+    if n < need {
+        return .NeedMore
+    }
+    let chunk = take_chunk_prefix(mut s, need)
+    .Chunk(chunk)
+}
+
+// ---------------------------------------------------------------------------
+// Raw input mode (`-R`, `-Rs`)
+// ---------------------------------------------------------------------------
+
+priv fn append_raw_bytes(mut s: InputSource, bytes: [u8]) {
+    if bj.value.utf8.is_valid(bytes) {
+        s.raw_acc.push_bytes(bytes)
+    } else {
+        bj.value.utf8.sanitize_into(bytes, mut s.raw_acc)
+    }
+}
+
+priv fn next_raw(mut s: InputSource, mut h: bj.value.Heap) -> InputPull {
+    if s.config.slurp {
