@@ -1,0 +1,363 @@
+namespace bj.jq.fastplan
+
+priv fn eval_fused_csv(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    start: u32,
+    len: u32,
+    is_csv: bool,
+    input: bj.value.Val,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let n = len.to_u64()
+    let vals: [bj.value.Val; 8] = [bj.value.Val.Null; 8]
+    let i: u64 = 0
+    while i < n {
+        let eid = match plan.arg_exprs.get_cloned(start.to_u64() + i) {
+            .Some(x) => x,
+            .None => return .Fallback,
+        }
+        let out = eval_expr(plan, mut s, mut heap, consts, eid, input)
+        match out {
+            .Fallback => return .Fallback,
+            .Err(x) => return .Err(x),
+            .Zero => return .Fallback,
+            .One(v) => vals[i] = v,
+        }
+        i += 1
+    }
+    match bj.jq.formats.format_csv_slice(mut heap, vals[0..n], is_csv) {
+        .Ok(x) => .One(x),
+        .Err(msg) => error_from_str(mut heap, msg),
+    }
+}
+
+priv fn eval_to_entries(
+    mut heap: bj.value.Heap,
+    input: bj.value.Val,
+) -> Out needs { bj.ffi.decnumber.DecNumber } {
+    let k = bj.value.kind(input)
+    if k != .Object && k != .Array {
+        let msg = bj.jq.native_util.type_error(heap, input, "has no keys")
+        return error_from_str(mut heap, msg)
+    }
+    let n = if k == .Object {
+        bj.value.object_len(heap, input) ?? 0
+    } else {
+        bj.value.array_len(heap, input) ?? 0
+    }
+    let outer = bj.value.ArrayBuilder.new()
+    let ob = bj.value.ObjectBuilder.new()
+    let key_k = bj.value.string_from_str(mut heap, "key")
+    let val_k = bj.value.string_from_str(mut heap, "value")
+    let i: u64 = 0
+    while i < n {
+        let kv = if k == .Object {
+            bj.value.object_entry_at(heap, input, i) ?? (bj.value.Val.Null, bj.value.Val.Null)
+        } else {
+            (
+                bj.value.num(i.to_f64()),
+                bj.value.array_get(heap, input, i) ?? bj.value.Val.Null,
+            )
+        }
+        match (try bj.value.object_builder_set(mut ob, heap, key_k, kv.0)) {
+            .Ok(_) => {}
+            .Err(_) => return .Fallback,
+        }
+        match (try bj.value.object_builder_set(mut ob, heap, val_k, kv.1)) {
+            .Ok(_) => {}
+            .Err(_) => return .Fallback,
+        }
+        let entry = bj.value.object_finish_reuse(mut heap, mut ob)
+        bj.value.ArrayBuilder.push(mut outer, entry)
+        i += 1
+    }
+    .One(bj.value.array_finish(mut heap, outer))
+}
+
+priv fn eval_map_collect(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    opt: bool,
+    has_select: bool,
+    pred: u32,
+    body: u32,
+    pre_select: Option<u32>,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let container = s.input
+    let ck = bj.value.kind(container)
+    let ob = bj.value.ArrayBuilder.new()
+    if ck != .Array && ck != .Object {
+        if opt {
+            return .One(bj.value.array_finish(mut heap, ob))
+        }
+        return .Err(cannot_iterate_val(mut heap, container))
+    }
+    let idx: u64 = 0
+    let looping = true
+    while looping {
+        let len = container_len(heap, container, ck)
+        if idx >= len {
+            looping = false
+        } else {
+            let elem = container_value(heap, container, ck, idx)
+            idx += 1
+            let keep_elem = true
+            match pre_select {
+                .Some(ps) => {
+                    let pre = eval_expr(plan, mut s, mut heap, consts, ps, elem)
+                    match pre {
+                        .Fallback => return .Fallback,
+                        .Err(x) => return .Err(x),
+                        .Zero => keep_elem = false,
+                        .One(pv) => if !bj.value.is_truthy(pv) {
+                            keep_elem = false
+                        },
+                    }
+                }
+                .None => {}
+            }
+            if keep_elem {
+                let bout = eval_expr(plan, mut s, mut heap, consts, body, elem)
+                match bout {
+                    .Fallback => return .Fallback,
+                    .Err(x) => return .Err(x),
+                    .Zero => {}
+                    .One(bv) => {
+                        if has_select {
+                            let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
+                            match pout {
+                                .Fallback => return .Fallback,
+                                .Err(x) => return .Err(x),
+                                .Zero => {}
+                                .One(pv) => {
+                                    if bj.value.is_truthy(pv) {
+                                        bj.value.ArrayBuilder.push(mut ob, bv)
+                                    }
+                                }
+                            }
+                        } else {
+                            bj.value.ArrayBuilder.push(mut ob, bv)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .One(bj.value.array_finish(mut heap, ob))
+}
+
+priv fn eval_count_where(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    opt: bool,
+    pred: u32,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let container = s.input
+    let ck = bj.value.kind(container)
+    if ck != .Array && ck != .Object {
+        if opt {
+            return .One(bj.value.num(0.0))
+        }
+        return .Err(cannot_iterate_val(mut heap, container))
+    }
+    let count: u64 = 0
+    let idx: u64 = 0
+    let looping = true
+    while looping {
+        let len = container_len(heap, container, ck)
+        if idx >= len {
+            looping = false
+        } else {
+            let elem = container_value(heap, container, ck, idx)
+            idx += 1
+            let pout = eval_expr(plan, mut s, mut heap, consts, pred, elem)
+            match pout {
+                .Fallback => return .Fallback,
+                .Err(x) => return .Err(x),
+                .Zero => {}
+                .One(pv) => {
+                    if bj.value.is_truthy(pv) {
+                        count += 1
+                    }
+                }
+            }
+        }
+    }
+    .One(bj.value.num(count.to_f64()))
+}
+
+priv fn eval_reduce_each(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    opt: bool,
+    init_slot: u64,
+    op: FastBinOp,
+    elem_expr: u32,
+    defer_binop_err: bool,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let initv = match materialize_const(mut s, mut heap, consts, init_slot) {
+        .Some(v) => v,
+        .None => return .Fallback,
+    }
+    let container = s.input
+    let ck = bj.value.kind(container)
+    if ck != .Array && ck != .Object {
+        if opt {
+            return .One(initv)
+        }
+        return .Err(cannot_iterate_val(mut heap, container))
+    }
+    let len = container_len(heap, container, ck)
+    let acc = initv
+    if defer_binop_err {
+        // Mirror map(f) followed by add: evaluate every element expression in
+        // order first (so a later map error beats an earlier binop error),
+        // then fold the mapped results left-to-right.
+        let vals = Vec.with_capacity<bj.value.Val>(len)
+        let i: u64 = 0
+        while i < len {
+            let elem = container_value(heap, container, ck, i)
+            let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
+            match eo {
+                .Fallback => return .Fallback,
+                .Err(x) => return .Err(x),
+                .Zero => return .Fallback,
+                .One(v) => vals.push(v),
+            }
+            i += 1
+        }
+        let fi: u64 = 0
+        while fi < vals.len() {
+            let v = vals.get_cloned(fi) ?? bj.value.Val.Null
+            match fast_binary(mut heap, op, acc, v) {
+                .Ok(nv) => acc = nv,
+                .Err(msg) => return error_from_str(mut heap, msg),
+            }
+            fi += 1
+        }
+        .One(acc)
+    } else {
+        let i: u64 = 0
+        while i < len {
+            let elem = container_value(heap, container, ck, i)
+            let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
+            match eo {
+                .Fallback => return .Fallback,
+                .Err(x) => return .Err(x),
+                .Zero => return .Fallback,
+                .One(v) => match fast_binary(mut heap, op, acc, v) {
+                    .Ok(nv) => acc = nv,
+                    .Err(msg) => return error_from_str(mut heap, msg),
+                },
+            }
+            i += 1
+        }
+        .One(acc)
+    }
+}
+
+priv fn eval_keyed(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    kind: KeyAggKind,
+    key_expr: u32,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let container = s.input
+    let ck = bj.value.kind(container)
+    if ck != .Array && ck != .Object {
+        return .Err(cannot_iterate_val(mut heap, container))
+    }
+    let len = container_len(heap, container, ck)
+    let raw_keys = Vec.with_capacity<bj.value.Val>(len)
+    let all_scalar = true
+    let i: u64 = 0
+    while i < len {
+        let elem = container_value(heap, container, ck, i)
+        let ko = eval_expr(plan, mut s, mut heap, consts, key_expr, elem)
+        match ko {
+            .Fallback => return .Fallback,
+            .Err(x) => return .Err(x),
+            .Zero => return .Fallback,
+            .One(kv) => {
+                let kk = bj.value.kind(kv)
+                if kk == .Array || kk == .Object {
+                    all_scalar = false
+                }
+                raw_keys.push(kv)
+            }
+        }
+        i += 1
+    }
+    if ck == .Array && all_scalar {
+        // Scalar keys compare identically to jq's one-element `[f]` wrappers
+        // without allocating an array per element.
+        let ks = raw_keys.view_of()
+        match kind {
+            .SortBy => match bj.jq.sortlib.sort_by_scalar_keys(mut heap, container, ks) {
+                .Ok(v) => return .One(v),
+                .Err(msg) => return error_from_str(mut heap, msg),
+            },
+            .GroupBy => match bj.jq.sortlib.group_by_scalar_keys(mut heap, container, ks) {
+                .Ok(v) => return .One(v),
+                .Err(msg) => return error_from_str(mut heap, msg),
+            },
+            .UniqueBy => match bj.jq.sortlib.unique_by_scalar_keys(mut heap, container, ks) {
+                .Ok(v) => return .One(v),
+                .Err(msg) => return error_from_str(mut heap, msg),
+            },
+            .MinBy => match bj.jq.sortlib.min_by_scalar_keys(mut heap, container, ks) {
+                .Ok(v) => return .One(v),
+                .Err(msg) => return error_from_str(mut heap, msg),
+            },
+            .MaxBy => match bj.jq.sortlib.max_by_scalar_keys(mut heap, container, ks) {
+                .Ok(v) => return .One(v),
+                .Err(msg) => return error_from_str(mut heap, msg),
+            },
+        }
+    }
+    // Composite key: wrap every key as `[kv]` to preserve jq's nested
+    // comparison depth/error semantics.
+    let keys_ob = bj.value.ArrayBuilder.new()
+    let wi: u64 = 0
+    while wi < raw_keys.len() {
+        let kv = raw_keys.get_cloned(wi) ?? bj.value.Val.Null
+        let one = bj.value.ArrayBuilder.new()
+        bj.value.ArrayBuilder.push(mut one, kv)
+        let pair_val = bj.value.array_finish(mut heap, one)
+        bj.value.ArrayBuilder.push(mut keys_ob, pair_val)
+        wi += 1
+    }
+    let keys = bj.value.array_finish(mut heap, keys_ob)
+    match kind {
+        .SortBy => match bj.jq.sortlib.sort_by_impl(mut heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .GroupBy => match bj.jq.sortlib.group_by_impl(mut heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .UniqueBy => match bj.jq.sortlib.unique_by_impl(mut heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .MinBy => match bj.jq.sortlib.min_by_impl(heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .MaxBy => match bj.jq.sortlib.max_by_impl(heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+    }
+}
