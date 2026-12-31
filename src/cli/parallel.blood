@@ -3751,6 +3751,46 @@ priv fn plan_stripes(
         }
     }
     let buf = std.bytes.Bytes.with_capacity(4096)
+    let prev: u64 = 0
+    let s = stripe_bytes
+    let complete = false
+    let invalid = false
+    let io_err = false
+    while s < size && !complete && !invalid && !io_err {
+        let start = if s > prev { s } else { prev }
+        let rem_to_file = size - start
+        let end = if cfg.max_search >= rem_to_file {
+            size
+        } else {
+            start + cfg.max_search
+        }
+        let pos = start
+        let hit = false
+        let boundary: u64 = 0
+        while pos < end && !hit && !io_err {
+            let rem = end - pos
+            let want = if rem < 4096u64 { rem } else { 4096u64 }
+            buf.clear()
+            match (try std.sys.Fs.read_at(fd, pos, want, mut buf)) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        io_err = true
+                    } else {
+                        let view = buf.view_of()
+                        let idx = std.bytes.find_byte(view, 0, view.len(), '\n')
+                        if idx < view.len() {
+                            boundary = pos + idx + 1u64
+                            hit = true
+                        } else {
+                            pos += n
+                        }
+                    }
+                }
+                .Err(_) => {
+                    io_err = true
+                }
+            }
+        }
     }
 }
 
