@@ -4197,61 +4197,38 @@ priv fn eval_fused_csv(
     let vals: [bj.value.Val; 8] = [bj.value.Val.Null; 8]
     let i: u64 = 0
     while i < n {
-        .Func(f) => validate_keyed_func(p, f).is_some(),
-        .Param { .. } => false,
-    }
-}
-
-priv fn call_callee_is_add(p: bj.jq.bytecode.Program, call: CallDecoded) -> bool {
-    match call.callee {
-        .Func(f) => validate_add_wrapper(p, f).is_some(),
-        .Param { .. } => false,
-    }
-}
-
-priv fn match_root_collector_stream(
-    p: bj.jq.bytecode.Program,
-    fid: u64,
-    start: u64,
-    ret: u64,
-    mut b: Build,
-) -> Option<PlanKind> {
-    if code_at(p, fid, start) != OP_DUP {
-        return .None
-    }
-    let cl = match collector_layout(p, fid, start) {
-        .Some(x) => x,
-        .None => return .None,
-    }
-    let has_len = false
-    if cl.after_pc == ret {
-        has_len = false
-    } else if cl.after_pc + 3 == ret && code_at(p, fid, cl.after_pc) == OP_CALL_BUILTIN {
-        let info = match call_builtin_info(p, fid, cl.after_pc) {
+        let eid = match plan.arg_exprs.get_cloned(start.to_u64() + i) {
             .Some(x) => x,
-            .None => return .None,
-        };
-        if info.0 != 1 || info.1 != .Length {
-            return .None
+            .None => return .Fallback,
         }
-        has_len = true
+        let out = eval_expr(plan, mut s, mut heap, consts, eid, input)
+        match out {
+            .Fallback => return .Fallback,
+            .Err(x) => return .Err(x),
+            .Zero => return .Fallback,
+            .One(v) => vals[i] = v,
+        }
+        i += 1
+    }
+    match bj.jq.formats.format_csv_slice(mut heap, vals[0..n], is_csv) {
+        .Ok(x) => .One(x),
+        .Err(msg) => error_from_str(mut heap, msg),
+    }
+}
+
+priv fn eval_to_entries(
+    mut heap: bj.value.Heap,
+    input: bj.value.Val,
+) -> Out needs { bj.ffi.decnumber.DecNumber } {
+    let k = bj.value.kind(input)
+    if k != .Object && k != .Array {
+        let msg = bj.jq.native_util.type_error(heap, input, "has no keys")
+        return error_from_str(mut heap, msg)
+    }
+    let n = if k == .Object {
+        bj.value.object_len(heap, input) ?? 0
     } else {
-        return .None
-    }
-    let elen = b.exprs.len()
-    let olen = b.optional.len()
-    let alen = b.args.len()
-    let opts = ScanOpts { allow_each: true, x_var: .None }
-    let out = match scan_range(p, fid, mut b, cl.body_start, cl.body_end, opts) {
-        .Some(x) => x,
-        .None => return .None,
-    }
-    if !out.each_seen {
-        // Tuple array literal; generic expression scanner owns it.
-        b.exprs.truncate(elen)
-        b.optional.truncate(olen)
-        b.args.truncate(alen)
-        return .None
+        bj.value.array_len(heap, input) ?? 0
     }
     let sp = split_select(b, out.expr)
     if has_len {
