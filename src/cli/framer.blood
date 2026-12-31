@@ -1021,6 +1021,8 @@ pub fn Framer.feed(mut f: Framer, bytes: [u8], base_abs: u64, mut out: Vec<Frame
         i += 1u64
     }
     if i < len {
+        count_nl_slice(mut f, bytes[i..len], base_abs + i)
+    }
 }
 
 /// Marks the end of the input stream and flushes the remaining bytes as one
@@ -1045,12 +1047,21 @@ pub fn Framer.finish(mut f: Framer, mut out: Vec<FrameSpan>) -> FramerFlags {
             check_active_size(mut f, f.stream_end_abs)
         } else if f.primitive {
             f.primitive = false
-            complete_doc(mut f, f.stream_end_abs, mut out)
+            complete_top_doc(mut f, f.stream_end_abs)
         }
     }
     if f.stream_end_abs > f.batch_start_abs {
-        out.push(FrameSpan { start: f.batch_start_abs, end: f.stream_end_abs, docs: f.pending_docs })
+        let span_nl = f.nl_count - f.batch_nl_start
+        out.push(FrameSpan {
+            start: f.batch_start_abs,
+            end: f.stream_end_abs,
+            docs: f.pending_docs,
+            nl_count: span_nl,
+            last_nl_abs: if span_nl > 0u64 { f.last_nl_abs } else { 0u64 },
+            has_nl: span_nl > 0u64,
+        })
         f.batch_start_abs = f.stream_end_abs
+        f.batch_nl_start = f.nl_count
         f.pending_docs = 0u64
     }
     Framer.flags(f)
@@ -1064,3 +1075,50 @@ pub fn scan_all(data: [u8], opts: FramerConfig) -> FramerResult {
     let flags = f.finish(mut spans)
     FramerResult { spans, flags }
 }
+
+// ---------------------------------------------------------------------------
+// Raw-input line framer (`-R`)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_SINGLE_LINE_BYTES: u64 = 16777216
+
+@derive(Copy, Eq, Show)
+pub struct LineFramerConfig {
+    pub target_batch_bytes: u64 = DEFAULT_TARGET_BATCH_BYTES,
+    pub max_single_line_bytes: u64 = DEFAULT_MAX_SINGLE_LINE_BYTES,
+}
+
+pub fn LineFramerConfig.new() -> LineFramerConfig {
+    LineFramerConfig {
+        target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
+        max_single_line_bytes: DEFAULT_MAX_SINGLE_LINE_BYTES,
+    }
+}
+
+/// One raw-input batch boundary range. A span always ends after a logical
+/// 4091-byte/backtrack chunk whose final byte is `\n`, except for the final
+/// EOF span which may carry an unterminated final raw line.
+@derive(Copy, Eq, Show)
+pub struct LineSpan {
+    pub start: u64,
+    pub end: u64,
+    /// Number of raw values completed inside this span (including an
+    /// unterminated final value on the EOF span).
+    pub docs: u64,
+    /// True when the span ends at a newline-terminated logical chunk.
+    pub newline_terminated: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LineFramerFlags {
+    pub single_line_too_large: bool,
+    pub empty: bool,
+}
+
+/// Incremental raw-input framer matching `util.c` fgets/backtrack semantics:
+/// each file is split into logical chunks of at most 4091 bytes (or through
+/// the first newline) with the UTF-8 backtrack read applied to full chunks;
+/// a raw value ends exactly when a chunk's final byte is `\n`.
+pub struct LineFramer {
+    cfg: LineFramerConfig,
+    started: bool,
