@@ -542,47 +542,26 @@ priv fn process_byte(mut f: Framer, b: u8, abs: u64, mut out: Vec<FrameSpan>) {
             f.escape_parity = false
             f.doc_start_abs = abs
             consumed = true
-            f.primitive = false
-            complete_doc(mut f, abs, mut out)
+        } else if b == '{' || b == '[' {
             f.any_content = true
             f.depth = 1u32
             f.doc_start_abs = abs
-            check_active_size(mut f, abs + 1u64)
-            return
-        }
-        if b == ',' || b == ':' || b == '}' || b == ']' {
-            check_active_size(mut f, abs + 1u64)
+            consumed = true
+        } else if b == ',' || b == ':' || b == '}' || b == ']' {
+            f.any_content = true
             mark_malformed(mut f)
-            return
+            consumed = true
+        } else {
+            f.any_content = true
+            f.primitive = true
+            f.doc_start_abs = abs
+            consumed = true
         }
-        f.any_content = true
+    }
+    f.scan_width = 0u32
+    if !f.stopped {
         check_active_size(mut f, abs + 1u64)
-        return
     }
-    if is_json_ws_byte(b) {
-        return
-    }
-    f.any_content = true
-    if b == '"' {
-        f.in_string = true
-        f.escape_parity = false
-        f.doc_start_abs = abs
-        check_active_size(mut f, abs + 1u64)
-        return
-    }
-    if b == '{' || b == '[' {
-        f.depth = 1u32
-        f.doc_start_abs = abs
-        check_active_size(mut f, abs + 1u64)
-        return
-    }
-    if b == ',' || b == ':' || b == '}' || b == ']' {
-        mark_malformed(mut f)
-        return
-    }
-    f.primitive = true
-    f.doc_start_abs = abs
-    check_active_size(mut f, abs + 1u64)
 }
 
 /// Processes a 16/32-byte block from precomputed SIMD masks.
@@ -596,6 +575,7 @@ priv fn process_masks(
     ws_raw: u32,
     colon_raw: u32,
     comma_raw: u32,
+    nl_raw: u32,
     width: u32,
     width_mask: u32,
     abs_base: u64,
@@ -617,9 +597,26 @@ priv fn process_masks(
     let comma_active = (comma_raw & width_mask) & outside
     let outside_bs = raw_bs & outside
     let ws_bits = ws_raw & width_mask
+    let nl_bits = nl_raw & width_mask
+    let non_ws = (~ws_bits) & width_mask
     let struct_raw = (open_raw | close_raw | colon_raw | comma_raw) & width_mask
     let bad_struct = (close_active | colon_active | comma_active) & outside
 
+    // All-whitespace idle block: no state changes, no cursor loop.
+    if !f.after_doc && !f.primitive && f.depth == 0u32 && !f.in_string && non_ws == 0u32 {
+        if !f.stopped {
+            check_active_size(mut f, abs_base + width.to_u64())
+        }
+        return
+    }
+    // Primitive run with no delimiter/escape: stays primitive across the block.
+    if !f.after_doc && f.primitive && f.depth == 0u32 && !f.in_string {
+        let delim = ws_bits | struct_raw | (quote_raw & width_mask)
+        if delim == 0u32 && outside_bs == 0u32 {
+            if !f.stopped {
+                check_active_size(mut f, abs_base + width.to_u64())
+            }
+            return
     let cursor: u32 = 0u32
     while cursor < width && !f.stopped {
         if f.depth > 0u32 {
