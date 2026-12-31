@@ -5711,6 +5711,46 @@ priv fn canon_stripe_compute_worker(
                         let bad = CanonStripeResult {
                             seq: seq,
                             clean: false,
+                            needs_newline: false,
+                            docs: 0,
+                            nl_count: 0,
+                            payload: payload,
+                        }
+                        match result_sink.send(bad) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                        running = false
+                    } else {
+                        let nls = std.bytes.count_byte(payload.view_of(), '\n')
+                        validator.reset()
+                        let feed_ok = validator.feed(payload.view_of())
+                        let check = if feed_ok {
+                            validator.finish(last)
+                        } else {
+                            bj.cli.input.CanonicalCheck {
+                                status: bj.cli.input.CANON_REJECT,
+                                needs_final_newline: false,
+                            }
+                        }
+                        let clean = feed_ok
+                            && check.status == bj.cli.input.CANON_OK
+                        let needs_nl = clean && check.needs_final_newline
+                        let docs = if clean {
+                            if last && payload.len() > 0u64
+                                && payload.view_of()[payload.len() - 1u64] != '\n' {
+                                nls + 1u64
+                            } else {
+                                nls
+                            }
+                        } else {
+                            0u64
+                        }
+                        let res = CanonStripeResult {
+                            seq: seq,
+                            clean: clean,
+                            needs_newline: needs_nl,
+                            docs: docs,
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
