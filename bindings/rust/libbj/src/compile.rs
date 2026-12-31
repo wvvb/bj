@@ -48,3 +48,29 @@ impl CompileOptions {
     /// be valid JSON.
     pub fn positional_json(mut self, json: impl Into<String>) -> Self {
         self.positional.push(json.into());
+        self
+    }
+
+    /// Adds a module search path (`-L path`).
+    pub fn library_path(mut self, path: impl Into<String>) -> Self {
+        self.library_paths.push(path.into());
+        self
+    }
+
+    /// Sets the jq program origin passed to the library.
+    pub fn jq_origin(mut self, origin: impl Into<String>) -> Self {
+        self.jq_origin = Some(origin.into());
+        self
+    }
+
+    /// Sets the program origin passed to the library.
+    pub fn prog_origin(mut self, origin: impl Into<String>) -> Self {
+        self.prog_origin = Some(origin.into());
+        self
+    }
+
+    /// Sets the filename passed separately to `bj_program_compile` (not part of
+    /// the config JSON). Empty means the library's `<top-level>` default.
+    pub fn filename(mut self, filename: impl Into<String>) -> Self {
+        self.filename = filename.into();
+        self
