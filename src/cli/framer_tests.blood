@@ -1012,3 +1012,44 @@ test "framer feed chunk invariance on generated documents and thresholds" {
         i += 1
     }
     big.push_byte(']')
+    let cfg = ft_cfg(9u64, 32u64)
+    let full = scan_all(big.view_of(), cfg)
+    assert full.flags.single_doc_too_large
+    assert full.spans.len() == 1
+    ft_assert_chunk_invariant(big.view_of(), cfg)
+}
+
+test "framer differential against Parser on curated streams" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let def = FramerConfig.new()
+        let cases = ft_seed_cases()
+        for inp in cases {
+            ft_assert_differential(inp.view_of(), def)?
+            ft_assert_differential(inp.view_of(), ft_cfg(1u64, 100000u64))?
+            ft_assert_differential(inp.view_of(), ft_cfg(7u64, 4u64))?
+        }
+
+        // Long strings / escape boundaries.
+        let long = std.bytes.Bytes.with_capacity(200)
+        long.push_byte('"')
+        let i: u64 = 0
+        while i < 70u64 {
+            if i % 9u64 == 0u64 {
+                long.push_byte('\\')
+            }
+            long.push_byte('a')
+            i += 1
+        }
+        long.push_byte('"')
+        ft_assert_differential(long.view_of(), def)?
+        ft_assert_differential(long.view_of(), ft_cfg(13u64, 100000u64))?
+
+        // Later span starting with 0xEF (malformed literal after a completed
+        // doc) exercises the BOM-neutralization contract for fresh parsers.
+        ft_assert_differential(b"\"a\"\xEF\xBB\xBF", ft_cfg(3u64, 100000u64))?
+        ft_assert_differential(b"{} \xEF1", ft_cfg(2u64, 100000u64))?
+    }
+}
+
+test "framer differential against Parser on generated and mutated streams" {
+    provide { bj.ffi.decnumber.DecNumber } {
