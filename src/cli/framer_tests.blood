@@ -1277,3 +1277,23 @@ priv fn lft_collect(cfg: LineFramerConfig, chunks: [[u8]]) -> (Vec<LineSpan>, Li
     let fl = f.finish(mut out)
     (out, fl)
 }
+
+test "line framer batching, EOF and flush_ready" {
+    let cfg = LineFramerConfig { target_batch_bytes: 4u64, max_single_line_bytes: 16u64 }
+    let (spans, fl) = lft_collect(cfg, [b"a\nb\nc\n"])
+    assert !fl.empty
+    assert !fl.single_line_too_large
+    assert spans.len() == 2
+    assert spans[0] == LineSpan { start: 0, end: 4, docs: 2, newline_terminated: true }
+    assert spans[1] == LineSpan { start: 4, end: 6, docs: 1, newline_terminated: true }
+
+    let cfg100 = LineFramerConfig { target_batch_bytes: 100u64, max_single_line_bytes: 16u64 }
+    let (s2, f2) = lft_collect(cfg100, [b"a\nbc"])
+    assert s2.len() == 1
+    assert s2[0] == LineSpan { start: 0, end: 4, docs: 2, newline_terminated: false }
+    assert !f2.empty
+
+    let (s3, f3) = lft_collect(cfg100, [b""])
+    assert s3.len() == 0
+    assert f3.empty
+
