@@ -865,6 +865,19 @@ pub fn run(args: [str]) -> u8 needs {
         stream: opts.stream,
         stream_errors: opts.stream_errors,
     }
+
+    // Opt-in parallel path: exact output parity for one explicit regular file
+    // and worker-eligible pure programs; everything else falls through to the
+    // unchanged sequential CLI loop below.
+    let parallel_workers: u64 = 0
+    if opts.parallel != 0 && !opts.null_input && !opts.raw_input && !opts.slurp
+        && !opts.seq && !opts.stream && !opts.stream_errors && !opts.debug_trace
+        && !opts.unbuffered && opts.files.len() == 1 && opts.files[0] != "-" {
+        let w = bj.cli.parallel.effective_workers(opts.parallel)
+        if w > 1 && bj.cli.parallel.file_preflight(opts.files[0])
+            && bj.jq.vm.CompiledProgram.worker_eligible(cp) {
+            parallel_workers = w
+    }
     let input_state = bj.cli.input.InputState.new(in_cfg, opts.files.view_of())
     vm.set_input(move input_state)
 
