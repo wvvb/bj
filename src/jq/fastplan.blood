@@ -4956,21 +4956,68 @@ priv fn proj_analyze_value(
             if !proj_complete(plan, mut st, arg, ctx, consts) {
                 return .None
             }
-        while i < len {
-            let elem = container_value(heap, container, ck, i)
-            let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
-            match eo {
-                .Fallback => return .Fallback,
-                .Err(x) => return .Err(x),
-                .Zero => return .Fallback,
-                .One(v) => vals.push(v),
-            }
-            i += 1
+            .Some(.Val)
         }
-        let fi: u64 = 0
-        while fi < vals.len() {
-            let v = vals.get_cloned(fi) ?? bj.value.Val.Null
-            match bj.jq.ops.apply_binop(mut heap, bop, acc, v) {
+        .Binary { op: _, lhs, rhs } => {
+            st.plan.has_binary = true
+            if !proj_complete(plan, mut st, lhs, ctx, consts) {
+                return .None
+            }
+            if !proj_complete(plan, mut st, rhs, ctx, consts) {
+                return .None
+            }
+            .Some(.Val)
+        }
+        .ArrayLit { start, len } => {
+            st.plan.has_array_lit = true
+            let n = len.to_u64()
+            let i: u64 = 0
+            while i < n {
+                let aid = match plan.arg_exprs.get_cloned(start.to_u64() + i) {
+                    .Some(x) => x,
+                    .None => {
+                        proj_fail(mut st, .UnsupportedExpr)
+                        return .None
+                    }
+                }
+                if !proj_complete(plan, mut st, aid, ctx, consts) {
+                    return .None
+                }
+                i += 1
+            }
+            .Some(.Val)
+        }
+        .Format { arg, fmt_slot, fmt: _ } => {
+            st.plan.has_format = true
+            if !proj_complete(plan, mut st, arg, ctx, consts) {
+                return .None
+            }
+            match consts.const_val(fmt_slot) {
+                .Some(fv) => if bj.value.kind(fv) != .String {
+                    proj_fail(mut st, .UnsupportedExpr)
+                    return .None
+                },
+                .None => {
+                    proj_fail(mut st, .UnsupportedExpr)
+                    return .None
+                }
+            }
+            .Some(.Val)
+        }
+        .RegexReplace { .. } => {
+            proj_fail(mut st, .UnsupportedExpr)
+            .None
+        }
+        .IfElse { cond, then, alt } => {
+            st.plan.has_if = true
+            if !proj_complete(plan, mut st, cond, ctx, consts) {
+                return .None
+            }
+            if !proj_complete(plan, mut st, then, ctx, consts) {
+                return .None
+            }
+            if !proj_complete(plan, mut st, alt, ctx, consts) {
+                return .None
                 .Ok(nv) => acc = nv,
                 .Err(msg) => return error_from_str(mut heap, msg),
             }
