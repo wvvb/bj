@@ -1,0 +1,36 @@
+/// Opt-in multi-core document processing (`--parallel[=N]`).
+///
+/// Pipeline: one framer task reads the single explicit regular file with
+/// `std.sys.Fs`, runs the SIMD `bj.cli.framer.Framer`, and sends bounded
+/// owned `WorkBatch` spans to a work channel. N worker tasks each own a
+/// private `VmState`/`Heap`/`Parser`/`DumpScratch`, parse their batch with a
+/// fresh `bj.json.Parser`, run the shared immutable `CompiledProgram` through
+/// `exec_next`, and send ordered `WorkResult`s. The caller thread writes
+/// results in strict sequence order, tracks the sequential CLI `ret` /
+/// `last_result` state, and keeps the pipeline bounded with a credit window
+/// plus bounded work/result channels.
+///
+/// All routing happens in `bj.cli.app`: this module is called only for
+/// `effective_workers > 1`, exactly one explicit non-stdin regular file
+/// (multi-file streams fall back to sequential v1), pure worker-eligible
+/// programs, and no modes that need the sequential input cursor (`-n`, `-R`,
+/// `-s`, `--seq`, `--stream`, `--stream-errors`, `--debug-trace`, `--unbuffered`).
+/// Before any batch is dispatched, framer-side fallback conditions (malformed
+/// BOM, empty/whitespace-only stream, `single_doc_too_large`, open failure)
+/// abort the pipeline and return the recovered `CompiledProgram` so the app
+/// runs its unchanged sequential loop from the start. A mid-file read failure
+/// after batches were dispatched is the only case without an exact replay.
+/// Runtime error lines reproduce `InputState.current_line()`'s 4091-byte
+/// logical chunk newline count, not a plain physical line count.
+namespace bj.cli.parallel
+
+pub const MAX_WORKERS: u64 = 64
+const READ_CHUNK_BYTES: u64 = 262144
+const LOOKAHEAD_BYTES: u64 = 4091
+const WRITE_BUF_BYTES: u64 = 262144
+const RESULT_BATCH: u8 = 0
+const RESULT_FALLBACK: u8 = 1
+const RESULT_DONE: u8 = 2
+
+pub enum ParallelRun {
+    Done(u8)
