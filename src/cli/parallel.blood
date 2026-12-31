@@ -2636,15 +2636,34 @@ priv fn process_json_projected_batch(
                             running = false
                         }
                         .NeedMore => {
+                            running = false
+                        }
+                        .Eof => {
+                            running = false
+                        }
+                    }
+                }
+            }
+        }
     }
-}
-
-priv fn make_position(filename: str, line: u64) -> str {
-    let s = ""
-    s.push(filename)
-    s.push(":")
-    std.text.push_u64(mut s, line)
-    s
+    WorkResult {
+        kind: RESULT_BATCH,
+        seq: seq,
+        set_ret: acc.set_ret,
+        ret: acc.ret,
+        set_last: acc.set_last,
+        last_result: acc.last_result,
+        fatal: acc.fatal,
+        replay_eof: false,
+        replay_err: .None,
+        flush_out: flush_out,
+        token: BufferToken {
+            payload: payload,
+            out: batch_out,
+            err: batch_err,
+            segments: segments,
+        },
+    }
 }
 
 priv fn process_batch(
@@ -2654,16 +2673,40 @@ priv fn process_batch(
     mark: bj.value.HeapMark,
     mut scratch: bj.json.DumpScratch,
     mut io: bj.jq.native.IoState,
-    batch: WorkBatch,
+    mut batch: WorkBatch,
     cfg: bj.cli.output.OutputConfig,
-    filename: str,
+    mode: u8,
+    names: [str],
+    needs_pos: bool,
     stop: std.sync.Atomic<bool>,
+    plan: bj.json.project.ProjectionPlan,
+    mut parser: bj.json.Parser,
 ) -> WorkResult needs {
     bj.ffi.decnumber.DecNumber,
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
 } {
-    let batch_out = std.bytes.Bytes.new()
+    if mode == MODE_RAW {
+        return process_raw_batch(
+            cp, mut vmst, mut heap, mark, mut scratch, mut io, mut batch,
+            cfg, names, needs_pos, stop,
+        )
+    }
+    if mode == MODE_SEQ {
+        return process_seq_batch(
+            cp, mut vmst, mut heap, mark, mut scratch, mut io, mut batch,
+            cfg, names, needs_pos, stop, mut parser,
+        )
+    }
+    {
+        let pbv = batch.payload.view_of()
+        let pguard: u64 = if batch.start_abs > 0 && pbv.len() > 0 && pbv[0] == 0xEFu8 {
+            1
+        } else {
+            0
+        }
+        let pbom = batch.start_abs == 0 && pbv.len() >= 3
+            && pbv[0] == 0xEFu8 && pbv[1] == 0xBBu8 && pbv[2] == 0xBFu8
     let batch_err = std.bytes.Bytes.new()
     let set_ret = false
     let ret_val: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
