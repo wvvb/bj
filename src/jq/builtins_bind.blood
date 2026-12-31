@@ -1,0 +1,279 @@
+namespace bj.jq.builtins
+
+priv fn gen_builtin_list(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    builtins: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let names = bj.jq.bind.block_list_funcs(arena, builtins, true)
+    names.push("builtins/0")
+    let slots = Vec.new<u64>()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names.get_cloned(i) ?? ""
+        let name_bytes = std.bytes.of_str(name)
+        slots.push(pool.add_string(name_bytes.view_of()))
+        i += 1
+    }
+    let arr_slot = match pool.add_array_ids(slots.view_of()) {
+        .Ok(slot) => slot,
+        .Err(_) => pool.add_null(),
+    }
+    let body = bj.jq.ir.gen_const(mut arena, arr_slot)
+    let builtins_fn = bc_gen_closure(mut arena, "builtins", bj.jq.ir.gen_noop(), body)
+    bj.jq.ir.block_join(mut arena, builtins, builtins_fn)
+}
+
+/// True when `name/nformals` is one of the five bytecoded builtins.
+priv fn bytecoded_supports(name: str, nformals: i32) -> bool {
+    if name == "empty" && nformals == 0 {
+        return true
+    }
+    if name == "not" && nformals == 0 {
+        return true
+    }
+    if name == "path" && nformals == 1 {
+        return true
+    }
+    if name == "last" && nformals == 1 {
+        return true
+    }
+    if name == "range" && nformals == 2 {
+        return true
+    }
+    false
+}
+
+/// True when `name/nformals` matches a native C `function_list` entry
+/// (its `nargs` includes the implicit input, so nformals = nargs - 1).
+priv fn native_supports(name: str, nformals: i32) -> bool {
+    let i: u64 = 0
+    while i < native_count() {
+        match native_from_index(i) {
+            .Some(id) => {
+                if native_nargs(id) - 1 == nformals && native_name(id) == name {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when `name/nformals` is already recorded in `names`/`arities`.
+priv fn key_needed(names: Vec<str>, arities: Vec<i32>, name: str, nformals: i32) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        if (arities.get_cloned(i) ?? -2) == nformals {
+            if (names.get_cloned(i) ?? "") == name {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+struct CallScan {
+    all_supported: bool,
+    needs_builtins: bool,
+    names: Vec<str>,
+    arities: Vec<i32>,
+}
+
+priv fn push_block_insts(
+    mut stack: Vec<u64>,
+    arena: bj.jq.ir.IrArena,
+    b: bj.jq.ir.Block,
+) {
+    let cur = b.first
+    while cur != bj.jq.ir.NONE {
+        stack.push(cur)
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+}
+
+/// Walks every instruction reachable from `program` (including nested
+/// subfunctions/argument lists) and records unbound `CALL_JQ` references.
+/// A call is "supported" when it can be bound without the jq-coded prelude:
+/// native `function_list` entries and the five bytecoded builtins.
+priv fn scan_unbound_calls(arena: bj.jq.ir.IrArena, program: bj.jq.ir.Block) -> CallScan {
+    let scan = CallScan {
+        all_supported: true,
+        needs_builtins: false,
+        names: Vec.new<str>(),
+        arities: Vec.new<i32>(),
+    }
+    let stack = Vec.new<u64>()
+    push_block_insts(mut stack, arena, program)
+    while stack.len() > 0 {
+        let id = stack.pop() ?? 0
+        let op = bj.jq.ir.inst_op(arena, id)
+        if op == .CallJq && bj.jq.ir.inst_bound_by(arena, id) == bj.jq.ir.NONE {
+            let sym = bj.jq.ir.inst_symbol(arena, id)
+            let nactuals = bj.jq.ir.inst_nactuals(arena, id)
+            if sym == "builtins" && nactuals == 0 {
+                scan.needs_builtins = true
+            }
+            let supported = nactuals >= 0 &&
+                (bytecoded_supports(sym, nactuals) || native_supports(sym, nactuals))
+            if !supported {
+                scan.all_supported = false
+            }
+            if !key_needed(scan.names, scan.arities, sym, nactuals) {
+                scan.names.push(sym)
+                scan.arities.push(nactuals)
+            }
+        }
+        let sub = bj.jq.ir.inst_subfn(arena, id)
+        if sub.first != bj.jq.ir.NONE {
+            push_block_insts(mut stack, arena, sub)
+        }
+        let arg = bj.jq.ir.inst_arglist(arena, id)
+        if arg.first != bj.jq.ir.NONE {
+            push_block_insts(mut stack, arena, arg)
+        }
+    }
+    scan
+}
+
+/// Result of `builtins_bind_outcome`: the bound program plus the `<builtin>`
+/// locfile actually parsed (None when lazy prelude binding skipped it).
+pub struct BuiltinsBind {
+    pub program: bj.jq.ir.Block
+    pub locfile: Option<bj.jq.locfile.LocFile>
+    pub prelude_loaded: bool
+    pub builtins_list_built: bool
+}
+
+/// jq `builtins_bind` with lazy prelude loading. Programs whose unbound
+/// CALL_JQ references are all satisfied by native C `function_list` entries
+/// or the five bytecoded builtins (empty/not/path/last/range) never parse or
+/// bind `BUILTIN_JQ`; only the needed binders are synthesized. Programs that
+/// reference jq-coded prelude functions (or `builtins/0`) bind the full
+/// prelude exactly as jq does. The synthesized `builtins` constant array is
+/// only materialized when the program actually calls `builtins/0`.
+pub fn builtins_bind_outcome(
+    mut arena: bj.jq.ir.IrArena,
+    mut consts: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    program: bj.jq.ir.Block,
+) -> BuiltinsBind needs { bj.ffi.decnumber.DecNumber } {
+    let scan = scan_unbound_calls(arena, program)
+    if scan.all_supported && !scan.needs_builtins {
+        if scan.names.len() == 0 {
+            return BuiltinsBind {
+                program,
+                locfile: .None,
+                prelude_loaded: false,
+                builtins_list_built: false,
+            }
+        }
+        let want_empty = key_needed(scan.names, scan.arities, "empty", 0)
+        let want_not = key_needed(scan.names, scan.arities, "not", 0)
+        let want_path = key_needed(scan.names, scan.arities, "path", 1)
+        let want_last = key_needed(scan.names, scan.arities, "last", 1)
+        let want_range = key_needed(scan.names, scan.arities, "range", 2)
+        let with_bytecoded = bind_bytecoded_builtins(
+            mut arena,
+            mut consts,
+            bj.jq.ir.gen_noop(),
+            want_empty,
+            want_not,
+            want_path,
+            want_last,
+            want_range,
+        )
+        let names = Vec.new<str>()
+        let nargs = Vec.new<i32>()
+        let i: u64 = 0
+        while i < native_count() {
+            match native_from_index(i) {
+                .Some(id) => {
+                    if key_needed(scan.names, scan.arities, native_name(id), native_nargs(id) - 1) {
+                        names.push(native_name(id))
+                        nargs.push(native_nargs(id))
+                    }
+                }
+                .None => {}
+            }
+            i += 1
+        }
+        let with_c = bj.jq.bind.gen_cbinding(mut arena, names.view_of(), nargs.view_of(), with_bytecoded)
+        let bound = bj.jq.bind.block_bind_referenced(
+            mut arena,
+            with_c,
+            program,
+            bj.jq.ir.OP_IS_CALL_PSEUDO,
+        )
+        return BuiltinsBind {
+            program: bound,
+            locfile: .None,
+            prelude_loaded: false,
+            builtins_list_built: false,
+        }
+    }
+
+    let lf = bj.jq.locfile.LocFile.from_str("<builtin>", BUILTIN_JQ)
+    let parsed = bj.jq.parse.parse_into(mut arena, mut consts, mut errors, lf, true, 1)
+    let with_bytecoded = bind_bytecoded_builtins(
+        mut arena,
+        mut consts,
+        parsed,
+        true,
+        true,
+        true,
+        true,
+        true,
+    )
+
+    let names = Vec.new<str>()
+    let nargs = Vec.new<i32>()
+    let i: u64 = 0
+    while i < native_count() {
+        match native_from_index(i) {
+            .Some(id) => {
+                names.push(native_name(id))
+                nargs.push(native_nargs(id))
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let with_c = bj.jq.bind.gen_cbinding(mut arena, names.view_of(), nargs.view_of(), with_bytecoded)
+    let with_list = if scan.needs_builtins {
+        gen_builtin_list(mut arena, mut consts, with_c)
+    } else {
+        with_c
+    }
+    let bound = bj.jq.bind.block_bind_referenced(
+        mut arena,
+        with_list,
+        program,
+        bj.jq.ir.OP_IS_CALL_PSEUDO,
+    )
+    BuiltinsBind {
+        program: bound,
+        locfile: .Some(lf),
+        prelude_loaded: true,
+        builtins_list_built: scan.needs_builtins,
+    }
+}
+
+/// jq `builtins_bind`: parses the embedded prelude into the caller's arena /
+/// constant pool / error collector as `<builtin>` (locfile id 1) when
+/// needed, binds the bytecoded builtins, the C function table, and the
+/// synthesized `builtins` function, then binds all referenced builtins into
+/// `program` with `OP_IS_CALL_PSEUDO`. Returns the bound program block.
+///
+pub fn builtins_bind(
+    mut arena: bj.jq.ir.IrArena,
+    mut consts: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    program: bj.jq.ir.Block,
+) -> bj.jq.ir.Block needs { bj.ffi.decnumber.DecNumber } {
+    let out = builtins_bind_outcome(mut arena, mut consts, mut errors, program)
+    out.program
+}
