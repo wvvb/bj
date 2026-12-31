@@ -1227,3 +1227,43 @@ test "fastplan pre-body select plans truthiness and error order" {
             _ => assert false,
         }
         for src in [
+            ".[] | select(true, true) | [.id]",
+            ".[] | select(.a, .b) | [.id]",
+            "def select(f): 1; .[] | select(.active) | [.id]",
+            "def select(f): .; .[] | select(.active) | [.id]",
+            "map(select(true, true) | [.id])",
+            "def select(f): 1; map(select(.active) | [.id])",
+        ] {
+            assert fpt_plan_tag(src) == "none"
+        }
+        let csv_inputs = [
+            "[{\"active\":true,\"id\":1,\"name\":\"a\",\"score\":2}]",
+            "[{\"active\":false,\"id\":1,\"name\":\"a\",\"score\":2}]",
+            "[{\"active\":null,\"id\":1,\"name\":\"a\",\"score\":2}]",
+            "[{\"active\":0,\"id\":1,\"name\":\"a\",\"score\":2}]",
+            "[{\"active\":\"\",\"id\":1,\"name\":\"a\",\"score\":2}]",
+            "[{\"active\":[],\"id\":1,\"name\":\"a\",\"score\":2}]",
+            "[{\"active\":{},\"id\":1,\"name\":\"a\",\"score\":2}]",
+            "[{\"id\":1,\"name\":\"a\",\"score\":2}]",
+            "[1,2]",
+            "null",
+            "{\"active\":true}",
+            "[]",
+        ]
+        fpt_check_same(".[] | select(.active) | [.id, .name, .score] | @csv", csv_inputs)
+        fpt_check_same(".[] | select(.) | [.id]", ["[{\"id\":1},null,false,0,\"\",[],{}]"])
+        for src in [
+            ".[] | select(.flag.foo) | (.x | length)",
+            ".[] | select(.active) | .name | length",
+            "map(select(.active) | [.id, .name])",
+            "map(select(.active) | .name)",
+            ".[] | select(.a) | .b | select(.c)",
+        ] {
+            fpt_check_same(src, csv_inputs)
+        }
+        // Explicit output check for jq truthiness: 0, "", [], {} are truthy;
+        // false and null are falsy. Also exercises fused CSV formatting.
+        let c = fpt_compile(".[] | select(.active) | [.id, .name, .score] | @csv")
+        assert c.is_ok()
+        let pt = recognize(c.program)
+        let h = bj.value.Heap.new()
