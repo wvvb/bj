@@ -368,3 +368,34 @@ Lifecycle and buffer rules:
   racing with a call that has already acquired its program reference is safe;
   do not use a handle ID after freeing it.
 - Sessions are single-call objects stored in process-local shared hot boxes.
+  Simultaneous calls on the same session may return `BJ_ERR_BUSY` (or
+  `-BJ_ERR_BUSY` from pulls and `bj_session_exit_code`), and
+  `bj_session_done` returns `0` while busy; a valid busy handle is not treated
+  as invalid. A session can be moved to another thread with synchronization,
+  but only one call may run at a time. In Rust, `Session` is conservatively
+  `!Send` and `!Sync`; create one session per thread.
+- Foreign (non-main) pthreads can call the API without explicit registration;
+  the runtime adopts per-thread state on first use. `blood_thread_enter()` at
+  thread start and `blood_thread_leave()` before thread exit are optional and
+  register the per-thread exit hook (recommended when a long-lived process
+  repeatedly creates and joins threads).
+- In Rust, `Program` is `Send + Sync`; `Session` is neither `Send` nor `Sync`.
+- The library has no global mutable interpreter state (process environment
+  reads aside).
+
+## C usage
+
+Include the generated header and link against either artifact:
+
+```sh
+# static
+cc -std=c11 -O2 -Iinclude app.c target/libbj/libbj.a -pthread -o app
+
+# dynamic
+cc -std=c11 -O2 -Iinclude app.c -Ltarget/libbj -lbj \
+  -Wl,-rpath,$PWD/target/libbj -o app
+```
+
+On Linux, add `-lm` if needed. The header is C11 and C++11 compatible
+(`extern "C"`, size/alignment `_Static_assert`/`static_assert`).
+
