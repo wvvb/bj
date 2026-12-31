@@ -1246,6 +1246,41 @@ priv fn scan_strict_number(data: [u8], start: u64) -> u64 {
         return SCAN_BAD
     }
     if !is_token_delim(m[i]) {
+        return SCAN_BAD
+    }
+    start + i
+}
+
+/// Fused strict-number scan + Tier 1A direct-emit canonical check (single
+/// digit pass). Returns `.Ok` only when the token is strict RFC 8259 and
+/// `number_direct_canonical` would emit its raw bytes verbatim; strict
+/// noncanonical tokens (exponents, zero-fraction rewrite cases) return `.Bad`
+/// so the caller falls back to canonical evaluation.
+@inline(always)
+@overflow(wrap)
+priv fn scan_emit_number(data: [u8], start: u64) -> u64 {
+    let end = data.len()
+    if start >= end {
+        return SCAN_NEEDMORE
+    }
+    // Fast path for canonical plain integers (selected ids/scores etc.).
+    let s0 = start
+    if data[s0] == '-' {
+        s0 += 1
+        if s0 >= end {
+            return SCAN_NEEDMORE
+        }
+    }
+    let c0 = data[s0]
+    if c0 >= '0' && c0 <= '9' {
+        let j = s0 + 1u64
+        if c0 == '0' {
+            if j < end && is_digit(data[j]) {
+                return SCAN_BAD
+            }
+        } else {
+            while j < end && is_digit(data[j]) {
+                j += 1
             }
         }
         if i == es {
