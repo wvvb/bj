@@ -2050,3 +2050,43 @@ test "parallel stripe boundaries, flags, BOM, whitespace and no-newline" {
         // File below the configured stripe threshold uses the existing path.
         let cfg_min = StripeConfig { stripe_bytes: 64, max_search: 16, min_bytes: 100000 }
         let _ = pt_compare_stripes(["-c", ".id", "/st_edge.json"], 4, cfg_min)
+
+        // Output larger than one stripe.
+        let small = std.bytes.Bytes.with_capacity(1000)
+        let si: u64 = 0
+        while si < 80 {
+            small.push_str("{\"a\":[1,2,3,4,5,6,7,8,9,0],\"b\":\"xxxxxxxxxxxxxxxxxxxx\"}\n")
+            si += 1
+        }
+        pt_write_bytes("/st_bigout.json", small.into_vec())?
+        let _ = pt_compare_stripes([".", "/st_bigout.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".", "/st_bigout.json"], 4, cfg)
+    }
+}
+
+test "parallel stripe parse/runtime errors, halts and -e" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = pt_stripe_cfg()
+        // Parse errors at stripe 0, 1 and later k.
+        pt_write("/st_perr0.json", "{\"id\":1}\n\n@bad\n{\"id\":2}\n")?
+        let e0 = pt_compare_stripes(["-c", ".id", "/st_perr0.json"], 4, cfg)
+        assert e0.rc == 5
+        let e1 = pt_compare_stripes(["-c", ".", "/st_perr0.json"], 4, cfg)
+        assert e1.rc == 5
+
+        let perr = ""
+        let i: u64 = 0
+        while i < 30 {
+            perr.push("{\"id\":")
+            std.text.push_u64(mut perr, i)
+            perr.push(",\"pad\":\"aaaa\"}\n")
+            i += 1
