@@ -75,3 +75,22 @@ fn exit_status_option() {
     assert_eq!(program.eval(b"1", &opts).unwrap().exit_code, 0);
     assert_eq!(program.eval(b"true", &opts).unwrap().exit_code, 0);
     assert_eq!(program.eval(b"false", &opts).unwrap().exit_code, 1);
+    assert_eq!(program.eval(b"null", &opts).unwrap().exit_code, 1);
+
+    let empty = Program::compile("empty").unwrap();
+    let out = empty.eval(b"null", &opts).unwrap();
+    assert_eq!(out.exit_code, 4);
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+
+    let failing = Program::compile("error(\"boom\")").unwrap();
+    let out = failing.eval(b"null", &opts).unwrap();
+    assert_eq!(out.exit_code, 5);
+    assert!(out.had_runtime_error);
+    assert!(out.stderr_lossy().contains("boom"));
+}
+
+#[test]
+fn debug_writes_to_stderr() {
+    let program = Program::compile("debug").unwrap();
+    let out = program.eval(b"1", &compact()).unwrap();
