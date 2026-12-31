@@ -3426,10 +3426,6 @@ priv fn next_engine(
         mut bj.jq.native.IoState,
     ) -> bj.jq.native.NativeOutcome from {},
 ) -> Next needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
-                }
-            }
-        }
-    }
     let first_pc = stack_restore(mut st)
     if first_pc == NONE {
         if st.has_error {
@@ -3451,6 +3447,11 @@ priv fn next_engine(
         }
         return .Halted
     }
+    let gc_on = st.gc_enabled
+    let gc_ticks = st.gc_check_ticks
+    if backtracking && gc_on {
+        gc_ticks = gc_safepoint_boundary(mut st, mut heap, gc_ticks)
+    }
     let tracing = st.debug_trace
     let op_func = current_func(st)
     let base = if op_func < cp.cache.func_base.len() {
@@ -3464,25 +3465,14 @@ priv fn next_engine(
         0
     }
 
-    let gc_on = st.gc_enabled
-    let gc_ticks = st.gc_check_ticks
-
     loop {
-        if gc_on {
-            gc_ticks = gc_ticks + 1
-            if gc_ticks >= GC_CHECK_INTERVAL {
-                gc_ticks = 0
-                if bj.value.Heap.ephemeral_bytes(heap) >= st.gc_trigger_bytes {
-                    gc_collect_state(mut st, mut heap)
-                }
-            }
-        }
         let flow = if st.phys_count >= MAX_STACK_SLOTS_U32 {
             set_error_msg(mut st, mut heap, "Stack overflow")
             Flow.Backtrack
         } else {
             let op_index = pc
-            let raw = code_at(cp.cache, base, flen, op_index)
+            let raw_t = code_at(cp.cache, base, flen, op_index)
+            let raw = raw_t & FAST_OP_MASK
             let is_bt = backtracking
             if is_bt {
                 backtracking = false
@@ -3636,6 +3626,18 @@ priv fn next_engine(
                         Flow.Continue
                     }
                     OP_DUP => {
+                        let fast: Option<(Flow, u64)> = if !tracing && (raw_t & FAST_TAG_BIT) != 0 {
+                            let fi = cp.cache.fast_code[base + op_index]
+                            fast_dup_insn(cp, mut st, mut heap, base, flen, op_index, fi)
+                        } else {
+                            Option.None
+                        }
+                        match fast {
+                            .Some((fflow, fpc)) => {
+                                pc = fpc
+                                fflow
+                            }
+                            .None => {
                         if stack_top_physical(st) {
                             let v = st.data_stack[st.data_stack.len() - 1].val
                             stack_push(mut st, v)
@@ -3645,6 +3647,8 @@ priv fn next_engine(
                             stack_push(mut st, v)
                         }
                         Flow.Continue
+                            }
+                        }
                     }
                     OP_DUPN => {
                         let v = stack_popn(mut st)
@@ -3666,6 +3670,32 @@ priv fn next_engine(
                         Flow.Continue
                     }
                     OP_SUBEXP_BEGIN => {
+                        let fast: Option<(Flow, u64)> = if !tracing && (raw_t & FAST_TAG_BIT) != 0 {
+                            let fi = cp.cache.fast_code[base + op_index]
+                            if fi.tag == FOP_SUBEXP_LOADV_UNDER {
+                                if stack_peek(st) is .None {
+                                    Option.None
+                                } else {
+                                    let v = get_local(
+                                        st,
+                                        code_at(cp.cache, base, flen, op_index + 2).to_u32(),
+                                        code_at(cp.cache, base, flen, op_index + 3).to_u32(),
+                                    )
+                                    stack_push_under(mut st, v)
+                                    Option.Some((Flow.Continue, op_index + fi.len.to_u64()))
+                                }
+                            } else {
+                                fast_subexp_insn(cp, mut st, mut heap, base, flen, op_index, fi)
+                            }
+                        } else {
+                            Option.None
+                        }
+                        match fast {
+                            .Some((fflow, fpc)) => {
+                                pc = fpc
+                                fflow
+                            }
+                            .None => {
                         if stack_top_physical(st) {
                             let v = st.data_stack[st.data_stack.len() - 1].val
                             stack_push(mut st, v)
@@ -3678,6 +3708,8 @@ priv fn next_engine(
                             st.subexp_nest += 1
                         }
                         Flow.Continue
+                            }
+                        }
                     }
                     OP_SUBEXP_END => {
                         if st.subexp_nest > 0 {
@@ -3698,6 +3730,13 @@ priv fn next_engine(
                         Flow.Continue
                     }
                     OP_PUSHK_UNDER => {
+                        let fast: Option<(Flow, u64)> = if !tracing && (raw_t & FAST_TAG_BIT) != 0 {
+                            let fi = cp.cache.fast_code[base + op_index]
+                            fast_pushk_insn(cp, mut st, mut heap, base, flen, op_index, fi)
+                        } else {
+                            Option.None
+                        }
+                        match fast {
                         let imm = code_at(cp.cache, base, flen, pc).to_u64()
                         pc += 1
                         let v = materialize(cp, mut st, mut heap, op_func, imm) ?? bj.value.Val.Null
