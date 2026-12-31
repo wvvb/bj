@@ -464,9 +464,40 @@ priv fn file_at(r: BulkReader, p_local: u64) -> u64 {
     r.segs[si.to_u64()].file_idx
 }
 
-/// Line number of the document most recently returned by `pull` (computed
-/// lazily on runtime error/raw0 errors so successful documents skip the
-/// newline scan entirely).
+/// jq `current_line` at `p_local`, computed lazily from the file prefix with
+/// the 4091-byte logical chunk rule (u64.MAX sentinel = no newline).
+priv fn file_line_at(mut r: BulkReader, p_local: u64) -> u64 needs { std.sys.Fs } {
+    let si_i = seg_find(r, p_local)
+    if si_i < 0 {
+        return 0
+    }
+    let seg = r.segs[si_i.to_u64()]
+    let rel = p_local - seg.buf_off
+    let p_abs = seg.file_abs_start + rel
+    let fi = seg.file_idx
+    if fi >= r.files.len() {
+        return 0
+    }
+    if r.line_fi != fi || p_abs < r.line_abs {
+        r.line_fi = fi
+        r.line_abs = 0
+        r.line_nl = 0
+        r.line_last = u64.MAX
+    }
+    if p_abs > r.line_abs {
+        let path = r.files[fi]
+        let part = file_count_nl(path, r.line_abs, p_abs)
+        if part.0 > 0u64 {
+            r.line_nl += part.0
+            r.line_last = part.1
+        }
+        r.line_abs = p_abs
+    }
+    let line_start: u64 = if r.line_last != u64.MAX { r.line_last + 1u64 } else { 0u64 }
+    let offset_in_line: u64 = if p_abs >= line_start { p_abs - line_start } else { 0u64 }
+    let chunk_start = p_abs - (offset_in_line % BULK_LOOKAHEAD)
+    let window_end = chunk_start + BULK_LOOKAHEAD
+    let has_nl = false
 pub fn BulkReader.current_line(mut r: BulkReader) -> u64 needs { std.sys.Fs } {
     if r.pos == 0 {
         return 0
