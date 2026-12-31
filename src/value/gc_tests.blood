@@ -750,3 +750,42 @@ test "compact_ephemeral handles deep arrays and objects iteratively" {
         let running = true
         while running {
             match walk {
+                .Arr(_) => {
+                    count += 1
+                    match array_get(h, walk, 0) {
+                        .Some(v) => walk = v,
+                        .None => running = false,
+                    }
+                }
+                .Str(_) => running = false,
+                _ => running = false,
+            }
+        }
+        assert count == depth
+        assert gc_str(h, walk) == "deep-leaf"
+
+        // Deep object chain with a pinned key (pinned prefix is untouched).
+        let h2 = Heap.new()
+        let pk = string_from_str(mut h2, "k")
+        let pin = Heap.pin(mut h2)
+        let oleaf = string_from_str(mut h2, "obj-leaf")
+        let mut_obj: Val = oleaf
+        let j: u64 = 0
+        while j < depth {
+            let ob = ObjectBuilder.new()
+            object_builder_set(mut ob, h2, pk, mut_obj)?
+            mut_obj = object_finish(mut h2, ob)
+            j += 1
+        }
+        let roots2 = Vec.new<Val>()
+        roots2.push(mut_obj)
+        let out2 = Heap.compact_ephemeral(mut h2, move roots2)
+        let ow = out2[0]
+        let ocount: u64 = 0
+        let orun = true
+        while orun {
+            match ow {
+                .Obj(_) => {
+                    ocount += 1
+                    match object_value_at(h2, ow, 0) {
+                        .Some(v) => ow = v,
