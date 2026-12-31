@@ -1,0 +1,344 @@
+namespace bj.jq.vops
+
+// ---------------------------------------------------------------------------
+// Deletion
+// ---------------------------------------------------------------------------
+
+/// Port of `jv_dels`: `keys` is a sorted array of deletion keys. Null and
+/// empty keys are no-ops; arrays honor negative indexes (truncated toward
+/// zero via `(int)double`), non-negative indexes, NaN (ignored), and slice
+/// objects; objects require string keys and apply all deletions in one
+/// `object_delete_keys` batch while preserving relative key order.
+pub fn jv_dels(
+    mut h: bj.value.Heap,
+    t: bj.value.Val,
+    keys: [bj.value.Val],
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let tk = bj.value.kind(t)
+    if tk == .Null || keys.len() == 0 {
+        return .Ok(t)
+    }
+    if tk == .Array {
+        let neg = Vec.new<f64>()
+        let nonneg = Vec.new<f64>()
+        let starts = Vec.new<i64>()
+        let ends = Vec.new<i64>()
+        let ki: u64 = 0
+        while ki < keys.len() {
+            let key = keys[ki]
+            let kk = bj.value.kind(key)
+            if kk == .Number {
+                if !bj.value.num_is_nan(h, key) {
+                    let x = num_value(h, key)
+                    if x < 0.0 {
+                        neg.push(x)
+                    } else {
+                        nonneg.push(x)
+                    }
+                }
+            } else if kk == .Object {
+                match parse_slice(mut h, t, key) {
+                    .Ok(s) => {
+                        starts.push(s.start)
+                        ends.push(s.end)
+                    }
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                let kname = bj.value.type_name(key)
+                return .Err("Cannot delete ${kname} element of array")
+            }
+            ki += 1
+        }
+        let len = bj.value.array_len(h, t) ?? 0
+        let len_i = len.to_i64()
+        let ob = bj.value.ArrayBuilder.new()
+        let neg_idx: u64 = 0
+        let nonneg_idx: u64 = 0
+        let i: i64 = 0
+        while i < len_i {
+            let del = false
+            let neg_running = true
+            while neg_running && neg_idx < neg.len() {
+                let x = neg.get_cloned(neg_idx) ?? 0.0
+                let delidx = len_i + clamp_i32(x)
+                if i == delidx {
+                    del = true
+                }
+                if i < delidx {
+                    neg_running = false
+                } else {
+                    neg_idx += 1
+                }
+            }
+            let nonneg_running = true
+            while nonneg_running && nonneg_idx < nonneg.len() {
+                let x = nonneg.get_cloned(nonneg_idx) ?? 0.0
+                let delidx = clamp_i32(x)
+                if i == delidx {
+                    del = true
+                }
+                if i < delidx {
+                    nonneg_running = false
+                } else {
+                    nonneg_idx += 1
+                }
+            }
+            let sidx: u64 = 0
+            while !del && sidx < starts.len() {
+                let ss = starts.get_cloned(sidx) ?? 0
+                let ee = ends.get_cloned(sidx) ?? 0
+                if ss <= i && i < ee {
+                    del = true
+                }
+                sidx += 1
+            }
+            if !del {
+                bj.value.ArrayBuilder.push(mut ob, bj.value.array_get(h, t, i.to_u64()) ?? bj.value.Val.Null)
+            }
+            i += 1
+        }
+        return .Ok(bj.value.array_finish(mut h, ob))
+    }
+    if tk == .Object {
+        let ki: u64 = 0
+        while ki < keys.len() {
+            let key = keys[ki]
+            if bj.value.kind(key) != .String {
+                let kname = bj.value.type_name(key)
+                return .Err("Cannot delete ${kname} field of object")
+            }
+            ki += 1
+        }
+        return match (try bj.value.object_delete_keys(mut h, t, keys)) {
+            .Ok(v) => .Ok(v),
+            .Err(_) => .Err("Cannot delete fields from object"),
+        }
+    }
+    let tname = bj.value.type_name(t)
+    .Err("Cannot delete fields from ${tname}")
+}
+
+@derive(Copy)
+priv struct SortEntry {
+    val: bj.value.Val,
+    idx: u64,
+}
+
+/// Stable bottom-up merge sort by jq total order (`jv_cmp`), preserving
+/// original order for equal paths like jq's `sort_cmp` index tie-break.
+priv fn sort_paths(
+    h: bj.value.Heap,
+    move items: Vec<SortEntry>,
+) -> Result<Vec<SortEntry>, str> needs { bj.ffi.decnumber.DecNumber } {
+    let n = items.len()
+    if n <= 1 {
+        return .Ok(items)
+    }
+    let arr = items
+    let width: u64 = 1
+    while width < n {
+        let merged = Vec.with_capacity<SortEntry>(n)
+        let lo: u64 = 0
+        while lo < n {
+            let mid0 = lo + width
+            let mid = if mid0 > n { n } else { mid0 }
+            let hi0 = mid0 + width
+            let hi = if hi0 > n { n } else { hi0 }
+            let i: u64 = lo
+            let j: u64 = mid
+            while i < mid && j < hi {
+                let a = arr[i]
+                let b = arr[j]
+                let ord = match (try bj.value.cmp(h, a.val, b.val)) {
+                    .Ok(o) => o,
+                    .Err(_) => return .Err("Comparison too deep"),
+                }
+                let take_left = match ord {
+                    .Less => true,
+                    .Equal => true,
+                    .Greater => false,
+                }
+                if take_left {
+                    merged.push(a)
+                    i += 1
+                } else {
+                    merged.push(b)
+                    j += 1
+                }
+            }
+            while i < mid {
+                merged.push(arr[i])
+                i += 1
+            }
+            while j < hi {
+                merged.push(arr[j])
+                j += 1
+            }
+            lo += width * 2
+        }
+        arr = merged
+        width *= 2
+    }
+    .Ok(arr)
+}
+
+@derive(Copy)
+priv struct DpFrame {
+    object: bj.value.Val,
+    start: u64,
+    next_i: u64,
+    hi: u64,
+    delkeys_base: u64,
+    pending_key: bj.value.Val,
+}
+
+/// Iterative `jv_delpaths`: sorts paths by jq ordering, validates shapes,
+/// then walks groups deleting keys depth-first. `delpaths([[]])` -> null.
+pub fn jv_delpaths(
+    mut h: bj.value.Heap,
+    object: bj.value.Val,
+    paths_val: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(paths_val) != .Array {
+        return .Err("Paths must be specified as an array")
+    }
+    let count = bj.value.array_len(h, paths_val) ?? 0
+    let items = Vec.with_capacity<SortEntry>(count)
+    let i: u64 = 0
+    while i < count {
+        let p = bj.value.array_get(h, paths_val, i) ?? bj.value.Val.Null
+        items.push(SortEntry { val: p, idx: i })
+        i += 1
+    }
+    let sorted = match sort_paths(h, move items) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let vi: u64 = 0
+    while vi < sorted.len() {
+        let p = sorted[vi].val
+        if bj.value.kind(p) != .Array {
+            let pname = bj.value.type_name(p)
+            return .Err("Path must be specified as array, not ${pname}")
+        }
+        let plen = bj.value.array_len(h, p) ?? 0
+        if plen > MAX_PATH_DEPTH {
+            return .Err("Path too deep")
+        }
+        vi += 1
+    }
+    if sorted.len() == 0 {
+        return .Ok(object)
+    }
+    let first = sorted[0].val
+    if (bj.value.array_len(h, first) ?? 0) == 0 {
+        return .Ok(bj.value.Val.Null)
+    }
+    let frames = Vec.new<DpFrame>()
+    frames.push(DpFrame {
+        object,
+        start: 0,
+        next_i: 0,
+        hi: sorted.len(),
+        delkeys_base: 0,
+        pending_key: bj.value.Val.Null,
+    })
+    let delkeys = Vec.new<bj.value.Val>()
+    let have_child = false
+    let child_val = bj.value.Val.Null
+    let running = true
+    while running {
+        if have_child {
+            have_child = false
+            let fi = frames.len() - 1
+            let fr = frames.get_cloned(fi) ?? DpFrame {
+                object: bj.value.Val.Null,
+                start: 0,
+                next_i: 0,
+                hi: 0,
+                delkeys_base: 0,
+                pending_key: bj.value.Val.Null,
+            }
+            match jv_set(mut h, fr.object, fr.pending_key, child_val) {
+                .Ok(nobj) => {
+                    frames[fi].object = nobj
+                }
+                .Err(e) => return .Err(e),
+            }
+            continue
+        }
+        let fi = frames.len() - 1
+        let fr = frames.get_cloned(fi) ?? DpFrame {
+            object: bj.value.Val.Null,
+            start: 0,
+            next_i: 0,
+            hi: 0,
+            delkeys_base: 0,
+            pending_key: bj.value.Val.Null,
+        }
+        if fr.next_i >= fr.hi {
+            let base = fr.delkeys_base
+            let total = delkeys.len()
+            let keys_slice = delkeys.view_of()[base..total]
+            let r = jv_dels(mut h, fr.object, keys_slice)
+            delkeys.truncate(base)
+            frames.truncate(fi)
+            match r {
+                .Err(e) => return .Err(e),
+                .Ok(v) => {
+                    if frames.len() == 0 {
+                        return .Ok(v)
+                    }
+                    child_val = v
+                    have_child = true
+                }
+            }
+            continue
+        }
+        let gi = fr.next_i
+        let path_i = sorted[gi].val
+        let start = fr.start
+        let plen = bj.value.array_len(h, path_i) ?? 0
+        let delkey = plen == start + 1
+        let key = bj.value.array_get(h, path_i, start) ?? bj.value.Val.Null
+        let j: u64 = gi + 1
+        let grouping = true
+        while grouping && j < fr.hi {
+            let pj = sorted[j].val
+            let kj = bj.value.array_get(h, pj, start) ?? bj.value.Val.Null
+            let eq = match (try bj.value.equal(h, key, kj)) {
+                .Ok(e) => e,
+                .Err(_) => false,
+            }
+            if !eq {
+                grouping = false
+            } else {
+                j += 1
+            }
+        }
+        frames[fi].next_i = j
+        if delkey {
+            delkeys.push(key)
+            continue
+        }
+        match jv_get(mut h, fr.object, key) {
+            .Err(e) => return .Err(e),
+            .Ok(subobject) => {
+                if bj.value.kind(subobject) == .Null {
+                    continue
+                }
+                frames[fi].pending_key = key
+                frames.push(DpFrame {
+                    object: subobject,
+                    start: start + 1,
+                    next_i: gi,
+                    hi: j,
+                    delkeys_base: delkeys.len(),
+                    pending_key: bj.value.Val.Null,
+                })
+            }
+        }
+    }
+    .Ok(bj.value.Val.Null)
+}
