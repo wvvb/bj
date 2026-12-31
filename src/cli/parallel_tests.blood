@@ -1874,3 +1874,43 @@ priv fn pt_compare_stripes(
     pt_assert_same(seq, par)
     seq
 }
+
+test "parallel stripe pipeline smoke: general, canonical, fallback" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = pt_stripe_cfg()
+        // General projected path (not canonical identity).
+        let nd = std.bytes.Bytes.with_capacity(4000)
+        let i: u64 = 0
+        while i < 100 {
+            nd.push_str("{\"id\":")
+            nd.push_u64(i)
+            nd.push_str(",\"name\":\"row\"}\n")
+            i += 1
+        }
+        pt_write_bytes("/st_nd.json", std.bytes.Bytes.into_vec(move nd))?
+        let r1 = pt_compare_stripes(["-c", ".id", "/st_nd.json"], 4, cfg)
+        assert r1.rc == 0
+        let r2 = pt_compare_stripes(["-c", "[.id]", "/st_nd.json"], 4, cfg)
+        assert r2.rc == 0
+        // Noncanonical pretty input with -c .: canonical fast path rejects,
+        // general stripe path parses and compacts.
+        pt_write("/st_pretty.json", "{\n  \"a\": 1,\n  \"b\": [1, 2]\n}\n{\n  \"a\": 2,\n  \"b\": []\n}\n")?
+        let r3 = pt_compare_stripes(["-c", ".", "/st_pretty.json"], 4, cfg)
+        assert r3.rc == 0
+        // Canonical identity stripe path.
+        let canon = ""
+        let ci: u64 = 0
+        while ci < 160 {
+            canon.push("{\"a\":")
+            std.text.push_u64(mut canon, ci)
+            canon.push("}\n")
+            ci += 1
