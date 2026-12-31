@@ -1447,3 +1447,38 @@ pub fn validate_canonical_range(
             }
             .Err(_) => {
                 std.sys.Fs.close_quiet(move fd)
+                return CanonicalCheck { status: CANON_IO, needs_final_newline: false }
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    let check = canon_finish(mut cs)
+    if check.status == CANON_OK && check.needs_final_newline && !allow_no_final_newline {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    CanonicalCheck {
+        status: check.status,
+        needs_final_newline: check.needs_final_newline && allow_no_final_newline,
+    }
+}
+
+/// Validates one complete canonical buffer (usually a line-aligned parallel
+/// batch) from a fresh stream state. `allow_no_final_newline` is true only for
+/// the final batch of a file.
+pub fn validate_canonical_bytes(bytes: [u8], allow_no_final_newline: bool) -> CanonicalCheck {
+    let cs = canon_state_new()
+    if !canon_feed(mut cs, bytes) {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    let check = canon_finish(mut cs)
+    if check.status == CANON_OK && check.needs_final_newline && !allow_no_final_newline {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    CanonicalCheck {
+        status: check.status,
+        needs_final_newline: check.needs_final_newline && allow_no_final_newline,
+    }
+}
