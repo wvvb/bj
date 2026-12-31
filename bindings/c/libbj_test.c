@@ -453,3 +453,45 @@ static void test_basics(void) {
         bj_eval_options color = opts_with_flags(BJ_EVAL_COMPACT | BJ_EVAL_COLOR);
         const char color_want[] =
             "\x1b[1;39m{" "\x1b[0m"
+            "\x1b[1;34m\"a\"" "\x1b[0m"
+            "\x1b[1;39m:" "\x1b[0m"
+            "\x1b[0;39m1" "\x1b[0m"
+            "\x1b[1;39m}" "\x1b[0m\n";
+        EXPECT_OK_RAW(dot, "{\"a\":1}\n", strlen("{\"a\":1}\n"), &color,
+                      color_want, sizeof color_want - 1);
+        bj_eval_options nocolor =
+            opts_with_flags(BJ_EVAL_COMPACT | BJ_EVAL_COLOR | BJ_EVAL_NO_COLOR);
+        EXPECT_OK(dot, "{\"a\":1}\n", &nocolor, "{\"a\":1}\n");
+    }
+
+    CHECK_INT(bj_program_free(dot), BJ_OK);
+    CHECK_INT(bj_program_free(iter), BJ_OK);
+}
+
+/* ----------------------------------------------------------------------- */
+/* 3. Compile config, compile errors and buffer protocol                   */
+/* ----------------------------------------------------------------------- */
+
+static void test_compile_config_and_errors(void) {
+    /* Named args, positional args, $ARGS and $JQ_BUILD_CONFIGURATION. */
+    {
+        const char *cfg =
+            "{\"args\":{\"x\":\"hello\",\"n\":42,\"obj\":{\"a\":[1,2]}},"
+            "\"positional\":[\"p1\",2,true]}";
+        const char *filter =
+            "[$x, $n, $obj.a, $ARGS.named.x, $ARGS.named.n, $ARGS.positional, "
+            "($JQ_BUILD_CONFIGURATION | type)]";
+        bj_program_t p = COMPILE_OK(filter, cfg);
+        bj_eval_options compact = opts_with_flags(BJ_EVAL_COMPACT);
+        EXPECT_OK(p, "null\n", &compact,
+                  "[\"hello\",42,[1,2],\"hello\",42,[\"p1\",2,true],\"string\"]\n");
+        CHECK_INT(bj_program_free(p), BJ_OK);
+    }
+
+    /* Simple numeric named args: $x + $y. */
+    {
+        bj_program_t p = COMPILE_OK("$x + $y", "{\"args\":{\"x\":2,\"y\":3}}");
+        bj_eval_options compact = opts_with_flags(BJ_EVAL_COMPACT);
+        EXPECT_OK(p, "null\n", &compact, "5\n");
+        CHECK_INT(bj_program_free(p), BJ_OK);
+    }
