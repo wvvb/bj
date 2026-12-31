@@ -591,3 +591,22 @@ test "fast literal constructors and rawless fast ints" {
         roots.push(max_lit)
         let out = Heap.compact_ephemeral(mut h, move roots)
         assert fmt_number_value(h, out[0])? == "99999999999999999"
+        assert fmt_number_value(h, out[1])? == "123456"
+        assert h.dec_raw.len() == 0u64
+        assert num_cmp(h, out[0], out[2])? == .Equal
+    }
+}
+
+test "fast decimal constructor, clinger conversion and validation" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let raw0 = std.bytes.of_str("1.500")
+        let f0 = clinger_f64(1500u64, 3u64, false)
+        let v0 = num_fast_dec(mut h, raw0, f0)
+        assert fmt_number_value(h, v0)? == "1.500"
+        assert std.f64.to_bits(num_to_f64(h, v0)?) == std.f64.to_bits(1.5)
+        assert fmt_number_value(h, num_neg(mut h, v0)?)? == "-1.500"
+        assert fmt_number_value(h, num_abs(mut h, num_neg(mut h, v0)?)?)? == "1.500"
+        match v0 {
+            .Dec(idx) => {
+                let m = h.dec_meta.get_view(idx) ?? DecMeta {
