@@ -789,3 +789,22 @@ pub fn replace_regex(
 ) -> Option<bj.value.Val> needs { bj.ffi.onig.Onig } {
     if bj.value.kind(input) != .String || pattern.len() == 0 {
         return .None
+    }
+    let opts = match parse_flag_bytes(flags) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let slot = match ensure_regex_bytes(mut cache, pattern, opts.options) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let regex_ptr = cache.entries[slot].regex
+    if !cache.region_ready {
+        bj.ffi.onig.Onig.bj_onig_region_init(mut cache.rg)
+        cache.region_ready = true
+    }
+    let src = bj.value.string_bytes(h, input) ?? b""
+    let sn = src.len()
+    let is_global = global || opts.global
+    let out = std.bytes.Bytes.new()
+    let replaced = false
