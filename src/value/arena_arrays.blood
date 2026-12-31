@@ -1,0 +1,244 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Arrays
+// ---------------------------------------------------------------------------
+
+priv fn array_node_at(h: Heap, idx: u64) -> Option<ArrayNode> {
+    match h.array_nodes.get_view(idx) {
+        .Some(n) => .Some(ArrayNode { backing: n.backing, start: n.start, len: n.len }),
+        .None => .None,
+    }
+}
+
+priv fn array_node_of(h: Heap, v: Val) -> ArrayNode {
+    match v {
+        .Arr(idx) => array_node_at(h, idx) ?? ArrayNode { backing: 0, start: 0, len: 0 },
+        _ => ArrayNode { backing: 0, start: 0, len: 0 },
+    }
+}
+
+priv fn backing_at(h: Heap, idx: u64) -> ArrayBacking {
+    match h.array_backings.get_view(idx) {
+        .Some(b) => ArrayBacking { off: b.off, len: b.len, cap: b.cap, layout: b.layout },
+        .None => ArrayBacking { off: 0, len: 0, cap: 0, layout: ArrayLayout.Flat },
+    }
+}
+
+priv fn array_grow_cap_for(need: u64) -> u64 {
+    let doubled = need * 2
+    if doubled < 8 { 8 } else { doubled }
+}
+
+priv fn array_alloc_grow(mut h: Heap, cap: u64) -> u64 {
+    let off = h.array_grow.len()
+    h.array_grow.reserve(cap)
+    let i: u64 = 0
+    while i < cap {
+        h.array_grow.push(Val.Null)
+        i += 1
+    }
+    off
+}
+
+priv fn array_alloc_chunk(mut h: Heap) -> u64 {
+    let id = h.array_chunks.len() / CHUNK_SIZE
+    let i: u64 = 0
+    while i < CHUNK_SIZE {
+        h.array_chunks.push(Val.Null)
+        i += 1
+    }
+    id
+}
+
+priv fn array_alloc_dir(mut h: Heap) -> u64 {
+    let off = h.array_dirs.len()
+    let i: u64 = 0
+    while i < DIR_FANOUT {
+        h.array_dirs.push(DIR_EMPTY)
+        i += 1
+    }
+    off
+}
+
+priv fn array_copy_dir(mut h: Heap, src_off: u64) -> u64 {
+    let dst = array_alloc_dir(mut h)
+    if src_off != DIR_EMPTY {
+        let i: u64 = 0
+        while i < DIR_FANOUT {
+            let v = h.array_dirs.get_cloned(src_off + i) ?? DIR_EMPTY
+            h.array_dirs[dst + i] = v
+            i += 1
+        }
+    }
+    dst
+}
+
+priv fn array_chunk_id(h: Heap, root_off: u64, chunk_count: u64, c: u64) -> u64 {
+    if chunk_count <= DIR_FANOUT {
+        h.array_dirs.get_cloned(root_off + c) ?? DIR_EMPTY
+    } else {
+        let group = c / DIR_FANOUT
+        let leaf = h.array_dirs.get_cloned(root_off + group) ?? DIR_EMPTY
+        if leaf == DIR_EMPTY {
+            return DIR_EMPTY
+        }
+        h.array_dirs.get_cloned(leaf + (c % DIR_FANOUT)) ?? DIR_EMPTY
+    }
+}
+
+priv fn array_backing_get(h: Heap, backing: ArrayBacking, pos: u64) -> Option<Val> {
+    if pos >= backing.len {
+        return .None
+    }
+    match backing.layout {
+        .Flat => h.array_vals.get_cloned(backing.off + pos),
+        .Grow => h.array_grow.get_cloned(backing.off + pos),
+        .Chunked => {
+            let chunks = (backing.len + CHUNK_SIZE - 1) / CHUNK_SIZE
+            let c = pos / CHUNK_SIZE
+            let s = pos % CHUNK_SIZE
+            let cid = array_chunk_id(h, backing.off, chunks, c)
+            if cid == DIR_EMPTY {
+                .None
+            } else {
+                h.array_chunks.get_cloned(cid * CHUNK_SIZE + s)
+            }
+        }
+    }
+}
+
+// Persistently replaces one element of a chunked array backing and returns
+// the new root directory offset. Old chunks/directories stay immutable.
+priv fn array_chunked_update(mut h: Heap, backing: ArrayBacking, pos: u64, val: Val) -> u64 {
+    let chunks = (backing.len + CHUNK_SIZE - 1) / CHUNK_SIZE
+    let c = pos / CHUNK_SIZE
+    let slot = pos % CHUNK_SIZE
+    let old_cid = array_chunk_id(h, backing.off, chunks, c)
+    let new_cid = array_alloc_chunk(mut h)
+    let remain = backing.len - c * CHUNK_SIZE
+    let count = if remain < CHUNK_SIZE { remain } else { CHUNK_SIZE }
+    let s: u64 = 0
+    while s < count {
+        let x = if s == slot {
+            val
+        } else if old_cid != DIR_EMPTY {
+            h.array_chunks.get_cloned(old_cid * CHUNK_SIZE + s) ?? Val.Null
+        } else {
+            Val.Null
+        }
+        h.array_chunks[new_cid * CHUNK_SIZE + s] = x
+        s += 1
+    }
+    if chunks <= DIR_FANOUT {
+        let new_root = array_copy_dir(mut h, backing.off)
+        h.array_dirs[new_root + c] = new_cid
+        new_root
+    } else {
+        let group = c / DIR_FANOUT
+        let slotc = c % DIR_FANOUT
+        let old_leaf = h.array_dirs.get_cloned(backing.off + group) ?? DIR_EMPTY
+        let new_leaf = array_copy_dir(mut h, old_leaf)
+        h.array_dirs[new_leaf + slotc] = new_cid
+        let new_root = array_copy_dir(mut h, backing.off)
+        h.array_dirs[new_root + group] = new_leaf
+        new_root
+    }
+}
+
+// Builds a fresh chunked backing for `node`'s slice with one updated element.
+priv fn array_build_with_update(mut h: Heap, arr: Val, node: ArrayNode, update_idx: u64, val: Val) -> u64 {
+    let chunks = (node.len + CHUNK_SIZE - 1) / CHUNK_SIZE
+    let root = array_alloc_dir(mut h)
+    let c: u64 = 0
+    while c < chunks {
+        let cid = array_alloc_chunk(mut h)
+        let base = c * CHUNK_SIZE
+        let remain = node.len - base
+        let count = if remain < CHUNK_SIZE { remain } else { CHUNK_SIZE }
+        let s: u64 = 0
+        while s < count {
+            let pos = base + s
+            let x = if pos == update_idx {
+                val
+            } else {
+                array_get(h, arr, pos) ?? Val.Null
+            }
+            h.array_chunks[cid * CHUNK_SIZE + s] = x
+            s += 1
+        }
+        if chunks <= DIR_FANOUT {
+            h.array_dirs[root + c] = cid
+        } else {
+            let group = c / DIR_FANOUT
+            let leaf_slot = c % DIR_FANOUT
+            if leaf_slot == 0 {
+                let leaf = array_alloc_dir(mut h)
+                h.array_dirs[root + group] = leaf
+            }
+            let leaf = h.array_dirs.get_cloned(root + group) ?? DIR_EMPTY
+            if leaf != DIR_EMPTY {
+                h.array_dirs[leaf + leaf_slot] = cid
+            }
+        }
+        c += 1
+    }
+    root
+}
+
+pub fn array_new(mut h: Heap) -> Val {
+    let off = h.array_vals.len()
+    let backing = h.array_backings.len()
+    h.array_backings.push(ArrayBacking { off, len: 0, cap: 0, layout: ArrayLayout.Flat })
+    let node = h.array_nodes.len()
+    h.array_nodes.push(ArrayNode { backing, start: 0, len: 0 })
+    Val.Arr(node)
+}
+
+@inline(always)
+pub fn array_from_slice(mut h: Heap, vals: [Val]) -> Val {
+    let off = h.array_vals.len()
+    let len = vals.len()
+    h.array_vals.reserve(len)
+    let i: u64 = 0
+    while i < len {
+        h.array_vals.push(vals[i])
+        i += 1
+    }
+    let backing = h.array_backings.len()
+    h.array_backings.push(ArrayBacking { off, len, cap: len, layout: ArrayLayout.Flat })
+    let node = h.array_nodes.len()
+    h.array_nodes.push(ArrayNode { backing, start: 0, len })
+    Val.Arr(node)
+}
+
+pub fn array_len(h: Heap, v: Val) -> Option<u64> {
+    match v {
+        .Arr(idx) => match array_node_at(h, idx) {
+            .Some(n) => .Some(n.len),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+pub fn array_get(h: Heap, v: Val, index: u64) -> Option<Val> {
+    match v {
+        .Arr(idx) => {
+            let node = array_node_at(h, idx) ?? return .None
+            if index >= node.len {
+                return .None
+            }
+            let backing = backing_at(h, node.backing)
+            array_backing_get(h, backing, node.start + index)
+        }
+        _ => .None,
+    }
+}
+
+// M4-A in-place fast paths may only extend storage allocated after the pin;
+// writing slots below the pin would make reset_to unable to restore constants.
+priv fn array_grow_in_place_ok(h: Heap, backing_idx: u64, slot_idx: u64) -> bool {
+    backing_idx >= h.pin.array_backings && slot_idx >= h.pin.array_grow
+}
+
