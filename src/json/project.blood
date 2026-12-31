@@ -378,3 +378,79 @@ priv struct Hex4 {
     next: u64,
 }
 
+priv fn scan_hex4(data: [u8], pos: u64, end: u64) -> Hex4 {
+    let v: u32 = 0
+    let i: u64 = 0
+    while i < 4 {
+        if pos + i >= end {
+            return Hex4 { kind: .NeedMore, value: 0, next: end }
+        }
+        let h = hex_val(data[pos + i])
+        if h < 0 {
+            return Hex4 { kind: .Bad, value: 0, next: pos + i + 1 }
+        }
+        v = (v << 4) | h.to_u32()
+        i += 1
+    }
+    Hex4 { kind: .Ok, value: v, next: pos + 4 }
+}
+
+/// Validates one escape sequence; `pos` points just after the backslash.
+priv fn scan_escape(data: [u8], pos: u64, end: u64) -> EscScan {
+    if pos >= end {
+        return EscScan { kind: .NeedMore, next: end }
+    }
+    let c = data[pos]
+    if c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n'
+        || c == 'r' || c == 't' {
+        return EscScan { kind: .Ok, next: pos + 1 }
+    }
+    if c != 'u' {
+        return EscScan { kind: .Bad, next: pos + 1 }
+    }
+    let h = scan_hex4(data, pos + 1, end)
+    if h.kind != .Ok {
+        return EscScan { kind: h.kind, next: h.next }
+    }
+    let cp = h.value
+    if cp >= 0xD800 && cp <= 0xDBFF {
+        // High surrogate must be paired with an immediate \uDC00..\uDFFF.
+        let after = h.next
+        if after >= end {
+            return EscScan { kind: .NeedMore, next: end }
+        }
+        if data[after] != '\\' {
+            return EscScan { kind: .Bad, next: after }
+        }
+        if after + 1 >= end {
+            return EscScan { kind: .NeedMore, next: end }
+        }
+        if data[after + 1] != 'u' {
+            return EscScan { kind: .Bad, next: after + 1 }
+        }
+        let lo = scan_hex4(data, after + 2, end)
+        if lo.kind != .Ok {
+            return EscScan { kind: lo.kind, next: lo.next }
+        }
+        if lo.value < 0xDC00 || lo.value > 0xDFFF {
+            return EscScan { kind: .Bad, next: lo.next }
+        }
+        return EscScan { kind: .Ok, next: lo.next }
+    }
+    // Unpaired low surrogate is valid jq input (sanitized to U+FFFD on
+    // materialization); skipped strings never materialize.
+    EscScan { kind: .Ok, next: h.next }
+}
+
+/// Validates a complete JSON string starting at `pos` (which must be `"`).
+/// Raw bytes >= 0x80 are allowed (jq accepts and sanitizes only when
+/// materializing); raw controls < 0x20 are rejected. `\uXXXX` validates hex
+/// and surrogate pairing per jq's `decode_string_token`.
+@overflow(wrap)
+priv fn scan_json_string(data: [u8], pos: u64, end: u64) -> StrScan {
+    if pos >= end {
+        return StrScan { kind: .NeedMore, content_start: pos, content_end: pos, next: pos }
+    }
+    if data[pos] != '"' {
+        return StrScan { kind: .Bad, content_start: pos, content_end: pos, next: pos }
+    }
