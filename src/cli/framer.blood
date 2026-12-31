@@ -230,6 +230,25 @@ pub fn Framer.flags(f: Framer) -> FramerFlags {
 }
 
 pub fn Framer.line_stats(f: Framer) -> LineStats {
+    LineStats {
+        nl_count: f.nl_count,
+        last_nl_abs: f.last_nl_abs,
+        has_nl: f.has_nl,
+    }
+}
+
+/// True when at least one completed top-level document is buffered and its
+/// trailing whitespace through a newline (or next value) has been absorbed, so
+/// a streaming caller can flush without waiting for another byte.
+pub fn Framer.flush_ready(f: Framer) -> bool {
+    f.pending_docs > 0u64 && !f.after_doc && !f.primitive && f.depth == 0u32 && !f.in_string
+}
+
+/// Number of completed top-level documents not yet emitted as a batch.
+pub fn Framer.complete_docs(f: Framer) -> u64 {
+    f.pending_docs
+}
+
 @overflow(wrap)
 priv fn prefix_xor32(x: u32) -> u32 {
     let v = x
@@ -323,13 +342,48 @@ priv fn check_active_size(mut f: Framer, end_abs: u64) {
     }
 }
 
-priv fn complete_doc(mut f: Framer, end_abs: u64, mut out: Vec<FrameSpan>) {
-    if end_abs > f.doc_start_abs && end_abs - f.doc_start_abs > f.cfg.max_single_doc_bytes {
+/// Lexically completes the active top-level document. The batch boundary is
+/// finalized only after trailing whitespace is absorbed (or at EOF).
+priv fn complete_top_doc(mut f: Framer, doc_end_abs: u64) {
+    if doc_end_abs > f.doc_start_abs && doc_end_abs - f.doc_start_abs > f.cfg.max_single_doc_bytes {
         f.single_doc_too_large = true
     }
     f.pending_docs += 1u64
-    if end_abs - f.batch_start_abs >= f.cfg.target_batch_bytes {
-        out.push(FrameSpan { start: f.batch_start_abs, end: end_abs, docs: f.pending_docs })
+    f.after_doc = true
+}
+
+/// Newline stats at an absolute boundary inside the currently scanned block
+/// or scalar byte.
+priv fn boundary_stats(f: Framer, boundary_abs: u64) -> (u64, u64, bool) {
+    let width_u64 = f.scan_width.to_u64()
+    if f.scan_width > 0u32 && boundary_abs >= f.scan_abs && boundary_abs <= f.scan_abs + width_u64 {
+        let off = boundary_abs - f.scan_abs
+        let bits: u32 = if off == 0u64 {
+            0u32
+        } else if off >= 32u64 {
+            0xFFFF_FFFFu32
+        } else {
+            (1u32 << off.to_u32()) - 1u32
+        }
+        let pm = f.scan_nl_mask & bits
+        let n = std.u32.popcount(pm).to_u64()
+        if n > 0u64 {
+            let last = f.scan_abs + (31u32 - std.u32.leading_zeros(pm)).to_u64()
+            (f.scan_nl_base + n, last, true)
+        } else {
+            (f.scan_nl_base, f.scan_prev_last, f.scan_prev_has)
+        }
+    } else {
+        (f.nl_count, f.last_nl_abs, f.has_nl)
+    }
+}
+
+/// Closes the trailing-whitespace window at `boundary_abs` and emits a batch
+/// when it reached `target_batch_bytes`. Completed sub-target batches are
+/// remembered so a streaming caller can flush through a newline boundary when
+/// the producer pauses.
+priv fn finalize_boundary(mut f: Framer, boundary_abs: u64, at_newline: bool, mut out: Vec<FrameSpan>) {
+    if boundary_abs > f.batch_start_abs
         f.batch_start_abs = end_abs
         f.pending_docs = 0u64
     }
