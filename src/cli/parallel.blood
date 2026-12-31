@@ -1087,10 +1087,45 @@ priv fn FramerState.send_batch(
                 } else if fend_decl - seg_end_abs < LOOKAHEAD_BYTES {
                     fend_decl - seg_end_abs
                 } else {
-        start_abs - st.bom_len
-    } else {
-        start_abs - st.line_start_sent
+                    LOOKAHEAD_BYTES
+                };
+                let want = if rem < LOOKAHEAD_BYTES { rem } else { LOOKAHEAD_BYTES };
+                let avail = tail_view.len();
+                let lim = if avail < want { avail } else { want };
+                if lim == 0 {
+                    LOOKAHEAD_BYTES
+                } else {
+                    let hit = std.bytes.find_byte(tail_view, 0, lim, '\n')
+                    if hit < lim { hit } else { LOOKAHEAD_BYTES }
+                }
+            } else {
+                LOOKAHEAD_BYTES
+            }
+            segs.push(FileSegment {
+                file_idx: fi,
+                batch_off: boff,
+                batch_end: bend,
+                file_abs_start: fstart,
+                file_abs_end: fend_decl,
+                nl_before: nl_before,
+                line_start_before: line_before,
+                next_nl_dist: next_nl,
+            })
+            if nls > 0 {
+                let last_abs = start_abs + boff + last_nl_local
+                st.src_nl[fi] = nl_before + nls
+                st.src_line_start[fi] = last_abs + 1u64
+                st.nl_sent += nls
+                st.line_start_sent = last_abs + 1u64
+            }
+        }
+        pos_abs = seg_end_abs
+        if fend_decl != OPEN_SOURCE_END && pos_abs >= fend_decl {
+            fi += 1
+        }
     }
+    st.src_cursor = fi
+
     let batch = WorkBatch {
         seq: st.seq,
         start_abs: start_abs,
@@ -1098,22 +1133,22 @@ priv fn FramerState.send_batch(
         base_col: base_col,
         nl_before: st.nl_sent,
         line_start_before: st.line_start_sent,
-        next_nl_dist: next_nl_dist,
+        next_nl_dist: LOOKAHEAD_BYTES,
         payload: payload,
+        out_buf: out_buf,
+        err_buf: err_buf,
+        segments: segs,
+        is_final: is_final,
+        flush_out: slot.flush_out,
     }
     match work_sink.send(batch) {
         .Ok(_) => {
             if is_first {
                 st.bom_len = bom
             }
-            st.nl_sent = st.nl_sent + nls
-            if has_nl {
-                st.line_start_sent = start_abs + last_nl_off + 1
-            }
-            st.pending.consume(plen)
-            st.pending_abs = slot.end
             st.sent_batches += 1
             st.seq += 1
+            st.pending_abs = slot.end
             true
         }
         .Err(_) => false,
@@ -1123,14 +1158,18 @@ priv fn FramerState.send_batch(
 priv fn FramerState.flush(
     mut st: FramerState,
     work_sink: std.sync.Sink<WorkBatch>,
-    credit_rx: std.sync.Receiver<u64>,
+    credit_rx: std.sync.Receiver<BufferToken>,
     stop: std.sync.Atomic<bool>,
     eof: bool,
 ) -> bool {
     let ok = true
     while ok && !st.queue.is_empty() {
-        let end_abs: u64 = match st.queue.front() {
-            .Some(v) => v.end,
+        let slot = match st.queue.front() {
+            .Some(v) => BatchSlot {
+                start: v.start,
+                end: v.end,
+                nl_count: v.nl_count,
+                last_nl_abs: v.last_nl_abs,
             .None => 0,
         }
         if !eof && st.total_read < end_abs + LOOKAHEAD_BYTES {
