@@ -4608,29 +4608,62 @@ pub fn FastState.next(
             }
             let container = s.input
             let ck = bj.value.kind(container)
-                    if bj.value.is_truthy(cv) {
-                        eval_expr(plan, mut s, mut heap, consts, then, input)
-                    } else {
-                        eval_expr(plan, mut s, mut heap, consts, alt, input)
-                    }
+            if ck != .Array && ck != .Object {
+                s.done = true
+                if opt {
+                    return .Done
                 }
+                return .Error(cannot_iterate_val(mut heap, container))
             }
-        }
-        .Select { pred, base } => {
-            let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
-            match bout {
-                .Fallback => .Fallback,
-                .Err(x) => .Err(x),
-                .Zero => .Zero,
-                .One(bv) => {
-                    let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
-                    match pout {
-                        .Fallback => .Fallback,
-                        .Err(x) => .Err(x),
-                        .Zero => .Zero,
-                        .One(pv) => {
-                            if bj.value.is_truthy(pv) {
-                                .One(bv)
+            let looping = true
+            while looping {
+                let len = container_len(heap, container, ck)
+                if s.cursor >= len {
+                    s.done = true
+                    looping = false
+                } else {
+                    let idx = s.cursor
+                    s.cursor = idx + 1
+                    let elem = container_value(heap, container, ck, idx)
+                    let bout = eval_expr(plan, mut s, mut heap, consts, body, elem)
+                    match bout {
+                        .Fallback => {
+                            if !s.emitted {
+                                s.done = true
+                                return .Fallback
+                            }
+                            s.done = true
+                            return .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
+                        }
+                        .Err(x) => {
+                            s.done = true
+                            return .Error(x)
+                        }
+                        .Zero => {}
+                        .One(bv) => {
+                            if has_select {
+                                let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
+                                match pout {
+                                    .Fallback => {
+                                        if !s.emitted {
+                                            s.done = true
+                                            return .Fallback
+                                        }
+                                        s.done = true
+                                        return .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
+                                    }
+                                    .Err(x) => {
+                                        s.done = true
+                                        return .Error(x)
+                                    }
+                                    .Zero => {}
+                                    .One(pv) => {
+                                        if bj.value.is_truthy(pv) {
+                                            s.emitted = true
+                                            return .Value(bv)
+                                        }
+                                    }
+                                }
                             } else {
                                 .Zero
                             }
