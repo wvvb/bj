@@ -1,0 +1,327 @@
+namespace bj.jq.parse
+
+// ---------------------------------------------------------------------------
+// Semantic value access and parser driver
+// ---------------------------------------------------------------------------
+
+priv fn at_blk(blocks: Vec<bj.jq.ir.Block>, base: u64, i: u64) -> bj.jq.ir.Block {
+    if i == 0 {
+        return bj.jq.ir.gen_noop()
+    }
+    let idx = base + i - 1
+    blocks.get_cloned(idx) ?? bj.jq.ir.gen_noop()
+}
+
+priv fn at_text(texts: Vec<str>, base: u64, i: u64) -> str {
+    if i == 0 {
+        return ""
+    }
+    let idx = base + i - 1
+    texts.get_cloned(idx) ?? ""
+}
+
+priv fn at_null(nulls: Vec<bool>, base: u64, i: u64) -> bool {
+    if i == 0 {
+        return false
+    }
+    let idx = base + i - 1
+    nulls.get_cloned(idx) ?? false
+}
+
+priv fn at_loc(locs: Vec<bj.jq.locfile.Location>, base: u64, i: u64) -> bj.jq.locfile.Location {
+    if i == 0 {
+        return bj.jq.locfile.Location.unknown()
+    }
+    let idx = base + i - 1
+    locs.get_cloned(idx) ?? bj.jq.locfile.Location.unknown()
+}
+
+priv fn sem_blk(b: bj.jq.ir.Block) -> SemOut {
+    SemOut { blk: b, text: "" }
+}
+
+priv fn sem_txt(s: str) -> SemOut {
+    SemOut { blk: bj.jq.ir.gen_noop(), text: s.clone() }
+}
+
+priv fn lex_next_token(
+    mut lx: bj.jq.lex.Lexer,
+    mut errors: bj.jq.locfile.CompileErrors,
+    lf: bj.jq.locfile.LocFile,
+) -> LexOut needs { bj.ffi.decnumber.DecNumber } {
+    let bj.jq.lex.Token { kind, loc, text, error } = lx.next()
+    let sym = token_symbol(kind)
+    let mut_err = false
+    match error {
+        .Some(msg) => {
+            errors.report(lf, loc, msg)
+            mut_err = true
+        }
+        .None => {}
+    }
+    let out_text = if mut_err { "" } else { text }
+    LexOut { sym, loc, text: out_text, is_null: mut_err }
+}
+
+priv fn key_is_object(
+    arena: bj.jq.ir.IrArena,
+    pool: bj.jq.ops.ConstPool,
+    b: bj.jq.ir.Block,
+) -> bool {
+    match bj.jq.ir.block_const_kind(arena, pool, b) {
+        .Some(k) => k == .Object,
+        .None => false,
+    }
+}
+
+priv fn const_str_of_block(
+    arena: bj.jq.ir.IrArena,
+    pool: bj.jq.ops.ConstPool,
+    b: bj.jq.ir.Block,
+) -> str {
+    match bj.jq.ir.block_const_id(arena, b) {
+        .Some(slot) => val_str(pool, slot),
+        .None => "",
+    }
+}
+
+priv fn apply_action(
+    rule: i32,
+    n: u64,
+    base: u64,
+    blocks: Vec<bj.jq.ir.Block>,
+    texts: Vec<str>,
+    nulls: Vec<bool>,
+    locs: Vec<bj.jq.locfile.Location>,
+    yyloc: bj.jq.locfile.Location,
+    prev_text: str,
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    lf: bj.jq.locfile.LocFile,
+    locfile_id: i64,
+) -> SemOut needs { bj.ffi.decnumber.DecNumber } {
+    let _ = n
+    if rule <= 1 {
+        return sem_blk(at_blk(blocks, base, 1))
+    }
+    if rule <= 38 {
+        return act_top(rule, base, blocks, texts, nulls, locs, yyloc, mut arena, mut pool, mut errors, lf, locfile_id)
+    }
+    if rule <= 59 {
+        return act_import_func(rule, base, blocks, texts, nulls, locs, yyloc, prev_text, mut arena, mut pool, mut errors, lf, locfile_id)
+    }
+    if rule <= 113 {
+        return act_term(rule, base, blocks, texts, nulls, locs, yyloc, mut arena, mut pool, mut errors, lf, locfile_id)
+    }
+    act_pattern_dict(rule, base, blocks, texts, nulls, locs, yyloc, mut arena, mut pool, mut errors, lf, locfile_id)
+}
+
+priv fn run_parser(
+    mut arena: bj.jq.ir.IrArena,
+    mut consts: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    lf: bj.jq.locfile.LocFile,
+    locfile_id: i64,
+) -> bj.jq.ir.Block needs { bj.ffi.decnumber.DecNumber } {
+    let lx = bj.jq.lex.Lexer.from_locfile(lf)
+    let states = Vec.new<i32>()
+    let blocks = Vec.new<bj.jq.ir.Block>()
+    let texts = Vec.new<str>()
+    let nulls = Vec.new<bool>()
+    let locs = Vec.new<bj.jq.locfile.Location>()
+    states.push(0)
+    blocks.push(bj.jq.ir.gen_noop())
+    texts.push("")
+    nulls.push(false)
+    locs.push(bj.jq.locfile.Location { start: 0, end: 0 })
+    let state: i32 = 0
+    let yychar: i32 = -2
+    let look_blk = bj.jq.ir.gen_noop()
+    let look_text = ""
+    let look_null = false
+    let look_loc = bj.jq.locfile.Location { start: 0, end: 0 }
+    let errstatus: i32 = 0
+    let erange1 = bj.jq.locfile.Location { start: 0, end: 0 }
+    let answer = bj.jq.ir.gen_noop()
+    let running = true
+    while running {
+        if state == YYFINAL {
+            running = false
+            continue
+        }
+        let rule: i32 = 0
+        let do_err = false
+        let yyp = tget(TBL_YYPACT, state.to_u64())
+        if yyp != YYPACT_NINF {
+            if yychar == -2 {
+                let t = lex_next_token(mut lx, mut errors, lf)
+                yychar = t.sym
+                look_blk = bj.jq.ir.gen_noop()
+                look_text = t.text
+                look_null = t.is_null
+                look_loc = t.loc
+            }
+            let yytoken = if yychar <= 0 { 0 } else { yychar }
+            let idx = yyp + yytoken
+            if idx < 0 || idx > YYLAST || tget(TBL_YYCHECK, idx.to_u64()) != yytoken {
+                let d = tget(TBL_YYDEFACT, state.to_u64())
+                if d == 0 {
+                    do_err = true
+                } else {
+                    rule = d
+                }
+            } else {
+                let act = tget(TBL_YYTABLE, idx.to_u64())
+                if act > 0 {
+                    if errstatus != 0 {
+                        errstatus -= 1
+                    }
+                    state = act
+                    blocks.push(look_blk)
+                    texts.push(look_text)
+                    nulls.push(look_null)
+                    locs.push(look_loc)
+                    states.push(act)
+                    yychar = -2
+                    look_blk = bj.jq.ir.gen_noop()
+                    look_text = ""
+                    look_null = false
+                    continue
+                }
+                if act == YYTABLE_NINF {
+                    do_err = true
+                } else {
+                    rule = 0 - act
+                }
+            }
+        } else {
+            let d = tget(TBL_YYDEFACT, state.to_u64())
+            if d == 0 {
+                do_err = true
+            } else {
+                rule = d
+            }
+        }
+        if do_err {
+            let yytok = if yychar == -2 {
+                -2
+            } else if yychar <= 0 {
+                0
+            } else {
+                yychar
+            }
+            if errstatus == 0 {
+                let msg = syntax_error_message(state, yytok)
+                errors.report(lf, look_loc, msg)
+            }
+            erange1 = look_loc
+            if errstatus == 3 {
+                if yychar <= 0 {
+                    if yychar == 0 {
+                        running = false
+                        continue
+                    }
+                } else {
+                    yychar = -2
+                    look_blk = bj.jq.ir.gen_noop()
+                    look_text = ""
+                    look_null = false
+                }
+            }
+            errstatus = 3
+            let found = false
+            let new_state = 0
+            let pop_abort = false
+            while !found && !pop_abort {
+                let yy = tget(TBL_YYPACT, state.to_u64())
+                if yy != YYPACT_NINF {
+                    let j = yy + 1
+                    if j >= 0 && j <= YYLAST && tget(TBL_YYCHECK, j.to_u64()) == 1 {
+                        let v = tget(TBL_YYTABLE, j.to_u64())
+                        if v > 0 {
+                            new_state = v
+                            found = true
+                        }
+                    }
+                }
+                if !found {
+                    if states.len() == 1 {
+                        pop_abort = true
+                    } else {
+                        let top = states.len() - 1
+                        erange1 = locs.get_cloned(top) ?? bj.jq.locfile.Location { start: 0, end: 0 }
+                        states.truncate(top)
+                        blocks.truncate(top)
+                        texts.truncate(top)
+                        nulls.truncate(top)
+                        locs.truncate(top)
+                        state = states.get_cloned(states.len() - 1) ?? 0
+                    }
+                }
+            }
+            if pop_abort {
+                running = false
+                continue
+            }
+            let errloc = bj.jq.locfile.Location { start: erange1.start, end: look_loc.end }
+            blocks.push(bj.jq.ir.gen_noop())
+            texts.push("")
+            nulls.push(false)
+            locs.push(errloc)
+            states.push(new_state)
+            state = new_state
+            continue
+        }
+        let n = tget(TBL_YYR2, rule.to_u64())
+        let nu = if n < 0 { 0 } else { n.to_u64() }
+        let len = blocks.len()
+        let base = if len >= nu { len - nu } else { 0 }
+        let yyloc = if nu > 0 && len > 0 {
+            let fl = locs.get_cloned(base) ?? bj.jq.locfile.Location { start: 0, end: 0 }
+            let ll = locs.get_cloned(len - 1) ?? bj.jq.locfile.Location { start: 0, end: 0 }
+            bj.jq.locfile.Location { start: fl.start, end: ll.end }
+        } else {
+            let pl = locs.get_cloned(len - 1) ?? bj.jq.locfile.Location { start: 0, end: 0 }
+            bj.jq.locfile.Location { start: pl.end, end: pl.end }
+        }
+        let prev_text = if base > 0 {
+            texts.get_cloned(base - 1) ?? ""
+        } else {
+            ""
+        }
+        let res = apply_action(rule, nu, base, blocks, texts, nulls, locs, yyloc, prev_text, mut arena, mut consts, mut errors, lf, locfile_id)
+        if rule == 2 {
+            let c = bj.jq.ir.block_join(mut arena, at_blk(blocks, base, 1), at_blk(blocks, base, 2))
+            c = bj.jq.ir.block_join(mut arena, c, bj.jq.ir.gen_op_simple(mut arena, .Top))
+            c = bj.jq.ir.block_join(mut arena, c, at_blk(blocks, base, 3))
+            answer = c
+        } else if rule == 3 {
+            let c = bj.jq.ir.block_join(mut arena, at_blk(blocks, base, 1), at_blk(blocks, base, 2))
+            c = bj.jq.ir.block_join(mut arena, c, at_blk(blocks, base, 3))
+            answer = c
+        }
+        let below_idx = if base > 0 { base - 1 } else { 0 }
+        let below_state = states.get_cloned(below_idx) ?? 0
+        let lhs = tget(TBL_YYR1, rule.to_u64()) - YYNTOKENS
+        let pg = tget(TBL_YYPGOTO, lhs.to_u64())
+        let gi = pg + below_state
+        let new_state = if gi >= 0 && gi <= YYLAST && tget(TBL_YYCHECK, gi.to_u64()) == below_state {
+            tget(TBL_YYTABLE, gi.to_u64())
+        } else {
+            tget(TBL_YYDEFGOTO, lhs.to_u64())
+        }
+        blocks.truncate(base)
+        texts.truncate(base)
+        nulls.truncate(base)
+        locs.truncate(base)
+        blocks.push(res.blk)
+        texts.push(res.text)
+        nulls.push(false)
+        locs.push(yyloc)
+        states.truncate(base)
+        states.push(new_state)
+        state = new_state
+    }
+    answer
+}
