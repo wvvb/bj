@@ -457,3 +457,32 @@ priv fn process_masks(
             f.escape_parity = false
             complete_doc(mut f, abs_base + qp.to_u64() + 1u64, mut out)
             cursor = qp + 1u32
+            continue
+        }
+        if f.primitive {
+            let delim = ws_bits | struct_raw | (quote_raw & width_mask)
+            let dp = first_bit_ge(delim, cursor, width)
+            let mp = first_bit_ge(outside_bs, cursor, width)
+            if mp < dp {
+                check_active_size(mut f, abs_base + mp.to_u64() + 1u64)
+                mark_malformed(mut f)
+                break
+            }
+            if dp == width {
+                cursor = width
+                break
+            }
+            let bit = 1u32 << dp
+            if (bad_struct & bit) != 0u32 {
+                check_active_size(mut f, abs_base + dp.to_u64() + 1u64)
+                mark_malformed(mut f)
+                break
+            }
+            complete_doc(mut f, abs_base + dp.to_u64(), mut out)
+            f.primitive = false
+            cursor = dp
+            continue
+        }
+        // depth == 0, outside string, no pending primitive.
+        let non_ws = (~ws_bits) & width_mask
+        let p = first_bit_ge(non_ws, cursor, width)
