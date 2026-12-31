@@ -475,6 +475,70 @@ pub fn Parser.parse_slice_step(
         }
     } else {
         in_len
+    }
+    let plen = if prefix > in_len { in_len } else { prefix }
+    let p_len = plen
+    let running = true
+    let result: SliceParse = .Eof
+    while running {
+        let now = bj.value.Heap.mark(h)
+        if now != mark {
+            bj.value.Heap.reset_to(mut h, mark)
+        }
+        reset_runtime(mut p)
+        p.flags = 0
+        p.retain_input = false
+        p.finished = eof && p_len >= in_len
+        p.bom = 3
+        p.dead = false
+        p.eof_done = false
+        p.line = line
+        p.column = column
+        p.offset = offset
+        p.head = 0
+        p.waiting_rs = false
+        p.last_ch_was_ws = false
+        p.last_seen = LastSeen.None
+        p.fast_active = false
+        p.fast_depth = 0
+        p.fast_need_key = false
+        p.fast_pending = false
+        p.fast_pending_val = bj.value.Val.Null
+        p.input.clear()
+        p.input.push_bytes(input[0..p_len])
+        match p.next(mut h) {
+            .Value(v) => {
+                // The slow parser may speculatively consume one byte of the
+                // next value (opening quote/bracket) while returning a
+                // top-level scalar (`1"y"` / `1[2]`), leaving continuation
+                // state that only makes sense if the same parser keeps
+                // running. This slice API resumes clean, so report the value
+                // boundary before that delimiter byte.
+                let raw_consumed = p.offset - offset
+                let consumed = if !fast_state_clean(p) && raw_consumed > 0 {
+                    raw_consumed - 1u64
+                } else {
+                    raw_consumed
+                }
+                result = .Value { value: v, consumed: consumed }
+                running = false
+            }
+            .Error(e) => {
+                result = .Error(e)
+                running = false
+            }
+            .Eof => {
+                if p_len < in_len {
+                    let next_len = if p_len == 0 { 1u64 } else { p_len * 2u64 }
+                    p_len = if next_len > in_len { in_len } else { next_len }
+                } else {
+                    result = .Eof
+                    running = false
+                }
+            }
+            .NeedMore => {
+                if p_len < in_len {
+                    let next_len = if p_len == 0 { 1u64 } else { p_len * 2u64 }
 @overflow(wrap)
 priv fn stack_pos(p: Parser) -> u64 {
     p.frames.len() + p.key_entries
