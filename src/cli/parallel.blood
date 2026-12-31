@@ -254,3 +254,39 @@ priv fn FramerState.send_batch(
     let nls = std.bytes.count_byte(segment, '\n')
     let has_nl = nls > 0
     let last_nl_off: u64 = if has_nl {
+        match std.bytes.rfind_byte(segment, '\n') {
+            .Some(i) => i,
+            .None => 0,
+        }
+    } else {
+        0
+    }
+    let from_next = slot.end - st.pending_abs
+    let look_end = if pview.len() - from_next > LOOKAHEAD_BYTES {
+        from_next + LOOKAHEAD_BYTES
+    } else {
+        pview.len()
+    }
+    let hit = std.bytes.find_byte(pview, from_next, look_end, '\n')
+    let next_nl_dist: u64 = if hit < look_end {
+        hit - from_next
+    } else {
+        LOOKAHEAD_BYTES
+    }
+    let is_first = st.sent_batches == 0 && start_abs == 0
+    let bom: u64 = if is_first {
+        if plen >= 3 && segment[0] == 0xEFu8 && segment[1] == 0xBBu8 && segment[2] == 0xBFu8 {
+            3
+        } else {
+            0
+        }
+    } else {
+        st.bom_len
+    }
+    let base_line = st.nl_sent + 1
+    let base_col = if start_abs == 0 {
+        0
+    } else if st.line_start_sent == 0 {
+        start_abs - st.bom_len
+    } else {
+        start_abs - st.line_start_sent
