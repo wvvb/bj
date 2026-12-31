@@ -3531,50 +3531,51 @@ priv fn match_root_collector_stream(
         }
         return .Some(PlanKind.CountWhere { opt: out.each_opt, pred: sp.pred })
     }
-    if bt_pc < 3 {
-        return .None
-    }
-    let store_pc = bt_pc - 3
-    if code_at(p, fid, store_pc) != OP_STOREV || code_at(p, fid, store_pc + 1) != 0 || code_at(p, fid, store_pc + 2).to_u64() != rvar {
-        return .None
-    }
-    if store_pc <= update_start {
-        return .None
-    }
-    let up = match parse_reduce_update(p, fid, mut b, update_start, store_pc, xvar) {
-        .Some(x) => x,
-        .None => return .None,
-    }
-    .Some(PlanKind.ReduceEach {
-        opt,
-        init_slot,
-        op: up.0,
-        elem_expr: up.1,
-        defer_binop_err: false,
+    .Some(PlanKind.MapCollect {
+        opt: out.each_opt,
+        has_select: sp.has,
+        pred: sp.pred,
+        body: sp.body,
     })
 }
 
-priv fn match_keyed_call_root(
-    p: bj.jq.bytecode.Program,
-    call: CallDecoded,
-    mut b: Build,
-) -> Option<PlanKind> {
-    if call.nargs != 1 {
-        return .None
+pub fn recognize(program: bj.jq.bytecode.Program) -> FastPlan {
+    if !program.is_valid() {
+        return FastPlan.none()
     }
-    let kind = match call.callee {
-        .Func(f) => match validate_keyed_func(p, f) {
-            .Some(k) => k,
-            .None => return .None,
-        },
-        .Param { .. } => return .None,
+    if !program_guard(program) {
+        return FastPlan.none()
     }
-    if (call.arg0_raw & 0x1000) == 0 {
-        return .None
+    let root = program.root
+    let clen = code_len(program, root)
+    if clen < 2 {
+        return FastPlan.none()
     }
-    let lam = match call.arg0 {
-        .Some(.Func(x)) => x,
-        _ => return .None,
+    let start: u64 = if code_at(program, root, 0) == OP_TOP { 1 } else { 0 }
+    let ret = clen - 1
+    if code_at(program, root, ret) != OP_RET || ret < start {
+        return FastPlan.none()
+    }
+    let b = Build.new()
+
+    let red = match_explicit_reduce_root(program, root, start, ret, mut b)
+    match red {
+        .Some(kind) => return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args },
+        .None => {}
+    }
+
+    let special = match_root_call_special(program, root, start, ret, mut b)
+    match special {
+        .Some(kind) => return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args },
+        .None => {}
+    }
+
+    let elen = b.exprs.len()
+    let olen = b.optional.len()
+    let alen = b.args.len()
+    let coll = match_root_collector_stream(program, root, start, ret, mut b)
+    match coll {
+        .Some(kind) => return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args },
     }
     let out = match parse_lambda_expr(p, lam, mut b) {
         .Some(x) => x,
