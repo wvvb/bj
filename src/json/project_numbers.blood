@@ -1,0 +1,401 @@
+namespace bj.json.project
+
+/// Strict RFC 8259 number grammar with bounded token/exponent length.
+/// Exotic tokens jq accepts (`NaN`, `Infinity`, `+1`, `01`, `.5`, `1.`)
+/// return `.Bad` so the caller falls back to the canonical parser. The token
+/// window is capped once (`MAX_NUMBER_TOKEN_BYTES + MAX_EXPONENT_DIGITS + 3`)
+/// so digit loops have no per-digit bounds/overflow accounting.
+@inline(always)
+@overflow(wrap)
+priv fn scan_strict_number(data: [u8], start: u64) -> u64 {
+    let end = data.len()
+    if start >= end {
+        return SCAN_NEEDMORE
+    }
+    // Fast scalar path for plain non-negative integers (by far the common
+    // token, including single-digit zeros inside containers/objects).
+    let c0 = data[start]
+    if c0 >= '0' && c0 <= '9' {
+        let j = start + 1u64
+        if c0 == '0' {
+            if j >= end {
+                return SCAN_NEEDMORE
+            }
+            let b = data[j]
+            if is_token_delim(b) {
+                return j
+            }
+            if is_digit(b) {
+                return SCAN_BAD
+            }
+        } else {
+            while j < end && is_digit(data[j]) {
+                j += 1
+            }
+            if j - start > MAX_NUMBER_TOKEN_BYTES {
+                return SCAN_BAD
+            }
+            if j >= end {
+                return SCAN_NEEDMORE
+            }
+            let b = data[j]
+            if is_token_delim(b) {
+                return j
+            }
+            if b != '.' && b != 'e' && b != 'E' {
+                return SCAN_BAD
+            }
+        }
+    }
+    let d = data[0..end]
+    let lim = if end - start > MAX_NUMBER_TOKEN_BYTES + MAX_EXPONENT_DIGITS + 3 {
+        start + MAX_NUMBER_TOKEN_BYTES + MAX_EXPONENT_DIGITS + 3
+    } else {
+        end
+    }
+    let m = d[start..lim]
+    let n = m.len()
+    let i: u64 = 0
+    if m[0] == '-' {
+        i = 1
+        if i >= n {
+            return SCAN_NEEDMORE
+        }
+    }
+    let c = m[i]
+    if c == '0' {
+        i += 1
+        if i < n && is_digit(m[i]) {
+            return SCAN_BAD
+        }
+    } else if c >= '1' && c <= '9' {
+        i += 1
+        while i < n && is_digit(m[i]) {
+            i += 1
+        }
+    } else {
+        return SCAN_BAD
+    }
+    if i > MAX_NUMBER_TOKEN_BYTES {
+        return SCAN_BAD
+    }
+    if i < n && m[i] == '.' {
+        i += 1
+        let fs = i
+        while i < n && is_digit(m[i]) {
+            i += 1
+        }
+        if i > MAX_NUMBER_TOKEN_BYTES {
+            return SCAN_BAD
+        }
+        if i == fs {
+            if start + i >= end {
+                return SCAN_NEEDMORE
+            }
+            return SCAN_BAD
+        }
+    }
+    if i < n && (m[i] == 'e' || m[i] == 'E') {
+        i += 1
+        if start + i >= end {
+            return SCAN_NEEDMORE
+        }
+        if i >= n {
+            return SCAN_BAD
+        }
+        if m[i] == '+' || m[i] == '-' {
+            i += 1
+            if start + i >= end {
+                return SCAN_NEEDMORE
+            }
+            if i >= n {
+                return SCAN_BAD
+            }
+        }
+        let es = i
+        while i < n && is_digit(m[i]) {
+            i += 1
+        }
+        if i - es > MAX_EXPONENT_DIGITS {
+            return SCAN_BAD
+        }
+        if i == es {
+            if start + i >= end {
+                return SCAN_NEEDMORE
+            }
+            return SCAN_BAD
+        }
+    }
+    if i > MAX_NUMBER_TOKEN_BYTES {
+        return SCAN_BAD
+    }
+    if start + i >= end {
+        return SCAN_NEEDMORE
+    }
+    if i >= n {
+        return SCAN_BAD
+    }
+    if !is_token_delim(m[i]) {
+        return SCAN_BAD
+    }
+    start + i
+}
+
+/// Fused strict-number scan + Tier 1A direct-emit canonical check (single
+/// digit pass). Returns `.Ok` only when the token is strict RFC 8259 and
+/// `number_direct_canonical` would emit its raw bytes verbatim; strict
+/// noncanonical tokens (exponents, zero-fraction rewrite cases) return `.Bad`
+/// so the caller falls back to canonical evaluation.
+@inline(always)
+@overflow(wrap)
+priv fn scan_emit_number(data: [u8], start: u64) -> u64 {
+    let end = data.len()
+    if start >= end {
+        return SCAN_NEEDMORE
+    }
+    // Fast path for canonical plain integers (selected ids/scores etc.).
+    let s0 = start
+    if data[s0] == '-' {
+        s0 += 1
+        if s0 >= end {
+            return SCAN_NEEDMORE
+        }
+    }
+    let c0 = data[s0]
+    if c0 >= '0' && c0 <= '9' {
+        let j = s0 + 1u64
+        if c0 == '0' {
+            if j < end && is_digit(data[j]) {
+                return SCAN_BAD
+            }
+        } else {
+            while j < end && is_digit(data[j]) {
+                j += 1
+            }
+        }
+        if j - start > MAX_NUMBER_TOKEN_BYTES {
+            return SCAN_BAD
+        }
+        if j >= end {
+            return SCAN_NEEDMORE
+        }
+        let b = data[j]
+        if is_token_delim(b) {
+            return j
+        }
+        if b != '.' && b != 'e' && b != 'E' {
+            return SCAN_BAD
+        }
+    }
+    let d = data[0..end]
+    let lim = if end - start > MAX_NUMBER_TOKEN_BYTES + MAX_EXPONENT_DIGITS + 3 {
+        start + MAX_NUMBER_TOKEN_BYTES + MAX_EXPONENT_DIGITS + 3
+    } else {
+        end
+    }
+    let m = d[start..lim]
+    let n = m.len()
+    let i: u64 = 0
+    if m[0] == '-' {
+        i = 1
+        if i >= n {
+            return SCAN_NEEDMORE
+        }
+    }
+    let int_zero = false
+    let c = m[i]
+    if c == '0' {
+        int_zero = true
+        i += 1
+        if i < n && is_digit(m[i]) {
+            return SCAN_BAD
+        }
+    } else if c >= '1' && c <= '9' {
+        i += 1
+        while i < n && is_digit(m[i]) {
+            i += 1
+        }
+    } else {
+        return SCAN_BAD
+    }
+    if i > MAX_NUMBER_TOKEN_BYTES {
+        return SCAN_BAD
+    }
+    let frac_ok = true
+    if i < n && m[i] == '.' {
+        i += 1
+        let fs = i
+        let frac_len: u64 = 0
+        let lead_zeros: u64 = 0
+        let seen_nz = false
+        while i < n && is_digit(m[i]) {
+            let dg = m[i]
+            i += 1
+            frac_len += 1
+            if int_zero && !seen_nz {
+                if dg == '0' {
+                    lead_zeros += 1
+                } else {
+                    seen_nz = true
+                }
+            }
+        }
+        if i > MAX_NUMBER_TOKEN_BYTES {
+            return SCAN_BAD
+        }
+        if i == fs {
+            if start + i >= end {
+                return SCAN_NEEDMORE
+            }
+            return SCAN_BAD
+        }
+        if int_zero {
+            if seen_nz {
+                if lead_zeros > 5u64 {
+                    frac_ok = false
+                }
+            } else if frac_len > 6u64 {
+                frac_ok = false
+            }
+        }
+    }
+    let has_exp = false
+    if i < n && (m[i] == 'e' || m[i] == 'E') {
+        has_exp = true
+        i += 1
+        if start + i >= end {
+            return SCAN_NEEDMORE
+        }
+        if i >= n {
+            return SCAN_BAD
+        }
+        if m[i] == '+' || m[i] == '-' {
+            i += 1
+            if start + i >= end {
+                return SCAN_NEEDMORE
+            }
+            if i >= n {
+                return SCAN_BAD
+            }
+        }
+        let es = i
+        while i < n && is_digit(m[i]) {
+            i += 1
+        }
+        if i - es > MAX_EXPONENT_DIGITS {
+            return SCAN_BAD
+        }
+        if i == es {
+            if start + i >= end {
+                return SCAN_NEEDMORE
+            }
+            return SCAN_BAD
+        }
+    }
+    if i > MAX_NUMBER_TOKEN_BYTES {
+        return SCAN_BAD
+    }
+    if start + i >= end {
+        return SCAN_NEEDMORE
+    }
+    if i >= n {
+        return SCAN_BAD
+    }
+    if !is_token_delim(m[i]) {
+        return SCAN_BAD
+    }
+    if has_exp || !frac_ok {
+        return SCAN_BAD
+    }
+    start + i
+}
+
+/// Prefix-tolerant literal matcher used only when fewer than the full literal
+/// bytes are present in the slice.
+@cold
+@overflow(wrap)
+priv fn scan_literal_prefix(data: [u8], start: u64, lit: [u8]) -> u64 {
+    let end = data.len()
+    let n = lit.len()
+    let k: u64 = 0
+    while k < n {
+        if start + k >= end {
+            return SCAN_NEEDMORE
+        }
+        if data[start + k] != lit[k] {
+            return SCAN_BAD
+        }
+        k += 1
+    }
+    let i = start + n
+    if i >= end {
+        return SCAN_NEEDMORE
+    }
+    if !is_token_delim(data[i]) {
+        return SCAN_BAD
+    }
+    i
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan_true(data: [u8], start: u64) -> u64 {
+    let end = data.len()
+    if start + 4 > end {
+        return scan_literal_prefix(data, start, b"true")
+    }
+    let d = data[0..end]
+    if std.bytes.load_u32_le(d, start) != 0x65757274u32 {
+        return SCAN_BAD
+    }
+    let i = start + 4
+    if i >= end {
+        return SCAN_NEEDMORE
+    }
+    if !is_token_delim(d[i]) {
+        return SCAN_BAD
+    }
+    i
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan_null(data: [u8], start: u64) -> u64 {
+    let end = data.len()
+    if start + 4 > end {
+        return scan_literal_prefix(data, start, b"null")
+    }
+    let d = data[0..end]
+    if std.bytes.load_u32_le(d, start) != 0x6c6c756eu32 {
+        return SCAN_BAD
+    }
+    let i = start + 4
+    if i >= end {
+        return SCAN_NEEDMORE
+    }
+    if !is_token_delim(d[i]) {
+        return SCAN_BAD
+    }
+    i
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan_false(data: [u8], start: u64) -> u64 {
+    let end = data.len()
+    if start + 5 > end {
+        return scan_literal_prefix(data, start, b"false")
+    }
+    let d = data[0..end]
+    if std.bytes.load_u32_le(d, start) != 0x736c6166u32 || d[start + 4] != 'e' {
+        return SCAN_BAD
+    }
+    let i = start + 5
+    if i >= end {
+        return SCAN_NEEDMORE
+    }
+    if !is_token_delim(d[i]) {
+        return SCAN_BAD
+    }
+    i
+}
