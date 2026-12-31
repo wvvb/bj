@@ -367,3 +367,32 @@ priv fn next_json(
                     bj.value.ArrayBuilder.push(mut s.slurp_builders[0], v)
                 } else {
                     return .Value(v)
+                }
+            }
+            .Error(e) => {
+                let msg = e.jq_message()
+                if s.config.seq {
+                    return .IgnoredParseError(msg)
+                }
+                return .ParseError(msg)
+            }
+            .NeedMore => {
+                if !need_feed && bj.json.Parser.remaining(s.parser) > 0 {
+                    return .NeedMore
+                }
+            }
+            .Eof => {}
+        }
+        if at_end {
+            break
+        }
+    }
+    if s.config.slurp {
+        s.all_done = true
+        let b = s.slurp_builders.try_pop() ?? bj.value.ArrayBuilder.new()
+        let arr = bj.value.array_finish(mut h, b)
+        return .Value(arr)
+    }
+    s.all_done = true
+    .Eof
+}
