@@ -3711,3 +3711,31 @@ priv fn compact_remap(pin: HeapMark, maps: CompactMaps, v: Val) -> Val {
             v
         }
         .Arr(idx) => {
+            if idx < pin.array_nodes {
+                return v
+            }
+            let rel = idx - pin.array_nodes
+            if rel < maps.arr_map.len() {
+                let m = maps.arr_map.get_cloned(rel) ?? COMPACT_NONE
+                if m != COMPACT_NONE {
+                    return Val.Arr(m)
+                }
+            }
+            v
+        }
+        _ => v,
+    }
+}
+
+/// Copies every ephemeral value reachable from `roots` into a compact tail
+/// immediately after the pinned prefix and returns the remapped root list.
+/// Pinned handles (`index < pin.<kind>`) are never moved, traversed, or
+/// copied, so pinned values cannot reference ephemeral values (caller
+/// invariant). Unreachable ephemeral values and old ephemeral capacity are
+/// reclaimed. Sharing is preserved per old handle: equal-but-distinct
+/// strings/decimals/objects stay distinct; shared handles map to one new
+/// handle; array nodes keep exact `(backing, start, len)` with distinct old
+/// ephemeral backings mapped injectively to fresh compact flat backings
+/// (covered slots remapped, unreachable holes nulled, pinned backing indices
+/// kept as-is). Objects are canonicalized to flat insertion-ordered storage
+/// with valid hashes and rebuilt open-addressing indexes. Iterative: safe on
