@@ -1106,21 +1106,43 @@ priv fn scan_leaf_string(data: [u8], pos: u64) -> u64 {
         if high_bits != 0u32 {
             non_ascii = true
         }
-        i = er.next
     }
-    StrScan { kind: .Bad, content_start, content_end: end, next: end }
+    leaf_result(SCAN_NEEDMORE, non_ascii)
 }
 
 /// Strict RFC 8259 number grammar with bounded token/exponent length.
 /// Exotic tokens jq accepts (`NaN`, `Infinity`, `+1`, `01`, `.5`, `1.`)
-/// return `.Bad` so the caller falls back to the canonical parser.
-priv fn scan_strict_number(data: [u8], start: u64, end: u64) -> TokScan {
+/// return `.Bad` so the caller falls back to the canonical parser. The token
+/// window is capped once (`MAX_NUMBER_TOKEN_BYTES + MAX_EXPONENT_DIGITS + 3`)
+/// so digit loops have no per-digit bounds/overflow accounting.
+@inline(always)
+@overflow(wrap)
+priv fn scan_strict_number(data: [u8], start: u64) -> u64 {
+    let end = data.len()
     if start >= end {
-        return TokScan { kind: .NeedMore, next: start }
+        return SCAN_NEEDMORE
     }
-    let i = start
-    if data[i] == '-' {
-        i += 1
+    // Fast scalar path for plain non-negative integers (by far the common
+    // token, including single-digit zeros inside containers/objects).
+    let c0 = data[start]
+    if c0 >= '0' && c0 <= '9' {
+        let j = start + 1u64
+        if c0 == '0' {
+            if j >= end {
+                return SCAN_NEEDMORE
+            }
+            let b = data[j]
+            if is_token_delim(b) {
+                return j
+            }
+            if is_digit(b) {
+                return SCAN_BAD
+            }
+        } else {
+            while j < end && is_digit(data[j]) {
+                j += 1
+            }
+            if j - start > MAX_NUMBER_TOKEN_BYTES {
         if i >= end {
             return TokScan { kind: .NeedMore, next: i }
         }
