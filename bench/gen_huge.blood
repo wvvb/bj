@@ -1,0 +1,444 @@
+namespace gen_huge
+
+// Streaming, deterministic benchmark data generator for giant files.
+// Writes one object per line (ndjson), a top-level array (array), or a deep
+// mixed container document with a bulk records array (deep).
+
+const BLOCK_BYTES: u64 = 1048576
+const MAX_BYTES: u64 = 1000000000000
+const RECORD_COUNT: u64 = 1024
+const MIN_DEPTH: u64 = 3
+const MAX_DEPTH: u64 = 9000
+const DEFAULT_DEPTH: u64 = 9000
+const DEPTH_STACK_BUDGET: u64 = 9800
+const FINAL_REC: str = "{\"id\":0,\"name\":\"pad\",\"active\":false,\"score\":0,\"tags\":[],\"meta\":{}}"
+
+fn print_stdout(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    match (try std.sys.Stdio.write_out(b.view_of())) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    print_stdout("""
+gen_huge: streaming deterministic benchmark JSON generator
+
+Usage:
+  gen_huge <ndjson|array|deep> (--bytes N | --gb GB) --output PATH [--depth N]
+
+Modes:
+  ndjson   one JSON object per line (.ndjson)
+  array    one top-level JSON array of objects (.json)
+  deep     deeply nested alternating JSON plus a bulk records array (.json)
+
+Targets:
+  --bytes N   exact output size in bytes (1..1000000000000)
+  --gb GB     exact decimal GB, 1 GB = 1_000_000_000 bytes (fractional allowed)
+
+Deep options:
+  --depth N   total container nesting levels (3..9000, default 9000)
+
+The output is written to a sibling temporary file and atomically renamed on
+success. Progress goes to stderr. Existing output is replaced on success.
+""")
+}
+
+fn fail_arg(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gen_huge: $msg")
+    std.sys.Stdio.eprintln("usage: gen_huge <ndjson|array|deep> (--bytes N | --gb GB) --output PATH [--depth N]")
+    2
+}
+
+fn parse_bytes(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return .None }
+        let d = (c - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+        i += 1
+    }
+    .Some(v)
+}
+
+fn parse_gb(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let seen_dot = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 46 {
+            if seen_dot { return .None }
+            seen_dot = true
+        } else if c >= 48 && c <= 57 {
+            let d = (c - 48).to_u64()
+            if seen_dot {
+                frac_digits += 1
+                if frac_digits > 9 { return .None }
+                frac = frac * 10 + d
+            } else {
+                if whole > 1000000 { return .None }
+                whole = whole * 10 + d
+            }
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if s.byte(0) == 46 || (seen_dot && frac_digits == 0) { return .None }
+    if whole > 1000 { return .None }
+    let scale: u64 = 1
+    let pad = 9 - frac_digits
+    let k: u64 = 0
+    while k < pad {
+        scale *= 10
+        k += 1
+    }
+    let bytes = whole * 1000000000 + frac * scale
+    if bytes > MAX_BYTES { return .None }
+    .Some(bytes)
+}
+
+fn tag_at(x: u64) -> str {
+    match x % 8 {
+        0 => "fast"
+        1 => "json"
+        2 => "stream"
+        3 => "core"
+        4 => "perf"
+        5 => "alpha"
+        6 => "beta"
+        _ => "東京"
+    }
+}
+
+fn build_records() -> Vec<str> {
+    let records = Vec.with_capacity(RECORD_COUNT)
+    let i: u64 = 0
+    while i < RECORD_COUNT {
+        let rec = ""
+        rec.push("{\"id\":")
+        std.text.push_u64(mut rec, i)
+        rec.push(",\"name\":\"")
+        if i % 29 == 0 {
+            rec.push("東京_café_")
+        } else if i % 7 == 0 {
+            rec.push("worker_")
+        } else {
+            rec.push("user_")
+        }
+        std.text.push_u64(mut rec, i)
+        if i % 3 == 0 {
+            rec.push("_alpha")
+        } else if i % 3 == 1 {
+            rec.push("_beta_gamma_delta")
+        }
+        if i % 11 == 0 { rec.push("_long_suffix_snow_blue_proto_echo") }
+        rec.push("\",\"active\":")
+        if i % 5 == 0 || i % 13 == 0 { rec.push("false") } else { rec.push("true") }
+        let whole = (i * 37 + 11) % 100
+        let frac = (i * 17 + 3) % 100
+        rec.push(",\"score\":")
+        std.text.push_u64(mut rec, whole)
+        rec.push(".")
+        if frac < 10 { rec.push("0") }
+        std.text.push_u64(mut rec, frac)
+        rec.push(",\"tags\":")
+        if i % 13 == 0 {
+            rec.push("null")
+        } else {
+            let ntags = i % 5
+            rec.push("[")
+            let t: u64 = 0
+            while t < ntags {
+                if t > 0 { rec.push(",") }
+                rec.push("\"")
+                rec.push(tag_at(i + t))
+                rec.push("\"")
+                t += 1
+            }
+            rec.push("]")
+        }
+        rec.push(",\"meta\":{\"a\":")
+        std.text.push_u64(mut rec, i % 17)
+        rec.push(",\"b\":")
+        if i % 4 == 0 {
+            rec.push("null")
+        } else {
+            rec.push("\"v")
+            std.text.push_u64(mut rec, i % 9)
+            rec.push("\"")
+        }
+        rec.push(",\"u\":\"")
+        if i % 5 == 0 {
+            rec.push("héllo☃")
+        } else if i % 5 == 1 {
+            rec.push("東京")
+        } else if i % 5 == 2 {
+            rec.push("café")
+        } else {
+            rec.push("ascii")
+        }
+        rec.push("\"}}")
+        records.push(rec)
+        i += 1
+    }
+    records
+}
+
+// Deep container nesting: level 1 is the root object; levels 2..depth
+// alternate array/object until the jq 1.8.2 parser stack budget, then arrays.
+fn build_deep_prefix(depth: u64) -> str {
+    let full_objs = 1 + (depth - 1) / 2
+    let alt_levels = if depth + full_objs <= DEPTH_STACK_BUDGET {
+        depth
+    } else {
+        let allowed = DEPTH_STACK_BUDGET - depth
+        if allowed < 1 { 2 } else { 2 * allowed }
+    }
+    let s = "{\"deep\":"
+    let l: u64 = 2
+    while l <= depth {
+        if l <= alt_levels && l % 2 == 1 { s.push("{\"n\":") } else { s.push("[") }
+        l += 1
+    }
+    s.push("0")
+    let r = depth
+    while r >= 2 {
+        if r <= alt_levels && r % 2 == 1 { s.push("}") } else { s.push("]") }
+        r -= 1
+    }
+    s.push(",\"records\":[")
+    s
+}
+
+fn build_block(records: [str], unit: str) -> std.bytes.Bytes {
+    let block = std.bytes.Bytes.with_capacity(BLOCK_BYTES + 256)
+    let i: u64 = 0
+    let n = records.len()
+    while block.len() < BLOCK_BYTES {
+        let rec = records[i % n]
+        block.push_str(rec)
+        block.push_str(unit)
+        i += 1
+    }
+    block
+}
+
+fn write_generated(
+    fd: std.os.Fd,
+    target: u64,
+    prefix: str,
+    unit: str,
+    suffix: str,
+    records: [str],
+    block: [u8],
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let written: u64 = 0
+    if prefix.len() > 0 {
+        let pb = std.bytes.of_str(prefix)
+        std.sys.Fs.write_all(fd, pb.view_of())?
+        written += pb.len()
+    }
+    let body_remaining = target - prefix.len() - suffix.len()
+    let min_rec = FINAL_REC.len()
+    let block_len = block.len()
+    let next_pct: u64 = 10
+    while body_remaining >= block_len + min_rec {
+        std.sys.Fs.write_all(fd, block)?
+        written += block_len
+        let rem = body_remaining - block_len
+        // borrow checker: body_remaining is let, assign via local
+        body_remaining = rem
+        let pct = written * 100 / target
+        while next_pct <= 90 && pct >= next_pct {
+            std.sys.Stdio.eprintln("gen_huge: progress $next_pct% ($written / $target bytes)")
+            next_pct += 10
+        }
+    }
+    let tail = std.bytes.Bytes.with_capacity(body_remaining + 256)
+    let i: u64 = 0
+    let n = records.len()
+    let more = true
+    while more {
+        let rec = records[i % n]
+        let unit_len = rec.len() + unit.len()
+        if body_remaining >= unit_len + min_rec {
+            tail.push_str(rec)
+            tail.push_str(unit)
+            body_remaining -= unit_len
+            i += 1
+        } else {
+            more = false
+        }
+    }
+    tail.push_str(FINAL_REC)
+    let pad = body_remaining - min_rec
+    let k: u64 = 0
+    while k < pad {
+        tail.push_byte(' ')
+        k += 1
+    }
+    tail.push_str(suffix)
+    std.sys.Fs.write_all(fd, tail.view_of())?
+    written += tail.len()
+    written
+}
+
+fn write_temp(
+    path: str,
+    target: u64,
+    prefix: str,
+    unit: str,
+    suffix: str,
+    records: [str],
+    block: [u8],
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    write_generated(fd, target, prefix, unit, suffix, records, block)?
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        print_usage()
+        return 2
+    }
+    let mode = args[0].clone()
+    if mode == "--help" || mode == "-h" {
+        print_usage()
+        return 0
+    }
+    if mode != "ndjson" && mode != "array" && mode != "deep" {
+        return fail_arg("unknown mode: $mode")
+    }
+
+    let target: u64 = 0
+    let have_target = false
+    let out = ""
+    let have_out = false
+    let depth: u64 = DEFAULT_DEPTH
+    let have_depth = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--bytes" || a == "--gb" || a == "--output" || a == "-o" || a == "--out" || a == "--depth" {
+            i += 1
+            if i >= args.len() { return fail_arg("missing value for $a") }
+            let v = args[i].clone()
+            if a == "--bytes" {
+                if have_target { return fail_arg("target specified more than once") }
+                match parse_bytes(v) {
+                    .Some(n) => {
+                        target = n
+                        have_target = true
+                    }
+                    .None => { return fail_arg("invalid --bytes value: $v") }
+                }
+            } else if a == "--gb" {
+                if have_target { return fail_arg("target specified more than once") }
+                match parse_gb(v) {
+                    .Some(n) => {
+                        target = n
+                        have_target = true
+                    }
+                    .None => { return fail_arg("invalid --gb value: $v (use e.g. 0.1, 1, 20, or 25)") }
+                }
+            } else if a == "--depth" {
+                if have_depth { return fail_arg("depth specified more than once") }
+                match parse_bytes(v) {
+                    .Some(n) => {
+                        depth = n
+                        have_depth = true
+                    }
+                    .None => { return fail_arg("invalid --depth value: $v") }
+                }
+            } else {
+                if have_out { return fail_arg("output specified more than once") }
+                if v.len() == 0 { return fail_arg("empty output path") }
+                out = v
+                have_out = true
+            }
+        } else if a == "--help" || a == "-h" {
+            print_usage()
+            return 0
+        } else {
+            return fail_arg("unknown argument: $a")
+        }
+        i += 1
+    }
+    if !have_target { return fail_arg("missing target (--bytes N or --gb GB)") }
+    if target == 0 || target > MAX_BYTES {
+        return fail_arg("target $target bytes is out of range (1..$MAX_BYTES)")
+    }
+    if !have_out { return fail_arg("missing --output PATH") }
+    if mode == "deep" {
+        if depth < MIN_DEPTH || depth > MAX_DEPTH {
+            return fail_arg("depth $depth out of range ($MIN_DEPTH..$MAX_DEPTH)")
+        }
+    } else if have_depth {
+        return fail_arg("--depth is only valid for deep mode")
+    }
+
+    let prefix = if mode == "deep" { build_deep_prefix(depth) } else if mode == "array" { "[" } else { "" }
+    let unit = if mode == "ndjson" { "\n" } else { ",\n" }
+    let suffix = if mode == "ndjson" { "\n" } else if mode == "array" { "]\n" } else { "]}\n" }
+    let min_target = prefix.len() + FINAL_REC.len() + suffix.len()
+    if target < min_target {
+        return fail_arg("target $target bytes is too small for $mode (minimum $min_target bytes)")
+    }
+
+    let records = build_records()
+    let block = build_block(records.view_of(), unit)
+    let block_view = block.view_of()
+    let rec_view = records.view_of()
+    let (pid, nonce) = std.sys.Fs.temp_seed(out)
+    let tmp = "$out.tmp.$pid.$nonce"
+    let timer = std.time.Timer.start()
+    let extra = if mode == "deep" { " depth=$depth" } else { "" }
+    std.sys.Stdio.eprintln("gen_huge: writing $mode target=$target bytes output=$out$extra")
+    let wrote = match (try write_temp(tmp, target, prefix, unit, suffix, rec_view, block_view)) {
+        .Ok(n) => n
+        .Err(e) => {
+            remove_quiet(tmp)
+            std.sys.Stdio.eprintln("gen_huge: write failed: ${e.kind.message()}: ${e.path}")
+            return 1
+        }
+    }
+    if wrote != target {
+        remove_quiet(tmp)
+        std.sys.Stdio.eprintln("gen_huge: internal size mismatch: wrote $wrote bytes, wanted $target")
+        return 1
+    }
+    match (try std.sys.Fs.rename(tmp, out)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            remove_quiet(tmp)
+            std.sys.Stdio.eprintln("gen_huge: rename failed: ${e.kind.message()}: ${e.path}")
+            return 1
+        }
+    }
+    let ms = timer.elapsed_ms()
+    let denom = if ms == 0 { 1 } else { ms }
+    let mbps10 = target * 10000 / (denom * 1000000)
+    let mbps_whole = mbps10 / 10
+    let mbps_frac = mbps10 % 10
+    std.sys.Stdio.eprintln("gen_huge: done $mode target=$target bytes -> $out in $ms ms ($mbps_whole.$mbps_frac MB/s)")
+    0
+}
