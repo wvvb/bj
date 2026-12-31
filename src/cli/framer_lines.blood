@@ -1,0 +1,228 @@
+namespace bj.cli.framer
+
+/// Lexically completes the active top-level document. The batch boundary is
+/// finalized only after trailing whitespace is absorbed (or at EOF).
+@inline(always)
+@overflow(trap)
+priv fn complete_top_doc(mut f: Framer, doc_end_abs: u64) {
+    if doc_end_abs > f.doc_start_abs && doc_end_abs - f.doc_start_abs > f.cfg.max_single_doc_bytes {
+        f.single_doc_too_large = true
+    }
+    f.pending_docs += 1u64
+    f.after_doc = true
+}
+
+/// Newline stats at an absolute boundary inside the currently scanned block
+/// or scalar byte.
+@inline(always)
+priv fn boundary_stats(f: Framer, boundary_abs: u64) -> (u64, u64, bool) {
+    let width_u64 = f.scan_width.to_u64()
+    if f.scan_width > 0u32 && boundary_abs >= f.scan_abs && boundary_abs <= f.scan_abs + width_u64 {
+        let off = boundary_abs - f.scan_abs
+        let bits: u32 = if off == 0u64 {
+            0u32
+        } else if off >= 32u64 {
+            0xFFFF_FFFFu32
+        } else {
+            (1u32 << off.to_u32()) - 1u32
+        }
+        let pm = f.scan_nl_mask & bits
+        let n = std.u32.popcount(pm).to_u64()
+        if n > 0u64 {
+            let last = f.scan_abs + (31u32 - std.u32.leading_zeros(pm)).to_u64()
+            (f.scan_nl_base + n, last, true)
+        } else {
+            (f.scan_nl_base, f.scan_prev_last, f.scan_prev_has)
+        }
+    } else {
+        (f.nl_count, f.last_nl_abs, f.has_nl)
+    }
+}
+
+/// Closes the trailing-whitespace window at `boundary_abs` and emits a batch
+/// when it reached `target_batch_bytes`. Completed sub-target batches are
+/// remembered so a streaming caller can flush through a newline boundary when
+/// the producer pauses.
+@inline(always)
+priv fn finalize_boundary(mut f: Framer, boundary_abs: u64, at_newline: bool, mut out: Vec<FrameSpan>) {
+    if boundary_abs > f.batch_start_abs
+        && boundary_abs - f.batch_start_abs >= f.cfg.target_batch_bytes {
+        let (bnl, blast, _bhas) = boundary_stats(f, boundary_abs)
+        let span_nl = bnl - f.batch_nl_start
+        out.push(FrameSpan {
+            start: f.batch_start_abs,
+            end: boundary_abs,
+            docs: f.pending_docs,
+            nl_count: span_nl,
+            last_nl_abs: if span_nl > 0u64 { blast } else { 0u64 },
+            has_nl: span_nl > 0u64,
+        })
+        f.batch_start_abs = boundary_abs
+        f.batch_nl_start = bnl
+        f.pending_docs = 0u64
+        f.ready_end_abs = 0u64
+        f.ready_line = false
+    } else if f.pending_docs > 0u64 && boundary_abs > f.batch_start_abs && !f.stopped {
+        let (bnl, blast, bhas) = boundary_stats(f, boundary_abs)
+        f.ready_end_abs = boundary_abs
+        f.ready_nl = bnl
+        f.ready_last_nl = blast
+        f.ready_has_nl = bhas
+        f.ready_line = at_newline
+    }
+    f.after_doc = false
+}
+
+/// Emits a pending sub-target batch only when its last finalized document
+/// ended on a newline (streaming pipe pause flush). Line positions are exact
+/// without future lookahead because the newline is inside the emitted span.
+pub fn Framer.take_ready_line_span(mut f: Framer, mut out: Vec<FrameSpan>) -> bool {
+    if !f.ready_line || f.ready_end_abs <= f.batch_start_abs || f.pending_docs == 0u64 {
+        return false
+    }
+    let span_nl = f.ready_nl - f.batch_nl_start
+    out.push(FrameSpan {
+        start: f.batch_start_abs,
+        end: f.ready_end_abs,
+        docs: f.pending_docs,
+        nl_count: span_nl,
+        last_nl_abs: if span_nl > 0u64 { f.ready_last_nl } else { 0u64 },
+        has_nl: f.ready_has_nl && span_nl > 0u64,
+    })
+    f.batch_start_abs = f.ready_end_abs
+    f.batch_nl_start = f.ready_nl
+    f.pending_docs = 0u64
+    f.ready_end_abs = 0u64
+    f.ready_line = false
+    true
+}
+
+/// Updates newline stats for a byte slice that is counted without framing
+/// (tail after a malformed stop or after framing already stopped).
+priv fn count_nl_slice(mut f: Framer, bytes: [u8], abs_base: u64) {
+    if bytes.len() == 0 {
+        return
+    }
+    let n = std.bytes.count_byte(bytes, '\n')
+    if n > 0 {
+        f.nl_count += n
+        match std.bytes.rfind_byte(bytes, '\n') {
+            .Some(idx) => {
+                f.last_nl_abs = abs_base + idx
+                f.has_nl = true
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Processes one byte in the scalar state machine. Must stay semantically
+/// identical to `process_masks` for chunk-invariance.
+priv fn process_byte(mut f: Framer, b: u8, abs: u64, mut out: Vec<FrameSpan>) {
+    if f.stopped {
+        return
+    }
+    f.scan_abs = abs
+    f.scan_width = 1u32
+    f.scan_nl_mask = if b == '\n' { 1u32 } else { 0u32 }
+    f.scan_nl_base = f.nl_count
+    f.scan_prev_last = f.last_nl_abs
+    f.scan_prev_has = f.has_nl
+    if b == '\n' {
+        f.nl_count += 1u64
+        f.last_nl_abs = abs
+        f.has_nl = true
+    }
+    let consumed = false
+    while !consumed && !f.stopped {
+        if f.after_doc {
+            if is_json_ws_byte(b) {
+                if b == '\n' {
+                    finalize_boundary(mut f, abs + 1u64, true, mut out)
+                }
+                consumed = true
+            } else {
+                finalize_boundary(mut f, abs, false, mut out)
+                // Reprocess this non-whitespace byte as the next value/error.
+            }
+            continue
+        }
+        if f.in_string {
+            if b == '\\' {
+                f.escape_parity = !f.escape_parity
+            } else if b == '"' && !f.escape_parity {
+                f.escape_parity = false
+                f.in_string = false
+                if f.depth == 0u32 {
+                    complete_top_doc(mut f, abs + 1u64)
+                }
+            } else {
+                f.escape_parity = false
+            }
+            consumed = true
+        } else if b == '\\' {
+            f.any_content = true
+            check_active_size(mut f, abs + 1u64)
+            mark_malformed(mut f)
+            consumed = true
+        } else if f.depth > 0u32 {
+            if b == '{' || b == '[' {
+                f.depth += 1u32
+            } else if b == '}' || b == ']' {
+                if f.depth > 0u32 {
+                    f.depth -= 1u32
+                }
+                if f.depth == 0u32 {
+                    f.in_string = false
+                    f.escape_parity = false
+                    complete_top_doc(mut f, abs + 1u64)
+                }
+            } else if b == '"' {
+                f.in_string = true
+                f.escape_parity = false
+            }
+            consumed = true
+        } else if f.primitive {
+            if is_json_ws_byte(b) {
+                f.primitive = false
+                complete_top_doc(mut f, abs)
+            } else if b == '"' || b == '{' || b == '[' {
+                f.primitive = false
+                complete_top_doc(mut f, abs)
+            } else if b == ',' || b == ':' || b == '}' || b == ']' {
+                check_active_size(mut f, abs + 1u64)
+                mark_malformed(mut f)
+                consumed = true
+            } else {
+                consumed = true
+            }
+        } else if is_json_ws_byte(b) {
+            consumed = true
+        } else if b == '"' {
+            f.any_content = true
+            f.in_string = true
+            f.escape_parity = false
+            f.doc_start_abs = abs
+            consumed = true
+        } else if b == '{' || b == '[' {
+            f.any_content = true
+            f.depth = 1u32
+            f.doc_start_abs = abs
+            consumed = true
+        } else if b == ',' || b == ':' || b == '}' || b == ']' {
+            f.any_content = true
+            mark_malformed(mut f)
+            consumed = true
+        } else {
+            f.any_content = true
+            f.primitive = true
+            f.doc_start_abs = abs
+            consumed = true
+        }
+    }
+    f.scan_width = 0u32
+    if !f.stopped {
+        check_active_size(mut f, abs + 1u64)
+    }
+}
+
