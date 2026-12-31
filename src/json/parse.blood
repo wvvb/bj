@@ -410,6 +410,71 @@ pub enum SliceParse {
 /// parser state seeded at `(line, column, offset)`. Heap is reset to its
 /// pre-call mark on NeedMore/anomaly before the canonical retry.
 pub fn Parser.parse_slice_step(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    input: [u8],
+    eof: bool,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SliceParse needs { bj.ffi.decnumber.DecNumber } {
+    let len = input.len()
+    if len == 0 {
+        if eof {
+            return .Eof
+        }
+        return .NeedMore
+    }
+    reset_runtime(mut p)
+    p.flags = 0
+    p.retain_input = false
+    p.finished = eof
+    p.bom = 3
+    p.dead = false
+    p.eof_done = false
+    p.line = line
+    p.column = column
+    p.offset = offset
+    p.head = 0
+    p.waiting_rs = false
+    p.last_ch_was_ws = false
+    p.last_seen = LastSeen.None
+    p.fast_active = false
+    p.fast_depth = 0
+    p.fast_need_key = false
+    p.fast_pending = false
+    p.fast_pending_val = bj.value.Val.Null
+    p.input.clear()
+    let mark = bj.value.Heap.mark(h)
+    let line_start_abs = if offset >= column { offset - column } else { 0 }
+    let fr = fast_parse_plain(mut p, mut h, input, 0, line, line_start_abs, offset, eof, false)
+    if fr.kind == 1 {
+        fast_cleanup_scratch(mut p)
+        return .Value { value: fr.val, consumed: fr.end }
+    }
+    if !eof && (fr.kind == 2 || fr.kind == 3 || fr.kind == 4) {
+        fast_cleanup_scratch(mut p)
+        let now = bj.value.Heap.mark(h)
+        if now != mark {
+            bj.value.Heap.reset_to(mut h, mark)
+        }
+        return .NeedMore
+    }
+    fast_cleanup_scratch(mut p)
+    let now = bj.value.Heap.mark(h)
+    if now != mark {
+        bj.value.Heap.reset_to(mut h, mark)
+    }
+    let in_len = input.len()
+    let prefix: u64 = if in_len > 4096u64 {
+        let hit = std.bytes.find_byte(input, 0, 4096u64, '\n')
+        if hit < 4096u64 {
+            hit + 1u64
+        } else {
+            4096u64
+        }
+    } else {
+        in_len
 @overflow(wrap)
 priv fn stack_pos(p: Parser) -> u64 {
     p.frames.len() + p.key_entries
