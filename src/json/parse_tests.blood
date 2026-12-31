@@ -1941,6 +1941,35 @@ test "parse fast number at helper parity and boundaries" {
             i += 1
         }
 
+        // Every prefix of a fast decimal: never accepts beyond slice end; any
+        // accepted prefix matches a canonical parse of that prefix.
+        let full = std.bytes.of_str("123.45,")
+        let k: u64 = 0
+        while k <= full.len() {
+            let slice = full.view_of()[0..k]
+            let m = bj.value.Heap.mark(h)
+            let r = parse_fast_number_at(mut h, slice, 0)
+            if r.ok {
+                assert r.end > 0u64 && r.end <= k
+                let d = dump_compact(h, r.value)
+                assert d == "1" || d == "12" || d == "123" || d == "123.4" || d == "123.45"
+            } else {
+                assert bj.value.Heap.mark(h) == m
+            }
+            k += 1
+        }
+
+        // Non-zero `at` offset: `end` is absolute and token matching is local.
+        let h2 = bj.value.Heap.new()
+        let buf = std.bytes.of_str("xx 42,yy")
+        let r2 = parse_fast_number_at(mut h2, buf.view_of(), 3)
+        assert r2.ok && r2.end == 5u64
+        assert dump_compact(h2, r2.value) == "42"
+        let r3 = parse_fast_number_at(mut h2, buf.view_of(), 6)
+        assert !r3.ok
+    }
+}
+
 priv fn dump_compact(
     h: bj.value.Heap,
     v: bj.value.Val,
