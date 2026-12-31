@@ -577,24 +577,45 @@ priv fn emit_num_plain(x: f64, mut out: std.bytes.Bytes) {
     }
 }
 
-/// the depth check and the reset closes every scalar/container.
+/// Emits one uncolored value (scalar text or container opening delimiter).
+/// Non-empty containers push a frame for the iterative driver loop.
 @inline
-priv fn emit_value(
+priv fn emit_value_plain(
     h: bj.value.Heap,
     v: bj.value.Val,
-    opts: PrintOptions,
-    color: bool,
-    palette: ColorPalette,
+    ascii_only: bool,
+    sort_keys: bool,
     depth: u64,
     mut out: std.bytes.Bytes,
     mut scratch: DumpScratch,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
-    if color {
-        push_value_color(v, palette, mut out)
-    }
     if depth > MAX_PRINT_DEPTH {
         out.push_bytes(b"<skipped: too deep>")
-        if color {
+        return
+    }
+    match v {
+        .Null => out.push_bytes(b"null"),
+        .False => out.push_bytes(b"false"),
+        .True => out.push_bytes(b"true"),
+        .Num(x) => emit_num_plain(x, mut out),
+        .Dec(_) => bj.value.format_number(h, v, mut out)?,
+        .Str(_) => dump_string_value(h, v, ascii_only, mut out),
+        .Arr(_) => {
+            let len = bj.value.array_len(h, v) ?? 0
+            if len == 0 {
+                out.push_bytes(b"[]")
+                return
+            }
+            out.push_byte('[')
+            scratch.frames.push(DumpFrame {
+                kind: .Array,
+                val: v,
+                len,
+                idx: 0,
+                depth,
+                sorted: false,
+                key_base: 0,
+            })
             push_reset(mut out)
         }
         return
