@@ -1603,9 +1603,70 @@ priv fn framer_main(
                                                         mut lspans,
                                                         mut sspans,
                                                     )
+                                                }
+                                            }
+                                            if aborted {
+                                                running = false
+                                            }
+                                        }
+                                    }
+                                    .Err(e) => {
+                                        st.stdin_err = .Some(bj.cli.app.io_reason(e.kind))
+                                        if st.sent_batches == 0 {
+                                            framer_send_fallback(mut st, result_sink)
+                                        } else {
+                                            let line = "jq: error: ${bj.cli.app.io_reason(e.kind)}"
+                                            framer_send_io_error(result_sink, credit_rx, stop, st.seq, line)
+                                        }
+                                        aborted = true
+                                        running = false
+                                    }
+                                }
                             } else {
-                                // Mid-file read failure after batches were sent
-                                // cannot replay output; stop with the bytes read.
+                                running = false
+                            }
+                        }
+                    }
+                } else {
+                    // Direct stdin (<file, gas, or MemFs/Capture)
+                    let running = true
+                    while running && !aborted {
+                        if stop.load(std.sync.Ordering.Relaxed) {
+                            aborted = true
+                            running = false
+                        } else {
+                            let before = st.pending.len()
+                            let max_read = if read_chunk > READ_CHUNK_BYTES { read_chunk } else { READ_CHUNK_BYTES }
+                            match (try std.sys.Stdio.read_in_max(mut st.pending, max_read)) {
+                                .Ok(n) => {
+                                    if n == 0 {
+                                        st.stdin_consumed_eof = true
+                                        st.stdin_eof = true
+                                        running = false
+                                    } else {
+                                        let base = st.total_read
+                                        st.note_stdin_read(n)
+                                        let chunk = std.bytes.Bytes.with_capacity(n)
+                                        {
+                                            let view = st.pending.view_of()
+                                            chunk.push_bytes(view[before..before + n])
+                                        }
+                                        let got = chunk.view_of()
+                                        aborted = feed_framer_bytes(
+                                            mut st,
+                                            got,
+                                            base,
+                                            result_sink,
+                                            work_sink,
+                                            credit_rx,
+                                            stop,
+                                            mut spans,
+                                            mut lspans,
+                                            mut sspans,
+                                        )
+                                        if aborted {
+                                            running = false
+                                        }
                                 eof = true
                             }
                         }
