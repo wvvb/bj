@@ -632,3 +632,40 @@ priv fn build_compile_args(
     }
     let cargs = bj.jq.compile.CompileArgs.new()
     let bi: u64 = 0
+    while bi < final_names.len() {
+        cargs.set_named(final_names[bi].clone(), final_slots[bi])
+        bi += 1
+    }
+    cargs
+}
+
+pub fn compile_program(
+    filter: [u8],
+    filename: [u8],
+    config_json: [u8],
+) -> CompileOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let filter_text = std.text.from_utf8_lossy(filter)
+    if str_has_nul(filter_text) {
+        return CompileOutcome {
+            status: STATUS_INVALID_ARGUMENT,
+            program: 0,
+            err: error_bytes("jq: program file contains NUL bytes\n"),
+        }
+    }
+    let fname_lossy = std.text.from_utf8_lossy(filename)
+    let fname = if fname_lossy.len() == 0 { "<top-level>" } else { fname_lossy }
+
+    let config_heap = bj.value.Heap.new()
+    let config = match (parse_compile_config(config_json, mut config_heap)) {
+        .Ok(c) => c,
+        .Err(detail) => {
+            return CompileOutcome {
+                status: STATUS_INVALID_ARGUMENT,
+                program: 0,
+                err: error_bytes("libbj: invalid compile config: ${detail}\n"),
+            }
+        }
