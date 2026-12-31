@@ -1484,29 +1484,26 @@ priv fn process_block16(mut f: Framer, data: [u8], at: u64, abs_base: u64, mut o
     }
     let open_raw: u32 = ((v == std.simd.u8x16.splat('{')) | (v == std.simd.u8x16.splat('['))).bitmask()
     let close_raw: u32 = ((v == std.simd.u8x16.splat('}')) | (v == std.simd.u8x16.splat(']'))).bitmask()
-    if f.depth > 0u32 && !f.in_string && quote_raw == 0u32 && bs_raw == 0u32
+    if f.depth > 0u32 && !base_in && quote_raw == 0u32 && bs_raw == 0u32
         && open_raw == 0u32 && close_raw == 0u32 {
         f.scan_width = 0u32
         check_active_size(mut f, abs_base + 16u32.to_u64())
         return
     }
+    let bc = classify_block(
+        quote_raw, raw_bs, esc, open_raw, close_raw, width_mask, base_in,
+    )
     if f.depth > 0u32 {
-        if try_depth_block(mut f, quote_raw, bs_raw, open_raw, close_raw, 16u32, 0xFFFFu32, abs_base) {
-            return
-        }
-    } else if f.in_string && !f.after_doc && !f.primitive {
-        let raw_bs = bs_raw & 0xFFFFu32
-        let esc = escape_mask(raw_bs, f.escape_parity, 16u32)
-        let unesc = (quote_raw & 0xFFFFu32) & ~esc.escaped
-        if unesc == 0u32 {
-            f.escape_parity = esc.carry
-            check_active_size(mut f, abs_base + 16u64)
+        if try_depth_block(mut f, bc, 16u32, abs_base) {
             return
         }
     }
-    let colon_raw: u32 = (v == std.simd.u8x16.splat(':')).bitmask()
-    let comma_raw: u32 = (v == std.simd.u8x16.splat(',')).bitmask()
-    let ws_raw: u32 = ((v == std.simd.u8x16.splat(' ')) | (v == std.simd.u8x16.splat('\t')) | (v == std.simd.u8x16.splat('\r')) | (v == std.simd.u8x16.splat('\n'))).bitmask()
+    let other_raw: u32 = ((v == std.simd.u8x16.splat(':'))
+        | (v == std.simd.u8x16.splat(','))).bitmask()
+    let ws_raw: u32 = ((v == std.simd.u8x16.splat(' '))
+        | (v == std.simd.u8x16.splat('\t'))
+        | (v == std.simd.u8x16.splat('\r'))
+        | nl_vec).bitmask()
     f.scan_abs = abs_base
     f.scan_width = 16u32
     f.scan_nl_mask = nl_raw & 0xFFFFu32
@@ -1515,13 +1512,12 @@ priv fn process_block16(mut f: Framer, data: [u8], at: u64, abs_base: u64, mut o
     f.scan_prev_has = base_has
     process_masks(
         mut f,
+        bc,
         quote_raw,
-        bs_raw,
         open_raw,
         close_raw,
         ws_raw,
-        colon_raw,
-        comma_raw,
+        other_raw,
         nl_raw,
         16u32,
         0xFFFFu32,
@@ -1587,8 +1583,7 @@ pub fn Framer.feed(mut f: Framer, bytes: [u8], base_abs: u64, mut out: Vec<Frame
     }
     let i: u64 = scan_from
     while i + 32u64 <= len && !f.stopped {
-        process_block32(mut f, bytes, i, base_abs + i, mut out)
-        i += 32u64
+        i += process_block32(mut f, bytes, i, base_abs + i, mut out)
     }
     while i + 16u64 <= len && !f.stopped {
         process_block16(mut f, bytes, i, base_abs + i, mut out)
