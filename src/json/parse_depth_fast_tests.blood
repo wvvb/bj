@@ -1,0 +1,417 @@
+namespace bj.json
+
+priv fn pdt_arrays_json(n: u64, leaf: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n * 2u64 + leaf.len())
+    let i: u64 = 0
+    while i < n {
+        b.push_byte('[')
+        i += 1
+    }
+    b.push_bytes(leaf)
+    i = 0
+    while i < n {
+        b.push_byte(']')
+        i += 1
+    }
+    b
+}
+
+priv fn pdt_objects_json(n: u64, key: [u8], leaf: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n * (5u64 + key.len()) + leaf.len())
+    let i: u64 = 0
+    while i < n {
+        b.push_byte('{')
+        b.push_byte('"')
+        b.push_bytes(key)
+        b.push_byte('"')
+        b.push_byte(':')
+        i += 1
+    }
+    b.push_bytes(leaf)
+    i = 0
+    while i < n {
+        b.push_byte('}')
+        i += 1
+    }
+    b
+}
+
+priv fn pdt_parse_deep(
+    mut h: bj.value.Heap,
+    input: [u8],
+) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    p.feed(input)
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn pdt_descend_arrays(h: bj.value.Heap, v: bj.value.Val, depth: u64) -> bj.value.Val {
+    let cur = v
+    let i: u64 = 0
+    while i < depth {
+        if (bj.value.array_len(h, cur) ?? 0u64) != 1u64 {
+            return bj.value.Val.Null
+        }
+        cur = bj.value.array_get(h, cur, 0) ?? bj.value.Val.Null
+        i += 1
+    }
+    cur
+}
+
+priv fn pdt_chunked_error(
+    mut h: bj.value.Heap,
+    input: [u8],
+    chunk: u64,
+) -> ParseError needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    let at: u64 = 0
+    let err = ParseError {
+        message: "NONE", line: 0, column: 0, offset: 0,
+        at_eof: false, has_position: false, resync: false,
+    }
+    let done = false
+    while at < input.len() && !done {
+        let rem = input.len() - at
+        let take = if rem < chunk { rem } else { chunk }
+        p.feed(input[at..at + take])
+        at += take
+        match p.next(mut h) {
+            .Error(e) => {
+                err = e
+                done = true
+            }
+            .NeedMore => {}
+            _ => {}
+        }
+    }
+    err
+}
+
+priv fn pdt_descend_objects(
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    depth: u64,
+    key: [u8],
+) -> bj.value.Val {
+    let cur = v
+    let i: u64 = 0
+    while i < depth {
+        if (bj.value.object_len(h, cur) ?? 0u64) != 1u64 {
+            return bj.value.Val.Null
+        }
+        cur = bj.value.object_get_bytes(h, cur, key) ?? bj.value.Val.Null
+        i += 1
+    }
+    cur
+}
+
+test "parser fast path parses deep arrays and objects past 64" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let depths: Vec<u64> = [65, 1000, 10000]
+        for depth in depths {
+            let inp = pdt_arrays_json(depth, b"0")
+            let v = pdt_parse_deep(mut h, inp.view_of())
+            let leaf = pdt_descend_arrays(h, v, depth)
+            assert dump_compact(h, leaf) == "0"
+        }
+
+        let obj_in = pdt_objects_json(5000, b"n", b"true")
+        let ov = pdt_parse_deep(mut h, obj_in.view_of())
+        let oleaf = pdt_descend_objects(h, ov, 5000, b"n")
+        assert dump_compact(h, oleaf) == "true"
+    }
+}
+
+test "parser fast path depth limit matches jq stack counting" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+
+        let arr_over = pdt_arrays_json(10001, b"0")
+        let e1 = pt_error_for(mut h, arr_over.view_of())
+        assert e1.message == "Exceeds depth limit for parsing"
+        assert e1.jq_message() == "Exceeds depth limit for parsing at line 1, column 10001"
+        assert e1.line == 1 && e1.column == 10001 && e1.offset == 10001
+        assert !e1.at_eof && e1.has_position
+
+        let obj_over = pdt_objects_json(5001, b"n", b"0")
+        let e2 = pt_error_for(mut h, obj_over.view_of())
+        assert e2.message == "Exceeds depth limit for parsing"
+        assert e2.jq_message() == "Exceeds depth limit for parsing at line 1, column 25001"
+        assert e2.line == 1 && e2.column == 25001 && e2.offset == 25001
+        assert !e2.at_eof && e2.has_position
+
+        // Chunked feeding (including one byte at a time across the threshold)
+        // reports the same error and never falsely rejects the legal depth.
+        let arr_expect = b"ERR:Exceeds depth limit for parsing at line 1, column 10001\n"
+        assert pt_chunked_run(mut h, arr_over.view_of(), 0, 7)?.view_of() == arr_expect
+        assert pt_chunked_run(mut h, arr_over.view_of(), 0, 1)?.view_of() == arr_expect
+        for chunk in [7u64, 1u64] {
+            let ce = pdt_chunked_error(mut h, arr_over.view_of(), chunk)
+            assert ce.message == "Exceeds depth limit for parsing"
+            assert ce.line == 1 && ce.column == 10001 && ce.offset == 10001
+            assert !ce.at_eof && ce.has_position
+        }
+        let obj_expect = b"ERR:Exceeds depth limit for parsing at line 1, column 25001\n"
+        assert pt_chunked_run(mut h, obj_over.view_of(), 0, 7)?.view_of() == obj_expect
+        let oe = pdt_chunked_error(mut h, obj_over.view_of(), 7)
+        assert oe.message == "Exceeds depth limit for parsing"
+        assert oe.line == 1 && oe.column == 25001 && oe.offset == 25001
+        assert !oe.at_eof && oe.has_position
+
+        let arr_ok = pdt_arrays_json(10000, b"0")
+        let arr_out = std.bytes.Bytes.new()
+        arr_out.push_bytes(arr_ok.view_of())
+        arr_out.push_byte('\n')
+        assert pt_chunked_run(mut h, arr_ok.view_of(), 0, 7)?.view_of() == arr_out.view_of()
+
+        let obj_ok = pdt_objects_json(5000, b"n", b"true")
+        let obj_out = std.bytes.Bytes.new()
+        obj_out.push_bytes(obj_ok.view_of())
+        obj_out.push_byte('\n')
+        assert pt_chunked_run(mut h, obj_ok.view_of(), 0, 7)?.view_of() == obj_out.view_of()
+    }
+}
+
+test "parser deep fast slice fallbacks match and clean state" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let arr_over = pdt_arrays_json(10001, b"0")
+        let obj_over = pdt_objects_json(5001, b"n", b"0")
+        let arr_1000 = pdt_arrays_json(1000, b"0")
+
+        match parse_one_fast(mut h, arr_over.view_of(), true) {
+            .Error(e) => {
+                assert e.message == "Exceeds depth limit for parsing"
+                assert e.line == 1 && e.column == 10001 && e.offset == 10001
+                assert !e.at_eof
+            }
+            _ => assert false,
+        }
+        match parse_one_fast(mut h, obj_over.view_of(), false) {
+            .Error(e) => {
+                assert e.message == "Exceeds depth limit for parsing"
+                assert e.line == 1 && e.column == 25001 && e.offset == 25001
+                assert !e.at_eof
+            }
+            _ => assert false,
+        }
+        match parse_one_fast(mut h, arr_1000.view_of(), true) {
+            .Value(v) => {
+                let leaf = pdt_descend_arrays(h, v, 1000)
+                assert dump_compact(h, leaf) == "0"
+            }
+            _ => assert false,
+        }
+        match parse_one_fast(mut h, b"{\"ok\":[1,2]}", true) {
+            .Value(v) => assert dump_compact(h, v) == "{\"ok\":[1,2]}",
+            _ => assert false,
+        }
+
+        let ps = Parser.new()
+        match Parser.parse_slice_step(mut ps, mut h, arr_over.view_of(), true, 1, 0, 0) {
+            .Error(e) => {
+                assert e.message == "Exceeds depth limit for parsing"
+                assert e.line == 1 && e.column == 10001 && e.offset == 10001 && !e.at_eof
+            }
+            _ => assert false,
+        }
+        match Parser.parse_slice_step(mut ps, mut h, b"{\"ok\":[1,2]}", true, 1, 0, 0) {
+            .Value { value, consumed } => {
+                assert consumed == 12u64
+                assert dump_compact(h, value) == "{\"ok\":[1,2]}"
+            }
+            _ => assert false,
+        }
+        assert Parser.is_clean(ps)
+
+        let pns = Parser.new()
+        match pns.next_from_slice(mut h, arr_over.view_of(), true) {
+            .Error(e) => {
+                assert e.message == "Exceeds depth limit for parsing"
+                assert e.line == 1 && e.column == 10001 && e.offset == 10001 && !e.at_eof
+            }
+            _ => assert false,
+        }
+
+        let pns2 = Parser.new()
+        match pns2.next_from_slice(mut h, arr_1000.view_of(), false) {
+            .Value(v) => {
+                let leaf = pdt_descend_arrays(h, v, 1000)
+                assert dump_compact(h, leaf) == "0"
+            }
+            _ => assert false,
+        }
+        assert Parser.is_clean(pns2)
+        match pns2.next_from_slice(mut h, b"{\"ok\":[1,2]}", true) {
+            .Value(v) => assert dump_compact(h, v) == "{\"ok\":[1,2]}",
+            _ => assert false,
+        }
+        assert Parser.is_clean(pns2)
+
+        let prec = Parser.new_with_flags(bj.json.PARSE_RECOVER)
+        match prec.next_from_slice(mut h, arr_over.view_of(), false) {
+            .Error(e) => {
+                assert e.message == "Exceeds depth limit for parsing"
+                assert e.column == 10001 && e.offset == 10001
+            }
+            _ => assert false,
+        }
+        match prec.next_from_slice(mut h, b"{\"ok\":[1,2]}", true) {
+            .Value(v) => assert dump_compact(h, v) == "{\"ok\":[1,2]}",
+            _ => assert false,
+        }
+        assert Parser.is_clean(prec)
+
+        let pns3 = Parser.new()
+        match pns3.next_from_slice(mut h, obj_over.view_of(), true) {
+            .Error(e) => {
+                assert e.message == "Exceeds depth limit for parsing"
+                assert e.line == 1 && e.column == 25001 && e.offset == 25001 && !e.at_eof
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "parser fast path mixed container key entries match depth counting" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+
+        // 3333 alternating array/object levels hold 3 stack entries each
+        // (array frame, object frame, pending key); a final [0] reaches the
+        // 10000-entry limit exactly and must still parse.
+        let valid = std.bytes.Bytes.with_capacity(3333u64 * 8u64 + 8u64)
+        let i: u64 = 0
+        while i < 3333 {
+            valid.push_bytes(b"[{\"a\":")
+            i += 1
+        }
+        valid.push_bytes(b"[0]")
+        i = 0
+        while i < 3333 {
+            valid.push_bytes(b"}]")
+            i += 1
+        }
+        let v = pdt_parse_deep(mut h, valid.view_of())
+        let cur = v
+        i = 0
+        while i < 3333 {
+            assert (bj.value.array_len(h, cur) ?? 0u64) == 1u64
+            let obj = bj.value.array_get(h, cur, 0) ?? bj.value.Val.Null
+            assert (bj.value.object_len(h, obj) ?? 0u64) == 1u64
+            cur = bj.value.object_get_bytes(h, obj, b"a") ?? bj.value.Val.Null
+            i += 1
+        }
+        assert (bj.value.array_len(h, cur) ?? 0u64) == 1u64
+        let leaf = bj.value.array_get(h, cur, 0) ?? bj.value.Val.Null
+        assert dump_compact(h, leaf) == "0"
+
+        // One more '[' fills the stack (all pending keys counted); the next
+        // '{' must fail at the same column/offset as jq's slow parser.
+        let bad = std.bytes.Bytes.with_capacity(3333u64 * 6u64 + 2u64)
+        i = 0
+        while i < 3333 {
+            bad.push_bytes(b"[{\"a\":")
+            i += 1
+        }
+        bad.push_bytes(b"[{")
+        let e = pt_error_for(mut h, bad.view_of())
+        assert e.message == "Exceeds depth limit for parsing"
+        assert e.jq_message() == "Exceeds depth limit for parsing at line 1, column 20000"
+        assert e.line == 1 && e.column == 20000 && e.offset == 20000 && !e.at_eof
+        assert pt_chunked_run(mut h, bad.view_of(), 0, 7)?.view_of() ==
+            b"ERR:Exceeds depth limit for parsing at line 1, column 20000\n"
+
+        // Consumed key entries are decremented at ',' as well: a 3-key object
+        // nested near the limit must parse (missing decrements would reject).
+        let two = std.bytes.Bytes.with_capacity(4998u64 * 5u64 + 64u64)
+        i = 0
+        while i < 4998 {
+            two.push_bytes(b"{\"a\":")
+            i += 1
+        }
+        two.push_bytes(b"{\"b\":0,\"c\":1,\"d\":[0]}")
+        i = 0
+        while i < 4998 {
+            two.push_byte('}')
+            i += 1
+        }
+        let tv = pdt_parse_deep(mut h, two.view_of())
+        let tcur = tv
+        i = 0
+        while i < 4998 {
+            assert (bj.value.object_len(h, tcur) ?? 0u64) == 1u64
+            tcur = bj.value.object_get_bytes(h, tcur, b"a") ?? bj.value.Val.Null
+            i += 1
+        }
+        assert (bj.value.object_len(h, tcur) ?? 0u64) == 3u64
+        assert dump_compact(h, bj.value.object_get_bytes(h, tcur, b"b") ?? bj.value.Val.Null) == "0"
+        assert dump_compact(h, bj.value.object_get_bytes(h, tcur, b"c") ?? bj.value.Val.Null) == "1"
+        let dv = bj.value.object_get_bytes(h, tcur, b"d") ?? bj.value.Val.Null
+        assert (bj.value.array_len(h, dv) ?? 0u64) == 1u64
+        let dl = bj.value.array_get(h, dv, 0) ?? bj.value.Val.Null
+        assert dump_compact(h, dl) == "0"
+    }
+}
+
+test "parser fast path resumes deep chunked state and cleans up" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+
+        // Byte-at-a-time deep object parse exercises key/colon splits,
+        // rewind, paused pending values, and persisted key entries.
+        let inp = pdt_objects_json(120, b"n", b"0")
+        let p = Parser.new()
+        let data = inp.view_of()
+        let pos: u64 = 0
+        let got = bj.value.Val.Null
+        let done = false
+        while pos < data.len() {
+            p.feed(data[pos..pos + 1])
+            pos += 1
+            if !done {
+                match p.next(mut h) {
+                    .Value(v) => {
+                        got = v
+                        done = true
+                    }
+                    .NeedMore => assert !Parser.is_clean(p),
+                    .Error(_) => assert false,
+                    .Eof => assert false,
+                }
+            }
+        }
+        assert done
+        let leaf = pdt_descend_objects(h, got, 120, b"n")
+        assert dump_compact(h, leaf) == "0"
+        assert Parser.is_clean(p)
+
+        // The same parser parses the next value cleanly after the deep one.
+        p.feed(b"{\"ok\":[1,2]}")
+        match p.next(mut h) {
+            .Value(v) => assert dump_compact(h, v) == "{\"ok\":[1,2]}",
+            _ => assert false,
+        }
+        assert Parser.is_clean(p)
+
+        // Pause right after key+colon keeps the pending key entry across
+        // NeedMore and resumes into a container value.
+        let p2 = Parser.new()
+        p2.feed(b"{\"a\":")
+        match p2.next(mut h) {
+            .NeedMore => assert !Parser.is_clean(p2),
+            _ => assert false,
+        }
+        p2.feed(b"[1,2]}")
+        match p2.next(mut h) {
+            .Value(v) => assert dump_compact(h, v) == "{\"a\":[1,2]}",
+            _ => assert false,
+        }
+        assert Parser.is_clean(p2)
+    }
+}
