@@ -1,0 +1,157 @@
+namespace bj.jq.regex
+
+/// Finds `needle` in `hay` at or after `from`, returning an absolute offset or
+/// `None` when absent. Caller guarantees `needle.len() > 0`.
+priv fn literal_find(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0 || from >= hn || nn > hn - from {
+        return .None
+    }
+    let at = std.bytes.find(hay, from, hn, needle)
+    if at >= hn {
+        .None
+    } else {
+        .Some(at)
+    }
+}
+
+/// Literal constant-replacement path for jq `sub`/`gsub` when the pattern has
+/// no regex metacharacters and modifiers are only global `g`. `None` means
+/// "not applicable" (non-string input, empty pattern), so the caller falls
+/// back to the canonical VM. Returned bytes remain valid UTF-8 because a
+/// valid UTF-8 literal pattern only matches at codepoint boundaries.
+pub fn literal_replace(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    pattern: [u8],
+    replacement: [u8],
+    global: bool,
+) -> Option<bj.value.Val> {
+    if bj.value.kind(input) != .String || pattern.len() == 0 {
+        return .None
+    }
+    let src = bj.value.string_bytes(h, input) ?? b""
+    let sn = src.len()
+    let pn = pattern.len()
+    let first = match literal_find(src, 0, pattern) {
+        .Some(x) => x,
+        .None => return .Some(input),
+    }
+    let out = std.bytes.Bytes.with_capacity(sn + replacement.len())
+    if !global {
+        if first > 0 {
+            out.push_bytes(src[0..first])
+        }
+        out.push_bytes(replacement)
+        let tail = first + pn
+        if tail < sn {
+            out.push_bytes(src[tail..sn])
+        }
+        return .Some(bj.value.string_from_valid_utf8(mut h, out.view_of()))
+    }
+    let cursor: u64 = 0
+    let scan: u64 = 0
+    let scanning = true
+    while scanning {
+        let pos = match literal_find(src, scan, pattern) {
+            .Some(x) => x,
+            .None => {
+                scanning = false
+                0
+            }
+        }
+        if scanning {
+            if pos > cursor {
+                out.push_bytes(src[cursor..pos])
+            }
+            out.push_bytes(replacement)
+            cursor = pos + pn
+            scan = cursor
+            if scan >= sn {
+                scanning = false
+            }
+        }
+    }
+    if cursor < sn {
+        out.push_bytes(src[cursor..sn])
+    }
+    .Some(bj.value.string_from_valid_utf8(mut h, out.view_of()))
+}
+
+/// General constant-replacement path for jq `sub`/`gsub` backed by the
+/// Oniguruma cache. `flags` uses jq's `g/i/x/m/s/p/l/n` modifier mapping and
+/// `global` is the caller-resolved global flag (gsub always sets it). The jq
+/// `sub` replacement is inserted verbatim: no `$1` or backslash expansion.
+/// `None` means "fall back to the canonical VM" for non-string input, an empty
+/// pattern, invalid flags/pattern, a search error, or any zero-width match
+/// (jq's zero-width advancement is handled canonically).
+pub fn replace_regex(
+    mut h: bj.value.Heap,
+    mut cache: RegexCache,
+    input: bj.value.Val,
+    pattern: [u8],
+    flags: [u8],
+    replacement: [u8],
+    global: bool,
+) -> Option<bj.value.Val> needs { bj.ffi.onig.Onig } {
+    if bj.value.kind(input) != .String || pattern.len() == 0 {
+        return .None
+    }
+    let opts = match parse_flag_bytes(flags) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let slot = match ensure_regex_bytes(mut cache, pattern, opts.options) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let regex_ptr = cache.entries[slot].regex
+    if !cache.region_ready {
+        bj.ffi.onig.Onig.bj_onig_region_init(mut cache.rg)
+        cache.region_ready = true
+    }
+    let src = bj.value.string_bytes(h, input) ?? b""
+    let sn = src.len()
+    let is_global = global || opts.global
+    let out = std.bytes.Bytes.new()
+    let replaced = false
+    let prev: u64 = 0
+    let start: u64 = 0
+    let scanning = true
+    while scanning {
+        let pos = bj.ffi.onig.Onig.bj_onig_search(regex_ptr, src, start, mut cache.rg)
+        if pos == -1 {
+            scanning = false
+        } else if pos < 0 {
+            return .None
+        } else {
+            let beg_i = bj.ffi.onig.Onig.bj_onig_region_beg(cache.rg, 0)
+            let end_i = bj.ffi.onig.Onig.bj_onig_region_end(cache.rg, 0)
+            if beg_i < 0 || end_i < 0 {
+                return .None
+            }
+            let beg = beg_i.to_u64()
+            let end = end_i.to_u64()
+            if beg == end || beg < prev || end < beg || end > sn {
+                return .None
+            }
+            out.push_bytes(src[prev..beg])
+            out.push_bytes(replacement)
+            replaced = true
+            prev = end
+            if !is_global {
+                scanning = false
+            } else {
+                start = end
+            }
+        }
+    }
+    if !replaced {
+        return .Some(input)
+    }
+    if prev < sn {
+        out.push_bytes(src[prev..sn])
+    }
+    .Some(bj.value.string_from_valid_utf8(mut h, out.view_of()))
+}
