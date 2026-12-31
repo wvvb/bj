@@ -39,3 +39,44 @@ static void fail_at(const char *file, int line, const char *what) {
 
 #define CHECK(cond)                                                            \
     do {                                                                       \
+        if (!(cond))                                                           \
+            fail_at(__FILE__, __LINE__, #cond);                                \
+    } while (0)
+
+#define CHECK_INT(got, want)                                                   \
+    do {                                                                       \
+        long long g_ = (long long)(got);                                       \
+        long long w_ = (long long)(want);                                      \
+        if (g_ != w_)                                                          \
+            fail_msg(__FILE__, __LINE__, "%s = %lld, want %lld", #got, g_, w_);\
+    } while (0)
+
+static void check_bytes(const char *file, int line, const char *label,
+                        const void *got, size_t got_len,
+                        const void *want, size_t want_len) {
+    const uint8_t *g = (const uint8_t *)got;
+    const uint8_t *w = (const uint8_t *)want;
+    if (got_len == want_len &&
+        (want_len == 0 || memcmp(g, w, want_len) == 0)) {
+        return;
+    }
+    failures++;
+    fprintf(stderr,
+            "FAIL %s:%d: %s bytes mismatch: got_len=%zu want_len=%zu\n",
+            file, line, label, got_len, want_len);
+    size_t show = got_len < 96 ? got_len : 96;
+    fprintf(stderr, "  got :");
+    for (size_t i = 0; i < show; i++)
+        fprintf(stderr, " %02x", g[i]);
+    if (got_len > show)
+        fprintf(stderr, " ...");
+    fputc('\n', stderr);
+    show = want_len < 96 ? want_len : 96;
+    fprintf(stderr, "  want:");
+    for (size_t i = 0; i < show; i++)
+        fprintf(stderr, " %02x", w[i]);
+    if (want_len > show)
+        fprintf(stderr, " ...");
+    fputc('\n', stderr);
+}
+
