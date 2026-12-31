@@ -651,3 +651,38 @@ test "gc vm fast plan active does not collect and fallback replays correctly" {
         std.sys.Stdio.Null,
     } {
         let c = gcv_compile("map(. + 1)")
+        assert c.is_ok()
+        let vm = Vm.new(move c.program)
+        assert vm.has_fast_plan()
+        let heap = bj.value.Heap.new()
+        let _mark = vm.pin_constants(mut heap)
+        vm.set_gc_threshold(1)
+        vm.set_gc_enabled(true)
+        let input_v = gcv_parse(mut heap, "[1,2,3,4,5]")
+        vm.start(input_v)
+        assert vm.fast_plan_active()
+        let io = bj.jq.native.IoState.none()
+        let out = ""
+        let running = true
+        while running {
+            match vm.next(mut heap, mut io) {
+                .Value(v) => {
+                    if out.len() > 0 {
+                        out.push(";")
+                    }
+                    out.push(gcv_dump(heap, v))
+                }
+                .Done => running = false,
+                _ => {
+                    out.push("ERR")
+                    running = false
+                }
+            }
+        }
+        assert out == "[2,3,4,5,6]"
+        // FastPlan evaluation does not enter the canonical dispatch loop, so
+        // no GC safepoint runs while FastState handles are active.
+        assert vm.gc_collection_count() == 0u64
+        vm.clear_regex_cache()
+    }
+}
