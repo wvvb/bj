@@ -3827,21 +3827,72 @@ priv fn eval_expr(
     mut heap: bj.value.Heap,
     consts: bj.jq.ops.ConstPool,
     id: u32,
+    input: bj.value.Val,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let e = match plan.exprs.get_cloned(id.to_u64()) {
         .Some(x) => x,
-        .None => return .None,
+        .None => return .Fallback,
     }
-    // Sequence: map(f) | add
-    if c1.next < ret && code_at(p, fid, c1.next) == OP_CALL_JQ {
-        let c2 = match decode_call_at(p, fid, c1.next) {
-            .Some(x) => x,
-            .None => return .None,
-        }
-        if c2.next == ret && c1.nargs == 1 && c2.nargs == 0 {
-            let map_f = match c1.callee {
-                .Func(x) => x,
-                .Param { .. } => return .None,
+    match e {
+        .Identity => .One(input),
+        .Const { slot } => match materialize_const(mut s, mut heap, consts, slot) {
+            .Some(v) => .One(v),
+            .None => .Fallback,
+        },
+        .FieldStr { base, slot, opt } => {
+            let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
+            match bout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(bv) => {
+                    let cit = match consts.const_val(slot) {
+                        .Some(v) => v,
+                        .None => return .Fallback,
+                    };
+                    if bj.value.kind(cit) != .String {
+                        return .Fallback
+                    }
+                    let bk = bj.value.kind(bv)
+                    if bk == .Object {
+                        let kb = bj.value.string_bytes(consts.heap, cit) ?? b""
+                        match bj.value.object_get_bytes(heap, bv, kb) {
+                            .Some(v) => .One(v),
+                            .None => .One(bj.value.Val.Null),
+                        }
+                    } else if bk == .Null {
+                        .One(bj.value.Val.Null)
+                    } else {
+                        let kv = match materialize_const(mut s, mut heap, consts, slot) {
+                            .Some(v) => v,
+                            .None => return .Fallback,
+                        }
+                        match bj.jq.vops.jv_get(mut heap, bv, kv) {
+                            .Ok(v) => .One(v),
+                            .Err(msg) => if opt {
+                                .Zero
+                            } else {
+                                error_from_str(mut heap, msg)
+                            },
+                        }
+                    }
+                }
             }
-            if !validate_map_func(p, map_f) {
+        }
+        .FieldIdx { base, idx, opt } => {
+            // Key expression is evaluated first (matching canonical bytecode
+            // error order), then the base; both see the same input.
+            let kout = eval_expr(plan, mut s, mut heap, consts, idx, input)
+            match kout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(kv) => {
+                    let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
+                    match bout {
+                        .Fallback => .Fallback,
+                        .Err(x) => .Err(x),
+                        .Zero => .Zero,
                 return .None
             }
             if (c1.arg0_raw & 0x1000) == 0 {
