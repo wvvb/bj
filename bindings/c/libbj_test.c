@@ -536,3 +536,44 @@ static void test_compile_config_and_errors(void) {
             EXPECT_OK(p, "null\n", &compact, "[42,1,\"/prog\",\"/jq\"]\n");
             CHECK_INT(bj_program_free(p), BJ_OK);
             (void)unlink(modpath);
+            (void)rmdir(dir);
+        }
+    }
+
+    /* Exact compile error text and buffer protocol. */
+    {
+        const char *err_if =
+            "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 11:\n"
+            "    if . then 1\n"
+            "              ^\n"
+            "jq: error: Possibly unterminated 'if' statement at <top-level>, line 1, column 1:\n"
+            "    if . then 1\n"
+            "    ^^^^^^^^^^^\n"
+            "jq: 2 compile errors\n";
+        const char *err_plus =
+            "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 3:\n"
+            "    1 +\n"
+            "      ^\n"
+            "jq: 1 compile error\n";
+        const char *filter_if = "if . then 1";
+        const char *filter_plus = "1 +";
+
+        bj_program_t prog = 12345;
+        uint64_t elen = 999;
+        uint8_t full[4096];
+        memset(full, 0, sizeof full);
+        int rc = compile_raw(filter_if, strlen(filter_if), NULL, 0, NULL, 0,
+                             &prog, full, sizeof full, &elen);
+        CHECK_INT(rc, BJ_ERR_COMPILE);
+        CHECK(prog == 0);
+        CHECK_INT(elen, strlen(err_if));
+        check_bytes(__FILE__, __LINE__, "compile err", full, (size_t)elen,
+                    err_if, strlen(err_if));
+
+        prog = 12345;
+        elen = 999;
+        rc = compile_raw(filter_plus, strlen(filter_plus), NULL, 0, NULL, 0,
+                         &prog, full, sizeof full, &elen);
+        CHECK_INT(rc, BJ_ERR_COMPILE);
+        CHECK(prog == 0);
+        CHECK_INT(elen, strlen(err_plus));
