@@ -777,8 +777,38 @@ priv fn scan_json_string(data: [u8], pos: u64) -> u64 {
             return scan_json_string_escaped(d, stop)
         }
         i += 16
-                stop = i + bits.trailing_zeros().to_u64()
-                found = true
+    }
+    if i < end {
+        // Padded 16-byte tail avoids a scalar loop for the common 16..47-byte
+        // tail span (average long names land here).
+        let v: simd<u8, 16> = std.simd.u8x16.load_tail(d, i, 0x20u8)
+        let q: simd<u8, 16> = std.simd.u8x16.splat('"')
+        let b: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let m: simd<bool, 16> = (v == q) | (v == b)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+        let bits = m.bitmask()
+        if bits != 0u32 {
+            let stop = i + bits.trailing_zeros().to_u64()
+            let c = d[stop]
+            if c == '"' {
+                return stop + 1u64
+            }
+            if c < 0x20 {
+                return SCAN_BAD
+            }
+            return scan_json_string_escaped(d, stop)
+        }
+    }
+    SCAN_NEEDMORE
+}
+
+/// Fused key scan: accepts only unescaped printable ASCII keys (no backslash,
+/// control, DEL, or >= 0x80 bytes) so key matching never needs a second
+/// eligibility pass. Any stop byte other than `"` is an immediate fallback;
+/// short keys resolve via SWAR, longer keys via the SIMD probe/loop.
+@inline(always)
+@overflow(wrap)
+priv fn scan_key_string(data: [u8], pos: u64) -> u64 {
             } else {
                 i += 32
             }
