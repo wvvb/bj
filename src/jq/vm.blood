@@ -629,6 +629,7 @@ priv fn build_program_cache(p: bj.jq.bytecode.Program) -> ProgramCache {
             .None => {}
         }
         fti += 1
+    }
     ProgramCache {
         code,
         func_base,
@@ -642,6 +643,7 @@ priv fn build_program_cache(p: bj.jq.bytecode.Program) -> ProgramCache {
         sub_len,
         sub_slots,
         cfunc_native,
+        fast_code,
     }
 }
 
@@ -728,6 +730,15 @@ pub struct VmState {
     fast_enabled: bool,
     fast_active: bool,
     fast_emitted: bool,
+    /// Current document's single-output FastPlan already yielded its result;
+    /// the next step is a direct Done without re-entering FastState.
+    fast_done: bool,
+    /// FastState's materialized constant cache matches the pinned heap prefix
+    /// and may be kept across documents via reset_keep_consts.
+    fast_const_cache_valid: bool,
+    /// Canonical stacks/frames/forks contain state that must be reset before
+    /// canonical_begin may run again.
+    canonical_dirty: bool,
     fast_input: bj.value.Val,
     fast_state: bj.jq.fastplan.FastState,
     const_pinned: bool,
@@ -735,6 +746,7 @@ pub struct VmState {
     gc_enabled: bool,
     gc_threshold_bytes: u64,
     gc_trigger_bytes: u64,
+    /// Backedge/call boundaries since the last GC threshold check.
     gc_check_ticks: u32,
     gc_collections: u64,
 }
@@ -775,6 +787,9 @@ pub fn VmState.new() -> VmState {
         fast_enabled: true,
         fast_active: false,
         fast_emitted: false,
+        fast_done: false,
+        fast_const_cache_valid: false,
+        canonical_dirty: true,
         fast_input: bj.value.Val.Null,
         fast_state: bj.jq.fastplan.FastState.start(bj.value.Val.Null),
         const_pinned: false,
@@ -848,8 +863,7 @@ pub fn VmState.take_side_effect(mut st: VmState) -> Option<SideEffect> {
 pub fn VmState.set_debug_trace(mut st: VmState, compiled: CompiledProgram, enabled: bool) {
     st.debug_trace = enabled
     if enabled && st.fast_active && !st.fast_emitted {
-        st.fast_active = false
-        canonical_begin(compiled, mut st, st.fast_input)
+        canonical_prepare(compiled, mut st, st.fast_input)
     }
 }
 
@@ -860,8 +874,7 @@ pub fn VmState.set_fast_plan_enabled(
 ) {
     st.fast_enabled = enabled
     if !enabled && st.fast_active && !st.fast_emitted {
-        st.fast_active = false
-        canonical_begin(compiled, mut st, st.fast_input)
+        canonical_prepare(compiled, mut st, st.fast_input)
     }
 }
 
@@ -894,6 +907,7 @@ pub fn VmState.set_gc_threshold(mut st: VmState, bytes: u64) {
 
 pub fn VmState.clear_regex_cache(mut st: VmState) needs { bj.ffi.onig.Onig } {
     bj.jq.regex.RegexCache.clear(mut st.regex_cache)
+    bj.jq.fastplan.FastState.clear_cache(mut st.fast_state)
 }
 
 /// The sequential backtracking VM: immutable compiled program plus mutable
@@ -1214,6 +1228,7 @@ pub fn VmState.pin_constants(
     st.const_cache = cache
     st.pinned_const_slots = slots
     st.const_pinned = true
+    st.fast_const_cache_valid = false
     bj.value.Heap.pin(mut heap)
 }
 
@@ -1479,6 +1494,22 @@ priv fn stack_restore(mut st: VmState) -> u64 {
     let fork_idx0 = st.fork_top
     let have_fork = fork_idx0 != NONE32 && fork_idx0.to_u64() < st.forks.len()
     let target_seq: u32 = if have_fork { st.forks[fork_idx0.to_u64()].seq } else { 0 }
+    // Fast path: when every block newer than the top fork is a contiguous
+    // active run of data slots, truncate the data pool in one step instead
+    // of walking the block loop slot by slot.
+    if have_fork && st.phys_count > target_seq + 1 {
+        let count = st.phys_count - target_seq - 1
+        let dlen = st.data_stack.len()
+        if st.data_top != NONE32 && st.data_top.to_u64() + 1 == dlen
+            && count.to_u64() <= dlen {
+            let start_i = dlen - count.to_u64()
+            if st.data_stack[start_i].seq == target_seq + 1
+                && st.data_stack[dlen - 1].seq + 1 == st.phys_count {
+                st.data_stack.truncate(start_i)
+                st.phys_count -= count
+            }
+        }
+    }
     let running = true
     while running {
         if have_fork {
@@ -1540,6 +1571,39 @@ priv fn stack_restore(mut st: VmState) -> u64 {
     }
 }
 
+/// Inline fast path for backtracking to the top fork when the stack has no
+/// newer blocks or only a contiguous suffix of active data blocks to drop.
+/// Falls back to `stack_restore` for frame/fork interleavings.
+@inline(always)
+@overflow(wrap)
+priv fn fast_restore_fork(mut st: VmState) -> u64 {
+    let fki = st.fork_top
+    if fki == NONE32 || fki.to_u64() >= st.forks.len() {
+        return stack_restore(mut st)
+    }
+    let fork = st.forks[fki.to_u64()]
+    let ready = false
+    if st.phys_count == fork.seq + 1 {
+        ready = true
+    } else if st.phys_count > fork.seq + 1 {
+        let count = st.phys_count - fork.seq - 1
+        let dlen = st.data_stack.len()
+        if st.data_top != NONE32 && st.data_top.to_u64() + 1 == dlen
+            && count.to_u64() <= dlen {
+            let start_i = dlen - count.to_u64()
+            if st.data_stack[start_i].seq == fork.seq + 1
+                && st.data_stack[dlen - 1].seq + 1 == st.phys_count {
+                st.data_stack.truncate(start_i)
+                st.phys_count -= count
+                ready = true
+            }
+        }
+    }
+    if !ready {
+        return stack_restore(mut st)
+    }
+    st.data_top = fork.saved_data
+    st.curr_frame = fork.saved_frame
 // ---------------------------------------------------------------------------
 // Frames and closures
 // ---------------------------------------------------------------------------
