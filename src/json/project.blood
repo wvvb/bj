@@ -2546,24 +2546,35 @@ priv fn scan_schema_value(
                 plan, child.to_u32(), filters, root_keys, use_intern,
                 data, at, end, mut heap, depth + 1, mut parser,
             ) {
-                .NeedMore => return .NeedMore,
-                .Fallback => return .Fallback,
+                .Ok { next, value } => .Ok { next, value },
+                .NeedMore => .NeedMore,
+                .Fallback => .Fallback,
             }
         }
         if c == 'n' {
-            let lr = scan_literal_token(data, at, end, b"null")
-            if lr.kind == .NeedMore {
-                return .NeedMore
-            }
-            if lr.kind == .Bad {
-                return .Fallback
-            }
-            return .Ok { next: lr.next, value: bj.value.Val.Null }
+            let lr = scan_null(data, at)
+            if lr >= SCAN_BAD {
+                        if lr == SCAN_NEEDMORE {
+                            return .NeedMore
+                        }
+                        return .Fallback
+                    }
+            return .Ok { next: lr, value: bj.value.Val.Null }
         }
         return .Fallback
     }
-    let sk = skip_value(data, at, end, depth)
-    if sk.kind == .NeedMore {
+    if c == '"' {
+        let ls = scan_leaf_string(data, at)
+        if ls >= SCAN_BAD {
+            if ls == SCAN_NEEDMORE {
+                return .NeedMore
+            }
+            return parse_leaf_cold(mut heap, mut parser, data, at, end, depth)
+        }
+        let non_ascii = (ls & SCAN_NONASCII) != 0u64
+        let next = ls & SCAN_NEXT_MASK
+        let content = data[at + 1u64..next - 1u64]
+        let v = if non_ascii {
         return .NeedMore
     }
     if sk.kind == .Bad {
