@@ -2482,3 +2482,35 @@ test "parallel canonical stripe valid, strict rejects and app parity" {
             "01\n",
             "\n",
             "\"\\u00e9\"\n",
+        ]
+        let ri: u64 = 0
+        while ri < rejects.len() {
+            let prefix = pt_canon_lines(40, "")
+            let bad = ""
+            bad.push(prefix)
+            bad.push(rejects[ri])
+            let pname = "/cs_bad_"
+            std.text.push_u64(mut pname, ri)
+            pname.push(".json")
+            let prefix_bytes = std.bytes.of_str(prefix)
+            pt_write(pname, bad)?
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            match run_canonical_identity_stream_with_config(pname, 4, cfg) {
+                .FallbackAfter(k) => {
+                    assert k > 0
+                    let emitted = std.sys.Stdio.Capture.stdout_text()?
+                    assert emitted.len() > 0
+                    assert emitted == std.text.from_utf8_lossy(
+                        prefix_bytes.view_of()[0..emitted.len()]
+                    )
+                    assert std.bytes.count_byte(
+                        std.bytes.of_str(emitted).view_of(), '\n'
+                    ) == k
+                }
+                _ => assert false,
+            }
+            ri += 1
+        }
+        // Invalid UTF-8 in a later stripe, and BOM in stripe 0.
+        let u8pre = pt_canon_lines(12, "")
