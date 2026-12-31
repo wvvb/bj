@@ -254,11 +254,9 @@ priv fn cache_find(cache: RegexCache, pat: [u8], options: u32) -> Option<u64> {
 /// options)` and refreshes its LRU stamp. Returns the slot index.
 priv fn ensure_regex_bytes(
     mut cache: RegexCache,
-    h: bj.value.Heap,
-    regex: bj.value.Val,
+    pat: [u8],
     options: u32,
 ) -> Result<u64, str> needs { bj.ffi.onig.Onig } {
-    let pat = bj.value.string_bytes(h, regex) ?? b""
     match cache_find(cache, pat, options) {
         .Some(slot) => {
             if cache.clock < 0xFFFFFFFFFFFFFFFF {
@@ -350,6 +348,18 @@ priv fn ensure_regex_bytes(
     cache.entries[ev].names = mut_names
     cache.entries[ev].stamp = stamp
     .Ok(ev)
+}
+
+/// Looks up or compiles `regex` under the cache key `(pattern bytes, options)`
+/// and refreshes its LRU stamp. Returns the slot index.
+priv fn ensure_regex(
+    mut cache: RegexCache,
+    h: bj.value.Heap,
+    regex: bj.value.Val,
+    options: u32,
+) -> Result<u64, str> needs { bj.ffi.onig.Onig } {
+    let pat = bj.value.string_bytes(h, regex) ?? b""
+    ensure_regex_bytes(mut cache, pat, options)
 }
 
 /// Builds the per-call heap `Val` name table from cached decoded names.
@@ -681,3 +691,6 @@ pub fn match_impl(
     cache.clear()
     result
 }
+
+/// Finds `needle` in `hay` at or after `from`, returning an absolute offset or
+/// `None` when absent. Caller guarantees `needle.len() > 0`.
