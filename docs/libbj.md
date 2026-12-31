@@ -615,3 +615,34 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
 # libbj_thread_test.c uses the same two link forms
 cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
   bindings/c/libbj_thread_test.c target/libbj/libbj.a -pthread \
+  -o /tmp/libbj_thread_test_static && /tmp/libbj_thread_test_static
+cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
+  bindings/c/libbj_thread_test.c -Ltarget/libbj -lbj \
+  -Wl,-rpath,$PWD/target/libbj -o /tmp/libbj_thread_test_dynamic && /tmp/libbj_thread_test_dynamic
+# C++11 include/link smoke test (static; same dynamic flags as above)
+c++ -std=c++11 -O2 -Wall -Wextra -Werror -Iinclude \
+  bindings/c/libbj_cpp_test.cpp target/libbj/libbj.a -pthread \
+  -o /tmp/libbj_cpp_test_static && /tmp/libbj_cpp_test_static
+
+# Rust bindings
+(cd bindings/rust && cargo check --workspace --all-targets && cargo test --workspace)
+
+# Blood core checks and tests
+blood check
+blood lint src/libbj/*.blood
+blood test src/libbj/core_tests.blood
+
+# CLI/upstream checks
+scripts/run-upstream-tests.sh
+scripts/diff-cli.sh --ref .ref/jq-1.8.2
+```
+
+The C suite also includes `bindings/c/libbj_thread_test.c` (unregistered pthreads
+and explicit `blood_thread_enter`/`leave`) and the C++11 include/link smoke
+test `bindings/c/libbj_cpp_test.cpp`. `otool -L target/libbj/libbj.dylib`
+verifies the shared library depends only on `libSystem.B.dylib`.
+
+Observed results at the time of writing: C static/dynamic, C++11, and pthread
+tests pass; Rust workspace tests pass; 15 libbj core tests pass; upstream jq
+suites 9/9; CLI differential cases 199/199; 55-case libbj parity against
+`.ref/jq-1.8.2` reported 0 mismatches.
