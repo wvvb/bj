@@ -1,12 +1,15 @@
 namespace bj.cli.app
 
 priv const OUTPUT_BUF_SIZE: u64 = 262144
+priv const STREAM_CHUNK_BYTES: u64 = 65536
+priv const OUTPUT_MAX_RETAINED_CAP: u64 = 4194304
 
 /// Buffered stdout writer matching jq's fwrite/fflush behavior: flush on
 /// ~256 KiB boundaries, after each result with `--unbuffered`, and at exit.
 pub struct OutputBuffer {
     pub bytes: std.bytes.Bytes
     pub scratch: bj.json.DumpScratch
+    pub stream: bj.json.DumpStream
     pub failed: bool
     pub error: str
 }
@@ -15,6 +18,12 @@ pub fn OutputBuffer.new() -> OutputBuffer {
     OutputBuffer {
         bytes: std.bytes.Bytes.with_capacity(OUTPUT_BUF_SIZE),
         scratch: bj.json.DumpScratch.new(),
+        stream: bj.json.DumpStream.new(
+            bj.value.Val.Null,
+            bj.json.PrintOptions.compact(),
+            false,
+            bj.json.default_palette(),
+        ),
         failed: false,
         error: "",
     }
@@ -38,12 +47,20 @@ pub fn OutputBuffer.push_bytes(mut b: OutputBuffer, bytes: [u8]) {
     }
 }
 
+priv fn shrink_output_capacity(mut b: OutputBuffer) {
+    if b.bytes.cap() > OUTPUT_MAX_RETAINED_CAP {
+        b.bytes = std.bytes.Bytes.with_capacity(OUTPUT_BUF_SIZE)
+    }
+}
+
 pub fn OutputBuffer.flush(mut b: OutputBuffer) needs { std.sys.Stdio } {
     if b.failed {
         b.bytes.clear()
+        shrink_output_capacity(mut b)
         return
     }
     if b.bytes.len() == 0 {
+        shrink_output_capacity(mut b)
         return
     }
     match (try std.sys.Stdio.write_out(b.bytes.view_of())) {
@@ -54,6 +71,7 @@ pub fn OutputBuffer.flush(mut b: OutputBuffer) needs { std.sys.Stdio } {
         }
     }
     b.bytes.clear()
+    shrink_output_capacity(mut b)
 }
 
 pub fn OutputBuffer.maybe_flush(mut b: OutputBuffer, unbuffered: bool) needs { std.sys.Stdio } {
@@ -128,9 +146,81 @@ priv fn bytes_have_nul(bytes: [u8]) -> bool {
     std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len()
 }
 
+priv fn dump_stream_buffered(
+    mut stream: bj.json.DumpStream,
+    mut bytes: std.bytes.Bytes,
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    opts: bj.json.PrintOptions,
+    color: bool,
+    palette: bj.json.ColorPalette,
+) needs { bj.ffi.decnumber.DecNumber } {
+    stream.reset(v, opts, color, palette)
+    let running = true
+    while running {
+        match (try stream.pump(h, mut bytes, STREAM_CHUNK_BYTES)) {
+            .Ok(status) => match status {
+                .Done => running = false,
+                .More => {}
+            },
+            .Err(_) => running = false,
+        }
+    }
+}
+
+priv fn dump_stream_flush(
+    mut out: OutputBuffer,
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    opts: bj.json.PrintOptions,
+    color: bool,
+    palette: bj.json.ColorPalette,
+) needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    out.stream.reset(v, opts, color, palette)
+    let running = true
+    while running {
+        if out.failed {
+            running = false
+        } else {
+            match (try out.stream.pump(h, mut out.bytes, STREAM_CHUNK_BYTES)) {
+                .Ok(status) => {
+                    out.maybe_flush(false)
+                    match status {
+                        .Done => running = false,
+                        .More => {}
+                    }
+                }
+                .Err(_) => {
+                    out.stream.reset(
+                        bj.value.Val.Null,
+                        bj.json.PrintOptions.compact(),
+                        false,
+                        bj.json.default_palette(),
+                    )
+                    running = false
+                }
+            }
+        }
+    }
+}
+
+priv fn push_raw_chunked(
+    mut out: OutputBuffer,
+    raw: [u8],
+) needs { std.sys.Stdio } {
+    let pos: u64 = 0
+    while pos < raw.len() && !out.failed {
+        let rem = raw.len() - pos
+        let take = if rem > STREAM_CHUNK_BYTES { STREAM_CHUNK_BYTES } else { rem }
+        out.bytes.push_bytes(raw[pos..pos + take])
+        out.maybe_flush(false)
+        pos += take
+    }
+}
+
 /// Reproduces `bj.cli.output.append_result` byte for byte and with the same
 /// Ok/Err semantics, writing into reusable scratch + byte buffers. Shared by
-/// the sequential CLI output buffer and parallel workers.
+/// parallel workers and callers that batch results into their own buffer.
 pub fn append_result_fields(
     mut scratch: bj.json.DumpScratch,
     mut bytes: std.bytes.Bytes,
@@ -208,14 +298,139 @@ pub fn append_result_fields(
 }
 
 /// Reproduces `bj.cli.output.append_result` byte for byte and with the same
-/// Ok/Err semantics, but reuses `out.scratch` for the JSON dump frames.
+/// Ok/Err semantics, streaming through the resumable dumper into `out.bytes`.
 pub fn append_result_with_scratch(
     mut out: OutputBuffer,
     h: bj.value.Heap,
     v: bj.value.Val,
     cfg: bj.cli.output.OutputConfig,
 ) -> Result<bool, bj.cli.output.OutputError> needs { bj.ffi.decnumber.DecNumber } {
-    append_result_fields(mut out.scratch, mut out.bytes, h, v, cfg)
+    // main.c's -j and --raw-output0 both set RAW_OUTPUT | RAW_NO_LF.
+    let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
+    let no_lf = cfg.join_output || cfg.raw_output0
+    if raw && bj.value.kind(v) == .String {
+        if cfg.print.ascii_only {
+            let ascii_opts = bj.json.PrintOptions {
+                pretty: false,
+                indent: 2,
+                tab: false,
+                sort_keys: false,
+                ascii_only: true,
+            }
+            dump_stream_buffered(
+                mut out.stream,
+                mut out.bytes,
+                h,
+                v,
+                ascii_opts,
+                false,
+                cfg.palette,
+            )
+        } else {
+            match bj.value.string_bytes(h, v) {
+                .Some(rawb) => {
+                    if cfg.raw_output0 && bytes_have_nul(rawb) {
+                        return .Err(bj.cli.output.OutputError.NulInRawOutput0)
+                    }
+                    out.bytes.push_bytes(rawb)
+                }
+                .None => {}
+            }
+        }
+        if !no_lf {
+            out.bytes.push_byte('\n')
+        }
+        if cfg.raw_output0 {
+            out.bytes.push_byte(0)
+        }
+        return .Ok(false)
+    }
+    let falsy = match v {
+        .Null | .False => true,
+        _ => false,
+    }
+    if cfg.seq {
+        out.bytes.push_byte(0x1e)
+    }
+    dump_stream_buffered(
+        mut out.stream,
+        mut out.bytes,
+        h,
+        v,
+        cfg.print,
+        cfg.color,
+        cfg.palette,
+    )
+    if !no_lf {
+        out.bytes.push_byte('\n')
+    }
+    if cfg.raw_output0 {
+        out.bytes.push_byte(0)
+    }
+    .Ok(falsy)
+}
+
+/// Streaming CLI result path: identical framing to `append_result_fields`,
+/// but flushes to stdout every ~256 KiB mid-value and stops serialization on
+/// the first write failure instead of buffering the whole value.
+pub fn append_result_streaming(
+    mut out: OutputBuffer,
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    cfg: bj.cli.output.OutputConfig,
+) -> Result<bool, bj.cli.output.OutputError> needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
+    let no_lf = cfg.join_output || cfg.raw_output0
+    if raw && bj.value.kind(v) == .String {
+        if cfg.print.ascii_only {
+            let ascii_opts = bj.json.PrintOptions {
+                pretty: false,
+                indent: 2,
+                tab: false,
+                sort_keys: false,
+                ascii_only: true,
+            }
+            dump_stream_flush(mut out, h, v, ascii_opts, false, cfg.palette)
+        } else {
+            match bj.value.string_bytes(h, v) {
+                .Some(rawb) => {
+                    if cfg.raw_output0 && bytes_have_nul(rawb) {
+                        return .Err(bj.cli.output.OutputError.NulInRawOutput0)
+                    }
+                    push_raw_chunked(mut out, rawb)
+                }
+                .None => {}
+            }
+        }
+        if !out.failed {
+            if !no_lf {
+                out.bytes.push_byte('\n')
+            }
+            if cfg.raw_output0 {
+                out.bytes.push_byte(0)
+            }
+        }
+        return .Ok(false)
+    }
+    let falsy = match v {
+        .Null | .False => true,
+        _ => false,
+    }
+    if !out.failed {
+        if cfg.seq {
+            out.bytes.push_byte(0x1e)
+        }
+        dump_stream_flush(mut out, h, v, cfg.print, cfg.color, cfg.palette)
+        if !out.failed {
+            if !no_lf {
+                out.bytes.push_byte('\n')
+            }
+            if cfg.raw_output0 {
+                out.bytes.push_byte(0)
+            }
+        }
+    }
+    .Ok(falsy)
 }
 /// Copies a regular file to buffered stdout in 256 KiB chunks; returns false
 /// only if opening/reading fails before any output is written.

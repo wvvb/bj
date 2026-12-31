@@ -1,0 +1,233 @@
+namespace bj.json
+
+priv fn pst_parse(mut h: bj.value.Heap, input: [u8]) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    p.feed(input)
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+test "print stream pump matches dump across budgets and options" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert true
+        let h = bj.value.Heap.new()
+        let values: [bj.value.Val; 10] = [
+            pst_parse(mut h, b"null"),
+            pst_parse(mut h, b"false"),
+            pst_parse(mut h, b"1.5"),
+            pst_parse(mut h, b"\"abc\""),
+            pst_parse(mut h, b"\"a\\u0000b\\u00e9\\u20ac\""),
+            pst_parse(mut h, b"\"\""),
+            pst_parse(mut h, b"[1,2]"),
+            pst_parse(mut h, b"{\"b\":1,\"a\":[true,null]}"),
+            pst_parse(mut h, b"{\"c\":[],\"a\":\"x\"}"),
+            pst_parse(mut h, b"[]"),
+        ]
+        let opts_list: [PrintOptions; 5] = [
+            PrintOptions.compact(),
+            PrintOptions.new(),
+            PrintOptions.tabbed(),
+            PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: true },
+            PrintOptions { pretty: true, indent: 3, tab: false, sort_keys: true, ascii_only: true },
+        ]
+        let custom = parse_jq_colors(Option.Some("1:2:3:4:5:6:7:8")).palette
+        let defpal = default_palette()
+        let stream = DumpStream.new(bj.value.Val.Null, PrintOptions.compact(), false, defpal)
+        let expected = std.bytes.Bytes.new()
+        let actual = std.bytes.Bytes.new()
+        let budgets: [u64; 6] = [1, 2, 7, 64, 4096, 0]
+        let oi: u64 = 0
+        while oi < opts_list.len() {
+            let o = opts_list[oi]
+            let color_kind: u64 = 0
+            while color_kind < 3 {
+                let pal = if color_kind == 2 { custom.clone() } else { defpal.clone() }
+                let vi: u64 = 0
+                while vi < values.len() {
+                    expected.clear()
+                    if color_kind != 0 {
+                        dump_colored(h, values[vi], o, true, pal, mut expected)?
+                    } else {
+                        dump(h, values[vi], o, mut expected)?
+                    }
+                    let bi: u64 = 0
+                    while bi < budgets.len() {
+                        actual.clear()
+                        stream.reset(values[vi], o, color_kind != 0, pal)
+                        let running = true
+                        while running {
+                            match (try stream.pump(h, mut actual, budgets[bi])) {
+                                .Ok(status) => match status {
+                                    .Done => running = false,
+                                    .More => {}
+                                },
+                                .Err(_) => running = false,
+                            }
+                        }
+                        if actual.view_of() != expected.view_of() {
+                            dbg(oi)
+                            dbg(color_kind)
+                            dbg(vi)
+                            dbg(bi)
+                        }
+                        assert actual.view_of() == expected.view_of()
+                        bi += 1
+                    }
+                    vi += 1
+                }
+                color_kind += 1
+            }
+            oi += 1
+        }
+    }
+}
+
+test "print stream pump splits giant strings and deep skip markers byte-exact" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let raw = std.bytes.Bytes.with_capacity(120000)
+        let i: u64 = 0
+        while i < 120000 {
+            if i % 997 == 0 {
+                raw.push_byte('"')
+            } else if i % 1499 == 0 {
+                raw.push_byte('\\')
+            } else if i % 2003 == 0 {
+                raw.push_bytes(b"\x00")
+            } else if i % 101 == 0 {
+                raw.push_bytes(b"\xc3\xa9")
+            } else if i % 102 == 0 {
+                raw.push_bytes(b"\xf0\x9f\x92\xa9")
+            } else {
+                raw.push_byte('a')
+            }
+            i += 1
+        }
+        let sv = bj.value.string_from_bytes(mut h, raw.view_of())
+        // Giant object key exercises key-string suspension, including -S.
+        let key_raw = std.bytes.Bytes.with_capacity(70000)
+        let ki: u64 = 0
+        while ki < 70000 {
+            key_raw.push_byte('k')
+            ki += 1
+        }
+        let key_str = std.bytes.of_str("\"")
+        key_str.push_bytes(key_raw.view_of())
+        key_str.push_str("\":[1,2]")
+        let kv = pst_parse(mut h, key_str.view_of())
+
+        let values: [bj.value.Val; 2] = [sv, kv]
+        let opts_list: [PrintOptions; 4] = [
+            PrintOptions.compact(),
+            PrintOptions.new(),
+            PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: true },
+            PrintOptions { pretty: true, indent: 2, tab: false, sort_keys: true, ascii_only: false },
+        ]
+        let stream = DumpStream.new(bj.value.Val.Null, PrintOptions.compact(), false, default_palette())
+        let expected = std.bytes.Bytes.new()
+        let actual = std.bytes.Bytes.new()
+        let budgets: [u64; 5] = [4096, 65536, 1, 63, 0]
+        let vi: u64 = 0
+        while vi < values.len() {
+            let oi: u64 = 0
+            while oi < opts_list.len() {
+                let o = opts_list[oi]
+                expected.clear()
+                dump(h, values[vi], o, mut expected)?
+                let bi: u64 = 0
+                while bi < budgets.len() {
+                    actual.clear()
+                    stream.reset(values[vi], o, false, default_palette())
+                    let pumps: u64 = 0
+                    let running = true
+                    while running {
+                        pumps += 1
+                        match (try stream.pump(h, mut actual, budgets[bi])) {
+                            .Ok(status) => match status {
+                                .Done => running = false,
+                                .More => {}
+                            },
+                            .Err(_) => running = false,
+                        }
+                    }
+                    assert actual.view_of() == expected.view_of()
+                    if budgets[bi] == 4096 && vi == 0 {
+                        assert pumps > 2u64
+                    }
+                    bi += 1
+                }
+                oi += 1
+            }
+            vi += 1
+        }
+
+        // Colored giant value and key strings keep exact span placement
+        // across suspension and resume.
+        let copts: [PrintOptions; 2] = [
+            PrintOptions.compact(),
+            PrintOptions { pretty: true, indent: 2, tab: false, sort_keys: true, ascii_only: false },
+        ]
+        let ci: u64 = 0
+        while ci < copts.len() {
+            let co = copts[ci]
+            let cvi: u64 = 0
+            while cvi < values.len() {
+                expected.clear()
+                dump_colored(h, values[cvi], co, true, default_palette(), mut expected)?
+                let cb: u64 = 0
+                while cb < 2 {
+                    let budget = if cb == 0 { 4096u64 } else { 63u64 }
+                    actual.clear()
+                    stream.reset(values[cvi], co, true, default_palette())
+                    let crunning = true
+                    while crunning {
+                        match (try stream.pump(h, mut actual, budget)) {
+                            .Ok(status) => match status {
+                                .Done => crunning = false,
+                                .More => {}
+                            },
+                            .Err(_) => crunning = false,
+                        }
+                    }
+                    assert actual.view_of() == expected.view_of()
+                    cb += 1
+                }
+                cvi += 1
+            }
+            ci += 1
+        }
+
+        // Depth marker matches normal dump while pumping in tiny chunks.
+        let nested = std.bytes.Bytes.with_capacity(10004)
+        let di: u64 = 0
+        while di < 10001 {
+            nested.push_byte('[')
+            di += 1
+        }
+        nested.push_str("null")
+        di = 0
+        while di < 10001 {
+            nested.push_byte(']')
+            di += 1
+        }
+        let dv = pst_parse(mut h, nested.view_of())
+        expected.clear()
+        dump_colored(h, dv, PrintOptions.compact(), true, default_palette(), mut expected)?
+        actual.clear()
+        stream.reset(dv, PrintOptions.compact(), true, default_palette())
+        let running2 = true
+        while running2 {
+            match (try stream.pump(h, mut actual, 257)) {
+                .Ok(status) => match status {
+                    .Done => running2 = false,
+                    .More => {}
+                },
+                .Err(_) => running2 = false,
+            }
+        }
+        assert actual.view_of() == expected.view_of()
+    }
+}

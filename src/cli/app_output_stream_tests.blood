@@ -1,0 +1,191 @@
+namespace bj.cli.app
+
+priv fn aost_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let b = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(b.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn aost_result_eq(
+    a: Result<bool, bj.cli.output.OutputError>,
+    b: Result<bool, bj.cli.output.OutputError>,
+) -> bool {
+    match a {
+        .Ok(x) => match b {
+            .Ok(y) => x == y,
+            .Err(_) => false,
+        },
+        .Err(_) => match b {
+            .Err(_) => true,
+            .Ok(_) => false,
+        },
+    }
+}
+
+test "app streaming result parity across options flags and colors" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+        let values: [bj.value.Val; 10] = [
+            aost_parse(mut h, "null"),
+            aost_parse(mut h, "false"),
+            aost_parse(mut h, "1.5"),
+            aost_parse(mut h, "\"abc\""),
+            aost_parse(mut h, "\"a\\u0000b\""),
+            aost_parse(mut h, "\"\\u00e9\\u20ac\""),
+            aost_parse(mut h, "[1,2]"),
+            aost_parse(mut h, "{\"b\":1,\"a\":[true,null]}"),
+            aost_parse(mut h, "{\"c\":[],\"a\":\"x\"}"),
+            aost_parse(mut h, "[]"),
+        ]
+        let opts_list: [bj.json.PrintOptions; 4] = [
+            bj.json.PrintOptions.compact(),
+            bj.json.PrintOptions.new(),
+            bj.json.PrintOptions { pretty: false, indent: 2, tab: false, sort_keys: true, ascii_only: true },
+            bj.json.PrintOptions { pretty: true, indent: 3, tab: false, sort_keys: true, ascii_only: true },
+        ]
+        let pal = bj.json.default_palette()
+        let out = OutputBuffer.new()
+        let expected = std.bytes.Bytes.new()
+        let oi: u64 = 0
+        while oi < opts_list.len() {
+            let mask: u64 = 0
+            while mask < 16 {
+                let color: u64 = 0
+                while color < 2 {
+                    let cfg = bj.cli.output.OutputConfig {
+                        print: opts_list[oi],
+                        color: color != 0,
+                        palette: pal.clone(),
+                        raw_output: (mask & 1) != 0,
+                        join_output: (mask & 2) != 0,
+                        raw_output0: (mask & 4) != 0,
+                        seq: (mask & 8) != 0,
+                    }
+                    let vi: u64 = 0
+                    while vi < values.len() {
+                        expected.clear()
+                        out.bytes.clear()
+                        let r_ref = bj.cli.output.append_result(mut expected, h, values[vi], cfg)
+                        let r_new = append_result_streaming(mut out, h, values[vi], cfg)
+                        if out.bytes.view_of() != expected.view_of() {
+                            dbg(oi)
+                            dbg(mask)
+                            dbg(color)
+                            dbg(vi)
+                        }
+                        assert out.bytes.view_of() == expected.view_of()
+                        assert aost_result_eq(r_ref, r_new)
+                        vi += 1
+                    }
+                    color += 1
+                }
+                mask += 1
+            }
+            oi += 1
+        }
+        // raw-output0 NUL error leaves no bytes appended.
+        let nul = aost_parse(mut h, "\"a\\u0000b\"")
+        let raw0 = bj.cli.output.OutputConfig {
+            print: bj.json.PrintOptions.compact(),
+            color: false,
+            palette: pal.clone(),
+            raw_output: false,
+            join_output: false,
+            raw_output0: true,
+            seq: false,
+        }
+        out.bytes.clear()
+        match append_result_streaming(mut out, h, nul, raw0) {
+            .Err(bj.cli.output.OutputError.NulInRawOutput0) => {}
+            _ => assert false,
+        }
+        assert out.bytes.len() == 0
+    }
+}
+
+test "app streaming flushes giant json and raw strings mid-value and shrinks buffer" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+        let raw = std.bytes.Bytes.with_capacity(1000000)
+        let i: u64 = 0
+        while i < 1000000 {
+            raw.push_byte('a')
+            i += 1
+        }
+        let sv = bj.value.string_from_bytes(mut h, raw.view_of())
+        let out = OutputBuffer.new()
+        let compact = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+        std.sys.Stdio.Capture.clear_stdout()
+        match append_result_streaming(mut out, h, sv, compact) {
+            .Ok(falsy) => assert !falsy,
+            .Err(_) => assert false,
+        }
+        // Mid-value flushes happened before return and the residual buffer
+        // stays under the 256 KiB threshold.
+        assert std.sys.Stdio.Capture.stdout_bytes().len() >= 262144u64
+        assert out.bytes.len() < 262146u64
+        let expected = std.bytes.Bytes.with_capacity(1000002)
+        expected.push_bytes(b"\"")
+        expected.push_bytes(raw.view_of())
+        expected.push_bytes(b"\"\n")
+        out.flush()
+        assert std.sys.Stdio.Capture.stdout_bytes() == expected.view_of()
+
+        // Raw output streams in chunks through the same flush threshold.
+        std.sys.Stdio.Capture.clear_stdout()
+        let raw_cfg = bj.cli.output.OutputConfig {
+            print: bj.json.PrintOptions.compact(),
+            color: false,
+            palette: bj.json.default_palette(),
+            raw_output: true,
+            join_output: false,
+            raw_output0: false,
+            seq: false,
+        }
+        match append_result_streaming(mut out, h, sv, raw_cfg) {
+            .Ok(falsy) => assert !falsy,
+            .Err(_) => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_bytes().len() >= 262144u64
+        assert out.bytes.len() < 262146u64
+        out.flush()
+        let raw_expected = std.bytes.Bytes.with_capacity(1000001)
+        raw_expected.push_bytes(raw.view_of())
+        raw_expected.push_byte('\n')
+        assert std.sys.Stdio.Capture.stdout_bytes() == raw_expected.view_of()
+
+        // Oversized retained capacity is released after flush.
+        out.bytes = std.bytes.Bytes.with_capacity(5 * 1024 * 1024)
+        out.push_str("ok")
+        out.flush()
+        assert out.bytes.cap() <= 262144u64
+        assert out.bytes.len() == 0
+    }
+}
+
+test "app streaming broken pipe stops and reports write failure" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Stdio.BrokenPipe } {
+        let h = bj.value.Heap.new()
+        let raw = std.bytes.Bytes.with_capacity(400000)
+        let i: u64 = 0
+        while i < 400000 {
+            raw.push_byte('z')
+            i += 1
+        }
+        let sv = bj.value.string_from_bytes(mut h, raw.view_of())
+        let out = OutputBuffer.new()
+        let cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+        match append_result_streaming(mut out, h, sv, cfg) {
+            .Ok(falsy) => assert !falsy,
+            .Err(_) => assert false,
+        }
+        assert out.failed
+        assert out.error == "Broken pipe"
+        assert out.bytes.len() == 0
+    }
+}
