@@ -446,6 +446,11 @@ priv fn count_nl_slice(mut f: Framer, bytes: [u8], abs_base: u64) {
         f.nl_count += n
         match std.bytes.rfind_byte(bytes, '\n') {
             .Some(idx) => {
+                f.last_nl_abs = abs_base + idx
+                f.has_nl = true
+            }
+            .None => {}
+        }
     }
 }
 
@@ -455,26 +460,47 @@ priv fn process_byte(mut f: Framer, b: u8, abs: u64, mut out: Vec<FrameSpan>) {
     if f.stopped {
         return
     }
-    if f.in_string {
-        if b == '\\' {
-            f.escape_parity = !f.escape_parity
-        } else if b == '"' && !f.escape_parity {
-            f.escape_parity = false
-            f.in_string = false
-            if f.depth == 0u32 {
-                complete_doc(mut f, abs + 1u64, mut out)
-            }
-        } else {
-            f.escape_parity = false
-        }
-        check_active_size(mut f, abs + 1u64)
-        return
+    f.scan_abs = abs
+    f.scan_width = 1u32
+    f.scan_nl_mask = if b == '\n' { 1u32 } else { 0u32 }
+    f.scan_nl_base = f.nl_count
+    f.scan_prev_last = f.last_nl_abs
+    f.scan_prev_has = f.has_nl
+    if b == '\n' {
+        f.nl_count += 1u64
+        f.last_nl_abs = abs
+        f.has_nl = true
     }
-    if b == '\\' {
-        f.any_content = true
-        check_active_size(mut f, abs + 1u64)
-        mark_malformed(mut f)
-        return
+    let consumed = false
+    while !consumed && !f.stopped {
+        if f.after_doc {
+            if is_json_ws_byte(b) {
+                if b == '\n' {
+                    finalize_boundary(mut f, abs + 1u64, true, mut out)
+                }
+                consumed = true
+            } else {
+                finalize_boundary(mut f, abs, false, mut out)
+                // Reprocess this non-whitespace byte as the next value/error.
+            }
+            continue
+        }
+        if f.in_string {
+            if b == '\\' {
+                f.escape_parity = !f.escape_parity
+            } else if b == '"' && !f.escape_parity {
+                f.escape_parity = false
+                f.in_string = false
+                if f.depth == 0u32 {
+                    complete_top_doc(mut f, abs + 1u64)
+                }
+            } else {
+                f.escape_parity = false
+            }
+            consumed = true
+        } else if b == '\\' {
+            f.any_content = true
+            check_active_size(mut f, abs + 1u64)
     }
     if f.depth > 0u32 {
         if b == '{' || b == '[' {
