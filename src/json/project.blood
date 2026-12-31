@@ -2891,23 +2891,46 @@ pub fn materialize_with_parser(
             let k: u64 = 0
             while k < node.key_len.to_u64() && k < 16u64 {
                 let gi = node.key_first.to_u64() + k
+                if plan.key_names.get_view(gi) is .Some(kname) {
+                    root_keys[k] = bj.value.string_from_str(mut heap, kname)
+                }
+                k += 1
+            }
+        }
     }
     if plan.kind == .ObjectSparse {
         if data[pos] != '{' {
             return .Fallback
         }
-        let r = scan_object_node(plan, 0, data, pos, end, mut heap, 1)
+        let r = scan_object_node(
+            plan, 0, filters, root_keys, use_intern,
+            data, pos, end, mut heap, 1, mut parser,
+        )
         match r {
             .NeedMore => .NeedMore,
             .Fallback => .Fallback,
             .Ok { next, value } => .Value { consumed: next - start, value },
         }
-    } else if plan.kind == .ArrayElemSparse {
+    } else {
         if data[pos] != '[' {
             return .Fallback
         }
-        scan_array_root(plan, data, start, mut heap, pos, end)
-    } else {
-        .Fallback
+        scan_array_root(
+            plan, data, start, mut heap, pos, end,
+            filters, root_keys, use_intern, mut parser,
+        )
     }
+}
+
+/// Backward-compatible Tier 1B entry point: allocates one reusable scratch
+/// parser for the whole call (never per leaf) and delegates to
+/// `materialize_with_parser`.
+pub fn materialize(
+    plan: ProjectionPlan,
+    data: [u8],
+    start: u64,
+    mut heap: bj.value.Heap,
+) -> ScanOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let scratch = bj.json.Parser.new()
+    materialize_with_parser(plan, data, start, mut heap, mut scratch)
 }
