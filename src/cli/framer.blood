@@ -285,3 +285,32 @@ priv fn process_byte(mut f: Framer, b: u8, abs: u64, mut out: Vec<FrameSpan>) {
     if f.stopped {
         return
     }
+    if f.in_string {
+        if b == '\\' {
+            f.escape_parity = !f.escape_parity
+        } else if b == '"' && !f.escape_parity {
+            f.escape_parity = false
+            f.in_string = false
+            if f.depth == 0u32 {
+                complete_doc(mut f, abs + 1u64, mut out)
+            }
+        } else {
+            f.escape_parity = false
+        }
+        check_active_size(mut f, abs + 1u64)
+        return
+    }
+    if b == '\\' {
+        f.any_content = true
+        check_active_size(mut f, abs + 1u64)
+        mark_malformed(mut f)
+        return
+    }
+    if f.depth > 0u32 {
+        if b == '{' || b == '[' {
+            f.depth += 1u32
+        } else if b == '}' || b == ']' {
+            f.depth -= 1u32
+            if f.depth == 0u32 {
+                complete_doc(mut f, abs + 1u64, mut out)
+            }
