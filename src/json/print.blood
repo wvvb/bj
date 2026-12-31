@@ -939,6 +939,29 @@ priv fn dump_plain_impl(
     scratch.frames.clear()
     scratch.pairs.clear()
     emit_value_plain(h, v, opts.ascii_only, opts.sort_keys, 0, mut out, mut scratch)?
+    if scratch.frames.len() == 0 {
+        return
+    }
+    dump_loop_plain(h, opts, mut scratch, mut out)?
+}
+
+priv fn dump_color_impl(
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    opts: PrintOptions,
+    palette: ColorPalette,
+    mut scratch: DumpScratch,
+    mut out: std.bytes.Bytes,
+) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    scratch.frames.clear()
+    scratch.pairs.clear()
+    emit_value_colored(h, v, opts.ascii_only, opts.sort_keys, palette, 0, mut out, mut scratch)?
+    if scratch.frames.len() == 0 {
+        return
+    }
+    dump_loop_colored(h, opts, palette, mut scratch, mut out)?
+}
+
 /// Appends uncolored JSON using reusable traversal storage.
 pub fn dump_with_scratch(
     h: bj.value.Heap,
@@ -947,7 +970,7 @@ pub fn dump_with_scratch(
     mut scratch: DumpScratch,
     mut out: std.bytes.Bytes,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
-    dump_impl(h, v, opts, false, default_palette(), mut scratch, mut out)?
+    dump_plain_impl(h, v, opts, mut scratch, mut out)?
 }
 
 /// Appends jq-compatible JSON for `v` to `out` (no trailing newline).
@@ -958,7 +981,7 @@ pub fn dump(
     mut out: std.bytes.Bytes,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
     let scratch = DumpScratch.new()
-    dump_with_scratch(h, v, opts, mut scratch, mut out)?
+    dump_plain_impl(h, v, opts, mut scratch, mut out)?
 }
 
 /// Appends jq-compatible JSON using reusable traversal storage, with
@@ -972,7 +995,11 @@ pub fn dump_colored_with_scratch(
     mut scratch: DumpScratch,
     mut out: std.bytes.Bytes,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
-    dump_impl(h, v, opts, color, palette, mut scratch, mut out)?
+    if color {
+        dump_color_impl(h, v, opts, palette, mut scratch, mut out)?
+    } else {
+        dump_plain_impl(h, v, opts, mut scratch, mut out)?
+    }
 }
 
 /// Appends jq-compatible JSON for `v` to `out`, with `jv_dump_term` color
@@ -986,7 +1013,11 @@ pub fn dump_colored(
     mut out: std.bytes.Bytes,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
     let scratch = DumpScratch.new()
-    dump_colored_with_scratch(h, v, opts, color, palette, mut scratch, mut out)?
+    if color {
+        dump_color_impl(h, v, opts, palette, mut scratch, mut out)?
+    } else {
+        dump_plain_impl(h, v, opts, mut scratch, mut out)?
+    }
 }
 
 /// Convenience wrapper: serializes `v` and returns an owned `str`.
