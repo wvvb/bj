@@ -5290,57 +5290,32 @@ pub fn FastPlan.projection(
                 .Some(x) => x,
                 .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
             }
-                    let idx = s.cursor
-                    s.cursor = idx + 1
-                    let elem = container_value(heap, container, ck, idx)
-                    let bout = eval_expr(plan, mut s, mut heap, consts, body, elem)
-                    match bout {
-                        .Fallback => {
-                            if !s.emitted {
-                                s.done = true
-                                return .Fallback
-                            }
-                            s.done = true
-                            return .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
-                        }
-                        .Err(x) => {
-                            s.done = true
-                            return .Error(x)
-                        }
-                        .Zero => {}
-                        .One(bv) => {
-                            if has_select {
-                                let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
-                                match pout {
-                                    .Fallback => {
-                                        if !s.emitted {
-                                            s.done = true
-                                            return .Fallback
-                                        }
-                                        s.done = true
-                                        return .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
-                                    }
-                                    .Err(x) => {
-                                        s.done = true
-                                        return .Error(x)
-                                    }
-                                    .Zero => {}
-                                    .One(pv) => {
-                                        if bj.value.is_truthy(pv) {
-                                            s.emitted = true
-                                            return .Value(bv)
-                                        }
-                                    }
-                                }
-                            } else {
-                                s.emitted = true
-                                return .Value(bv)
-                            }
-                        }
-                    }
-                }
+            if !proj_complete(plan, mut st, elem_expr, .Node(root), consts) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
             }
-            .Done
+            let freason = proj_finish_array_plan(mut st, root)
+            if freason != .None {
+                return bj.json.project.ProjectionPlan.rejected(freason)
+            }
+            st.plan
         }
+        .KeyedArrayOp { .. } => bj.json.project.ProjectionPlan.rejected(.UnsupportedPlanKind),
     }
+}
+
+priv fn proj_finish_array_plan(
+    mut st: ProjState,
+    root: u32,
+) -> bj.json.project.ProjReject {
+    let nlen = match st.plan.nodes.get_cloned(root.to_u64()) {
+        .Some(n) => n.key_len.to_u64(),
+        .None => 0,
+    }
+    if nlen == 0 {
+        return .NoRootFields
+    }
+    st.plan.kind = .ArrayElemSparse
+    st.plan.eligible = true
+    st.plan.reject = .None
+    .None
 }
