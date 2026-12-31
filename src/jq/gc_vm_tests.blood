@@ -783,3 +783,23 @@ test "gc vm disabled path skips safepoint ticks" {
         bj.ffi.time.Time,
         std.sys.Env.Snapshot,
         std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let c = gcv_compile(r#"reduce range(2000) as $i (0; {v: .} | .v)"#)
+        assert c.is_ok()
+        let cp = CompiledProgram.new(move c.program)
+        let st = VmState.new()
+        let heap = bj.value.Heap.new()
+        let _m = VmState.pin_constants(mut st, cp, mut heap)
+        VmState.set_fast_plan_enabled(mut st, cp, false)
+        let input = gcv_parse(mut heap, "null")
+        VmState.start(mut st, cp, input)
+        let io = bj.jq.native.IoState.none()
+        let out = ""
+        let running = true
+        while running {
+            match exec_next(cp, mut st, mut heap, mut io) {
+                .Value(v) => out.push(gcv_dump(heap, v)),
+                .Done => running = false,
+                .Error(e) => {
+                    out.push(gcv_err_text(heap, e))
