@@ -44,3 +44,26 @@ fn session_streams_ndjson_and_matches_eval() {
 
     session.finish().unwrap();
     let mut guard = 0usize;
+    while !session.done() {
+        let n = session.pull_out(&mut buf).unwrap();
+        if n > 0 {
+            second.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(session.pull_err(&mut buf).unwrap(), 0);
+        guard += 1;
+        assert!(guard < 10_000, "session did not become done");
+    }
+    loop {
+        let n = session.pull_out(&mut buf).unwrap();
+        let m = session.pull_err(&mut buf).unwrap();
+        if n == 0 && m == 0 {
+            break;
+        }
+        if n > 0 {
+            second.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(m, 0);
+    }
+    assert_eq!(second, b"{\"a\":2}\n");
+
+    let info = session.info().unwrap();
