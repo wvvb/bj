@@ -96,3 +96,27 @@ pub struct BjEvalInfo {
     /// Non-zero when an input parse error occurred.
     pub had_parse_error: u8,
     /// Non-zero when an output error occurred.
+    pub had_output_error: u8,
+    /// Reserved, zeroed by the library.
+    pub reserved: u64,
+}
+
+const _: () = {
+    assert!(size_of::<BjEvalOptions>() == BJ_EVAL_OPTIONS_SIZE as usize);
+    assert!(offset_of!(BjEvalOptions, struct_size) == 0);
+    assert!(offset_of!(BjEvalOptions, flags) == 4);
+    assert!(offset_of!(BjEvalOptions, indent) == 8);
+    assert!(offset_of!(BjEvalOptions, reserved) == 12);
+
+    assert!(size_of::<BjEvalInfo>() == BJ_EVAL_INFO_SIZE as usize);
+    assert!(offset_of!(BjEvalInfo, out_len) == 0);
+    assert!(offset_of!(BjEvalInfo, err_len) == 8);
+    assert!(offset_of!(BjEvalInfo, exit_code) == 16);
+    assert!(offset_of!(BjEvalInfo, halted) == 20);
+    assert!(offset_of!(BjEvalInfo, had_runtime_error) == 21);
+    assert!(offset_of!(BjEvalInfo, had_parse_error) == 22);
+    assert!(offset_of!(BjEvalInfo, had_output_error) == 23);
+    assert!(offset_of!(BjEvalInfo, reserved) == 24);
+};
+
+/// Raw C ABI declarations.
