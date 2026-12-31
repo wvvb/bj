@@ -473,3 +473,71 @@ priv fn advance_to_doc(mut r: BulkReader) -> bool needs { std.sys.Fs } {
 
 priv fn global_seed(mut r: BulkReader, i: u64) -> (u64, u64, u64) {
     if i < r.gs_local_pos {
+        r.gs_local_pos = 0
+        r.gs_nl = 0
+        r.gs_last_nl_local = u64.MAX
+    }
+    if i > r.gs_local_pos {
+        let pv = r.buf.view_of()
+        let added = pv[r.gs_local_pos..i]
+        let n = std.bytes.count_byte(added, '\n')
+        if n > 0u64 {
+            match std.bytes.rfind_byte(added, '\n') {
+                .Some(idx) => r.gs_last_nl_local = r.gs_local_pos + idx,
+                .None => {}
+            }
+            r.gs_nl += n
+        }
+        r.gs_local_pos = i
+    }
+    let line = 1u64 + r.stream_nl_discarded + r.gs_nl
+    let stream_abs = r.buf_stream_abs + i
+    let line_start: u64 = if r.gs_last_nl_local != u64.MAX {
+        r.buf_stream_abs + r.gs_last_nl_local + 1u64
+    } else {
+        r.stream_line_start_discarded
+    }
+    let column: u64 = if stream_abs >= line_start {
+        stream_abs - line_start
+    } else {
+        0
+    }
+    (line, column, stream_abs)
+}
+
+priv fn file_at(r: BulkReader, p_local: u64) -> u64 {
+    let si = seg_find(r, p_local)
+    if si < 0 {
+        return 0
+    }
+    r.segs[si.to_u64()].file_idx
+}
+
+/// Line number of the document most recently returned by `pull` (computed
+/// lazily on runtime error/raw0 errors so successful documents skip the
+/// newline scan entirely).
+pub fn BulkReader.current_line(mut r: BulkReader) -> u64 needs { std.sys.Fs } {
+    if r.pos == 0 {
+        return 0
+    }
+    let (fi, lineval) = position_at(mut r, r.pos - 1u64)
+    let _ = fi
+    lineval
+}
+
+priv fn position_at(mut r: BulkReader, p_local: u64) -> (u64, u64) needs { std.sys.Fs } {
+    let running = true
+    let out_file: u64 = 0
+    let out_line: u64 = 0
+    while running {
+        let si_i = seg_find(r, p_local)
+        if si_i < 0 {
+            running = false
+        } else {
+            let si = si_i.to_u64()
+            let seg = r.segs[si]
+            let rel_end = if p_local >= seg.buf_off { p_local - seg.buf_off } else { 0u64 }
+            let pv = r.buf.view_of()
+            if r.lc_seg != si || p_local < r.lc_local_pos {
+                r.lc_seg = si
+                r.lc_local_pos = seg.buf_off
