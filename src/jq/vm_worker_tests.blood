@@ -438,3 +438,31 @@ test "vm worker API runs on shared compiled program across PoolTasks" {
             let b = t2.join_ok()
             "[\"${a}\",\"${b}\"]"
         }
+        assert forked == "[\"[12,1,1970]\",\"[18,1,1970]\"]"
+
+        // Reused state/heap across docs inside workers, exercising pinned
+        // string constants and Heap.reset_to marks.
+        let docs_out = std.tasks.par_map([0u64, 1u64], { idx => vwt_worker_docs(sh, idx) })
+        assert (docs_out.get_cloned(0) ?? "") == "[12,1,1970]|;[0,1,1970]|;[18,1,1970]|"
+        std.sync.Shared.release(move sh)
+
+        // Concurrent runtime errors stay isolated per worker state.
+        let cx = vwt_compile("if . < 0 then error(\"neg\") else . * 2 end")
+        assert cx.is_ok()
+        let cpx = CompiledProgram.new(move cx.program)
+        assert CompiledProgram.worker_eligible(cpx)
+        let shx = std.sync.Shared.new(move cpx)
+        let err_out = std.tasks.par_map([0u64, 1u64, 2u64], { idx => vwt_worker_errors(shx, idx) })
+        assert (err_out.get_cloned(0) ?? "") == "ERR:neg:1"
+        assert (err_out.get_cloned(1) ?? "") == "8"
+        assert (err_out.get_cloned(2) ?? "") == "ERR:neg:1"
+        std.sync.Shared.release(move shx)
+
+        // FastPlan path also works through workers with per-worker states.
+        let cf = vwt_compile("map(.a + 1)")
+        assert cf.is_ok()
+        let cpf = CompiledProgram.new(move cf.program)
+        assert CompiledProgram.worker_eligible(cpf)
+        let shf = std.sync.Shared.new(move cpf)
+        let items2 = Vec.with_capacity<u64>(18)
+        let k: u64 = 0
