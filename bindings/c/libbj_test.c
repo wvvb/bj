@@ -1157,3 +1157,45 @@ static void test_input_modes(void) {
         if (line) {
             memset(line, 'b', n);
             line[n] = '\n';
+            bj_program_t lenprog = COMPILE_OK("length", NULL);
+            char want[32];
+            snprintf(want, sizeof want, "%zu\n", n);
+            EXPECT_OK_RAW(lenprog, line, n + 1, &raw_in_compact, want,
+                          strlen(want));
+            CHECK_INT(bj_program_free(lenprog), BJ_OK);
+            free(line);
+        }
+    }
+
+    /* Raw slurp (-Rs). */
+    bj_eval_options raw_slurp =
+        opts_with_flags(BJ_EVAL_RAW_INPUT | BJ_EVAL_SLURP | BJ_EVAL_COMPACT);
+    bj_eval_options raw_slurp_raw =
+        opts_with_flags(BJ_EVAL_RAW_INPUT | BJ_EVAL_SLURP | BJ_EVAL_RAW);
+    EXPECT_OK(dot, "a\nb", &raw_slurp, "\"a\\nb\"\n");
+    EXPECT_OK(dot, "a\nb", &raw_slurp_raw, "a\nb\n");
+    EXPECT_OK_RAW(dot, NULL, 0, &raw_slurp, "\"\"\n", 3);
+    EXPECT_OK_RAW(dot, NULL, 0, &raw_slurp_raw, "\n", 1);
+
+    /* Null input ignores input bytes entirely. */
+    bj_eval_options null_in = opts_with_flags(BJ_EVAL_NULL_INPUT | BJ_EVAL_COMPACT);
+    bj_program_t add = COMPILE_OK("1+1", NULL);
+    EXPECT_OK(add, "{bad", &null_in, "2\n");
+    EXPECT_OK(dot, "{bad", &null_in, "null\n");
+    bj_program_t fields = COMPILE_OK("[input_filename, input_line_number]", NULL);
+    EXPECT_OK(fields, "{bad", &null_in, "[null,0]\n");
+    CHECK_INT(bj_program_free(add), BJ_OK);
+    CHECK_INT(bj_program_free(fields), BJ_OK);
+
+    /* Combined -c -S -a. */
+    bj_eval_options csa =
+        opts_with_flags(BJ_EVAL_COMPACT | BJ_EVAL_SORT_KEYS | BJ_EVAL_ASCII);
+    EXPECT_OK(dot, "{\"b\":\"\\u00e9\",\"a\":1}\n", &csa,
+              "{\"a\":1,\"b\":\"\\u00e9\"}\n");
+
+    /* --stream. */
+    bj_eval_options stream = opts_with_flags(BJ_EVAL_STREAM | BJ_EVAL_COMPACT);
+    EXPECT_OK(dot, "{\"a\":[1,2]}\n", &stream,
+              "[[\"a\",0],1]\n[[\"a\",1],2]\n[[\"a\",1]]\n[[\"a\"]]\n");
+
+    CHECK_INT(bj_program_free(dot), BJ_OK);
