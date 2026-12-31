@@ -1221,37 +1221,70 @@ priv fn bytes_eq_lit(b: [u8], s: str) -> bool {
         i += 1
     }
     true
+}
+
+priv fn const_at(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    idx: u64,
+) -> Option<bj.value.Val> {
+    let f = match p.funcs.get_view(fid) {
+        .Some(x) => x,
         .None => return .None,
     }
-    let q0 = pc + 3
-    if q0 + 4 > clen || code_at(p, fid, q0) != OP_STOREV {
+    if idx >= f.constants.len() {
         return .None
     }
-    if code_at(p, fid, q0 + 1) != 0 {
-        return .None
+    let slot = f.constants.get_cloned(idx) ?? return .None
+    p.consts.const_val(slot)
+}
+
+priv fn const_str_is(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    idx: u64,
+    s: str,
+) -> bool {
+    let v = match const_at(p, fid, idx) {
+        .Some(x) => x,
+        .None => return false,
     }
-    let cvar = code_at(p, fid, q0 + 2).to_u64()
-    let q1 = q0 + 3
-    if q1 + 2 > clen || code_at(p, fid, q1) != OP_FORK {
-        return .None
+    if bj.value.kind(v) != .String {
+        return false
     }
-    let exit_pc = q1 + 2 + code_at(p, fid, q1 + 1).to_u64()
-    let body_start = q1 + 2
-    if exit_pc >= clen || exit_pc < body_start + 4 {
-        return .None
+    let b = bj.value.string_bytes(p.consts.heap, v) ?? b""
+    bytes_eq_lit(b, s)
+}
+
+priv fn const_is_false(p: bj.jq.bytecode.Program, fid: u64, idx: u64) -> bool {
+    match const_at(p, fid, idx) {
+        .Some(.False) => true,
+        _ => false,
     }
-    if exit_pc + 3 > clen {
-        return .None
+}
+
+priv fn const_is_true(p: bj.jq.bytecode.Program, fid: u64, idx: u64) -> bool {
+    match const_at(p, fid, idx) {
+        .Some(.True) => true,
+        _ => false,
     }
-    if code_at(p, fid, exit_pc) != OP_LOADVN || code_at(p, fid, exit_pc + 1) != 0 || code_at(p, fid, exit_pc + 2).to_u64() != cvar {
-        return .None
+}
+
+priv fn const_is_null(p: bj.jq.bytecode.Program, fid: u64, idx: u64) -> bool {
+    match const_at(p, fid, idx) {
+        .Some(.Null) => true,
+        _ => false,
     }
-    if code_at(p, fid, exit_pc - 1) != OP_BACKTRACK {
-        return .None
+}
+
+priv fn const_is_zero(p: bj.jq.bytecode.Program, fid: u64, idx: u64) -> bool {
+    let v = match const_at(p, fid, idx) {
+        .Some(x) => x,
+        .None => return false,
     }
-    let app_pc = exit_pc - 4
-    if code_at(p, fid, app_pc) != OP_APPEND || code_at(p, fid, app_pc + 1) != 0 || code_at(p, fid, app_pc + 2).to_u64() != cvar {
-        return .None
+    match bj.value.fast_num_f64(p.consts.heap, v) {
+        .Some(x) => std.f64.to_bits(x) == std.f64.to_bits(0.0),
+        .None => false,
     }
     let body_end = app_pc
     if body_end < body_start {
