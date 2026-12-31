@@ -676,3 +676,35 @@ test "parallel scheduling bounds, ordering and early stop" {
         assert rpb.rc == 5
 
         // Deterministic across repeated parallel runs with worker count > 1.
+        let r1 = pt_run(["--parallel=4", "-c", ".a", "/many.json"])
+        let r2 = pt_run(["--parallel=8", "-c", ".a", "/many.json"])
+        assert r1.rc == 0
+        assert r1.out == r2.out
+        assert r1.err == r2.err
+    }
+}
+
+test "parallel broken pipe stops cleanly" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.BrokenPipe,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let data = std.bytes.Bytes.with_capacity(200000)
+        let i: u64 = 0
+        while i < 5000 {
+            data.push_u64(i)
+            data.push_byte('\n')
+            i += 1
+        }
+        std.sys.Fs.write("/bp.json", std.bytes.Bytes.into_vec(move data))?
+        let rc_seq = bj.cli.app.run(["-c", ".", "/bp.json"])
+        let rc_par = bj.cli.app.run(["--parallel=4", "-c", ".", "/bp.json"])
+        assert rc_seq == 2
+        assert rc_par == 2
+    }
+}
