@@ -1396,3 +1396,23 @@ test "seq framer RS batching, BOM and fallbacks" {
     let (bs, bfl) = sft_collect(big_cfg, b"\xef\xbb\xbf\x1e1 ")
     assert !bfl.fallback
     assert bs.len() == 1
+    assert bs[0].start == 0
+    assert bs[0].seq_terminated_by_rs == false
+
+    let (bad, badfl) = sft_collect(cfg, b"\xef\xbb1")
+    assert badfl.fallback
+    assert bad.len() == 0
+    let (part, partfl) = sft_collect(cfg, b"\xef\xbb")
+    assert partfl.fallback
+
+    // Oversized single record (pending starts at RS, no later RS).
+    let small = SeqFramerConfig { target_batch_bytes: 4u64, max_single_record_bytes: 8u64 }
+    let big = std.bytes.Bytes.new()
+    big.push_byte(0x1E)
+    let k: u64 = 0
+    while k < 20u64 {
+        big.push_byte('1')
+        k += 1
+    }
+    let (_, bigfl) = sft_collect(small, big.view_of())
+    assert bigfl.single_doc_too_large
