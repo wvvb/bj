@@ -1415,3 +1415,43 @@ test "projection differential exotic boundaries" {
 
 
 test "projection differential byte fuzz" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = EmitOptions.new()
+        let seed: u64 = 0x51A7C0DE1234567
+        let alphabet: [u8; 16] = [
+            'a', '0', ' ', '"', '\\', 0x00, 0x01, 0x1f, 0x7f,
+            0x80, 0xc3, 0xa9, 0xff, '\n', '\t', 0x22,
+        ]
+        let n: u64 = 0
+        while n < 30u64 {
+            seed = pjt_lcg(seed)
+            let len = (seed >> 56) % 20u64
+            let b = std.bytes.Bytes.with_capacity(64)
+            b.push_bytes(b"{\"a\":\"")
+            let j: u64 = 0
+            while j < len {
+                seed = pjt_lcg(seed)
+                b.push_byte(alphabet[(seed >> 56) % 16u64])
+                j += 1
+            }
+            b.push_bytes(b"\",\"x\":[1,2]}")
+            pjt_check_emit(".a", b.view_of(), c, false)
+
+            seed = pjt_lcg(seed)
+            let klen = (seed >> 56) % 12u64
+            let kb = std.bytes.Bytes.with_capacity(48)
+            kb.push_byte('{')
+            kb.push_byte('"')
+            j = 0
+            while j < klen {
+                seed = pjt_lcg(seed)
+                kb.push_byte(alphabet[(seed >> 56) % 16u64])
+                j += 1
+            }
+            kb.push_bytes(b"\":1,\"a\":2}")
+            pjt_check_emit(".a", kb.view_of(), c, false)
+            n += 1
+        }
+
+        // Randomized Tier 1B leaves through the fast scalar/cold parser paths.
+        let (pmap, cmap) = pjt_plan_for("map(.id)")
