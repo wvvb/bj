@@ -384,8 +384,68 @@ priv fn boundary_stats(f: Framer, boundary_abs: u64) -> (u64, u64, bool) {
 /// the producer pauses.
 priv fn finalize_boundary(mut f: Framer, boundary_abs: u64, at_newline: bool, mut out: Vec<FrameSpan>) {
     if boundary_abs > f.batch_start_abs
-        f.batch_start_abs = end_abs
+        && boundary_abs - f.batch_start_abs >= f.cfg.target_batch_bytes {
+        let (bnl, blast, _bhas) = boundary_stats(f, boundary_abs)
+        let span_nl = bnl - f.batch_nl_start
+        out.push(FrameSpan {
+            start: f.batch_start_abs,
+            end: boundary_abs,
+            docs: f.pending_docs,
+            nl_count: span_nl,
+            last_nl_abs: if span_nl > 0u64 { blast } else { 0u64 },
+            has_nl: span_nl > 0u64,
+        })
+        f.batch_start_abs = boundary_abs
+        f.batch_nl_start = bnl
         f.pending_docs = 0u64
+        f.ready_end_abs = 0u64
+        f.ready_line = false
+    } else if f.pending_docs > 0u64 && boundary_abs > f.batch_start_abs && !f.stopped {
+        let (bnl, blast, bhas) = boundary_stats(f, boundary_abs)
+        f.ready_end_abs = boundary_abs
+        f.ready_nl = bnl
+        f.ready_last_nl = blast
+        f.ready_has_nl = bhas
+        f.ready_line = at_newline
+    }
+    f.after_doc = false
+}
+
+/// Emits a pending sub-target batch only when its last finalized document
+/// ended on a newline (streaming pipe pause flush). Line positions are exact
+/// without future lookahead because the newline is inside the emitted span.
+pub fn Framer.take_ready_line_span(mut f: Framer, mut out: Vec<FrameSpan>) -> bool {
+    if !f.ready_line || f.ready_end_abs <= f.batch_start_abs || f.pending_docs == 0u64 {
+        return false
+    }
+    let span_nl = f.ready_nl - f.batch_nl_start
+    out.push(FrameSpan {
+        start: f.batch_start_abs,
+        end: f.ready_end_abs,
+        docs: f.pending_docs,
+        nl_count: span_nl,
+        last_nl_abs: if span_nl > 0u64 { f.ready_last_nl } else { 0u64 },
+        has_nl: f.ready_has_nl && span_nl > 0u64,
+    })
+    f.batch_start_abs = f.ready_end_abs
+    f.batch_nl_start = f.ready_nl
+    f.pending_docs = 0u64
+    f.ready_end_abs = 0u64
+    f.ready_line = false
+    true
+}
+
+/// Updates newline stats for a byte slice that is counted without framing
+/// (tail after a malformed stop or after framing already stopped).
+priv fn count_nl_slice(mut f: Framer, bytes: [u8], abs_base: u64) {
+    if bytes.len() == 0 {
+        return
+    }
+    let n = std.bytes.count_byte(bytes, '\n')
+    if n > 0 {
+        f.nl_count += n
+        match std.bytes.rfind_byte(bytes, '\n') {
+            .Some(idx) => {
     }
 }
 
