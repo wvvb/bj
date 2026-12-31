@@ -663,3 +663,38 @@ test "libbj session incremental byte feed and lifecycle" {
 
         let info = ct_zero_info()
         assert session_info(s, mut info) == STATUS_OK
+        assert info.out_len == 4
+        assert info.err_len == 0
+        assert info.exit_code == 0
+        assert info.halted == 0
+        assert info.had_runtime_error == 0
+        assert info.had_parse_error == 0
+        assert info.had_output_error == 0
+        assert ct_pull_err_all(s).len() == 0
+
+        let one = eval_program(p, src.view_of(), ct_opts(FLAG_COMPACT))
+        assert acc.view_of() == one.out.view_of()
+
+        // Feeding after EOF or done is rejected and is a no-op.
+        assert session_feed(s, b"1\n", false) == STATUS_INVALID_ARGUMENT
+        assert session_feed(s, b"", true) == STATUS_INVALID_ARGUMENT
+        let buf: [u8; 4] = [0; 4]
+        assert session_pull_out(s, mut buf) == 0
+
+        assert session_free(s) == STATUS_OK
+        assert session_free(s) == STATUS_INVALID_HANDLE
+        assert session_status(s) == STATUS_INVALID_HANDLE
+        assert !session_done(s)
+        assert session_feed(s, b"1\n", false) == STATUS_INVALID_HANDLE
+        assert session_pull_out(s, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_pull_err(s, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        let zi = ct_zero_info()
+        assert session_info(s, mut zi) == STATUS_INVALID_HANDLE
+        assert session_exit_code(s) == -STATUS_INVALID_HANDLE
+        assert free_program(p) == STATUS_OK
+    }
+}
+
+test "libbj session errors, info, exit codes, halt and side effects" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
