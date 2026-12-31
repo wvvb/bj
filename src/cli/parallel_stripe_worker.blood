@@ -1,0 +1,467 @@
+namespace bj.cli.parallel
+
+priv struct GeneralStripeJob {
+    seq: u64,
+    start: u64,
+    end: u64,
+    last: bool,
+    ok: bool,
+    token: BufferToken,
+}
+
+/// Dedicated sequential stripe reader: one descriptor, one token per stripe,
+/// preads in file order while compute workers run the kernel from jobs.
+priv fn general_stripe_reader(
+    path: str,
+    move credit_rx: std.sync.Receiver<BufferToken>,
+    move job_sink: std.sync.Sink<GeneralStripeJob>,
+    move bounds_sh: std.sync.Shared<Vec<u64>>,
+    stop: std.sync.Atomic<bool>,
+    stripe_cfg: StripeConfig,
+    stripe_count: u64,
+) needs { std.sys.Fs } {
+    match (try std.sys.Fs.open(path, .Read)) {
+        .Err(_) => {
+            if stripe_count > 0u64 && !stop.load(std.sync.Ordering.Relaxed) {
+                match (try credit_rx.recv()) {
+                    .Ok(tok) => {
+                        if stop.load(std.sync.Ordering.Relaxed) {
+                            let _ = tok
+                        } else {
+                            let job = GeneralStripeJob {
+                                seq: 0,
+                                start: 0,
+                                end: 0,
+                                last: stripe_count == 1u64,
+                                ok: false,
+                                token: tok,
+                            }
+                            match job_sink.send(job) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        .Ok(fd) => {
+            let seq: u64 = 0
+            let running = true
+            while running && seq < stripe_count {
+                if stop.load(std.sync.Ordering.Relaxed) {
+                    running = false
+                } else {
+                    match (try credit_rx.recv()) {
+                        .Err(_) => {
+                            running = false
+                        }
+                        .Ok(tok) => {
+                            if stop.load(std.sync.Ordering.Relaxed) {
+                                let _ = tok
+                                running = false
+                            } else {
+                                let work_tok = tok
+                                normalize_stripe_token(mut work_tok, stripe_cfg)
+                                let (start, end) = std.sync.Shared.with(bounds_sh) { b =>
+                                    (b[seq], b[seq + 1u64])
+                                }
+                                let last = seq + 1u64 == stripe_count
+                                let slen = end - start
+                                let ok = stripe_read_full(
+                                    fd, start, slen, mut work_tok.payload
+                                )
+                                if stop.load(std.sync.Ordering.Relaxed) {
+                                    let _ = work_tok
+                                    running = false
+                                } else {
+                                    let job = GeneralStripeJob {
+                                        seq: seq,
+                                        start: start,
+                                        end: end,
+                                        last: last,
+                                        ok: ok,
+                                        token: work_tok,
+                                    }
+                                    let sent = match job_sink.send(job) {
+                                        .Ok(_) => true,
+                                        .Err(_) => false,
+                                    }
+                                    if !ok || !sent {
+                                        running = false
+                                    } else {
+                                        seq += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    std.sync.Sink.close(job_sink)
+    std.sync.Sink.release(move job_sink)
+    std.sync.Receiver.release(move credit_rx)
+    std.sync.Shared.release(move bounds_sh)
+}
+
+priv fn general_stripe_compute_worker(
+    path: str,
+    move job_rx: std.sync.Receiver<GeneralStripeJob>,
+    move result_sink: std.sync.Sink<WorkResult>,
+    move cp_sh: std.sync.Shared<bj.jq.vm.CompiledProgram>,
+    cfg: bj.cli.output.OutputConfig,
+    move io_sh: std.sync.Shared<bj.jq.native.IoState>,
+    move proj_sh: std.sync.Shared<bj.json.project.ProjectionPlan>,
+    stop: std.sync.Atomic<bool>,
+    size: u64,
+) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    let heap = bj.value.Heap.new()
+    let mark: bj.value.HeapMark = std.sync.Shared.with(cp_sh) { cp =>
+        bj.jq.vm.VmState.pin_constants(mut vmst, cp, mut heap)
+    }
+    bj.jq.vm.VmState.set_gc_enabled(mut vmst, true)
+    let scratch = bj.json.DumpScratch.new()
+    let io = std.sync.Shared.with(io_sh) { src => clone_io(src) }
+    let plan = std.sync.Shared.with(proj_sh) { p => clone_projection_plan(p) }
+    let parser = bj.json.Parser.new()
+    let names = Vec.with_capacity<str>(1)
+    names.push(path.clone())
+    let running = true
+    while running {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            running = false
+        } else {
+            match (try job_rx.recv()) {
+                .Err(_) => {
+                    running = false
+                }
+                .Ok(job) => {
+                    let GeneralStripeJob {
+                        seq,
+                        start,
+                        end,
+                        last,
+                        ok,
+                        token,
+                    } = move job
+                    let _ = end
+                    if stop.load(std.sync.Ordering.Relaxed) {
+                        let _ = token
+                        running = false
+                    } else if !ok {
+                        let bad = WorkResult {
+                            kind: RESULT_BATCH,
+                            seq: seq,
+                            set_ret: false,
+                            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+                            set_last: false,
+                            last_result: -1,
+                            fatal: false,
+                            clean_end: false,
+                            nl_count: 0,
+                            replay_eof: false,
+                            replay_err: .None,
+                            flush_out: false,
+                            token: token,
+                        }
+                        match result_sink.send(bad) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                        running = false
+                    } else {
+                        let work_tok = token
+                        let nls = std.bytes.count_byte(
+                            work_tok.payload.view_of(), '\n'
+                        )
+                        let pay_len = work_tok.payload.len()
+                        work_tok.segments.push(FileSegment {
+                            file_idx: 0,
+                            batch_off: 0,
+                            batch_end: pay_len,
+                            file_abs_start: start,
+                            file_abs_end: size,
+                            nl_before: 0,
+                            line_start_before: 0,
+                            next_nl_dist: LOOKAHEAD_BYTES,
+                        })
+                        let batch = WorkBatch {
+                            seq: seq,
+                            start_abs: start,
+                            base_line: 1u64,
+                            base_col: 0u64,
+                            nl_before: 0u64,
+                            line_start_before: 0u64,
+                            next_nl_dist: LOOKAHEAD_BYTES,
+                            payload: work_tok.payload,
+                            out_buf: work_tok.out,
+                            err_buf: work_tok.err,
+                            segments: work_tok.segments,
+                            is_final: last,
+                            flush_out: false,
+                        }
+                        let res = std.sync.Shared.with(cp_sh) { cp =>
+                            process_batch(
+                                cp,
+                                mut vmst,
+                                mut heap,
+                                mark,
+                                mut scratch,
+                                mut io,
+                                mut batch,
+                                cfg,
+                                MODE_JSON,
+                                names.view_of(),
+                                false,
+                                stop,
+                                plan,
+                                mut parser,
+                            )
+                        }
+                        res.nl_count = nls
+                        res.clean_end = res.clean_end && !res.fatal
+                            && res.token.err.len() == 0
+                            && !stop.load(std.sync.Ordering.Relaxed)
+                        res.flush_out = false
+                        res.replay_eof = false
+                        res.replay_err = .None
+                        res.kind = RESULT_BATCH
+                        let was_clean = res.clean_end
+                        match result_sink.send(res) {
+                            .Ok(_) => {
+                                if !was_clean {
+                                    running = false
+                                }
+                            }
+                            .Err(_) => {
+                                running = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bj.jq.vm.VmState.clear_regex_cache(mut vmst)
+    std.sync.Shared.release(move proj_sh)
+    std.sync.Shared.release(move io_sh)
+    std.sync.Shared.release(move cp_sh)
+    std.sync.Receiver.release(move job_rx)
+    std.sync.Sink.release(move result_sink)
+}
+
+priv fn general_stripe_worker(
+    path: str,
+    move cp_sh: std.sync.Shared<bj.jq.vm.CompiledProgram>,
+    move credit_rx: std.sync.Receiver<BufferToken>,
+    move result_sink: std.sync.Sink<WorkResult>,
+    cfg: bj.cli.output.OutputConfig,
+    move io_sh: std.sync.Shared<bj.jq.native.IoState>,
+    move proj_sh: std.sync.Shared<bj.json.project.ProjectionPlan>,
+    move bounds_sh: std.sync.Shared<Vec<u64>>,
+    next_idx: std.sync.Atomic<u64>,
+    stop: std.sync.Atomic<bool>,
+    stripe_cfg: StripeConfig,
+    size: u64,
+    stripe_count: u64,
+) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Fs,
+} {
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    let heap = bj.value.Heap.new()
+    let mark: bj.value.HeapMark = std.sync.Shared.with(cp_sh) { cp =>
+        bj.jq.vm.VmState.pin_constants(mut vmst, cp, mut heap)
+    }
+    bj.jq.vm.VmState.set_gc_enabled(mut vmst, true)
+    let scratch = bj.json.DumpScratch.new()
+    let io = std.sync.Shared.with(io_sh) { src => clone_io(src) }
+    let plan = std.sync.Shared.with(proj_sh) { p => clone_projection_plan(p) }
+    let parser = bj.json.Parser.new()
+    let names = Vec.with_capacity<str>(1)
+    names.push(path.clone())
+
+    match (try std.sys.Fs.open(path, .Read)) {
+        .Err(_) => {
+            // Report one unclean token-claimed index so the ordered writer
+            // falls back exactly without out-of-window results.
+            match (try credit_rx.recv()) {
+                .Ok(tok) => {
+                    if stop.load(std.sync.Ordering.Relaxed) {
+                        let _ = tok
+                    } else {
+                        let idx = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                        if idx < stripe_count {
+                            let bad = WorkResult {
+                                kind: RESULT_BATCH,
+                                seq: idx,
+                                set_ret: false,
+                                ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+                                set_last: false,
+                                last_result: -1,
+                                fatal: false,
+                                clean_end: false,
+                                nl_count: 0,
+                                replay_eof: false,
+                                replay_err: .None,
+                                flush_out: false,
+                                token: tok,
+                            }
+                            match result_sink.send(bad) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        } else {
+                            let _ = tok
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Ok(fd) => {
+            let running = true
+            while running {
+                if stop.load(std.sync.Ordering.Relaxed) {
+                    running = false
+                } else {
+                    match (try credit_rx.recv()) {
+                        .Ok(tok) => {
+                            if stop.load(std.sync.Ordering.Relaxed) {
+                                running = false
+                            } else {
+                                let idx = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                if idx >= stripe_count {
+                                    let _ = tok
+                                    running = false
+                                } else {
+                                    let work_tok = tok
+                                    normalize_stripe_token(mut work_tok, stripe_cfg)
+                                    let start = std.sync.Shared.with(bounds_sh) { b =>
+                                        b[idx]
+                                    }
+                                    let end = std.sync.Shared.with(bounds_sh) { b =>
+                                        b[idx + 1u64]
+                                    }
+                                    let slen = end - start
+                                    if !stripe_read_full(fd, start, slen, mut work_tok.payload) {
+                                        let bad = WorkResult {
+                                            kind: RESULT_BATCH,
+                                            seq: idx,
+                                            set_ret: false,
+                                            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+                                            set_last: false,
+                                            last_result: -1,
+                                            fatal: false,
+                                            clean_end: false,
+                                            nl_count: 0,
+                                            replay_eof: false,
+                                            replay_err: .None,
+                                            flush_out: false,
+                                            token: work_tok,
+                                        }
+                                        match result_sink.send(bad) {
+                                            .Ok(_) => {}
+                                            .Err(_) => {}
+                                        }
+                                        running = false
+                                    } else {
+                                        let nls = std.bytes.count_byte(
+                                            work_tok.payload.view_of(), '\n'
+                                        )
+                                        let pay_len = work_tok.payload.len()
+                                        work_tok.segments.push(FileSegment {
+                                            file_idx: 0,
+                                            batch_off: 0,
+                                            batch_end: pay_len,
+                                            file_abs_start: start,
+                                            file_abs_end: size,
+                                            nl_before: 0,
+                                            line_start_before: 0,
+                                            next_nl_dist: LOOKAHEAD_BYTES,
+                                        })
+                                        let batch = WorkBatch {
+                                            seq: idx,
+                                            start_abs: start,
+                                            base_line: 1u64,
+                                            base_col: 0u64,
+                                            nl_before: 0u64,
+                                            line_start_before: 0u64,
+                                            next_nl_dist: LOOKAHEAD_BYTES,
+                                            payload: work_tok.payload,
+                                            out_buf: work_tok.out,
+                                            err_buf: work_tok.err,
+                                            segments: work_tok.segments,
+                                            is_final: idx + 1u64 == stripe_count,
+                                            flush_out: false,
+                                        }
+                                        let res = std.sync.Shared.with(cp_sh) { cp =>
+                                            process_batch(
+                                                cp,
+                                                mut vmst,
+                                                mut heap,
+                                                mark,
+                                                mut scratch,
+                                                mut io,
+                                                mut batch,
+                                                cfg,
+                                                MODE_JSON,
+                                                names.view_of(),
+                                                false,
+                                                stop,
+                                                plan,
+                                                mut parser,
+                                            )
+                                        }
+                                        res.nl_count = nls
+                                        res.clean_end = res.clean_end && !res.fatal
+                                            && res.token.err.len() == 0
+                                            && !stop.load(std.sync.Ordering.Relaxed)
+                                        res.flush_out = false
+                                        res.replay_eof = false
+                                        res.replay_err = .None
+                                        res.kind = RESULT_BATCH
+                                        let was_clean = res.clean_end
+                                        match result_sink.send(res) {
+                                            .Ok(_) => {
+                                                if !was_clean {
+                                                    running = false
+                                                }
+                                            }
+                                            .Err(_) => {
+                                                running = false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            running = false
+                        }
+                    }
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    bj.jq.vm.VmState.clear_regex_cache(mut vmst)
+    std.sync.Shared.release(move bounds_sh)
+    std.sync.Shared.release(move proj_sh)
+    std.sync.Shared.release(move io_sh)
+    std.sync.Shared.release(move cp_sh)
+    std.sync.Receiver.release(move credit_rx)
+    std.sync.Sink.release(move result_sink)
+}
+
