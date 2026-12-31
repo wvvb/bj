@@ -665,6 +665,38 @@ priv fn other_mask32(data: [u8], at: u64) -> u32 {
 /// `after_doc` is tracked locally there and written back once per block.
 @inline(always)
 @overflow(wrap)
+priv fn record_top_doc(mut f: Framer, doc_end_abs: u64) {
+    if doc_end_abs > f.doc_start_abs && doc_end_abs - f.doc_start_abs > f.cfg.max_single_doc_bytes {
+        f.single_doc_too_large = true
+    }
+    f.pending_docs += 1u64
+}
+
+/// Computes boundary newline stats from the current block mask and the
+/// block-entry counters, matching `boundary_stats` for an in-block boundary.
+@inline(always)
+@overflow(wrap)
+priv fn block_boundary_stats(
+    nl_bits: u32,
+    off: u32,
+    abs_base: u64,
+    base_nl: u64,
+    base_last: u64,
+    base_has: bool,
+) -> (u64, u64, bool) {
+    let bits: u32 = if off == 0u32 {
+        0u32
+    } else if off >= 32u32 {
+        0xFFFF_FFFFu32
+    } else {
+        (1u32 << off) - 1u32
+    }
+    let pm = nl_bits & bits
+    if pm != 0u32 {
+        let n = std.u32.popcount(pm).to_u64()
+        let last = abs_base + (31u32 - std.u32.leading_zeros(pm)).to_u64()
+        (base_nl + n, last, true)
+    } else {
     let ws_bits = ws_raw & width_mask
     let nl_bits = nl_raw & width_mask
     let non_ws = (~ws_bits) & width_mask
