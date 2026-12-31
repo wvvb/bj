@@ -136,3 +136,27 @@ fn input_mode_options() {
 }
 
 #[test]
+fn color_options_and_precedence() {
+    let dot = Program::compile(".").unwrap();
+    let compact = EvalOptions::default().compact();
+
+    let out = dot.eval(b"1", &compact.color()).unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert!(
+        out.stdout.contains(&0x1b),
+        "expected ANSI escape in {:?}",
+        out.stdout
+    );
+    assert!(out.stdout.ends_with(b"\n"));
+
+    // no_color wins over color regardless of builder order.
+    let out = dot.eval(b"1", &compact.color().no_color()).unwrap();
+    assert_eq!(out.stdout, b"1\n");
+    let out = dot.eval(b"1", &compact.no_color().color()).unwrap();
+    assert_eq!(out.stdout, b"1\n");
+}
+
+#[test]
+fn abi_version_is_nonzero() {
+    assert!(libbj::abi_version() > 0);
+}
