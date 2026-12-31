@@ -1968,18 +1968,18 @@ priv fn scan_chain_object_k(
                     res_end = lr
                     i = lr
                 } else if c == '-' || is_digit(c) {
-                    let nr = scan_strict_number(data, vpos, end)
-                    if nr.kind == .NeedMore {
-                        return .NeedMore
-                    }
-                    if nr.kind == .Bad {
+                    let nr = scan_emit_number(d, vpos)
+                    if nr >= SCAN_BAD {
+                        if nr == SCAN_NEEDMORE {
+                            return .NeedMore
+                        }
                         return .Fallback
                     }
                     found = true
                     res_kind = .Number
                     res_start = vpos
-                    res_end = nr.next
-                    i = nr.next
+                    res_end = nr
+                    i = nr
                 } else {
                     // Selected container (or invalid byte): canonical fallback.
                     return .Fallback
@@ -1989,31 +1989,35 @@ priv fn scan_chain_object_k(
                 // array values bail so canonical error/optional semantics are
                 // exact. Null short-circuits remaining chain to null.
                 if c == '{' {
-                    let cr = scan_chain_object(plan, child.to_u32(), data, vpos, end, depth + 1)
+                    let cr = scan_chain_object(plan, child.to_u32(), d, vpos, depth + 1)
                     match cr {
                         .NeedMore => return .NeedMore,
                         .Fallback => return .Fallback,
-                        .Ok { next, kind, start, end: e } => {
+                        .Ok { next, kind, start, end: e, nl: cnl, last_nl: clast } => {
                             found = true
                             res_kind = kind
                             res_start = start
                             res_end = e
                             i = next
+                            if cnl > 0u64 {
+                                nl += cnl
+                                last_nl = clast
+                            }
                         }
                     }
                 } else if c == 'n' {
-                    let lr = scan_literal_token(data, vpos, end, b"null")
-                    if lr.kind == .NeedMore {
-                        return .NeedMore
-                    }
-                    if lr.kind == .Bad {
+                    let lr = scan_null(d, vpos)
+                    if lr >= SCAN_BAD {
+                        if lr == SCAN_NEEDMORE {
+                            return .NeedMore
+                        }
                         return .Fallback
                     }
                     found = true
                     res_kind = .Null
                     res_start = vpos
-                    res_end = lr.next
-                    i = lr.next
+                    res_end = lr
+                    i = lr
                 } else {
                     return .Fallback
                 }
