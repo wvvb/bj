@@ -236,6 +236,70 @@ priv fn pj_is_ws(b: u8) -> bool {
 fn clone_parallel_files(files: ParallelFiles) -> ParallelFiles {
     ParallelFiles {
         names: clone_strs(files.names.view_of()),
+        kinds: clone_u8s(files.kinds.view_of()),
+        sizes: clone_u64s(files.sizes.view_of()),
+        total_size: files.total_size,
+        batch_target: files.batch_target,
+    }
+}
+
+priv fn batch_target_for_size(total_size: u64) -> u64 {
+    if total_size < BATCH_16M {
+        BATCH_SMALL
+    } else if total_size < BATCH_64M {
+        BATCH_MEDIUM
+    } else {
+        BATCH_LARGE
+    }
+}
+
+priv fn preflight_impl(
+    files: [str],
+    allow_stdin: bool,
+    stdin_size_hint: u64,
+) -> Option<ParallelFiles> needs { std.sys.Fs } {
+    let n = files.len()
+    if n == 0 {
+        if !allow_stdin {
+            return .None
+        }
+        let names = Vec.with_capacity<str>(1)
+        let kinds = Vec.with_capacity<u8>(1)
+        let sizes = Vec.with_capacity<u64>(1)
+        names.push("<stdin>")
+        kinds.push(SRC_STDIN)
+        sizes.push(0u64)
+        return .Some(ParallelFiles {
+            names: names,
+            kinds: kinds,
+            sizes: sizes,
+            total_size: stdin_size_hint,
+            batch_target: batch_target_for_size(stdin_size_hint),
+        })
+    }
+    let names = Vec.with_capacity<str>(n)
+    let kinds = Vec.with_capacity<u8>(n)
+    let sizes = Vec.with_capacity<u64>(n)
+    let do_open = n <= 256u64
+    let total: u64 = 0
+    let saw_stdin = false
+    let i: u64 = 0
+    while i < n {
+        let path = files[i]
+        if path == "-" {
+            if !allow_stdin {
+                return .None
+            }
+            names.push("<stdin>")
+            kinds.push(SRC_STDIN)
+            sizes.push(0u64)
+            saw_stdin = true
+            i += 1
+            continue
+        }
+        let st = match (try std.sys.Fs.stat(path)) {
+            .Ok(s) => s,
+            .Err(_) => return .None,
 // ---------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------
