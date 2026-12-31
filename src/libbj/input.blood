@@ -225,3 +225,31 @@ priv fn take_chunk_prefix(mut s: InputSource, count: u64) -> std.bytes.Bytes {
 /// Extracts the next fgets-style logical chunk from the fed byte stream.
 /// Waiting is reported as `NeedMore` without consuming bytes; EOF with no
 /// bytes left reports `End`.
+priv fn pull_chunk(mut s: InputSource) -> ChunkPull {
+    s.started = true
+    let total = s.pending.len()
+    let head = s.pending_head
+    let n = total - head
+    if n == 0 {
+        if head > 0 {
+            compact_pending(mut s)
+        }
+        if s.eof {
+            return .End
+        }
+        return .NeedMore
+    }
+    let take_max = if n < READ_CHUNK_MAX { n } else { READ_CHUNK_MAX }
+    let nl = std.bytes.find_byte(s.pending.view_of(), head, head + take_max, '\n')
+    if nl < head + take_max {
+        let chunk = take_chunk_prefix(mut s, nl - head + 1)
+        s.current_line += 1
+        return .Chunk(chunk)
+    }
+    if n < READ_CHUNK_MAX {
+        if !s.eof {
+            return .NeedMore
+        }
+        let chunk = take_chunk_prefix(mut s, n)
+        return .Chunk(chunk)
+    }
