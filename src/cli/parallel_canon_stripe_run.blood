@@ -1,0 +1,311 @@
+namespace bj.cli.parallel
+
+struct CanonStripeWriterState {
+    out: bj.cli.app.OutputBuffer,
+    written_docs: u64,
+    total_nl: u64,
+}
+
+priv fn canon_stripe_emit(
+    mut ws: CanonStripeWriterState,
+    move r: CanonStripeResult,
+    credit_sink: std.sync.Sink<std.bytes.Bytes>,
+) -> bool needs { std.sys.Stdio } {
+    let CanonStripeResult {
+        seq,
+        clean,
+        needs_newline,
+        docs,
+        nl_count,
+        payload,
+    } = move r
+    let _ = seq
+    let _ = clean
+    if payload.len() >= WRITE_BUF_BYTES {
+        ws.out.write_direct(payload.view_of())
+    } else if payload.len() > 0u64 {
+        ws.out.push_bytes(payload.view_of())
+        ws.out.maybe_flush(false)
+    }
+    if ws.out.failed {
+        return false
+    }
+    if needs_newline {
+        ws.out.push_byte('\n')
+        ws.out.maybe_flush(false)
+        if ws.out.failed {
+            return false
+        }
+    }
+    ws.written_docs += docs
+    ws.total_nl += nl_count
+    match credit_sink.try_send(payload) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    true
+}
+
+priv fn canon_stripe_ring_take(
+    mut slots: Vec<Option<CanonStripeResult>>,
+    idx: u64,
+) -> Option<CanonStripeResult> {
+    std.mem.replace(mut slots[idx], .None)
+}
+
+priv fn canon_stripe_ring_store(
+    mut slots: Vec<Option<CanonStripeResult>>,
+    idx: u64,
+    move r: CanonStripeResult,
+) {
+    let old = std.mem.replace(mut slots[idx], .Some(r))
+    let _ = old
+}
+
+priv fn run_canonical_stripe_core(
+    path: str,
+    bounds_sh: std.sync.Shared<Vec<u64>>,
+    stripe_count: u64,
+    planned_fallback: bool,
+    workers: u64,
+    stripe_cfg: StripeConfig,
+    stop: std.sync.Atomic<bool>,
+    result_ch: std.sync.Channel<CanonStripeResult>,
+    credit_ch: std.sync.Channel<std.bytes.Bytes>,
+    job_ch: std.sync.Channel<CanonStripeJob>,
+    credit_rx: std.sync.Receiver<std.bytes.Bytes>,
+    job_rx: std.sync.Receiver<CanonStripeJob>,
+) -> CanonicalParallelRun needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let active = if workers < stripe_count { workers } else { stripe_count }
+    let window = active * 2u64 + 4u64
+    let next_idx = std.sync.Atomic.new(0u64)
+    let result_sink = result_ch.sink()
+    let credit_sink = credit_ch.sink()
+    let job_sink = job_ch.sink()
+    let pre = stripe_payload_prealloc(stripe_cfg)
+    let ci: u64 = 0
+    while ci < window {
+        let tok = std.bytes.Bytes.with_capacity(pre)
+        match credit_sink.try_send(tok) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        ci += 1
+    }
+    let outcome = CanonicalParallelRun.Fallback
+    let decoupled = std.tasks.Tasks.width() > 1u64
+    let scope_res: u8 = scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if decoupled {
+            let rt = fork {
+                canon_stripe_reader(
+                    path.clone(),
+                    move credit_rx.share(),
+                    move job_sink.share(),
+                    bounds_sh.share(),
+                    stop,
+                    stripe_cfg,
+                    stripe_count,
+                )
+            }
+            tasks.push_linear(rt)
+            let wi: u64 = 0
+            while wi < active {
+                let wt = fork {
+                    canon_stripe_compute_worker(
+                        move job_rx.share(),
+                        move result_sink.share(),
+                        stop,
+                    )
+                }
+                tasks.push_linear(wt)
+                wi += 1
+            }
+        } else {
+            let wi: u64 = 0
+            while wi < active {
+                let wt = fork {
+                    canon_stripe_worker(
+                        path.clone(),
+                        move credit_rx.share(),
+                        move result_sink.share(),
+                        bounds_sh.share(),
+                        next_idx,
+                        stop,
+                        stripe_cfg,
+                        stripe_count,
+                    )
+                }
+                tasks.push_linear(wt)
+                wi += 1
+            }
+        }
+        let ws = CanonStripeWriterState {
+            out: bj.cli.app.OutputBuffer.new(),
+            written_docs: 0u64,
+            total_nl: 0u64,
+        }
+        let slots = Vec.with_capacity<Option<CanonStripeResult>>(window)
+        let zi: u64 = 0
+        while zi < window {
+            slots.push(.None)
+            zi += 1
+        }
+        let next_seq: u64 = 0
+        let unclean = false
+        let write_failed = false
+        let writer_running = true
+        while writer_running && next_seq < stripe_count {
+            match (try result_ch.recv()) {
+                .Err(_) => {
+                    writer_running = false
+                }
+                .Ok(msg) => {
+                    if msg.seq == next_seq {
+                        if !msg.clean {
+                            unclean = true
+                            writer_running = false
+                        } else {
+                            // Advance before recycling the token so workers
+                            // cannot outrun the result ring boundary.
+                            next_seq += 1u64
+                            if !canon_stripe_emit(mut ws, move msg, credit_sink) {
+                                write_failed = true
+                                writer_running = false
+                            } else {
+                                let draining = true
+                                while draining && next_seq < stripe_count {
+                                    let idx = next_seq % window
+                                    match canon_stripe_ring_take(mut slots, idx) {
+                                        .Some(r) => {
+                                            if !r.clean {
+                                                unclean = true
+                                                draining = false
+                                                writer_running = false
+                                            } else {
+                                                next_seq += 1u64
+                                                if !canon_stripe_emit(
+                                                    mut ws, move r, credit_sink
+                                                ) {
+                                                    write_failed = true
+                                                    draining = false
+                                                    writer_running = false
+                                                }
+                                            }
+                                        }
+                                        .None => {
+                                            draining = false
+                                        }
+                                    }
+                                }
+                                if next_seq >= stripe_count {
+                                    writer_running = false
+                                }
+                            }
+                        }
+                    } else if msg.seq > next_seq && msg.seq < next_seq + window {
+                        canon_stripe_ring_store(mut slots, msg.seq % window, move msg)
+                    }
+                }
+            }
+        }
+        if next_seq < stripe_count && !unclean && !write_failed {
+            unclean = true
+        }
+        if unclean || write_failed {
+            stop.store(true, std.sync.Ordering.Release)
+        }
+        std.sync.Channel.close(result_ch)
+        std.sync.Channel.close(credit_ch)
+        std.sync.Channel.close(job_ch)
+        std.sync.Sink.close(credit_sink)
+        std.sync.Sink.close(job_sink)
+        tasks.drain_with { move t => t.join_ok() }
+        if write_failed || ws.out.failed {
+            let _ = finalize_writer(mut ws.out, bj.cli.app.JQ_ERROR_SYSTEM)
+            outcome = CanonicalParallelRun.Done(2)
+        } else if unclean || planned_fallback {
+            ws.out.flush()
+            if ws.out.failed {
+                let _ = finalize_writer(mut ws.out, bj.cli.app.JQ_ERROR_SYSTEM)
+                outcome = CanonicalParallelRun.Done(2)
+            } else if ws.written_docs == 0u64 {
+                outcome = CanonicalParallelRun.Fallback
+            } else {
+                outcome = CanonicalParallelRun.FallbackAfter(ws.written_docs)
+            }
+        } else {
+            let final_ret = finalize_writer(mut ws.out, bj.cli.app.JQ_OK)
+            if final_ret == bj.cli.app.JQ_ERROR_SYSTEM {
+                outcome = CanonicalParallelRun.Done(2)
+            } else {
+                outcome = CanonicalParallelRun.Done(0)
+            }
+        }
+        0
+    }
+    let _ = scope_res
+    std.sync.Sink.release(move result_sink)
+    std.sync.Sink.release(move credit_sink)
+    std.sync.Sink.release(move job_sink)
+    outcome
+}
+
+priv fn run_canonical_stripe(
+    path: str,
+    size: u64,
+    workers: u64,
+    stripe_cfg: StripeConfig,
+) -> CanonicalParallelRun needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    if size == 0u64 {
+        return CanonicalParallelRun.Done(0)
+    }
+    let plan = plan_stripes(path, size, stripe_cfg, workers)
+    if plan.status != STRIPE_PLAN_OK {
+        return CanonicalParallelRun.Fallback
+    }
+    let stripe_count = plan.stripe_count
+    if stripe_count == 0u64 {
+        return CanonicalParallelRun.Fallback
+    }
+    let planned_fallback = plan.planned_fallback
+    let active = if workers < stripe_count { workers } else { stripe_count }
+    let window = active * 2u64 + 4u64
+    let stop = std.sync.Atomic.new(false)
+    let result_ch = std.sync.Channel.new<CanonStripeResult>(window)
+    let credit_ch = std.sync.Channel.new<std.bytes.Bytes>(window)
+    let job_ch = std.sync.Channel.new<CanonStripeJob>(window)
+    let bounds_sh = std.sync.Shared.new(plan.bounds)
+    let outcome = credit_ch.with_receiver { credit_rx =>
+        job_ch.with_receiver { job_rx =>
+            run_canonical_stripe_core(
+                path,
+                bounds_sh,
+                stripe_count,
+                planned_fallback,
+                workers,
+                stripe_cfg,
+                stop,
+                result_ch,
+                credit_ch,
+                job_ch,
+                credit_rx,
+                job_rx,
+            )
+        }
+    }
+    std.sync.Channel.release(move result_ch)
+    std.sync.Channel.release(move credit_ch)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Shared.release(move bounds_sh)
+    outcome
+}
+
