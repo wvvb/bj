@@ -1,0 +1,264 @@
+namespace bj.jq.fastplan
+
+priv fn fpm_compile(src: str) -> bj.jq.compile.CompileResult needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+priv fn fpm_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let bytes = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(bytes.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn fpm_repeat_json(n: u64, item: str) -> str {
+    let s = "["
+    let i: u64 = 0
+    while i < n {
+        if i > 0 {
+            s.push(",")
+        }
+        s.push(item)
+        i += 1
+    }
+    s.push("]")
+    s
+}
+
+priv fn fpm_plan(src: str) -> (FastPlan, bj.jq.ops.ConstPool) needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let c = fpm_compile(src)
+    assert c.is_ok()
+    let plan = recognize(c.program)
+    (plan, c.program.consts)
+}
+
+test "fastplan each stream rewinds allocating body across calls and bounded heap" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let (plan, consts) = fpm_plan(
+            ".[] | ((. + \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\") | length)",
+        )
+
+        match plan.kind {
+            .EachStream { .. } => {}
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let input = fpm_parse(mut heap, fpm_repeat_json(20000, "\"a\""))
+        let baseline = bj.value.Heap.byte_len(heap)
+        let state = FastState.start(input)
+        let count: u64 = 0
+        let max_len = baseline
+        let running = true
+        while running {
+            match state.next(plan, mut heap, consts) {
+                .Value(v) => {
+                    assert bj.jq.ops.dump_compact(heap, v) == "41"
+                    count += 1
+                    let l = bj.value.Heap.byte_len(heap)
+                    if l > max_len {
+                        max_len = l
+                    }
+                }
+                .Done => running = false,
+                _ => {
+                    assert false
+                    running = false
+                }
+            }
+        }
+        assert count == 20000u64
+        // Only the input and one materialized constant stay live; 20000
+        // accumulated 41-byte concatenation temporaries would be megabytes.
+        assert max_len < baseline + 2048u64
+        assert bj.value.Heap.byte_len(heap) < baseline + 2048u64
+    }
+}
+
+test "fastplan each stream predicate temporaries rewind within one call" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let (plan, consts) = fpm_plan(".[] | select((. + \"paddingpaddingpaddingpadding\") | length > 100)")
+        match plan.kind {
+            .EachStream { .. } => {}
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let input = fpm_parse(mut heap, fpm_repeat_json(20000, "\"a\""))
+        let baseline = bj.value.Heap.byte_len(heap)
+        let state = FastState.start(input)
+        match state.next(plan, mut heap, consts) {
+            .Done => {}
+            _ => assert false,
+        }
+        assert bj.value.Heap.byte_len(heap) < baseline + 2048u64
+
+        // Selected elements whose output is an input field preserve their
+        // handles while dropping the allocating predicate temporary.
+        let (plan_sel, consts_sel) = fpm_plan(
+            ".[] | select((. + \"paddingpaddingpaddingpadding\") | length > 0) | .",
+        )
+        match plan_sel.kind {
+            .EachStream { .. } => {}
+            _ => assert false,
+        }
+        let heap_sel = bj.value.Heap.new()
+        let input_sel = fpm_parse(mut heap_sel, fpm_repeat_json(12000, "\"a\""))
+        let baseline_sel = bj.value.Heap.byte_len(heap_sel)
+        let state_sel = FastState.start(input_sel)
+        let kept: u64 = 0
+        let max_sel = baseline_sel
+        let sel_running = true
+        while sel_running {
+            match state_sel.next(plan_sel, mut heap_sel, consts_sel) {
+                .Value(v) => {
+                    assert (bj.value.string_len(heap_sel, v) ?? 0) == 1
+                    kept += 1
+                    let l = bj.value.Heap.byte_len(heap_sel)
+                    if l > max_sel {
+                        max_sel = l
+                    }
+                }
+                .Done => sel_running = false,
+                _ => {
+                    assert false
+                    sel_running = false
+                }
+            }
+        }
+        assert kept == 12000u64
+        assert max_sel < baseline_sel + 2048u64
+    }
+}
+
+test "fastplan count where heavy predicate temporaries rewind" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let (plan, consts) = fpm_plan("[.[] | select((. + \"paddingpaddingpadding\") | length > 0)] | length")
+        match plan.kind {
+            .CountWhere { .. } => {}
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let input = fpm_parse(mut heap, fpm_repeat_json(20000, "\"a\""))
+        let baseline = bj.value.Heap.byte_len(heap)
+        let state = FastState.start(input)
+        match state.next(plan, mut heap, consts) {
+            .Value(v) => {
+                assert bj.jq.ops.dump_compact(heap, v) == "20000"
+            }
+            _ => assert false,
+        }
+        assert bj.value.Heap.byte_len(heap) < baseline + 2048u64
+        match state.next(plan, mut heap, consts) {
+            .Done => {}
+            _ => assert false,
+        }
+    }
+}
+
+test "fastplan reduce each heavy element temporaries and allocating accumulator rewind" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let (plan, consts) = fpm_plan("reduce .[] as $$x (0; . + (($$x + \"paddingpaddingpadding\") | length))")
+        match plan.kind {
+            .ReduceEach { defer_binop_err, .. } => assert !defer_binop_err,
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let input = fpm_parse(mut heap, fpm_repeat_json(12000, "\"a\""))
+        let baseline = bj.value.Heap.byte_len(heap)
+        let state = FastState.start(input)
+        match state.next(plan, mut heap, consts) {
+            .Value(v) => {
+                // "a" + 21-byte padding => 22 per element.
+                assert bj.jq.ops.dump_compact(heap, v) == "264000"
+            }
+            _ => assert false,
+        }
+        assert bj.value.Heap.byte_len(heap) < baseline + 2048u64
+
+        // Accumulating array: old accumulators/temporaries must be reclaimed;
+        // final heap should be O(n), not O(n^2) old array versions.
+        let (plan2, consts2) = fpm_plan("reduce .[] as $$x ([]; . + $$x)")
+        let heap2 = bj.value.Heap.new()
+        let input2 = fpm_parse(mut heap2, fpm_repeat_json(1200, "[1]"))
+        let baseline2 = bj.value.Heap.byte_len(heap2)
+        let state2 = FastState.start(input2)
+        match state2.next(plan2, mut heap2, consts2) {
+            .Value(v) => {
+                assert (bj.value.array_len(heap2, v) ?? 0u64) == 1200u64
+            }
+            _ => assert false,
+        }
+        // 1200-element array plus input is well under 128 KiB; retaining every
+        // prior array version would be several megabytes.
+        assert bj.value.Heap.byte_len(heap2) < baseline2 + 131072u64
+    }
+}
+
+test "fastplan reduce each deferred map add preserves persistent roots" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let (plan, consts) = fpm_plan("map(. + \"x\") | add")
+        match plan.kind {
+            .ReduceEach { defer_binop_err, .. } => assert defer_binop_err,
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let input = fpm_parse(mut heap, fpm_repeat_json(300, "\"a\""))
+        let baseline = bj.value.Heap.byte_len(heap)
+        let state = FastState.start(input)
+        match state.next(plan, mut heap, consts) {
+            .Value(v) => {
+                assert (bj.value.string_len(heap, v) ?? 0) == 600u64
+            }
+            _ => assert false,
+        }
+        // Final result plus input only: mapped values and intermediate
+        // concatenations were reclaimed.
+        assert bj.value.Heap.byte_len(heap) < baseline + 8192u64
+    }
+}

@@ -166,6 +166,9 @@ priv fn eval_count_where(
         }
         return .Err(cannot_iterate_val(mut heap, container))
     }
+    consts_prepare(plan, mut s, mut heap, consts)
+    let prev_pin = bj.value.Heap.push_pin(mut heap)
+    let base_mark = bj.value.Heap.pin_mark(heap)
     let count: u64 = 0
     let idx: u64 = 0
     let looping = true
@@ -178,8 +181,15 @@ priv fn eval_count_where(
             idx += 1
             let pout = eval_expr(plan, mut s, mut heap, consts, pred, elem)
             match pout {
-                .Fallback => return .Fallback,
-                .Err(x) => return .Err(x),
+                .Fallback => {
+                    bj.value.Heap.reset_to_pin(mut heap)
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Fallback
+                }
+                .Err(x) => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Err(x)
+                }
                 .Zero => {}
                 .One(pv) => {
                     if bj.value.is_truthy(pv) {
@@ -187,8 +197,16 @@ priv fn eval_count_where(
                     }
                 }
             }
+            if (idx & 15u64) == 0u64
+                && bj.value.Heap.mark(heap) != base_mark {
+                bj.value.Heap.reset_to_pin(mut heap)
+            }
         }
     }
+    if bj.value.Heap.mark(heap) != base_mark {
+        bj.value.Heap.reset_to_pin(mut heap)
+    }
+    bj.value.Heap.restore_pin(mut heap, prev_pin)
     .One(bj.value.num(count.to_f64()))
 }
 
@@ -215,52 +233,103 @@ priv fn eval_reduce_each(
         }
         return .Err(cannot_iterate_val(mut heap, container))
     }
+    consts_prepare(plan, mut s, mut heap, consts)
+    let prev_pin = bj.value.Heap.push_pin(mut heap)
+    let base_mark = bj.value.Heap.pin_mark(heap)
     let len = container_len(heap, container, ck)
     let acc = initv
     if defer_binop_err {
         // Mirror map(f) followed by add: evaluate every element expression in
         // order first (so a later map error beats an earlier binop error),
-        // then fold the mapped results left-to-right.
+        // then fold the mapped results left-to-right. Mapped results are
+        // persistent until folded, so rewind compacts them as roots while
+        // dropping per-element temporaries.
         let vals = Vec.with_capacity<bj.value.Val>(len)
+        let any_ephemeral = false
         let i: u64 = 0
         while i < len {
             let elem = container_value(heap, container, ck, i)
             let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
             match eo {
-                .Fallback => return .Fallback,
-                .Err(x) => return .Err(x),
-                .Zero => return .Fallback,
-                .One(v) => vals.push(v),
+                .Fallback => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Fallback
+                }
+                .Err(x) => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Err(x)
+                }
+                .Zero => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Fallback
+                }
+                .One(v) => {
+                    if !val_below_mark(v, base_mark) {
+                        any_ephemeral = true
+                    }
+                    vals.push(v)
+                }
             }
             i += 1
+            if !any_ephemeral && (i & 63u64) == 0u64
+                && bj.value.Heap.mark(heap) != base_mark {
+                // All mapped values so far live in the pinned prefix; drop
+                // element-expression temporaries without touching them.
+                bj.value.Heap.reset_to_pin(mut heap)
+            }
         }
         let fi: u64 = 0
         while fi < vals.len() {
             let v = vals.get_cloned(fi) ?? bj.value.Val.Null
             match fast_binary(mut heap, op, acc, v) {
                 .Ok(nv) => acc = nv,
-                .Err(msg) => return error_from_str(mut heap, msg),
+                .Err(msg) => {
+                    let e = error_from_str(mut heap, msg)
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return e
+                }
             }
             fi += 1
         }
-        .One(acc)
+        let out_acc = rewind_reduce(mut heap, acc)
+        bj.value.Heap.restore_pin(mut heap, prev_pin)
+        .One(out_acc)
     } else {
         let i: u64 = 0
         while i < len {
             let elem = container_value(heap, container, ck, i)
             let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
             match eo {
-                .Fallback => return .Fallback,
-                .Err(x) => return .Err(x),
-                .Zero => return .Fallback,
+                .Fallback => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Fallback
+                }
+                .Err(x) => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Err(x)
+                }
+                .Zero => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Fallback
+                }
                 .One(v) => match fast_binary(mut heap, op, acc, v) {
                     .Ok(nv) => acc = nv,
-                    .Err(msg) => return error_from_str(mut heap, msg),
+                    .Err(msg) => {
+                        let e = error_from_str(mut heap, msg)
+                        bj.value.Heap.restore_pin(mut heap, prev_pin)
+                        return e
+                    }
                 },
             }
             i += 1
+            if (i & 15u64) == 0u64
+                && bj.value.Heap.mark(heap) != base_mark {
+                acc = rewind_reduce(mut heap, acc)
+            }
         }
-        .One(acc)
+        let out_acc = rewind_reduce(mut heap, acc)
+        bj.value.Heap.restore_pin(mut heap, prev_pin)
+        .One(out_acc)
     }
 }
 

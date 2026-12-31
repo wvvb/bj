@@ -41,6 +41,62 @@ priv fn materialize_const(
     .Some(v)
 }
 
+/// Materializes every constant slot that expression evaluation can clone
+/// into the document heap. Call before taking a rewind/base mark so later
+/// rewinds cannot invalidate cached `FastState.const_vals` handles.
+priv fn consts_prepare(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+) {
+    let i: u64 = 0
+    while i < plan.exprs.len() {
+        match plan.exprs.get_cloned(i) {
+            .Some(.Const { slot }) => {
+                let _ = materialize_const(mut s, mut heap, consts, slot)
+            }
+            .Some(.FieldStr { slot, .. }) => {
+                let _ = materialize_const(mut s, mut heap, consts, slot)
+            }
+            .Some(.Format { fmt, fmt_slot, .. }) => if fmt == .Unknown {
+                let _ = materialize_const(mut s, mut heap, consts, fmt_slot)
+            }
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+/// True when `v` is scalar or references only the heap prefix captured by `m`.
+priv fn val_below_mark(v: bj.value.Val, m: bj.value.HeapMark) -> bool {
+    match v {
+        .Null | .False | .True | .Num(_) => true,
+        .Dec(i) => i < m.dec_meta,
+        .Str(i) => i < m.str_meta,
+        .Arr(i) => i < m.array_nodes,
+        .Obj(i) => i < m.obj_nodes,
+    }
+}
+
+/// Rewinds ephemeral heap allocations while preserving `v` (the current
+/// ReduceEach accumulator). Scalar/pinned values reset straight to the pinned
+/// base; newly allocated accumulators are compacted with `v` as their root.
+priv fn rewind_reduce(mut heap: bj.value.Heap, v: bj.value.Val) -> bj.value.Val {
+    let pin = bj.value.Heap.pin_mark(heap)
+    if val_below_mark(v, pin) {
+        bj.value.Heap.reset_to_pin(mut heap)
+        return v
+    }
+    let roots = Vec.with_capacity<bj.value.Val>(1)
+    roots.push(v)
+    let remapped = bj.value.Heap.compact_ephemeral(mut heap, move roots)
+    match remapped.get_cloned(0) {
+        .Some(x) => x,
+        .None => v,
+    }
+}
+
 priv fn container_len(
     heap: bj.value.Heap,
     container: bj.value.Val,
