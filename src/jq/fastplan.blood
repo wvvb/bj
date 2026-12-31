@@ -2645,6 +2645,40 @@ priv fn scan_range(
             .Loadvn => {
                 return .None
             }
+            .Storev => {
+                return .None
+            }
+            .Index => {
+                if pc + 1 > end || stack.len() < 2 {
+                    return .None
+                }
+                let target = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                let key = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                let base_id = match tok_expr(p, mut b, target) { .Some(x) => x, .None => return .None }
+                let base_opt = tok_opt(b, target)
+                match key {
+                    .Raw(slot) => {
+                        let kv = match p.consts.const_val(slot) { .Some(v) => v, .None => return .None }
+                        if bj.value.kind(kv) == .String {
+                            let id = b_add(mut b, .FieldStr { base: base_id, slot: slot, opt: false }, base_opt)
+                            stack.push(.E(id))
+                        } else {
+                            let cid = b_add(mut b, .Const { slot: slot }, false)
+                            let id = b_add(mut b, .FieldIdx { base: base_id, idx: cid, opt: false }, base_opt)
+                            stack.push(.E(id))
+                        }
+                    }
+                    .E(kid) => {
+                        if b_opt(b, kid) {
+                            return .None
+                        }
+                        let id = b_add(mut b, .FieldIdx { base: base_id, idx: kid, opt: false }, base_opt)
+                        stack.push(.E(id))
+                    }
+                }
+                pc += 1
+            }
+            .IndexOpt => {
                 if pc + 1 > end || stack.len() < 2 {
                     return .None
                 }
@@ -2791,7 +2825,10 @@ priv fn scan_range(
                             }
                             .E(_) => return .None,
                         }
-                        let eid = b_add(mut b, .Format { arg: arg, fmt_slot: fslot }, arg_opt)
+                        let fv = p.consts.const_val(fslot) ?? return .None
+                        let fb = bj.value.string_bytes(p.consts.heap, fv) ?? b""
+                        let fmt = bj.jq.formats.detect_format(fb)
+                        let eid = b_add(mut b, .Format { arg: arg, fmt_slot: fslot, fmt }, arg_opt)
                         stack.push(.E(eid))
                     }
                     _ => {
@@ -2851,6 +2888,24 @@ priv fn scan_range(
                     let base_id = match tok_expr(p, mut b, base_t) { .Some(x) => x, .None => return .None }
                     let eid = b_add(mut b, .Select { pred: pred_out.expr, base: base_id }, true)
                     stack.push(.E(eid))
+                } else if nargs == 2 || nargs == 3 {
+                    let dec = match decode_regex_call(p, fid, callee_fid, nargs, pc) {
+                        .Some(x) => x,
+                        .None => return .None,
+                    }
+                    if stack.len() == 0 {
+                        return .None
+                    }
+                    let vt = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                    let arg = match tok_expr(p, mut b, vt) { .Some(x) => x, .None => return .None }
+                    let arg_opt = tok_opt(b, vt)
+                    let eid = b_add(
+                        mut b,
+                        .RegexReplace {
+                            arg: arg,
+                            pat_slot: dec.pat_slot,
+                            rep_slot: dec.rep_slot,
+                            flags_slot: dec.flags_slot,
                 } else {
                     return .None
                 }
