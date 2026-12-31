@@ -1833,3 +1833,23 @@ test "parser owned-buffer reuse, retained input and slice steps" {
         match p4.next(mut h4) {
             .Value(v) => assert dump_compact(h4, v) == "{\"b\":2E+3}",
             _ => assert false,
+        }
+        assert Parser.is_clean(p4)
+        assert Parser.buffered_bytes(p4).len() == orig_len
+        assert Parser.buffered_bytes(p4) == b"{\"a\":1}\n{\"b\":2e3}\n"
+
+        // Slice parse fast path, dirty-delimiter rollback and fallback parity.
+        let h5 = bj.value.Heap.new()
+        let p5 = Parser.new()
+        match Parser.parse_slice_step(
+            mut p5, mut h5, b"{\"a\":1} trailing", false, 1, 0, 0,
+        ) {
+            .Value { value, consumed } => {
+                assert consumed == 7u64
+                assert dump_compact(h5, value) == "{\"a\":1}"
+            }
+            _ => assert false,
+        }
+        assert Parser.is_clean(p5)
+        let h6 = bj.value.Heap.new()
+        let p6 = Parser.new()
