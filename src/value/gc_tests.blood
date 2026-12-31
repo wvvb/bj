@@ -1502,3 +1502,43 @@ test "compact_ephemeral ephemeral_bytes accounts for every arena vector category
         roots.push(gc_lit(mut h, b"1.5e500")?)
         roots.push(gc_arr_nums(mut h, 5))
         let grow0 = gc_arr_nums(mut h, 2)
+        let grow1 = array_push(mut h, grow0, num(3.0))?
+        let grow2 = array_concat(mut h, grow1, gc_arr_nums(mut h, 2))?
+        roots.push(grow2)
+        let chunk0 = gc_arr_nums(mut h, 40)
+        let chunk1 = array_set(mut h, chunk0, 5, num(55.0))?
+        roots.push(chunk1)
+        let opair = gc_build_obj(mut h, 4, "a")?
+        roots.push(opair.0)
+        let opair_big = gc_build_obj(mut h, 40, "b")?
+        let ochunk = object_set(mut h, opair_big.0, opair_big.1[0], num(909.0))?
+        roots.push(ochunk)
+        // Force growth/dir/chunk categories to be non-empty before compaction.
+        assert h.array_grow.len() > pin.array_grow
+        assert h.array_chunks.len() > pin.array_chunks
+        assert h.array_dirs.len() > pin.array_dirs
+        assert h.obj_chunks.len() > pin.obj_chunks
+        assert h.obj_dirs.len() > pin.obj_dirs
+        assert h.obj_index.len() > pin.obj_index
+        assert h.dec_words.len() > pin.dec_words
+        assert h.dec_raw.len() > pin.dec_raw
+        let before_len = Heap.byte_len(h)
+        assert Heap.ephemeral_bytes(h) == before_len - base_len
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let after_len = Heap.byte_len(h)
+        assert after_len == base_len + Heap.ephemeral_bytes(h)
+        assert after_len < before_len
+        assert Heap.pin_mark(h) == pin
+        assert gc_str(h, out[0]) == "pin"
+        assert gc_str(h, out[1]) == "ephemeral-string"
+        assert (gc_token(h, out[2])?) == "123456"
+        assert (gc_token(h, out[3])?) == "1.5E+500"
+        assert (array_len(h, out[4]) ?? 0u64) == 5u64
+        assert (array_len(h, out[5]) ?? 0u64) == 5u64
+        assert (array_len(h, out[6]) ?? 0u64) == 40u64
+        assert gc_arr_get_num(h, out[6], 5) == 55.0
+        assert (object_len(h, out[7]) ?? 0u64) == 4u64
+        assert (object_len(h, out[8]) ?? 0u64) == 40u64
+        assert gc_num(object_get_bytes(h, out[8], b"b0") ?? Val.Null) == 909.0
+    }
+}
