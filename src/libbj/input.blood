@@ -197,3 +197,31 @@ priv fn utf8_coding_length(b: u8) -> u64 {
         0
     }
 }
+
+priv fn compact_pending(mut s: InputSource) {
+    if s.pending_head == 0 {
+        return
+    }
+    let total = s.pending.len()
+    let head = s.pending_head
+    if head >= total {
+        s.pending.clear()
+        s.pending_head = 0
+    } else if head >= 4096 && head >= total - head {
+        s.pending.consume(head)
+        s.pending_head = 0
+    }
+}
+
+priv fn take_chunk_prefix(mut s: InputSource, count: u64) -> std.bytes.Bytes {
+    let head = s.pending_head
+    let chunk = std.bytes.Bytes.with_capacity(count)
+    chunk.push_bytes(s.pending.view_of()[head..head + count])
+    s.pending_head = head + count
+    compact_pending(mut s)
+    chunk
+}
+
+/// Extracts the next fgets-style logical chunk from the fed byte stream.
+/// Waiting is reported as `NeedMore` without consuming bytes; EOF with no
+/// bytes left reports `End`.
