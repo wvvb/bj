@@ -1572,3 +1572,44 @@ static void test_sessions(void) {
         CHECK_INT(bj_session_free(s), BJ_ERR_INVALID_HANDLE);
         CHECK_INT(bj_session_status(s), BJ_ERR_INVALID_HANDLE);
         CHECK_INT(bj_session_feed(s, (const uint8_t *)"1\n", 2, 0),
+                  BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_pull_out(s, buf, sizeof buf),
+                  -(int64_t)BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_pull_err(s, buf, sizeof buf),
+                  -(int64_t)BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_info(s, &info), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_exit_code(s), -BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_done(s), 0);
+
+        /* Zero-length pull does not consume pending bytes. */
+        CHECK_INT(bj_session_new(prog, &compact, &s), BJ_OK);
+        CHECK_INT(bj_session_feed(s, (const uint8_t *)"1\n", 2, 1), BJ_OK);
+        CHECK_INT(bj_session_pull_out(s, NULL, 0), 0);
+        CHECK_INT(bj_session_pull_err(s, NULL, 0), 0);
+        uint8_t small[8];
+        memset(small, 0, sizeof small);
+        int64_t n = bj_session_pull_out(s, small, sizeof small);
+        CHECK_INT(n, 2);
+        check_bytes(__FILE__, __LINE__, "zero-length pull kept data", small, 2,
+                    "1\n", 2);
+        CHECK_INT(bj_session_pull_out(s, small, sizeof small), 0);
+        CHECK_INT(bj_session_pull_err(s, small, sizeof small), 0);
+        CHECK_INT(bj_session_done(s), 1);
+        CHECK_INT(bj_session_free(s), BJ_OK);
+
+        /* Feed after EOF feed is rejected as an invalid argument. */
+        CHECK_INT(bj_session_new(prog, &compact, &s), BJ_OK);
+        CHECK_INT(bj_session_feed(s, (const uint8_t *)"1\n", 2, 1), BJ_OK);
+        CHECK_INT(bj_session_feed(s, (const uint8_t *)"2\n", 2, 0),
+                  BJ_ERR_INVALID_ARGUMENT);
+        CHECK_INT(bj_session_feed(s, NULL, 0, 1), BJ_ERR_INVALID_ARGUMENT);
+        CHECK_INT(bj_session_done(s), 1);
+        CHECK_INT(bj_session_free(s), BJ_OK);
+
+        /* Freeing the program makes session calls invalid; session_free
+         * still frees the session handle. */
+        bj_program_t p2 = COMPILE_OK(".", NULL);
+        bj_session_t s2 = 0;
+        CHECK_INT(bj_session_new(p2, &compact, &s2), BJ_OK);
+        CHECK_INT(bj_session_status(s2), BJ_OK);
+        CHECK_INT(bj_program_free(p2), BJ_OK);
