@@ -4829,30 +4829,67 @@ priv fn proj_mark_full(mut st: ProjState, key_idx: u32) -> bool {
 
 priv fn proj_ref_obj(
     mut st: ProjState,
-priv fn eval_reduce_each(
+    parent_node: u32,
+    key_idx: u32,
+) -> Option<ProjCtx> {
+    let ki = key_idx.to_u64()
+    if ki >= st.plan.key_children.len() {
+        proj_fail(mut st, .UnsupportedExpr)
+        return .None
+    }
+    let child = st.plan.key_children[ki]
+    if child == -1 {
+        return .Some(.Full)
+    }
+    if child >= 0 {
+        return .Some(.Node(child.to_u32()))
+    }
+    // Unresolved: create the nested object schema node.
+    let pn = parent_node.to_u64()
+    if pn >= st.plan.nodes.len() {
+        proj_fail(mut st, .UnsupportedExpr)
+        return .None
+    }
+    let depth = st.plan.nodes[pn].depth + 1
+    let new_node = match proj_add_node(mut st, depth) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    st.plan.key_children[ki] = new_node.to_i32()
+    .Some(.Node(new_node))
+}
+
+priv fn proj_complete(
     plan: FastPlan,
-    mut s: FastState,
-    mut heap: bj.value.Heap,
+    mut st: ProjState,
+    expr: u32,
+    ctx: ProjCtx,
     consts: bj.jq.ops.ConstPool,
-    opt: bool,
-    init_slot: u64,
-    op: FastBinOp,
-    elem_expr: u32,
-    defer_binop_err: bool,
-) -> Out needs { bj.ffi.decnumber.DecNumber } {
-    let initv = match materialize_const(mut s, mut heap, consts, init_slot) {
-        .Some(v) => v,
-        .None => return .Fallback,
+) -> bool {
+    let status = match proj_analyze_value(plan, mut st, expr, ctx, consts) {
+        .Some(x) => x,
+        .None => return false,
     }
-    let container = s.input
-    let ck = bj.value.kind(container)
-    if ck != .Array && ck != .Object {
-        if opt {
-            return .One(initv)
+    match status {
+        .Val => true,
+        .Obj(_) => {
+            proj_fail(mut st, .IdentityLeak)
+            false
         }
-        return .Err(cannot_iterate_val(mut heap, container))
+        .Ref(_, ki) => proj_mark_full(mut st, ki),
     }
-    let len = container_len(heap, container, ck)
+}
+
+priv fn proj_analyze_value(
+    plan: FastPlan,
+    mut st: ProjState,
+    expr: u32,
+    ctx: ProjCtx,
+    consts: bj.jq.ops.ConstPool,
+) -> Option<ProjStatus> {
+    let e = match plan.exprs.get_cloned(expr.to_u64()) {
+        .Some(x) => x,
+        .None => {
     let bop = binop_to_ops(op)
     let acc = initv
     if defer_binop_err {
