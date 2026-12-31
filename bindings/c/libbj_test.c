@@ -412,3 +412,44 @@ static void test_basics(void) {
         CHECK_INT(eval_info.exit_code, 5);
         CHECK_INT(eval_info.had_output_error, 1);
         CHECK_INT(eval_info.had_runtime_error, 0);
+        CHECK_INT(eval_info.had_parse_error, 0);
+        CHECK_INT(eval_info.halted, 0);
+        CHECK_INT(eval_info.out_len, 2);
+
+        /* A successful later document replaces ret, so exit becomes 0. */
+        const char *nul_mid = "\"a\"\n\"\\u0000\"\n\"b\"\n";
+        rc = eval_once(dot, nul_mid, strlen(nul_mid), &raw0);
+        CHECK_INT(rc, BJ_OK);
+        const uint8_t want_out_mid[] = {'a', 0, 'b', 0};
+        CHECK_OUT(want_out_mid, sizeof want_out_mid);
+        CHECK_ERR_STR("jq: error (at <stdin>:2): Cannot dump a string containing NUL with --raw-output0 option\n");
+        CHECK_INT(eval_info.had_output_error, 1);
+        CHECK_INT(eval_info.exit_code, 0);
+    }
+
+    /* Numeric literal preservation (decNumber formatting). */
+    EXPECT_OK(dot, "1E123\n", &compact, "1E+123\n");
+    EXPECT_OK(dot, "100000000000000000000\n", &compact,
+              "100000000000000000000\n");
+    EXPECT_OK(dot, "0.1000000000000000000000000001\n", &compact,
+              "0.1000000000000000000000000001\n");
+
+    /* null/booleans/objects. */
+    EXPECT_OK(dot, "null\n", &compact, "null\n");
+    EXPECT_OK(dot, "true\n", &compact, "true\n");
+    EXPECT_OK(dot, "false\n", &compact, "false\n");
+
+    /* --seq prefixes each JSON result with 0x1e. */
+    {
+        bj_eval_options seq = opts_with_flags(BJ_EVAL_SEQ);
+        const uint8_t seq_in[] = {0x1e, '1', '\n', 0x1e, '2', '\n'};
+        const uint8_t seq_want[] = {0x1e, '1', '\n', 0x1e, '2', '\n'};
+        EXPECT_OK_RAW(dot, seq_in, sizeof seq_in, &seq, seq_want, sizeof seq_want);
+    }
+
+    /* Color output with the default palette (clear JQ_COLORS first). */
+    {
+        (void)unsetenv("JQ_COLORS");
+        bj_eval_options color = opts_with_flags(BJ_EVAL_COMPACT | BJ_EVAL_COLOR);
+        const char color_want[] =
+            "\x1b[1;39m{" "\x1b[0m"
