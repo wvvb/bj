@@ -15,3 +15,25 @@
  *   be non-NULL; a NULL struct pointer traps at entry. Writable scalar
  *   out-parameters are written before a normal return even when the return
  *   status is nonzero.
+ * - bj_program_t / bj_session_t are opaque, process-local, non-zero handles.
+ *   Free them with bj_program_free / bj_session_free. Program handles may be
+ *   shared across threads. Session calls are serialized by the library;
+ *   simultaneous calls on the same session may return BJ_ERR_BUSY (or
+ *   -BJ_ERR_BUSY from pull functions). A session whose program handle was
+ *   freed reports BJ_ERR_INVALID_HANDLE for all operations except
+ *   bj_session_free, which still frees the session and returns BJ_OK.
+ * - bj_program_compile and bj_program_eval copy at most the capacity of the
+ *   caller's err/out buffers and report the full required byte count in
+ *   *err_len / info->out_len/info->err_len; a truncated buffer still yields
+ *   the primary status (compile errors return BJ_ERR_COMPILE on truncated
+ *   error buffers), while one-shot eval returns BJ_ERR_BUFFER_TOO_SMALL only
+ *   when the evaluation itself succeeded and either output buffer was too
+ *   small. One-shot eval executes once per call; the caller retries with
+ *   exact-sized buffers.
+ * - Foreign (non-main) pthreads can call the API without explicit
+ *   registration; the runtime adopts per-thread state on first use. Calling
+ *   blood_thread_enter() once at thread start and blood_thread_leave() before
+ *   the thread exits is supported and registers the runtime's per-thread exit
+ *   hook (recommended when a long-lived process repeatedly creates and joins
+ *   threads), but is not required for API calls to work.
+ */
