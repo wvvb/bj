@@ -201,3 +201,71 @@ priv fn mark_seg_done(mut r: BulkReader) {
                 buf_off: s.buf_off,
                 len: s.len,
                 file_idx: s.file_idx,
+                file_abs_start: s.file_abs_start,
+                nl_before: s.nl_before,
+                line_start_before: s.line_start_before,
+                file_done: true,
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn append_seg(mut r: BulkReader, old_len: u64, n: u64, file_abs_start: u64) {
+    let nl = r.segs.len()
+    if nl > 0 {
+        let last = r.segs[nl - 1]
+        if last.file_idx == r.cur_file_idx && !last.file_done
+            && last.buf_off + last.len == old_len {
+            r.segs[nl - 1] = BulkSeg {
+                buf_off: last.buf_off,
+                len: last.len + n,
+                file_idx: last.file_idx,
+                file_abs_start: last.file_abs_start,
+                nl_before: last.nl_before,
+                line_start_before: last.line_start_before,
+                file_done: false,
+            }
+            return
+        }
+    }
+    r.segs.push(BulkSeg {
+        buf_off: old_len,
+        len: n,
+        file_idx: r.cur_file_idx,
+        file_abs_start: file_abs_start,
+        nl_before: r.cur_file_nl,
+        line_start_before: r.cur_file_line_start,
+        file_done: false,
+    })
+}
+
+priv fn bulk_read_more(mut r: BulkReader) -> bool needs { std.sys.Fs } {
+    match r.io_err {
+        .Some(_) => return false,
+        .None => {}
+    }
+    let running = true
+    while running {
+        if r.cur_file_open {
+            let before = r.buf.len()
+            let start_abs = r.cur_file_read_pos
+            r.buf.reserve(before + BULK_READ_SIZE)
+            let fd = std.os.from_raw(r.cur_fd_raw)
+            let res = try std.sys.Fs.read_some_max(fd, mut r.buf, BULK_READ_SIZE)
+            r.cur_fd_raw = std.os.into_raw(move fd)
+            match res {
+                .Ok(n) => {
+                    if n == 0 {
+                        mark_seg_done(mut r)
+                        let fd2 = std.os.from_raw(r.cur_fd_raw)
+                        std.sys.Fs.close_quiet(move fd2)
+                        r.cur_fd_raw = -1
+                        r.cur_file_open = false
+                        r.cur_file_done = true
+                    } else {
+                        append_seg(mut r, before, n, start_abs)
+                        r.cur_file_read_pos = start_abs + n
+                        return true
+                    }
+                }
