@@ -101,3 +101,17 @@ typedef uint64_t bj_session_t;
 extern "C" {
 #endif
 
+typedef struct bj_eval_options {
+    uint32_t struct_size;
+    uint32_t flags;
+    int32_t indent;
+    uint32_t reserved;
+} bj_eval_options;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(bj_eval_options) == 16, "bj_eval_options size mismatch");
+static_assert(alignof(bj_eval_options) == 4, "bj_eval_options alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(bj_eval_options) == 16, "bj_eval_options size mismatch");
+_Static_assert(_Alignof(bj_eval_options) == 4, "bj_eval_options alignment mismatch");
+#endif
+
