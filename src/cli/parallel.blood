@@ -6215,6 +6215,20 @@ priv fn run_canonical_stripe(
                 result_ch,
                 credit_ch,
                 job_ch,
+                credit_rx,
+                job_rx,
+            )
+        }
+    }
+    std.sync.Channel.release(move result_ch)
+    std.sync.Channel.release(move credit_ch)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Shared.release(move bounds_sh)
+    outcome
+}
+
+/// Legacy streaming canonical validation used below the stripe threshold.
+priv fn run_canonical_stream_old(
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
@@ -6245,24 +6259,26 @@ priv fn run_canonical_stripe(
     outcome
 }
 
-/// Runs the canonical identity fast path for `--parallel`: two-pass
-/// validate+copy for small files, one-pass streaming validate+write for large
-/// files. Never writes on `.Fallback`; `.FallbackAfter(k)` means k canonical
-/// values were already written and the normal path must suppress them.
-pub fn run_canonical_identity(
+/// One-pass streaming canonical validation + raw output for files below the
+/// stripe threshold (preserves legacy batch splitting behavior). Above the
+/// threshold uses the positional-read stripe pipeline.
+pub fn run_canonical_identity_stream(
     path: str,
     workers: u64,
+) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    run_canonical_identity_stream_with_config(path, workers, StripeConfig.default())
+}
+
+pub fn run_canonical_identity_stream_with_config(
+    path: str,
+    workers: u64,
+    stripe_cfg: StripeConfig,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let size = match (try std.sys.Fs.stat(path)) {
         .Ok(st) => st.len,
         .Err(_) => return CanonicalParallelRun.Fallback,
     }
-    if size < CANON_STREAM_MIN_BYTES {
-        let check = validate_canonical_parallel(path, workers)
-        if check.status != bj.cli.input.CANON_OK {
-            return CanonicalParallelRun.Fallback
-        }
-        let out = bj.cli.app.OutputBuffer.new()
+    if workers > 1u64 && size > 0u64 && size >= stripe_cfg.min_bytes {
         if !bj.cli.app.copy_file_canonical(path, check.needs_final_newline, mut out) {
             return CanonicalParallelRun.Fallback
         }
