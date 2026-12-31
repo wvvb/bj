@@ -1307,10 +1307,9 @@ priv fn canon_key_complete(mut cs: CanonState, key_start: u64) -> bool {
             if lens[j] == key_len && hashes[j] == hash {
                 let pe = ends[j]
                 let ps = if j == ebase { kbase } else { ends[j - 1] }
-                cs.key_ends.get_cloned(j - 1) ?? 0
-            }
-            if kb[ps..pe] == newk {
-                dup = true
+                if kb[ps..pe] == newk {
+                    dup = true
+                }
             }
             j += 1
         }
@@ -1319,6 +1318,8 @@ priv fn canon_key_complete(mut cs: CanonState, key_start: u64) -> bool {
         return false
     }
     cs.key_ends.push(cur_end)
+    cs.key_lens.push(key_len)
+    cs.key_hashes.push(hash)
     true
 }
 
@@ -1355,7 +1356,8 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                     i += 1
                     continue
                 }
-                let stop = canon_str_stop(data, i, end)
+                let scan = canon_scan_str(data, i, end)
+                let stop = scan.stop
                 if stop > i {
                     if in_key {
                         let add = stop - i
@@ -1365,10 +1367,19 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                         }
                         cs.keys_buf.push_bytes(data[i..stop])
                     }
-                    i = stop
-                    if i >= end {
-                        break
+                    if scan.has_high {
+                        let u = canon_validate_utf8_span(data, i, stop, stop == end)
+                        if !u.ok {
+                            return false
+                        }
+                        utf8_rem = u.rem
+                        utf8_lo = u.lo
+                        utf8_hi = u.hi
                     }
+                    i = stop
+                }
+                if i >= end {
+                    break
                 }
                 let b = data[i]
                 if b == '"' {
@@ -1380,17 +1391,8 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                         in_key = false
                         state = CS_OBJ_COLON
                     } else {
-                        canon_after_value(mut cs)
-                        state = cs.state
+                        state = canon_after_state(cs)
                     }
-                    continue
-                }
-                if b == '\\' || b == 0x7f || b < 0x20 {
-                    return false
-                }
-                if b >= 0x80 {
-                    if b >= 0xC2 && b <= 0xDF {
-                        utf8_rem = 1
                         utf8_lo = 0x80
                         utf8_hi = 0xBF
                     } else if b == 0xE0 {
