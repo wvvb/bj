@@ -1689,6 +1689,46 @@ test "input canonical validator keys, duplicates, limits and depth" {
         good.push_bytes(b"\":2}\n")
         assert validate_canonical_bytes(good.view_of(), false).status == CANON_OK
         let dup = std.bytes.Bytes.with_capacity(2100)
+        dup.push_bytes(b"{\"")
+        dup.push_bytes(ka.view_of())
+        dup.push_bytes(b"\":1,\"")
+        dup.push_bytes(ka.view_of())
+        dup.push_bytes(b"\":2}\n")
+        assert validate_canonical_bytes(dup.view_of(), false).status == CANON_REJECT
+
+        // Keys per object: <=128 accepted, 129 rejected.
+        assert it_canon_many_keys(1).status == CANON_OK
+        assert it_canon_many_keys(127).status == CANON_OK
+        assert it_canon_many_keys(128).status == CANON_OK
+        assert it_canon_many_keys(129).status == CANON_REJECT
+
+        // Key bytes per object: 65536 accepted, 65537 rejected.
+        assert it_canon_key_len(1).status == CANON_OK
+        assert it_canon_key_len(65536).status == CANON_OK
+        assert it_canon_key_len(65537).status == CANON_REJECT
+
+        // Nesting depth: 10000 accepted, 10001 rejected.
+        assert it_canon_depth(64).status == CANON_OK
+        assert it_canon_depth(10000).status == CANON_OK
+        assert it_canon_depth(10001).status == CANON_REJECT
+    }
+}
+
+test "input canonical validator chunk invariance at every boundary" {
+    provide { std.sys.MemFs } {
+        it_canon_chunk_matrix_str("1\n")
+        it_canon_chunk_matrix_str("-0.5\n")
+        it_canon_chunk_matrix_str("true\nfalse\nnull\n")
+        it_canon_chunk_matrix_str("{\"a\":[1,2,{\"b\":\"héllo☃😀\"}],\"empty\":{}}\n")
+        it_canon_chunk_matrix_str("12345.6789\n")
+        it_canon_chunk_matrix_str("1\n2\n3\n4")
+        it_canon_chunk_matrix_str("{\"alpha\":1,\"beta\":2,\"alpha\":3}\n")
+        it_canon_chunk_matrix_str("{\"alpha\":1,\"beta\":2,\"gamma\":3,\"delta\":\"long string over thirty two bytes\"}\n")
+        it_canon_chunk_matrix_str("01\n")
+        it_canon_chunk_matrix_str("1e2\n")
+        it_canon_chunk_matrix_str("tru\n")
+        it_canon_chunk_matrix_str("truex\n")
+        it_canon_chunk_matrix_str("[1,]\n")
     }
 }
 
