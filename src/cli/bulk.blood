@@ -949,3 +949,71 @@ priv fn pull_general(
                         }
                         item = fallback_parse_doc(mut r, mut heap)
                         running = false
+                    }
+                    .NeedMore => {
+                        if eof {
+                            let now = bj.value.Heap.mark(heap)
+                            if now != doc_mark {
+                                bj.value.Heap.reset_to(mut heap, doc_mark)
+                            }
+                            item = fallback_parse_doc(mut r, mut heap)
+                            running = false
+                        } else {
+                            let now = bj.value.Heap.mark(heap)
+                            if now != doc_mark {
+                                bj.value.Heap.reset_to(mut heap, doc_mark)
+                            }
+                            if doc_pos > 0 {
+                                compact_to(mut r, doc_pos)
+                                r.pos = 0
+                            }
+                            if r.buf.len() >= 65536u64 && !r.eof_stream {
+                                grow_doc_complete(mut r)
+                            } else {
+                                let _ = bulk_read_more(mut r)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return item
+    }
+    fallback_parse_doc(mut r, mut heap)
+}
+
+/// Pulls the next document/emitted batch. Tier 1A field chains are batched
+/// directly into `out`; rejected documents fall back to the canonical parser.
+pub fn BulkReader.pull(
+    mut r: BulkReader,
+    mut heap: bj.value.Heap,
+    mut out: std.bytes.Bytes,
+) -> BulkItem needs { std.sys.Fs, bj.ffi.decnumber.DecNumber } {
+    match r.io_err {
+        .Some(msg) => {
+            let m = msg.clone()
+            r.io_err = .None
+            return BulkItem.IoError(m)
+        }
+        .None => {}
+    }
+    if r.bom_len > 0 && !r.bom_skipped {
+        if !ensure_bom(mut r) {
+            match r.io_err {
+                .Some(msg) => {
+                    let m = msg.clone()
+                    r.io_err = .None
+                    return BulkItem.IoError(m)
+                }
+                .None => {}
+            }
+            if r.eof_stream {
+                return BulkItem.Eof
+            }
+        }
+    }
+    if r.plan.is_eligible() && r.plan.kind == bj.json.project.ProjRootKind.FieldChain {
+        return pull_fieldchain(mut r, mut heap, mut out)
+    }
+    pull_general(mut r, mut heap, mut out)
+}
