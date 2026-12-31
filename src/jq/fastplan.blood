@@ -3753,7 +3753,80 @@ priv fn fast_binary(
                 _ => {}
             },
             .Divide => match (bj.value.fast_num_f64(heap, a), bj.value.fast_num_f64(heap, b)) {
-    let c1 = match decode_call_at(p, fid, start) {
+                (.Some(x), .Some(y)) => {
+                    if y == 0.0 {
+                        return .Err(bj.jq.native_util.type_error2(
+                            heap,
+                            a,
+                            b,
+                            "cannot be divided because the divisor is zero",
+                        ))
+                    }
+                    return .Ok(bj.value.num(x / y))
+                }
+                _ => {}
+            },
+            .Mod => match (bj.value.fast_num_f64(heap, a), bj.value.fast_num_f64(heap, b)) {
+                (.Some(x), .Some(y)) => {
+                    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+                        return .Ok(bj.value.num(std.f64.NAN))
+                    }
+                    let bi = y.to_i64()
+                    if bi == 0 {
+                        return .Err(bj.jq.native_util.type_error2(
+                            heap,
+                            a,
+                            b,
+                            "cannot be divided (remainder) because the divisor is zero",
+                        ))
+                    }
+                    let ai = x.to_i64()
+                    let r: i64 = if bi == -1 { 0 } else { ai % bi }
+                    return .Ok(bj.value.num(r.to_f64()))
+                }
+                _ => {}
+            },
+            .Equal | .NotEqual => {
+                let same_dec = match (a, b) {
+                    (.Dec(ia), .Dec(ib)) => ia == ib,
+                    _ => false,
+                }
+                if same_dec {
+                    let eq = op == .Equal
+                    return .Ok(bj.value.bool_val(eq))
+                }
+                match bj.value.fast_num_cmp_inline(heap, a, b) {
+                    .Some(ord) => {
+                        let eq = ord == .Equal
+                        let res = if op == .Equal { eq } else { !eq }
+                        return .Ok(bj.value.bool_val(res))
+                    }
+                    .None => {}
+                }
+            }
+            .Less | .LessEq | .Greater | .GreaterEq => {
+                if bj.value.num_is_nan(heap, a) {
+                    return .Ok(order_bool(op, .Less))
+                }
+                if bj.value.num_is_nan(heap, b) {
+                    return .Ok(order_bool(op, .Greater))
+                }
+                match bj.value.fast_num_cmp_inline(heap, a, b) {
+                    .Some(ord) => return .Ok(order_bool(op, ord)),
+                    .None => {}
+                }
+            }
+        }
+    }
+    bj.jq.ops.apply_binop(mut heap, binop_to_ops(op), a, b)
+}
+
+priv fn eval_expr(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    id: u32,
         .Some(x) => x,
         .None => return .None,
     }
