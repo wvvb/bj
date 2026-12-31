@@ -342,3 +342,37 @@ test "gc vm worker exec_next compacts per-worker state and respects isolation" {
         let off = gcv_run_worker(cp, "null", false, 8192)
         assert off.out == "0"
         assert off.collections == 0u64
+        assert off.final_ep > 300000u64
+        let on = gcv_run_worker(cp, "null", true, 8192)
+        assert on.out == "0"
+        assert on.collections > 5u64
+        assert on.final_ep < 65536u64
+
+        // Two worker states with independent GC configs do not share state.
+        let st1 = VmState.new_for_worker()
+        let st2 = VmState.new_for_worker()
+        VmState.set_gc_threshold(mut st1, 4096)
+        VmState.set_gc_enabled(mut st1, true)
+        assert VmState.gc_enabled(st1)
+        assert !VmState.gc_enabled(st2)
+        VmState.set_gc_enabled(mut st2, true)
+        VmState.set_gc_threshold(mut st2, 1000000000)
+        let h1 = bj.value.Heap.new()
+        let h2 = bj.value.Heap.new()
+        let _m1 = VmState.pin_constants(mut st1, cp, mut h1)
+        let _m2 = VmState.pin_constants(mut st2, cp, mut h2)
+        VmState.set_fast_plan_enabled(mut st1, cp, false)
+        VmState.set_fast_plan_enabled(mut st2, cp, false)
+        let i1 = gcv_parse(mut h1, "null")
+        let i2 = gcv_parse(mut h2, "null")
+        VmState.start(mut st1, cp, i1)
+        VmState.start(mut st2, cp, i2)
+        let io1 = bj.jq.native.IoState.none()
+        let io2 = bj.jq.native.IoState.none()
+        let g1 = true
+        let g2 = true
+        while g1 || g2 {
+            if g1 {
+                match exec_next(cp, mut st1, mut h1, mut io1) {
+                    .Done => g1 = false,
+                    .Error(_) => g1 = false,
