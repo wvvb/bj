@@ -5751,6 +5751,38 @@ priv fn canon_stripe_compute_worker(
                             clean: clean,
                             needs_newline: needs_nl,
                             docs: docs,
+                            nl_count: nls,
+                            payload: payload,
+                        }
+                        let sent = match result_sink.send(res) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        if !sent || !clean {
+                            running = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.sync.Receiver.release(move job_rx)
+    std.sync.Sink.release(move result_sink)
+}
+
+priv fn canon_stripe_worker(
+    path: str,
+    move credit_rx: std.sync.Receiver<std.bytes.Bytes>,
+    move result_sink: std.sync.Sink<CanonStripeResult>,
+    move bounds_sh: std.sync.Shared<Vec<u64>>,
+    next_idx: std.sync.Atomic<u64>,
+    stop: std.sync.Atomic<bool>,
+    stripe_cfg: StripeConfig,
+    stripe_count: u64,
+) needs { std.sys.Fs } {
+    let validator = bj.cli.input.CanonValidator.new()
+    let pre = stripe_payload_prealloc(stripe_cfg)
+    let limit = stripe_payload_limit(stripe_cfg)
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
