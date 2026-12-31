@@ -1617,3 +1617,23 @@ test "parser next_from_slice fast path, positions, and incremental fallback" {
         // fallback error reports the exact position.
         let p2 = Parser.new()
         match p2.next_from_slice(mut h, b"1\n", false) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"1"
+            }
+            _ => assert false,
+        }
+        match p2.next_from_slice(mut h, b" x", true) {
+            .Error(e) => {
+                assert e.message == "Invalid numeric literal"
+                assert e.line == 2u64 && e.column == 2u64 && e.offset == 4u64
+                assert e.at_eof
+            }
+            _ => assert false,
+        }
+
+        // Incomplete first slice falls back to canonical incremental state and
+        // resumes across the next slice.
+        let p3 = Parser.new()
+        match p3.next_from_slice(mut h, b"[1,", false) {
