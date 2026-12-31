@@ -943,3 +943,38 @@ test "libbj session invalid handles and freed program" {
         bj.ffi.time.Time,
         std.sys.Host,
     } {
+        let p = ct_compile_prog(".")
+        let bad_opts = session_new(p, ct_opts(70000))
+        assert bad_opts.status == STATUS_INVALID_ARGUMENT && bad_opts.session == 0
+        let bad_root = session_new(0, ct_opts(0))
+        assert bad_root.status == STATUS_INVALID_HANDLE && bad_root.session == 0
+        let bogus = 999999
+        let bad_bogus = session_new(bogus, ct_opts(0))
+        assert bad_bogus.status == STATUS_INVALID_HANDLE && bad_bogus.session == 0
+        assert free_program(p) == STATUS_OK
+        let bad_freed = session_new(p, ct_opts(0))
+        assert bad_freed.status == STATUS_INVALID_HANDLE
+
+        let buf: [u8; 4] = [0; 4]
+        let zi = ct_zero_info()
+        assert session_feed(bogus, b"1\n", false) == STATUS_INVALID_HANDLE
+        assert session_pull_out(bogus, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_pull_err(bogus, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_info(bogus, mut zi) == STATUS_INVALID_HANDLE
+        assert session_status(bogus) == STATUS_INVALID_HANDLE
+        assert session_exit_code(bogus) == -STATUS_INVALID_HANDLE
+        assert !session_done(bogus)
+        assert session_free(bogus) == STATUS_INVALID_HANDLE
+        let z = std.bytes.Bytes.new()
+        assert session_pull_out(bogus, mut z.slice_mut(0, 0)) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_pull_err(bogus, mut z.slice_mut(0, 0)) == ct_neg_status(STATUS_INVALID_HANDLE)
+
+        // A session whose program is freed reports invalid handle for
+        // processing but remains a valid session handle until freed.
+        let p2 = ct_compile_prog(".")
+        let s2 = ct_session_new(p2, FLAG_COMPACT)
+        assert session_status(s2) == STATUS_OK
+        assert free_program(p2) == STATUS_OK
+        assert session_status(s2) == STATUS_INVALID_HANDLE
+        assert session_feed(s2, std.bytes.of_str("1\n").view_of(), false) == STATUS_INVALID_HANDLE
+        assert session_pull_out(s2, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
