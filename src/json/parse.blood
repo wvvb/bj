@@ -24,6 +24,14 @@
 ///   value (or streaming event) from the buffered stream, leaving remaining
 ///   bytes for later calls. Returns `.NeedMore` while incomplete, `.Eof` when
 ///   no further values remain (after `finish`), or `.Error(ParseError)`.
+///   Clean default-mode values run through a resumable iterative fast parser
+///   (flat object/array staging, inline numbers, SIMD strings) that pauses
+///   across `.NeedMore` and converts its state to the canonical slow parser at
+///   any anomaly/error position.
+/// * `parse_one_fast(h, bytes, eof) -> ParseOutcome` and
+///   `Parser.next_from_slice(h, bytes, eof) -> ParseOutcome`: additive
+///   borrowed-slice single-value entry points using the tight fast parser
+///   (canonical fallback handles NeedMore/Eof/errors with exact positions).
 ///   With `PARSE_STREAM_ERRORS`, scan/EOF parse errors are returned as
 ///   `.Value` arrays `[message_with_position, path]` and parsing may continue
 ///   on the next chunk, matching jq. Without streaming, `.Error` is terminal;
@@ -63,6 +71,8 @@ pub const PARSE_RECOVER: u64 = 8
 priv const MAX_PARSING_DEPTH: u64 = 10000
 priv const OBJ_POOL_MAX: u64 = 64
 priv const BOM_STATE_MALFORMED: u8 = 0xFF
+priv const OBJ_SMALL_MAX: u64 = 16
+priv const OBJ_WIDE: u64 = 0xFFFFFFFFFFFFFFFF
 
 /// Bytes that interrupt a raw string scan: ASCII controls, quote, backslash.
 priv const STR_STOP_SET: std.bytes.ByteSet = std.bytes.ByteSet.ascii_ctrl_or(b"\"\\")
@@ -180,6 +190,10 @@ priv enum StrDecode {
 pub struct Parser {
     flags: u64,
     input: std.bytes.Bytes,
+    /// Keep consumed prefix bytes in `input` (bulk/worker batch callers map
+    /// positions lazily via `buffered_bytes`). Compaction/anomaly rewinds
+    /// then advance `head` instead of consuming the buffer prefix.
+    retain_input: bool,
     head: u64,
     finished: bool,
     /// UTF-8 BOM match position 0..2, 3 when done/absent, 0xFF malformed.
@@ -192,10 +206,28 @@ pub struct Parser {
     /// offset in `arr_starts` so no per-container ArrayBuilder is allocated.
     arr_stage: Vec<bj.value.Val>,
     arr_starts: Vec<u64>,
+    /// Shared LIFO flat staging for small objects (<=16 unique keys): each
+    /// open object records its base offset in `obj_starts`, or OBJ_WIDE after
+    /// promoting to a pooled `obj_builders` entry. `obj_stage_lens` caches
+    /// O(1) key length/edge tags for duplicate prefiltering.
+    obj_stage: Vec<bj.value.SmallPair>,
+    obj_stage_lens: Vec<u64>,
+    obj_starts: Vec<u64>,
     obj_builders: Vec<bj.value.ObjectBuilder>,
     /// Cleared builders retained across objects/resets for reuse; capped and
     /// filtered by `ObjectBuilder.poolable` to avoid pinning wide-object memory.
     obj_pool: Vec<bj.value.ObjectBuilder>,
+    /// Reusable fixed-depth stack for `fast_parse_plain` (initialized once per
+    /// parser instead of per value).
+    fast_stack: [FastFrame; 64],
+    /// Resumable fast-path state for an in-progress top-level plain value
+    /// spanning input chunks. Staging/stack state lives in the normal arena
+    /// vectors above; these fields hold the fast parser continuation.
+    fast_active: bool,
+    fast_depth: u64,
+    fast_need_key: bool,
+    fast_pending: bool,
+    fast_pending_val: bj.value.Val,
     /// Number of object frames currently holding a pending `key:` entry;
     /// jq's parse stack counts these in addition to container frames.
     key_entries: u64,
@@ -230,6 +262,7 @@ pub fn Parser.new_with_flags(flags: u64) -> Parser {
     Parser {
         flags: f,
         input: std.bytes.Bytes.new(),
+        retain_input: false,
         head: 0,
         finished: false,
         bom: 0,
@@ -239,8 +272,17 @@ pub fn Parser.new_with_flags(flags: u64) -> Parser {
         frames: Vec.new<Frame>(),
         arr_stage: Vec.new<bj.value.Val>(),
         arr_starts: Vec.new<u64>(),
+        obj_stage: Vec.new<bj.value.SmallPair>(),
+        obj_stage_lens: Vec.new<u64>(),
+        obj_starts: Vec.new<u64>(),
         obj_builders: Vec.new<bj.value.ObjectBuilder>(),
         obj_pool: Vec.new<bj.value.ObjectBuilder>(),
+        fast_stack: [FastFrame { kind: 0, wide: false, base: 0, key_idx: 0, bloom: 0 }; 64],
+        fast_active: false,
+        fast_depth: 0,
+        fast_need_key: false,
+        fast_pending: false,
+        fast_pending_val: bj.value.Val.Null,
         key_entries: 0,
         have_next: false,
         next_val: bj.value.Val.Null,
@@ -275,7 +317,7 @@ pub fn Parser.finish(mut p: Parser) {
 /// Unread bytes still buffered inside the parser. The CLI feeds the next
 /// input chunk only when this is zero (`jv_parser_remaining`).
 pub fn Parser.remaining(p: Parser) -> u64 {
-    if p.dead || p.eof_done {
+    if p.dead || p.eof_done || p.fast_active {
         return 0
     }
     if p.head >= p.input.len() {
@@ -284,6 +326,26 @@ pub fn Parser.remaining(p: Parser) -> u64 {
     p.input.len() - p.head
 }
 
+/// Borrows the parser's backing buffer (including already-consumed prefix,
+/// until a compaction clears it). Bulk callers use this to map positions
+/// while values are returned successfully; compaction happens only on
+/// NeedMore/Eof/error paths when no further position mapping is needed.
+pub fn Parser.buffered_bytes(p: Parser) -> [u8] {
+    p.input.view_of()
+}
+
+/// Keeps the original input buffer intact across parsing (no compaction or
+/// prefix consumption) so position mapping can still index batch offsets.
+pub fn Parser.set_retain_input(mut p: Parser, retained: bool) {
+    p.retain_input = retained
+}
+
+/// Resets this parser to a fresh stream state while reusing its staging
+/// vectors and object-builder pool, and takes ownership of `buf` as the input
+/// buffer without copying. The buffer keeps its existing capacity/contents.
+pub fn Parser.reset_with_owned_input(
+    mut p: Parser,
+    flags: u64,
 @overflow(wrap)
 priv fn stack_pos(p: Parser) -> u64 {
     p.frames.len() + p.key_entries
