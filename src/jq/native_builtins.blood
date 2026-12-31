@@ -1,17 +1,20 @@
 /// jq native builtin dispatch: predicates, halt/input, format, strings,
-/// sorting and runtime/IO attributes (namespace `bj.jq.native`).
+/// sorting, runtime/IO attributes, regex and date/time builtins
+/// (namespace `bj.jq.native`).
 namespace bj.jq.native
 
-/// Dispatches predicates, halt/input, format, string, sorting and
-/// runtime/IO attribute builtins for `call_core`.
+/// Dispatches predicates, halt/input, format, string, sorting,
+/// runtime/IO attribute, regex and date/time builtins for `call_core`.
 priv fn dispatch_builtins(
     mut h: bj.value.Heap,
     id: bj.jq.builtins.NativeBuiltin,
     input: bj.value.Val,
     a0: bj.value.Val,
+    a1: bj.value.Val,
+    a2: bj.value.Val,
     ctx: NativeCtx,
     io: IoState,
-) -> NativeOutcome needs { bj.ffi.decnumber.DecNumber } {
+) -> NativeOutcome needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time } {
     match id {
         .Infinite => out_value(bj.value.Val.Num(std.f64.INFINITY)),
         .Nan => out_value(bj.value.Val.Num(std.f64.NAN)),
@@ -227,6 +230,36 @@ priv fn dispatch_builtins(
                 out_error_str(mut h, "Unknown input line number")
             }
         }
+        .Modulemeta => out_error_str(mut h, "modulemeta is not available in worker context"),
+        .MatchImpl => match bj.jq.regex.match_impl(mut h, input, a0, a1, a2) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Strptime => match bj.jq.time.strptime_val(mut h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Strftime => match bj.jq.time.strftime_val(mut h, input, a0, false) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Strflocaltime => match bj.jq.time.strftime_val(mut h, input, a0, true) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Mktime => match bj.jq.time.mktime_val(mut h, input) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Gmtime => match bj.jq.time.gmtime_val(mut h, input) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Localtime => match bj.jq.time.localtime_val(mut h, input) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Now => out_value(bj.jq.time.now_val())
         _ => out_error_str(mut h, "internal error: unexpected builtin dispatch"),
     }
 }
