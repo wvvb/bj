@@ -2999,13 +2999,56 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
 
 // Converts a resumable fast-path snapshot into canonical slow-parser frames
 // and pending-value state at the current position, preserving the heap values
+// and staging built so far so the slow parser can continue (or report the
+// exact EOF/error) without reparsing the document prefix.
+priv fn fast_state_to_slow(mut p: Parser, fr: FastResult) {
+    p.frames.clear()
+    p.arr_starts.clear()
+    p.obj_starts.clear()
+    p.key_entries = 0
+    let i: u64 = 0
+    while i < fr.depth {
+        let f = p.fast_stack[i]
+        if f.kind == 0 {
+            p.frames.push(Frame {
+                kind: .Array, has_key: false, key: bj.value.Val.Null,
+            })
+            p.arr_starts.push(f.base)
+        } else {
+            let waiting_key = i == fr.depth - 1 && fr.need_key
+            let has_key = !waiting_key
+            p.frames.push(Frame {
+                kind: .Object,
+                has_key,
+                key: if has_key { bj.value.Val.Str(f.key_idx) } else { bj.value.Val.Null },
+            })
+            if has_key {
+                p.key_entries += 1
+            }
+            p.obj_starts.push(if f.wide { OBJ_WIDE } else { f.base })
+        }
+        i += 1
+    }
+    p.have_next = fr.pending
+    p.next_val = if fr.pending { fr.val } else { bj.value.Val.Null }
+    p.in_string = false
+    p.escaped = false
+    p.token.clear()
+    p.last_ch_was_ws = false
+    p.fast_active = false
+    p.fast_depth = 0
+    p.fast_need_key = false
+    p.fast_pending = false
+    p.fast_pending_val = bj.value.Val.Null
+}
+
 /// Parses one complete top-level JSON value (or streaming event) from the
 /// buffered byte stream.
 pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
     if p.dead || p.eof_done {
         return .Eof
     }
-    if p.bom != BOM_STATE_MALFORMED {
+    if p.bom < 3 {
         let _ = strip_bom(mut p)
     }
     if p.bom == BOM_STATE_MALFORMED {
@@ -3036,6 +3079,25 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
         }
     }
     if (p.flags & (PARSE_SEQ | PARSE_STREAMING)) == 0 {
+        let active = p.fast_active
+        if active || (p.head < p.input.len() && fast_state_clean(p)) {
+            let start = p.head
+            let data = p.input.view_of()
+            let abs_delta = p.offset - start
+            let line_start_abs = p.offset - p.column
+            let fr = fast_parse_plain(
+                mut p, mut h, data, start, p.line, line_start_abs, abs_delta,
+                p.finished, active,
+            )
+            if fr.kind == 1 {
+                p.fast_active = false
+                p.fast_depth = 0
+                p.fast_need_key = false
+                p.fast_pending = false
+                p.fast_pending_val = bj.value.Val.Null
+                let consumed = fr.end - start
+                p.head = fr.end
+                p.offset = p.offset + consumed
         return next_plain(mut p, mut h)
     }
     let scanning = true
