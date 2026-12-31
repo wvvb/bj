@@ -202,3 +202,37 @@ static void *worker(void *arg) {
         bj_eval_info info;
         memset(&info, 0xA5, sizeof info);
         int rc = bj_program_eval(shared_prog, (const uint8_t *)in,
+                                 (size_t)in_len, &opts, out, sizeof out, err,
+                                 sizeof err, &info);
+        if (rc != BJ_OK || info.out_len != (uint64_t)want_len ||
+            memcmp(out, want, (size_t)want_len) != 0 || info.err_len != 0 ||
+            info.exit_code != 0 || info.halted != 0 ||
+            info.had_runtime_error != 0 || info.had_parse_error != 0 ||
+            info.had_output_error != 0) {
+            thread_fail(a->tid, i,
+                        "eval rc=%d out_len=%llu want=%d err_len=%llu exit=%d",
+                        rc, (unsigned long long)info.out_len, want_len,
+                        (unsigned long long)info.err_len, info.exit_code);
+            if (atomic_load_explicit(&failures, memory_order_relaxed) >
+                failures_before + 16)
+                break;
+            continue;
+        }
+
+        if (i % 10 == 0) {
+            if (!regex_eval(a->tid, i, "\"aaa\"\n", "true\n", 5))
+                break;
+            if (!regex_eval(a->tid, i, "\"bbb\"\n", "false\n", 6))
+                break;
+            if (!compile_roundtrip(a->tid, i, v))
+                break;
+        }
+        if (i % 25 == 0) {
+            if (!session_roundtrip(a->tid, i, v, w))
+                break;
+        }
+    }
+
+    if (a->use_enter)
+        blood_thread_leave();
+    return NULL;
