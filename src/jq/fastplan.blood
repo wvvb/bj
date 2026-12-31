@@ -1843,28 +1843,65 @@ priv fn collector_layout(
     }
     match p.consts.const_val(eslot) {
         .Some(v) => {
-        .FieldStr { base, slot, opt } => {
-            let nb = match subst_expr(p, mut b, base, repl) {
-                .Some(x) => x,
-                .None => return .None,
+            if bj.value.kind(v) != .Array {
+                return .None
             }
-            if nb == base {
-                return .Some(id)
+            if (bj.value.array_len(p.consts.heap, v) ?? 0) != 0 {
+                return .None
             }
-            let no = old_opt || repl_opt
-            .Some(b_add(mut b, .FieldStr { base: nb, slot, opt }, no))
         }
-        .FieldIdx { base, idx, opt } => {
-            let nb = match subst_expr(p, mut b, base, repl) {
-                .Some(x) => x,
-                .None => return .None,
-            }
-            let ni = match subst_expr(p, mut b, idx, repl) {
-                .Some(x) => x,
-                .None => return .None,
-            }
-            if nb == base && ni == idx {
-                return .Some(id)
+        .None => return .None,
+    }
+    let q0 = pc + 3
+    if q0 + 4 > clen || code_at(p, fid, q0) != OP_STOREV {
+        return .None
+    }
+    if code_at(p, fid, q0 + 1) != 0 {
+        return .None
+    }
+    let cvar = code_at(p, fid, q0 + 2).to_u64()
+    let q1 = q0 + 3
+    if q1 + 2 > clen || code_at(p, fid, q1) != OP_FORK {
+        return .None
+    }
+    let exit_pc = q1 + 2 + code_at(p, fid, q1 + 1).to_u64()
+    let body_start = q1 + 2
+    if exit_pc >= clen || exit_pc < body_start + 4 {
+        return .None
+    }
+    if exit_pc + 3 > clen {
+        return .None
+    }
+    if code_at(p, fid, exit_pc) != OP_LOADVN || code_at(p, fid, exit_pc + 1) != 0 || code_at(p, fid, exit_pc + 2).to_u64() != cvar {
+        return .None
+    }
+    if code_at(p, fid, exit_pc - 1) != OP_BACKTRACK {
+        return .None
+    }
+    let app_pc = exit_pc - 4
+    if code_at(p, fid, app_pc) != OP_APPEND || code_at(p, fid, app_pc + 1) != 0 || code_at(p, fid, app_pc + 2).to_u64() != cvar {
+        return .None
+    }
+    let body_end = app_pc
+    if body_end < body_start {
+        return .None
+    }
+    .Some(CollectorLayout {
+        body_start,
+        body_end,
+        exit_pc,
+        after_pc: exit_pc + 3,
+        collect_var: cvar,
+    })
+}
+
+priv fn if_layout(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    pc: u64,
+) -> Option<IfLayout> {
+    let clen = code_len(p, fid)
+    if pc + 3 >= clen {
             }
             let no = old_opt || repl_opt
             .Some(b_add(mut b, .FieldIdx { base: nb, idx: ni, opt }, no))
