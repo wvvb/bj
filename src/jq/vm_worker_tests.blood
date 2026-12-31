@@ -588,3 +588,22 @@ test "vm faststart pinned reuse toggles fallbacks and side effects" {
         VmState.clear_regex_cache(mut st)
 
         // KeyedArrayOp: pinned constants survive fast docs, a non-array error,
+        // and post-error reuse.
+        let ck = vwt_compile("sort_by(.a)")
+        assert ck.is_ok()
+        let cpk = CompiledProgram.new(move ck.program)
+        assert CompiledProgram.has_fast_plan(cpk)
+        let stk = VmState.new_for_worker()
+        let hk = bj.value.Heap.new()
+        let mk = VmState.pin_constants(mut stk, cpk, mut hk)
+        let pin_k = bj.value.Heap.byte_len(hk)
+        let iok = bj.jq.native.IoState.none()
+        let in1 = vwt_parse(mut hk, "[{\"a\":2},{\"a\":1}]")
+        VmState.start(mut stk, cpk, in1)
+        assert VmState.fast_plan_active(stk)
+        assert vwt_drain_current(cpk, mut stk, mut hk, mut iok) == "[{\"a\":1},{\"a\":2}]"
+        bj.value.Heap.reset_to(mut hk, mk)
+        assert bj.value.Heap.byte_len(hk) == pin_k
+        let in2 = vwt_parse(mut hk, "1")
+        VmState.start(mut stk, cpk, in2)
+        assert VmState.fast_plan_active(stk)
