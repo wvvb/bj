@@ -867,3 +867,45 @@ static void test_eval_buffer_protocol(void) {
     /* Both buffers too small: debug writes stdout and stderr. */
     bj_program_t dbg = COMPILE_OK("debug", NULL);
     memset(&info, 0xA5, sizeof info);
+    uint8_t dout[8], derr[16];
+    memset(dout, 0x11, sizeof dout);
+    memset(derr, 0x22, sizeof derr);
+    rc = bj_program_eval(dbg, one, 2, &compact, dout, 1, derr, 4, &info);
+    CHECK_INT(rc, BJ_ERR_BUFFER_TOO_SMALL);
+    CHECK_INT(info.out_len, 2);
+    CHECK_INT(info.err_len, 13);
+    CHECK_INT(dout[0], '1');
+    CHECK_INT(dout[1], 0x11);
+    check_bytes(__FILE__, __LINE__, "trunc debug err", derr, 4,
+                "[\"DEBUG:\",1]\n", 4);
+    for (size_t i = 4; i < sizeof derr; i++)
+        CHECK_INT(derr[i], 0x22);
+    rc = bj_program_eval(dbg, one, 2, &compact, dout, sizeof dout, derr,
+                         sizeof derr, &info);
+    CHECK_INT(rc, BJ_OK);
+    check_bytes(__FILE__, __LINE__, "debug out", dout, (size_t)info.out_len,
+                "1\n", 2);
+    check_bytes(__FILE__, __LINE__, "debug err", derr, (size_t)info.err_len,
+                "[\"DEBUG:\",1]\n", 13);
+
+    CHECK_INT(bj_program_free(dot), BJ_OK);
+    CHECK_INT(bj_program_free(iter), BJ_OK);
+    CHECK_INT(bj_program_free(errprog), BJ_OK);
+    CHECK_INT(bj_program_free(dbg), BJ_OK);
+}
+
+/* ----------------------------------------------------------------------- */
+/* 5. Multi-document input and parse errors                                */
+/* ----------------------------------------------------------------------- */
+
+static void test_multidoc_and_parse_errors(void) {
+    bj_eval_options compact = opts_with_flags(BJ_EVAL_COMPACT);
+
+    bj_program_t iter = COMPILE_OK(".[]", NULL);
+    EXPECT_OK(iter, "[1,2]\n", &compact, "1\n2\n");
+    CHECK_INT(bj_program_free(iter), BJ_OK);
+
+    bj_program_t dot = COMPILE_OK(".", NULL);
+    EXPECT_OK(dot, "1 2 3", &compact, "1\n2\n3\n");
+
+    const char *bad_in = "1\nbogus\n2\n";
