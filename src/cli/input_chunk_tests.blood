@@ -1,0 +1,371 @@
+/// Input chunk recovery and raw slurp boundary tests.
+namespace bj.cli.input
+
+priv fn it_fill_repeat(mut b: std.bytes.Bytes, byte: u8, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        b.push_byte(byte)
+        i += 1
+    }
+}
+
+test "input JSON 4091-byte chunk recovery boundaries" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+        // First logical chunk is exactly 4091 bytes: an invalid literal at
+        // byte 0 followed by valid numbers. PARSE_RECOVER discards only the
+        // remainder of that chunk.
+        let bad = std.bytes.Bytes.with_capacity(4091)
+        bad.push_str("x ")
+        let ri: u64 = 0
+        while ri < 2044 {
+            bad.push_str("7 ")
+            ri += 1
+        }
+        bad.push_byte(' ')
+        assert bad.len() == 4091
+        bad.push_str("42\n43\n")
+        it_write_bytes("/chunk_recover", bad.view_of())?
+        let cfg = it_json_config()
+        let s = InputState.new(cfg, ["/chunk_recover"])
+        match s.next(mut h) {
+            .ParseError(msg) => assert msg == "Invalid numeric literal at line 1, column 2",
+            _ => assert false,
+        }
+        assert s.current_line() == Option.Some(0)
+        match s.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"42"
+            }
+            _ => assert false,
+        }
+        assert s.current_line() == Option.Some(1)
+        match s.next(mut h) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"43"
+            }
+            _ => assert false,
+        }
+        assert s.current_line() == Option.Some(2)
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s.close()
+
+        // --stream-errors turns the bad chunk into an error event, discards
+        // only that chunk, and continues with the next chunk in the file.
+        let se = std.bytes.Bytes.with_capacity(4091)
+        se.push_str("x ")
+        let si: u64 = 0
+        while si < 817 {
+            se.push_str("[9,9]")
+            si += 1
+        }
+        let pad: u64 = 0
+        while pad < 4 {
+            se.push_byte(' ')
+            pad += 1
+        }
+        assert se.len() == 4091
+        se.push_str("[2]\n")
+        it_write_bytes("/chunk_stream_errors", se.view_of())?
+        let ecfg = InputConfig.new()
+        ecfg.stream = true
+        ecfg.stream_errors = true
+        assert it_summary(ecfg, ["/chunk_stream_errors"])? ==
+            "V:[\"Invalid numeric literal at line 1, column 2\",[]]\nV:[[0],2]\nV:[[0]]\nFAIL:0\n"
+
+        // A long JSON string spanning two 4091-byte chunks still reports the
+        // line of the chunk that completed it and returns all characters.
+        let js = std.bytes.Bytes.with_capacity(5004)
+        js.push_byte('"')
+        let ji: u64 = 0
+        while ji < 5000 {
+            js.push_byte('q')
+            ji += 1
+        }
+        js.push_byte('"')
+        js.push_byte('\n')
+        it_write_bytes("/json_long_string", js.view_of())?
+        let s2 = InputState.new(cfg, ["/json_long_string"])
+        match s2.next(mut h) {
+            .Value(v) => {
+                assert bj.value.string_len(h, v) == Option.Some(5000)
+            }
+            _ => assert false,
+        }
+        assert s2.current_line() == Option.Some(1)
+        assert s2.current_position() == "/json_long_string:1"
+        match s2.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s2.close()
+    }
+}
+
+test "input raw lines and slurp across 4091 and 256 KiB boundaries" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+        let cfg = it_raw_config()
+        let rscfg = it_raw_slurp_config()
+
+        // Invalid byte at the 4091 chunk boundary, CRLF, no trailing newline.
+        let f1 = std.bytes.Bytes.with_capacity(4300)
+        it_fill_repeat(mut f1, 'a', 4090)
+        f1.push_byte(0xff)
+        it_fill_repeat(mut f1, 'b', 100)
+        f1.push_byte('\r')
+        f1.push_byte('\n')
+        f1.push_str("tail")
+        it_write_bytes("/raw_long_mixed", f1.view_of())?
+        let s1 = InputState.new(cfg, ["/raw_long_mixed"])
+        match s1.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4194
+                        assert bs[0] == 'a'
+                        assert bs[4089] == 'a'
+                        assert bs[4090] == 0xEF
+                        assert bs[4091] == 0xBF
+                        assert bs[4092] == 0xBD
+                        assert bs[4093] == 'b'
+                        assert bs[4192] == 'b'
+                        assert bs[4193] == '\r'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s1.current_line() == Option.Some(1)
+        match s1.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => assert bs == b"tail",
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s1.current_line() == Option.Some(1)
+        match s1.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s1.close()
+
+        // Valid multibyte sequence completed by UTF-8 backtrack across the
+        // 4091-byte chunk boundary, followed by CRLF.
+        let f2 = std.bytes.Bytes.with_capacity(4100)
+        it_fill_repeat(mut f2, 'a', 4090)
+        f2.push_bytes(b"\xe2\x82\xac")
+        f2.push_byte('\r')
+        f2.push_byte('\n')
+        f2.push_str("tail")
+        it_write_bytes("/raw_long_euro", f2.view_of())?
+        let s2 = InputState.new(cfg, ["/raw_long_euro"])
+        match s2.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4094
+                        assert bs[4090] == 0xE2
+                        assert bs[4091] == 0x82
+                        assert bs[4092] == 0xAC
+                        assert bs[4093] == '\r'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s2.current_line() == Option.Some(1)
+        match s2.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => assert bs == b"tail",
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        s2.close()
+
+        // Raw line larger than 256 KiB with NUL/invalid bytes, plus -Rs.
+        let big = std.bytes.Bytes.with_capacity(301010)
+        it_fill_repeat(mut big, 'x', 300000)
+        big.push_byte(0)
+        big.push_byte(0xff)
+        it_fill_repeat(mut big, 'y', 1000)
+        big.push_byte('\r')
+        big.push_byte('\n')
+        it_write_bytes("/raw_big_line", big.view_of())?
+        let s3 = InputState.new(cfg, ["/raw_big_line"])
+        match s3.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 301005
+                        assert bs[0] == 'x'
+                        assert bs[299999] == 'x'
+                        assert bs[300000] == 0
+                        assert bs[300001] == 0xEF
+                        assert bs[300002] == 0xBF
+                        assert bs[300003] == 0xBD
+                        assert bs[300004] == 'y'
+                        assert bs[301003] == 'y'
+                        assert bs[301004] == '\r'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s3.current_line() == Option.Some(1)
+        match s3.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s3.close()
+
+        let s4 = InputState.new(rscfg, ["/raw_big_line"])
+        match s4.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 301006
+                        assert bs[300001] == 0xEF
+                        assert bs[301004] == '\r'
+                        assert bs[301005] == '\n'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s4.current_line() == Option.Some(1)
+        s4.close()
+
+        // -Rs sanitizes each logical chunk separately: an incomplete
+        // sequence split/completed by backtrack stays per chunk.
+        let rb1 = std.bytes.Bytes.with_capacity(4105)
+        it_fill_repeat(mut rb1, 'a', 4090)
+        rb1.push_byte(0xE2)
+        rb1.push_byte('\n')
+        rb1.push_byte(0xAC)
+        it_fill_repeat(mut rb1, 'b', 10)
+        it_write_bytes("/rs_boundary1", rb1.view_of())?
+        let s5 = InputState.new(rscfg, ["/rs_boundary1"])
+        match s5.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4107
+                        assert bs[4090] == 0xEF
+                        assert bs[4092] == 0xBD
+                        assert bs[4093] == '\n'
+                        assert bs[4094] == 0xEF
+                        assert bs[4096] == 0xBD
+                        assert bs[4097] == 'b'
+                        assert bs[4106] == 'b'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s5.current_line() == Option.Some(0)
+        s5.close()
+
+        let rb2 = std.bytes.Bytes.with_capacity(4106)
+        it_fill_repeat(mut rb2, 'a', 4090)
+        rb2.push_byte(0xE2)
+        rb2.push_byte(0x82)
+        rb2.push_byte('\n')
+        rb2.push_byte(0xAC)
+        it_fill_repeat(mut rb2, 'b', 10)
+        it_write_bytes("/rs_boundary2", rb2.view_of())?
+        let s6 = InputState.new(rscfg, ["/rs_boundary2"])
+        match s6.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4107
+                        assert bs[4090] == 0xEF
+                        assert bs[4092] == 0xBD
+                        assert bs[4093] == '\n'
+                        assert bs[4094] == 0xEF
+                        assert bs[4096] == 0xBD
+                        assert bs[4097] == 'b'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        s6.close()
+
+        let rb3 = std.bytes.Bytes.with_capacity(4106)
+        it_fill_repeat(mut rb3, 'a', 4091)
+        rb3.push_byte(0xff)
+        rb3.push_byte(0x80)
+        it_fill_repeat(mut rb3, 'b', 10)
+        it_write_bytes("/rs_boundary3", rb3.view_of())?
+        let s7 = InputState.new(rscfg, ["/rs_boundary3"])
+        match s7.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4107
+                        assert bs[4090] == 'a'
+                        assert bs[4091] == 0xEF
+                        assert bs[4093] == 0xBD
+                        assert bs[4094] == 0xEF
+                        assert bs[4096] == 0xBD
+                        assert bs[4097] == 'b'
+                        assert bs[4106] == 'b'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        s7.close()
+
+        // Long raw line continues across files; current_line resets per file.
+        let cf1 = std.bytes.Bytes.with_capacity(4091)
+        it_fill_repeat(mut cf1, 'a', 4091)
+        it_write_bytes("/raw_cont1", cf1.view_of())?
+        it_write_bytes("/raw_cont2", b"bc\n")?
+        let s8 = InputState.new(cfg, ["/raw_cont1", "/raw_cont2"])
+        match s8.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        assert bs.len() == 4093
+                        assert bs[0] == 'a'
+                        assert bs[4090] == 'a'
+                        assert bs[4091] == 'b'
+                        assert bs[4092] == 'c'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert s8.current_filename() == Option.Some("/raw_cont2")
+        assert s8.current_line() == Option.Some(1)
+        match s8.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        s8.close()
+    }
+}
