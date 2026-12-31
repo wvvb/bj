@@ -737,6 +737,38 @@ priv fn finalize_boundary_stats(
         f.ready_last_nl = blast
         f.ready_has_nl = bhas
         f.ready_line = at_newline
+    }
+}
+
+/// Clean 32-byte block scanner: a block with no backslash and no pending
+/// escape parity cannot escape any quote, so quote parity and bracket
+/// contexts come straight from the SIMD masks. Handles the same state
+/// machine as `process_masks` (including boundaries, primitives and
+/// malformed bytes); whitespace/comma/colon masks are only materialized on
+/// the branches that need them.
+@inline(always)
+@overflow(wrap)
+priv fn process_clean32(
+    mut f: Framer,
+    data: [u8],
+    at: u64,
+    quote_raw: u32,
+    open_raw: u32,
+    close_raw: u32,
+    nl_bits: u32,
+    base_nl: u64,
+    base_last: u64,
+    base_has: bool,
+    abs_base: u64,
+    mut out: Vec<FrameSpan>,
+) {
+    let mask: u32 = 0xFFFF_FFFFu32
+    let base_in = f.in_string
+    let quotes: u32 = if f.escape_parity { quote_raw & 0xFFFF_FFFEu32 } else { quote_raw }
+    let pfx = prefix_xor32(quotes)
+    let inside_after: u32 = if base_in { pfx ^ mask } else { pfx }
+    let outside = (~inside_after) & mask
+    let open_active = open_raw & outside
     let ws_bits = ws_raw & width_mask
     let nl_bits = nl_raw & width_mask
     let non_ws = (~ws_bits) & width_mask
