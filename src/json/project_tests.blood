@@ -652,3 +652,75 @@ test "tier1b array element plans" {
         assert !pjt_check_materialize(pmap, cmap, b"[{\"id\":1},2]", false)
         assert !pjt_check_materialize(pmap, cmap, b"[{\"id\":1},null]", false)
         assert !pjt_check_materialize(pmap, cmap, b"[{\"id\":1},]", false)
+        assert !pjt_check_materialize(pmap, cmap, b"{\"a\":{\"id\":1}}", false)
+        assert !pjt_check_materialize(pmap, cmap, b"1", false)
+        assert !pjt_check_materialize(pmap, cmap, b"[{\"id\":1},{\"id\":2,\"bad\":01}]", false)
+
+        let (peach, ceach) = pjt_plan_for(".[] | .name")
+        assert pjt_check_materialize(peach, ceach, b"[{\"name\":\"a\",\"x\":1},{\"name\":\"b\"}]", true)
+        assert pjt_check_materialize(peach, ceach, b"[]", true)
+        assert pjt_check_materialize(peach, ceach, b"[{\"x\":1},{\"name\":\"b\"}]", true)
+        assert !pjt_check_materialize(peach, ceach, b"[{\"name\":\"a\"},1]", false)
+
+        let (psel, csel) = pjt_plan_for("[.[] | select(.active) | .id]")
+        assert pjt_check_materialize(psel, csel, b"[{\"active\":true,\"id\":1},{\"active\":false,\"id\":2},{\"active\":true,\"id\":3}]", true)
+        assert pjt_check_materialize(psel, csel, b"[{\"active\":1,\"id\":\"x\"},{\"id\":2}]", true)
+        assert pjt_check_materialize(psel, csel, b"[]", true)
+        assert !pjt_check_materialize(psel, csel, b"[{\"active\":true,\"id\":1},2]", false)
+
+        let (pcount, ccount) = pjt_plan_for("[.[] | select(.active)] | length")
+        assert pjt_check_materialize(pcount, ccount, b"[{\"active\":true},{\"active\":false},{\"active\":true}]", true)
+        assert pjt_check_materialize(pcount, ccount, b"[{\"x\":1},{\"active\":true}]", true)
+        assert pjt_check_materialize(pcount, ccount, b"[]", true)
+        assert !pjt_check_materialize(pcount, ccount, b"[{\"active\":true},false]", false)
+
+        let (pred, cred) = pjt_plan_for("map(.score) | add")
+        assert pjt_check_materialize(pred, cred, b"[{\"score\":1},{\"score\":2.5},{\"score\":3}]", true)
+        assert pjt_check_materialize(pred, cred, b"[{\"score\":1},{\"x\":2}]", true)
+        assert pjt_check_materialize(pred, cred, b"[]", true)
+        assert pjt_check_materialize(pred, cred, b"[{\"score\":1},{\"score\":\"x\"}]", true)
+        assert !pjt_check_materialize(pred, cred, b"[{\"score\":1},null]", false)
+
+        let (pnames, cnames) = pjt_plan_for("map(.name | length)")
+        assert pjt_check_materialize(pnames, cnames, b"[{\"name\":\"abc\",\"x\":1},{\"name\":\"h\xc3\xa9llo\"}]", true)
+        assert pjt_check_materialize(pnames, cnames, b"[{\"x\":1},{\"name\":null}]", true)
+        assert !pjt_check_materialize(pnames, cnames, b"[{\"name\":\"a\"},2]", false)
+
+        let (pred3, cred3) = pjt_plan_for("reduce .[] as $$x (0; . + $$x.score)")
+        assert pjt_check_materialize(pred3, cred3, b"[{\"score\":1,\"x\":2},{\"score\":2.5},{\"score\":3}]", true)
+        assert pjt_check_materialize(pred3, cred3, b"[]", true)
+        assert !pjt_check_materialize(pred3, cred3, b"[{\"score\":1},3]", false)
+    }
+}
+
+test "projection exact fallback and needmore sentinels" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = EmitOptions.new()
+        let (pa, ca) = pjt_plan_for(".a")
+        let proj_a = pa.projection(ca)
+        let out = std.bytes.Bytes.new()
+
+        match scan_field_chain(proj_a, b"{\"a\":1e2}", 0, mut out, c) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        match scan_field_chain(proj_a, b"{\"a\":0.0000001}", 0, mut out, c) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        match scan_field_chain(proj_a, b"{\"a\":\"\\u00e9\"}", 0, mut out, c) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        match scan_field_chain(proj_a, b"{\"\\u0061\":1}", 0, mut out, c) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        match scan_field_chain(proj_a, b"[1,2]", 0, mut out, c) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        match scan_field_chain(proj_a, b"{\"a\":1,\"b\":x}", 0, mut out, c) {
+            .Fallback => {}
+            _ => assert false,
+        }
