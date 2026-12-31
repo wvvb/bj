@@ -1,0 +1,358 @@
+namespace bj.value
+
+test "fast literal helpers and monotonic pre-compare" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let neg_zero = num_literal(mut h, b"-0")?
+        match fast_num_f64(h, neg_zero) {
+            .Some(x) => assert std.f64.to_bits(x) == 0x8000000000000000,
+            .None => assert false,
+        }
+        let pos_zero = num_literal(mut h, b"0")?
+        match fast_num_f64(h, pos_zero) {
+            .Some(x) => assert std.f64.to_bits(x) == 0,
+            .None => assert false,
+        }
+        let dec = num_literal(mut h, b"1.50")?
+        match fast_num_f64(h, dec) {
+            .Some(x) => assert x == 1.5,
+            .None => assert false,
+        }
+        let neg_dec = num_literal(mut h, b"-1.2300")?
+        match fast_num_f64(h, neg_dec) {
+            .Some(x) => assert x == -1.23,
+            .None => assert false,
+        }
+        // Exponent/long literals are blob-backed; no cached f64.
+        let blob_only = num_literal(mut h, b"1.5E-7")?
+        assert fast_num_f64(h, blob_only).is_none()
+        let long_plain = num_literal(mut h, b"123456789012345678901234567890.1234567890")?
+        assert fast_num_f64(h, long_plain).is_none()
+        assert fast_num_f64(h, null()).is_none()
+
+        // Nonnegative fast literal abs produces a fresh literal handle (jq
+        // decNumberAbs allocates, observable via path(length)); negative and
+        // blob literals fall back to num_abs.
+        match fast_num_abs_copy(mut h, dec) {
+            .Some(v) => {
+                assert !identical(h, v, dec)
+                assert fmt_number_value(h, v)? == "1.50"
+            }
+            .None => assert false,
+        }
+        match fast_num_abs_copy(mut h, pos_zero) {
+            .Some(v) => {
+                assert !identical(h, v, pos_zero)
+                assert fmt_number_value(h, v)? == "0"
+            }
+            .None => assert false,
+        }
+        assert fast_num_abs_copy(mut h, neg_dec).is_none()
+        let neg_nz = num_literal(mut h, b"-0.0")?
+        assert fast_num_abs_copy(mut h, neg_nz).is_none()
+        assert fast_num_abs_copy(mut h, blob_only).is_none()
+
+        // Exact comparisons over fast ints/decimals, mixed, NaN and -0.
+        let big_a = num_literal(mut h, b"13911860366432393")?
+        let big_b = num_literal(mut h, b"13911860366432392")?
+        match fast_num_cmp_inline(h, big_a, big_b) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        match fast_num_cmp_inline(h, big_b, big_a) {
+            .Some(o) => assert o == .Less,
+            .None => assert false,
+        }
+        match fast_num_cmp_inline(h, big_a, num(13911860366432392.0)) {
+            .Some(o) => assert o == .Equal,
+            .None => assert false,
+        }
+        match fast_num_cmp_inline(h, neg_zero, pos_zero) {
+            .Some(o) => assert o == .Equal,
+            .None => assert false,
+        }
+        let nan = std.f64.NAN
+        match fast_num_cmp_inline(h, num(nan), num(1.0)) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        match fast_num_cmp_inline(h, num(1.0), num(nan)) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        match fast_num_cmp_inline(h, num(nan), num(nan)) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        assert fast_num_cmp_inline(h, blob_only, num(1.0)).is_none()
+        let huge1 = num_literal(mut h, b"1e1000")?
+        let huge2 = num_literal(mut h, b"2e1000")?
+        assert fast_num_cmp_inline(h, huge1, huge2).is_none()
+        assert num_cmp(h, huge1, huge2)? == .Less
+        assert num_cmp(h, huge1, num(std.f64.INFINITY))? == .Equal
+
+        // 17-digit fast decimals that round to the same f64 must fall back
+        // to exact raw comparison (monotonic pre-compare tie).
+        let tie_a = num_literal(mut h, b"1.0000000000000001")?
+        let tie_b = num_literal(mut h, b"1.0000000000000000")?
+        let tie_fa = fast_num_f64(h, tie_a) ?? -99.0
+        let tie_fb = fast_num_f64(h, tie_b) ?? -98.0
+        assert tie_fa == tie_fb
+        match fast_num_cmp_inline(h, tie_a, tie_b) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        assert num_cmp(h, tie_a, tie_b)? == .Greater
+        let tie_c = num_literal(mut h, b"0.10000000000000001")?
+        let tie_d = num_literal(mut h, b"0.1")?
+        assert (fast_num_f64(h, tie_c) ?? -99.0) == (fast_num_f64(h, tie_d) ?? -98.0)
+        assert num_cmp(h, tie_c, tie_d)? == .Greater
+
+        // Literal/native non-transitivity (jq mixed compares f64; literal-
+        // literal compares exact).
+        let nearly_one = num_literal(mut h, b"1.0000000000000000001")?
+        let one = num_literal(mut h, b"1")?
+        assert num_cmp(h, nearly_one, one)? == .Greater
+        assert num_cmp(h, nearly_one, num(1.0))? == .Equal
+        assert num_cmp(h, num(1.0), nearly_one)? == .Equal
+        assert num_cmp(h, one, num(1.0))? == .Equal
+        match fast_num_cmp_inline(h, nearly_one, one) {
+            .Some(o) => assert o == .Greater,
+            .None => assert false,
+        }
+        assert fast_num_cmp_inline(h, nearly_one, num(1.0)).is_none()
+        match fast_num_cmp_inline(h, one, num(1.0)) {
+            .Some(o) => assert o == .Equal,
+            .None => assert false,
+        }
+    }
+}
+
+test "fast literal constructors and rawless fast ints" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let a = num_fast_int(mut h, 123456u64, true)
+        assert fmt_number_value(h, a)? == "-123456"
+        assert num_to_f64(h, a)? == -123456.0
+        assert !fast_num_f64(h, a).is_none()
+        assert h.dec_raw.len() == 0u64
+        match a {
+            .Dec(idx) => {
+                let m = h.dec_meta.get_view(idx) ?? DecMeta {
+                    off: 0, raw_off: 0, val: 0, raw_len: 0, words: 0, bits: 0, flags: 0,
+                }
+                assert (m.flags & DF_FAST_INT) != 0
+                assert (m.flags & DF_RAW) == 0
+                assert (m.flags & DF_BLOB) == 0
+                assert m.raw_len == 0u32
+                assert m.val == 123456u64
+                assert (m.bits & DECNEG) != 0
+            }
+            _ => assert false,
+        }
+        // Every constructor call is a distinct literal handle.
+        let a2 = num_fast_int(mut h, 123456u64, true)
+        assert !identical(h, a, a2)
+        assert num_cmp(h, a, a2)? == .Equal
+        assert fmt_number_value(h, a2)? == "-123456"
+
+        // Signed zero and neg/abs semantics without raw text.
+        let z = num_fast_int(mut h, 0u64, false)
+        let nz = num_fast_int(mut h, 0u64, true)
+        assert fmt_number_value(h, z)? == "0"
+        assert fmt_number_value(h, nz)? == "-0"
+        assert std.f64.to_bits(num_to_f64(h, z)?) == 0x0
+        assert std.f64.to_bits(num_to_f64(h, nz)?) == 0x8000000000000000
+        assert fmt_number_value(h, num_neg(mut h, nz)?)? == "0"
+        assert fmt_number_value(h, num_abs(mut h, nz)?)? == "0"
+        assert fmt_number_value(h, num_neg(mut h, z)?)? == "0"
+        assert num_cmp(h, z, nz)? == .Equal
+        match fast_num_abs_copy(mut h, z) {
+            .Some(v) => {
+                assert !identical(h, v, z)
+                assert fmt_number_value(h, v)? == "0"
+                assert h.dec_raw.len() == 0u64
+            }
+            .None => assert false,
+        }
+        assert fast_num_abs_copy(mut h, nz).is_none()
+
+        let neg_a = num_neg(mut h, a)?
+        let abs_neg = num_abs(mut h, neg_a)?
+        assert fmt_number_value(h, neg_a)? == "123456"
+        assert fmt_number_value(h, abs_neg)? == "123456"
+        assert !identical(h, a, neg_a)
+        assert h.dec_raw.len() == 0u64
+
+        // Largest 17-digit fast int round-trips formatting and parses the same
+        // as the canonical literal path.
+        let maxv = num_fast_int(mut h, 99999999999999999u64, false)
+        assert fmt_number_value(h, maxv)? == "99999999999999999"
+        let max_lit = num_literal(mut h, b"99999999999999999")?
+        assert num_cmp(h, maxv, max_lit)? == .Equal
+        assert fmt_number_value(h, max_lit)? == "99999999999999999"
+
+        // Cloning and compaction preserve the rawless fast-int representation.
+        let dst = Heap.new()
+        let cl = clone_into(h, a, mut dst)
+        assert dst.dec_raw.len() == 0u64
+        assert fmt_number_value(dst, cl)? == "-123456"
+        let roots = Vec.new<Val>()
+        roots.push(maxv)
+        roots.push(neg_a)
+        roots.push(max_lit)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert fmt_number_value(h, out[0])? == "99999999999999999"
+        assert fmt_number_value(h, out[1])? == "123456"
+        assert h.dec_raw.len() == 0u64
+        assert num_cmp(h, out[0], out[2])? == .Equal
+    }
+}
+
+test "fast decimal constructor, clinger conversion and validation" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let raw0 = std.bytes.of_str("1.500")
+        let f0 = clinger_f64(1500u64, 3u64, false)
+        let v0 = num_fast_dec(mut h, raw0, f0)
+        assert fmt_number_value(h, v0)? == "1.500"
+        assert std.f64.to_bits(num_to_f64(h, v0)?) == std.f64.to_bits(1.5)
+        assert fmt_number_value(h, num_neg(mut h, v0)?)? == "-1.500"
+        assert fmt_number_value(h, num_abs(mut h, num_neg(mut h, v0)?)?)? == "1.500"
+        match v0 {
+            .Dec(idx) => {
+                let m = h.dec_meta.get_view(idx) ?? DecMeta {
+                    off: 0, raw_off: 0, val: 0, raw_len: 0, words: 0, bits: 0, flags: 0,
+                }
+                assert (m.flags & DF_RAW) != 0
+                assert (m.flags & DF_HAS_F64) != 0
+                assert (m.flags & DF_FAST_INT) == 0
+                assert m.raw_len == 5u32
+            }
+            _ => assert false,
+        }
+        // Checked constructor validates the canonical plain layout.
+        let ok_raw = b"0.000001"
+        match num_fast_dec_checked(mut h, ok_raw, clinger_f64(1u64, 6u64, false)) {
+            .Some(v) => assert fmt_number_value(h, v)? == "0.000001",
+            .None => assert false,
+        }
+        let bads: Vec<[u8]> = [
+            b"1e3", b"01", b"0.0000000", b"+1", b"NaN", b"", b"1.0e2",
+            b"123456789012345678", b"12345678901234567890.5", b"0.0000001",
+        ]
+        for bad in bads {
+            assert num_fast_dec_checked(mut h, bad, 1.0).is_none()
+        }
+
+        // Clinger f64 matches the canonical literal path bit-for-bit over a
+        // grid of coefficients, scales, and signs.
+        let coeffs: Vec<u64> = [
+            0u64, 1u64, 9u64, 10u64, 99u64, 12345u64, 999999999999999u64,
+            100000000000000u64, 123456789012345u64,
+        ]
+        for c in coeffs {
+            let fl: u64 = 0
+            while fl <= 15u64 {
+                let s = "0."
+                let z: u64 = 0
+                while z < fl && s.len() < 2 + fl {
+                    s.push("0")
+                    z += 1
+                }
+                if fl > 0u64 {
+                    // Build a canonical fractional layout from the coefficient.
+                    let body = ""
+                    std.text.push_u64(mut body, c)
+                    let s2 = ""
+                    if body.len() > fl {
+                        let intpart = body[0..body.len() - fl]
+                        let fracpart = body[body.len() - fl..]
+                        s2.push(intpart)
+                        s2.push(".")
+                        s2.push(fracpart)
+                    } else if c == 0u64 {
+                        s2.push("0.")
+                        let k: u64 = 0
+                        while k < fl {
+                            s2.push("0")
+                            k += 1
+                        }
+                    } else {
+                        s2.push("0.")
+                        let lead: u64 = fl - body.len()
+                        let k: u64 = 0
+                        while k < lead {
+                            s2.push("0")
+                            k += 1
+                        }
+                        s2.push(body)
+                    }
+                    let rb = std.bytes.of_str(s2)
+                    let scan = scan_plain_literal(rb)
+                    if scan.kind == 2 {
+                        let cneg = false
+                        let f_fast = clinger_f64(c, fl, cneg)
+                        let lit = num_literal(mut h, rb)?
+                        let f_ref = num_to_f64(h, lit)?
+                        assert std.f64.to_bits(f_fast) == std.f64.to_bits(f_ref)
+                        let fd = num_fast_dec_checked(mut h, rb, f_fast)
+                        match fd {
+                            .Some(fv) => {
+                                let out1 = std.bytes.Bytes.new()
+                                format_number(h, fv, mut out1)?
+                                let out2 = std.bytes.Bytes.new()
+                                format_number(h, lit, mut out2)?
+                                assert out1.view_of() == out2.view_of()
+                                assert out1.view_of() == rb
+                            }
+                            .None => assert false,
+                        }
+                    }
+                }
+                fl += 1
+            }
+        }
+        // Negative signed zero preserves bits and formatting.
+        let nz_raw = b"-0.0"
+        let nz = num_fast_dec_checked(mut h, nz_raw, clinger_f64(0u64, 1u64, true))
+        match nz {
+            .Some(v) => {
+                assert fmt_number_value(h, v)? == "-0.0"
+                assert std.f64.to_bits(num_to_f64(h, v)?) == 0x8000000000000000
+                assert fmt_number_value(h, num_neg(mut h, v)?)? == "0.0"
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "fast int exact comparisons against blob and long raw literals" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let fi = num_fast_int(mut h, 12345u64, false)
+        let neg_i = num_fast_int(mut h, 12345u64, true)
+        let huge = num_literal(mut h, b"1e1000")?
+        let neg_huge = num_literal(mut h, b"-1e1000")?
+        let long_plain = num_literal(mut h, b"123456789012345678901234567890.5")?
+        assert num_cmp(h, fi, huge)? == .Less
+        assert num_cmp(h, huge, fi)? == .Greater
+        assert num_cmp(h, neg_i, neg_huge)? == .Greater
+        assert num_cmp(h, neg_huge, neg_i)? == .Less
+        assert num_cmp(h, fi, long_plain)? == .Less
+        assert num_cmp(h, long_plain, fi)? == .Greater
+        assert fast_num_cmp_inline(h, fi, huge).is_none()
+        // Plain long literals carry raw text, so inline compare handles them.
+        match fast_num_cmp_inline(h, fi, long_plain) {
+            .Some(o) => assert o == .Less,
+            .None => assert false,
+        }
+        let long2 = num_literal(mut h, b"123456789012345678901234567890.1234567890")?
+        let long3 = num_literal(mut h, b"123456789012345678901234567890.1234567891")?
+        assert num_cmp(h, long2, long3)? == .Less
+        // Fast int equal value to a blob-backed plain long literal.
+        let long_int = num_literal(mut h, b"123456789012345678901234567890")?
+        let small = num_fast_int(mut h, 12345u64, false)
+        assert num_cmp(h, small, long_int)? == .Less
+    }
+}
