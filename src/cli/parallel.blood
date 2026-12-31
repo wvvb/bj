@@ -5895,6 +5895,38 @@ priv fn canon_stripe_worker(
                                         }
                                         let sent = match result_sink.send(res) {
                                             .Ok(_) => true,
+                                            .Err(_) => false,
+                                        }
+                                        if !sent || !clean {
+                                            running = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            running = false
+                        }
+                    }
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    std.sync.Shared.release(move bounds_sh)
+    std.sync.Receiver.release(move credit_rx)
+    std.sync.Sink.release(move result_sink)
+}
+
+struct CanonStripeWriterState {
+    out: bj.cli.app.OutputBuffer,
+    written_docs: u64,
+    total_nl: u64,
+}
+
+priv fn canon_stripe_emit(
+    mut ws: CanonStripeWriterState,
+    move r: CanonStripeResult,
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
