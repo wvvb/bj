@@ -2117,3 +2117,43 @@ test "input resume_file continues JSON at line-aligned offset exactly" {
         it_write_text("/resume_a.json", text)?
         let prefix = "{\"a\":1}\n{\"a\":2}\n"
         let h = bj.value.Heap.new()
+        let sfull = InputState.new(it_json_config(), ["/resume_a.json"])
+        let full_vals = ""
+        let full_pos = ""
+        let full_suffix_pos = ""
+        let fi: u64 = 0
+        let running = true
+        while running {
+            match sfull.next(mut h) {
+                .Value(v) => {
+                    full_vals.push(it_dump_value(mut h, v)?)
+                    full_vals.push("\n")
+                    let pos = sfull.current_position()
+                    full_pos.push(pos)
+                    full_pos.push("\n")
+                    if fi >= 2 {
+                        full_suffix_pos.push(pos)
+                        full_suffix_pos.push("\n")
+                    }
+                    fi += 1
+                }
+                .Eof => running = false,
+                .ParseError(m) => {
+                    full_vals.push("PE:")
+                    full_vals.push(m)
+                    full_vals.push("\n")
+                    running = false
+                }
+                .IgnoredParseError(m) => {
+                    full_vals.push("IE:")
+                    full_vals.push(m)
+                    full_vals.push("\n")
+                }
+            }
+        }
+        sfull.close()
+        assert fi == 4
+
+        let sres = InputState.new(it_json_config(), ["/resume_a.json"])
+        sres.resume_file(prefix.len(), 3, 0, 2)
+        assert sres.current_line() == Option.Some(2)
