@@ -74,3 +74,28 @@ impl CompileOptions {
     pub fn filename(mut self, filename: impl Into<String>) -> Self {
         self.filename = filename.into();
         self
+    }
+
+    /// Serializes the config JSON passed to `bj_program_compile`.
+    pub fn config_json(&self) -> String {
+        let mut out = String::from("{");
+        if !self.args.is_empty() {
+            out.push_str("\"args\":{");
+            for (index, (name, value)) in self.args.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json_string(&mut out, name);
+                out.push(':');
+                out.push_str(value);
+            }
+            out.push('}');
+        }
+        if !self.positional.is_empty() {
+            if out.len() > 1 {
+                out.push(',');
+            }
+            out.push_str("\"positional\":[");
+            for (index, value) in self.positional.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
