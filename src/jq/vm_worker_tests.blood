@@ -246,3 +246,30 @@ test "vm compiled/state split isolates two states sharing one program" {
         }
 
         // Reuse state 2 for a fresh document after the error, with its own
+        // heap; state 1 starts another document independently.
+        bj.value.Heap.reset(mut h2)
+        let in2b = vwt_parse(mut h2, "[{\"a\":5}]")
+        VmState.start(mut st2, cp, in2b)
+        let in1b = vwt_parse(mut h1, "[{\"a\":9},{\"a\":10}]")
+        VmState.start(mut st1, cp, in1b)
+        match exec_next(cp, mut st1, mut h1, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(h1, v) == "[10,11]",
+            _ => assert false,
+        }
+        match exec_next(cp, mut st2, mut h2, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(h2, v) == "[6]",
+            _ => assert false,
+        }
+        VmState.clear_regex_cache(mut st1)
+        VmState.clear_regex_cache(mut st2)
+
+        // Regex cache is per state: clearing one leaves the other usable.
+        let cr = vwt_compile("\"a1\" | test(\"a[0-9]\")")
+        assert cr.is_ok()
+        let cpr = CompiledProgram.new(move cr.program)
+        assert CompiledProgram.worker_eligible(cpr)
+        let sr1 = VmState.new()
+        let sr2 = VmState.new()
+        let hr1 = bj.value.Heap.new()
+        let hr2 = bj.value.Heap.new()
+        let ir1 = vwt_parse(mut hr1, "null")
