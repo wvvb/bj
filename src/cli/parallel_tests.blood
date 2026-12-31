@@ -2018,3 +2018,35 @@ test "parallel stripe boundaries, flags, BOM, whitespace and no-newline" {
         let with_bom = std.bytes.Bytes.with_capacity(base.len() + 3u64)
         with_bom.push_bytes(b"\xef\xbb\xbf")
         with_bom.push_bytes(base.view_of())
+        pt_write_bytes("/st_bom.json", with_bom.into_vec())?
+        let _ = pt_compare_stripes(["-c", ".id", "/st_bom.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".", "/st_bom.json"], 4, cfg)
+        pt_write_bytes("/st_badbom.json", b"\xef\xbbx1\n2\n")?
+        let rb = pt_compare_stripes(["-c", ".", "/st_badbom.json"], 4, cfg)
+        assert rb.rc == 5
+        pt_write_bytes("/st_partbom.json", b"\xef1\n")?
+        let rp = pt_compare_stripes(["-c", ".", "/st_partbom.json"], 4, cfg)
+        assert rp.rc == 5
+
+        // Empty and whitespace-only files.
+        pt_write("/st_empty.json", "")?
+        let _ = pt_compare_stripes(["-c", ".", "/st_empty.json"], 4, cfg)
+        pt_write("/st_ws.json", "   \n\n\t\r\n")?
+        let _ = pt_compare_stripes(["-c", ".", "/st_ws.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", "-e", ".", "/st_ws.json"], 4, cfg)
+
+        // Boundary exactly at newline edge and lines spanning stripe edges.
+        let lines = std.bytes.Bytes.with_capacity(500)
+        lines.push_str("{\"id\":0}\n")
+        lines.push_str("{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n")
+        let pad: u64 = 0
+        while pad < 10 {
+            lines.push_str("{\"id\":4,\"pad\":\"pppppppppppppppppppppppppppppppp\"}\n")
+            pad += 1
+        }
+        pt_write_bytes("/st_edge.json", lines.into_vec())?
+        let _ = pt_compare_stripes(["-c", ".id", "/st_edge.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".", "/st_edge.json"], 4, cfg)
+        // File below the configured stripe threshold uses the existing path.
+        let cfg_min = StripeConfig { stripe_bytes: 64, max_search: 16, min_bytes: 100000 }
+        let _ = pt_compare_stripes(["-c", ".id", "/st_edge.json"], 4, cfg_min)
