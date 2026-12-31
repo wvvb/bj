@@ -2976,3 +2976,38 @@ test "parallel stripe planner chunked probing matches sequential" {
 
         // Final window reaches EOF with no newline: valid final boundary.
         let nonl = std.bytes.Bytes.with_capacity(5200)
+        let j: u64 = 0
+        while j < 2560 {
+            nonl.push_str("1\n")
+            j += 1
+        }
+        let t: u64 = 0
+        while t < 10 {
+            nonl.push_byte('x')
+            t += 1
+        }
+        let lsize = nonl.len()
+        std.sys.Fs.write("/pl_nonl.json", std.bytes.Bytes.into_vec(move nonl))?
+        let l1 = plan_stripes("/pl_nonl.json", lsize, cfg, 1)
+        let l4 = plan_stripes("/pl_nonl.json", lsize, cfg, 4)
+        assert l1.status == STRIPE_PLAN_OK && l4.status == STRIPE_PLAN_OK
+        assert !l1.planned_fallback && !l4.planned_fallback
+        assert l4.stripe_count == l1.stripe_count
+        assert l4.bounds == l1.bounds
+        assert l4.bounds[l4.stripe_count] == lsize
+
+        // B <= max_search keeps the sequential algorithm regardless of workers.
+        let wide = StripeConfig { stripe_bytes: 64, max_search: 64, min_bytes: 1 }
+        let w1 = plan_stripes("/pl_normal.json", nsize, wide, 1)
+        let w4 = plan_stripes("/pl_normal.json", nsize, wide, 4)
+        assert w1.status == STRIPE_PLAN_OK && w4.status == STRIPE_PLAN_OK
+        assert w4.stripe_count == w1.stripe_count
+        assert w4.bounds == w1.bounds
+
+        // Open failure in a chunk is an I/O sentinel (same plan status).
+        let m1 = plan_stripes("/pl_missing.json", 10000u64, cfg, 1)
+        let m4 = plan_stripes("/pl_missing.json", 10000u64, cfg, 4)
+        assert m1.status == STRIPE_PLAN_IO && m4.status == STRIPE_PLAN_IO
+        assert m1.stripe_count == 0u64 && m4.stripe_count == 0u64
+    }
+}
