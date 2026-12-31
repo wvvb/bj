@@ -55,10 +55,31 @@ const BATCH_16M: u64 = 16777216
 const BATCH_64M: u64 = 67108864
 const BATCH_SMALL: u64 = 65536
 const BATCH_MEDIUM: u64 = 131072
+const BATCH_LARGE: u64 = 262144
+const ERR_PREALLOC: u64 = 4096
+const ERR_CAP_LIMIT: u64 = 65536
+const MAX_POOL_CAP: u64 = 1048576
+const OPEN_SOURCE_END: u64 = 0x0FFF_FFFF_FFFF_FFFFu64
+
+pub const MODE_JSON: u8 = 0
+pub const MODE_RAW: u8 = 1
+pub const MODE_SEQ: u8 = 2
+
+pub const STDIN_NONE: u8 = 0
+pub const STDIN_DIRECT: u8 = 1
+pub const STDIN_POLL: u8 = 2
+
+pub const SRC_FILE: u8 = 0
+pub const SRC_STDIN: u8 = 1
 
 pub enum ParallelRun {
     Done(u8)
-    Fallback(bj.jq.vm.CompiledProgram)
+    Fallback {
+        cp: bj.jq.vm.CompiledProgram,
+        replay: std.bytes.Bytes,
+        replay_eof: bool,
+        replay_err: Option<str>,
+    }
 }
 
 /// Writer-facing CLI options needed by the parallel path.
@@ -66,6 +87,19 @@ pub enum ParallelRun {
 pub struct ParallelOptions {
     pub exit_status: bool,
     pub debug_dump_disasm: bool,
+    pub mode: u8 = MODE_JSON,
+    pub stdin_mode: u8 = STDIN_NONE,
+}
+
+/// Preflighted input source table shared by the framer, workers, and canonical
+/// fast paths. Each argv source is either a regular file or stdin (`-`);
+/// `names` holds display filenames (`<stdin>` for stdin sources).
+pub struct ParallelFiles {
+    pub names: Vec<str>,
+    pub kinds: Vec<u8>,
+    pub sizes: Vec<u64>,
+    pub total_size: u64,
+    pub batch_target: u64,
 }
 
 /// Effective worker count for `--parallel` / `--parallel=N`. Auto uses
@@ -90,9 +124,7 @@ pub fn effective_workers(configured: u64) -> u64 needs { std.tasks.Tasks } {
     configured
 }
 
-/// Preflight for the single parallel input: must be an existing readable
-/// regular file. Anything else silently falls back to sequential input,
-/// whose error messages and stdin semantics are exact.
+/// Preflight for a single input: must be an existing readable regular file.
 pub fn file_preflight(path: str) -> bool needs { std.sys.Fs } {
     match (try std.sys.Fs.stat(path)) {
         .Ok(st) => {
@@ -114,6 +146,31 @@ pub fn file_preflight(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn clone_strs(src: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        out.push(src[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn clone_u64s(src: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+priv fn clone_u8s(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        out.push(src[i])
 // ---------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------
