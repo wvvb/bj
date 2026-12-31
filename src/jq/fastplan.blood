@@ -3274,50 +3274,51 @@ priv fn match_keyed_call_root(
     .Some(PlanKind.KeyedArrayOp { kind, key_expr: out.expr })
 }
 
+priv fn match_map_call_root(
     p: bj.jq.bytecode.Program,
-    b: Build,
-    id: u32,
-) -> bool {
-    match b.exprs.get_cloned(id.to_u64()) {
-        .Some(.Identity) => true,
-        .Some(.Const { slot }) => match p.consts.const_val(slot) {
-            .Some(v) => match bj.value.kind(v) {
-                .Null | .Boolean | .Number | .String => true,
-                _ => false,
-            },
-            .None => false,
-        },
-        .Some(.FieldStr { .. }) => true,
-        .Some(.FieldIdx { base, .. }) => is_scalar_key_expr(p, b, base),
-        .Some(.Unary { .. }) => true,
-        .Some(.Binary { .. }) => true,
-        .Some(.Format { .. }) => true,
-        .Some(.ArrayLit { .. }) => false,
-        .Some(.Select { .. }) => false,
-        .Some(.IfElse { then, alt, .. }) => is_scalar_key_expr(p, b, then) && is_scalar_key_expr(p, b, alt),
-        .None => false,
-    }
-}
-
-priv struct CallDecoded {
-    nargs: u64,
-    callee: CTarget,
-    arg0: Option<CTarget>,
-    arg0_raw: u16,
-    next: u64,
-}
-
-priv fn decode_call_at(
-    p: bj.jq.bytecode.Program,
-    fid: u64,
-    pc: u64,
-) -> Option<CallDecoded> {
-    let clen = code_len(p, fid)
-    if pc + 4 > clen {
+    call: CallDecoded,
+    mut b: Build,
+) -> Option<PlanKind> {
+    if call.nargs != 1 {
         return .None
     }
-    let nargs = code_at(p, fid, pc + 1).to_u64()
-    let total = 2 + 2 * (1 + nargs)
+    match call.callee {
+        .Func(f) => {
+            if !validate_map_func(p, f) {
+                return .None
+            }
+        }
+        .Param { .. } => return .None,
+    }
+    if (call.arg0_raw & 0x1000) == 0 {
+        return .None
+    }
+    let lam = match call.arg0 {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    let out = match parse_lambda_expr(p, lam, mut b) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let sp = split_select(b, out.expr)
+    .Some(PlanKind.MapCollect {
+        opt: false,
+        has_select: sp.has,
+        pred: sp.pred,
+        body: sp.body,
+    })
+}
+
+priv fn match_add_call_root(
+    p: bj.jq.bytecode.Program,
+    call: CallDecoded,
+    mut b: Build,
+) -> Option<PlanKind> {
+    if call.nargs != 0 {
+        return .None
+    }
+    let f = match call.callee {
     if pc + total > clen {
         return .None
     }
