@@ -91,3 +91,26 @@ fn main() -> Result<(), libbj::Error> {
     assert_eq!(out.stdout, b"[1,2]\n");
     Ok(())
 }
+```
+
+Compile options carry named/positional arguments, module paths and origins:
+
+```rust
+use libbj::{CompileOptions, EvalOptions, Program};
+
+let program = Program::compile_with(
+    "[$name, $ARGS.positional[0]]",
+    &CompileOptions::default()
+        .arg("name", "world")
+        .positional("first"),
+)?;
+let out = program.eval(b"null", &EvalOptions::default().compact())?;
+assert_eq!(out.stdout_lossy(), "[\"world\",\"first\"]\n");
+```
+
+Streaming sessions borrow the program and let you feed input incrementally and
+pull output/error chunks:
+
+```rust
+use libbj::{EvalOptions, Program};
+
