@@ -1774,3 +1774,23 @@ test "parser owned-buffer reuse, retained input and slice steps" {
             }
             _ => assert false,
         }
+        match p.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        let taken_empty = p.take_input_buf()
+        assert taken_empty.len() == 0
+
+        // Reuse the same parser (and object pool/staging) for a second stream.
+        let b2 = std.bytes.Bytes.with_capacity(16)
+        b2.push_bytes(b"{\"a\":3,\"b\":[4]}")
+        p.reset_with_owned_input(0, move b2)
+        p.finish()
+        match p.next(mut h) {
+            .Value(v) => assert dump_compact(h, v) == "{\"a\":3,\"b\":[4]}",
+            _ => assert false,
+        }
+        let taken = p.take_input_buf()
+        assert taken.len() == 15u64
+
+        // Seed stream coordinates: errors shift line/column/offset exactly.
