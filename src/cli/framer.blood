@@ -1247,3 +1247,65 @@ priv fn LineFramer.on_boundary(mut f: LineFramer, end_abs: u64, mut out: Vec<Lin
         out.push(LineSpan {
             start: f.span_start_abs,
             end: end_abs,
+            docs: f.ready_docs,
+            newline_terminated: true,
+        })
+        f.span_start_abs = end_abs
+        f.ready_docs = 0
+    }
+}
+
+/// Feeds the next contiguous chunk of the current input file source.
+pub fn LineFramer.feed(mut f: LineFramer, bytes: [u8], base_abs: u64, mut out: Vec<LineSpan>) {
+    if f.finished || bytes.len() == 0 {
+        return
+    }
+    if !f.started {
+        f.started = true
+        f.origin_abs = base_abs
+        f.span_start_abs = base_abs
+        f.last_boundary_abs = base_abs
+        f.line_start_abs = base_abs
+        f.stream_end_abs = base_abs
+    }
+    let n = bytes.len()
+    f.total_bytes += n
+    let i: u64 = 0
+    while i < n {
+        if f.backtrack {
+            let rem = n - i
+            let left = f.backtrack_remaining
+            let take = if rem < left { rem } else { left }
+            f.chunk_last = bytes[i + take - 1]
+            let abs_end = base_abs + i + take
+            if abs_end > f.line_start_abs
+                && abs_end - f.line_start_abs > f.cfg.max_single_line_bytes {
+                f.single_line_too_large = true
+            }
+            i += take
+            f.backtrack_remaining -= take
+            if f.backtrack_remaining == 0 {
+                let last = f.chunk_last
+                let end_abs = base_abs + i
+                f.reset_chunk()
+                if last == '\n' {
+                    f.on_boundary(end_abs, mut out)
+                }
+            }
+            continue
+        }
+        let cap = 4091u64 - f.chunk_len
+        let avail = n - i
+        let limit = if avail < cap { avail } else { cap }
+        let hit = std.bytes.find_byte(bytes, i, i + limit, '\n')
+        if hit < i + limit {
+            let abs_nl = base_abs + hit
+            if abs_nl > f.line_start_abs && abs_nl - f.line_start_abs > f.cfg.max_single_line_bytes {
+                f.single_line_too_large = true
+            }
+            i = hit + 1
+            f.reset_chunk()
+            f.on_boundary(base_abs + i, mut out)
+            continue
+        }
+        if limit > 0 {
