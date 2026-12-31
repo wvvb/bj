@@ -813,3 +813,71 @@ priv fn pull_fieldchain(
                 running = false
             }
             .None => {}
+        }
+        if running {
+            match bj.json.project.scan_field_chain(
+                r.plan, r.buf.view_of(), r.pos, mut out, r.emit_opts,
+            ) {
+                .Emitted { consumed, falsy } => {
+                    if !r.no_lf {
+                        out.push_byte('\n')
+                    }
+                    if r.raw_output0 {
+                        out.push_byte(0)
+                    }
+                    let doc_ret: i32 = if falsy {
+                        bj.cli.app.JQ_OK_NULL_KIND
+                    } else {
+                        bj.cli.app.JQ_OK
+                    }
+                    agg_ret = doc_ret
+                    agg_last = if doc_ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
+                    agg_count += 1
+                    r.pos += consumed
+                    if out.len() >= BULK_FLUSH_CHARS {
+                        result = BulkItem.Emitted {
+                            ret: agg_ret,
+                            last_result: agg_last,
+                            count: agg_count,
+                        }
+                        running = false
+                    }
+                }
+                .Fallback | .Value { .. } => {
+                    if agg_count > 0 {
+                        result = BulkItem.Emitted {
+                            ret: agg_ret,
+                            last_result: agg_last,
+                            count: agg_count,
+                        }
+                        running = false
+                    } else {
+                        result = fallback_parse_doc(mut r, mut heap)
+                        running = false
+                    }
+                }
+                .NeedMore => {
+                    if r.eof_stream {
+                        if agg_count > 0 {
+                            result = BulkItem.Emitted {
+                                ret: agg_ret,
+                                last_result: agg_last,
+                                count: agg_count,
+                            }
+                        } else {
+                            result = fallback_parse_doc(mut r, mut heap)
+                        }
+                        running = false
+                    } else {
+                        if r.pos > 0 {
+                            compact_to(mut r, r.pos)
+                            r.pos = 0
+                        }
+                        if r.buf.len() >= 65536u64 {
+                            grow_doc_complete(mut r)
+                        } else {
+                            let _ = bulk_read_more(mut r)
+                        }
+                    }
+                }
+            }
