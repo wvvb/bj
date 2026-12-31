@@ -1,0 +1,186 @@
+// jq 1.8.2 module linker: file loading, search list expansion and find_lib.
+
+namespace bj.jq.linker
+
+// ---------------------------------------------------------------------------
+// File helpers
+// ---------------------------------------------------------------------------
+
+/// Read the whole regular file at `path`; errors match `jv_load_file`
+/// (`Could not open <path>: <reason>`).
+priv fn read_raw_bytes(path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read_regular_bounded(path, 1073741824)) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => {
+            let reason = match e.kind {
+                .IsDir => "It's a directory",
+                .NotFound => "No such file or directory",
+                .NotDir => "Not a directory",
+                .Denied => "Permission denied",
+                .NotPermitted => "Operation not permitted",
+                other => other.message(),
+            }
+            .Err("Could not open ${path}: ${reason}")
+        }
+    }
+}
+
+/// Parses all JSON values in `bytes` into an array constant slot.
+priv fn parse_json_array(
+    mut pool: bj.jq.ops.ConstPool,
+    bytes: [u8],
+) -> Result<u64, str> needs { bj.ffi.decnumber.DecNumber } {
+    let p = bj.json.Parser.new()
+    p.feed(bytes)
+    p.finish()
+    let builder = bj.value.ArrayBuilder.new()
+    let running = true
+    while running {
+        match p.next(mut pool.heap) {
+            .Value(v) => bj.value.ArrayBuilder.push(mut builder, v),
+            .Eof => running = false,
+            .NeedMore => return .Err("Unfinished JSON term at EOF"),
+            .Error(e) => return .Err(e.jq_message()),
+        }
+    }
+    let arr = bj.value.array_finish(mut pool.heap, builder)
+    .Ok(pool.add(arr))
+}
+
+/// `jv_load_file`: raw string (sanitized) or array of parsed JSON values.
+priv fn load_data_slot(
+    path: str,
+    raw: bool,
+    mut pool: bj.jq.ops.ConstPool,
+) -> Result<u64, str> needs { bj.ffi.decnumber.DecNumber, std.sys.Fs } {
+    match read_raw_bytes(path) {
+        .Err(msg) => .Err(msg),
+        .Ok(bytes) => {
+            if raw {
+                let v = bj.value.string_from_bytes(mut pool.heap, bytes.view_of())
+                .Ok(pool.add(v))
+            } else {
+                parse_json_array(mut pool, bytes.view_of())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search list expansion and find_lib
+// ---------------------------------------------------------------------------
+
+priv fn try_candidate(path: str) -> Result<str, u8> needs { std.sys.Fs } {
+    // u8 result tag: 0 found (string), 1 ENOENT (try next candidate),
+    // 2 other stat error (next search path).
+    let rp = jq_realpath(path)
+    let os = std.path.OsPath.from_str(rp)
+    match (try std.sys.Fs.stat_follow_os(os)) {
+        .Ok(_) => .Ok(rp),
+        .Err(e) => match e.kind {
+            .NotFound => .Err(1),
+            _ => .Err(2),
+        },
+    }
+}
+
+/// `build_lib_search_chain`: expands `~` and `$ORIGIN/` entries and prefixes
+/// relative paths with `lib_origin` (unless the entry is exactly ".").
+priv fn build_search_chain(
+    search: Vec<str>,
+    jq_origin: Option<str>,
+    lib_origin: Option<str>,
+) -> (Vec<str>, Option<str>) needs { std.sys.Env } {
+    let expanded = Vec.new<str>()
+    let err: Option<str> = .None
+    let i: u64 = 0
+    while i < search.len() {
+        let raw = search.get_cloned(i) ?? ""
+        match expand_home(raw) {
+            .Err(msg) => {
+                err = .Some(msg)
+            }
+            .Ok(path) => {
+                let out = ""
+                if path == "." {
+                    out = "."
+                } else if path.starts_with(r"$ORIGIN/") {
+                    let origin = match jq_origin {
+                        .Some(s) => s.clone(),
+                        .None => "",
+                    }
+                    let rest: str = path[8..path.len()].clone()
+                    out = "${origin}/${rest}"
+                } else if path.len() == 0 || path.byte(0) != '/' {
+                    match lib_origin {
+                        .Some(lo) => out = "${lo}/${path}",
+                        .None => out = path,
+                    }
+                } else {
+                    out = path
+                }
+                expanded.push(out)
+            }
+        }
+        i += 1
+    }
+    (expanded, err)
+}
+
+/// `find_lib`: resolve validated `relpath` with `suffix` through `search`.
+priv fn find_lib(
+    relpath: str,
+    search: Vec<str>,
+    suffix: str,
+    jq_origin: Option<str>,
+    lib_origin: Option<str>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let (expanded, expand_err) = build_search_chain(search, jq_origin, lib_origin)
+    // jv_basename keeps the last '/' (so "c/d" -> "/d").
+    let slash: i64 = -1
+    let i: u64 = 0
+    while i < relpath.len() {
+        if relpath.byte(i) == '/' {
+            slash = i.to_i64()
+        }
+        i += 1
+    }
+    let bname = if slash >= 0 {
+        let s = slash.to_u64()
+        relpath[s..relpath.len()].clone()
+    } else {
+        relpath.clone()
+    }
+    let si: u64 = 0
+    while si < expanded.len() {
+        let spath = expanded.get_cloned(si) ?? ""
+        if spath.len() > 0 {
+            let c1 = "${spath}/${relpath}${suffix}"
+            match try_candidate(c1) {
+                .Ok(p) => return .Ok(p),
+                .Err(code) => {
+                    if code == 1 {
+                        let c2 = "${spath}/${relpath}/jq/main${suffix}"
+                        match try_candidate(c2) {
+                            .Ok(p2) => return .Ok(p2),
+                            .Err(code2) => {
+                                if code2 == 1 {
+                                    let c3 = "${spath}/${relpath}/${bname}${suffix}"
+                                    match try_candidate(c3) {
+                                        .Ok(p3) => return .Ok(p3),
+                                        .Err(_) => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        si += 1
+    }
+    match expand_err {
+        .Some(e) => .Err("module not found: ${relpath} (${e})"),
+        .None => .Err("module not found: ${relpath}"),
+    }
+}
