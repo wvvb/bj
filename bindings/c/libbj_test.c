@@ -1447,3 +1447,45 @@ static void test_sessions(void) {
         buf_init(&in);
         for (size_t i = 0; i < ndocs; i++)
             buf_push(&in, doc, doc_len);
+        CHECK(in.len == ndocs * doc_len);
+
+        bj_program_t prog = COMPILE_OK(".[]", NULL);
+        uint8_t *expect = (uint8_t *)malloc(1u << 20);
+        uint8_t experr[256];
+        bj_eval_info oinfo;
+        memset(&oinfo, 0xA5, sizeof oinfo);
+        CHECK(expect != NULL);
+        int rc = bj_program_eval(prog, in.data, in.len, &compact, expect,
+                                 1u << 20, experr, sizeof experr, &oinfo);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_INT(oinfo.out_len, 150000);
+        CHECK_INT(oinfo.err_len, 0);
+        CHECK_INT(oinfo.exit_code, 0);
+        /* 60000 output lines. */
+        size_t newlines = 0;
+        for (size_t i = 0; i < (size_t)oinfo.out_len; i++)
+            if (expect[i] == '\n')
+                newlines++;
+        CHECK_INT(newlines, 60000);
+
+        bj_session_t s = 0;
+        CHECK_INT(bj_session_new(prog, &compact, &s), BJ_OK);
+        Buf got, goterr;
+        buf_init(&got);
+        buf_init(&goterr);
+        uint8_t pullbuf[4096];
+        uint8_t errbuf[256];
+        size_t pos = 0;
+        size_t feed_chunk = 257;
+        while (pos < in.len) {
+            size_t take = in.len - pos < feed_chunk ? in.len - pos : feed_chunk;
+            int last = (pos + take == in.len);
+            CHECK_INT(bj_session_feed(s, in.data + pos, take,
+                                      last ? (uint8_t)1 : (uint8_t)0),
+                      BJ_OK);
+            pos += take;
+            CHECK_INT(drain_out(s, &got, pullbuf, sizeof pullbuf), 0);
+            CHECK_INT(drain_err(s, &goterr, errbuf, sizeof errbuf), 0);
+        }
+        CHECK_INT(drain_out(s, &got, pullbuf, sizeof pullbuf), 0);
+        CHECK_INT(drain_err(s, &goterr, errbuf, sizeof errbuf), 0);
