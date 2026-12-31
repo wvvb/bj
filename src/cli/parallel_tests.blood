@@ -127,3 +127,35 @@ test "parallel effective workers, options and file preflight" {
         pt_write("/regular.json", "1\n")?
         assert file_preflight("/regular.json")
         assert !file_preflight("/missing.json")
+        std.sys.Fs.make_dir_all("/subdir")?
+        assert !file_preflight("/subdir")
+        assert !file_preflight("-")
+    }
+}
+
+test "parallel direct runner Done and giant single-doc fallback" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pt_write("/small.json", "1\n2\n")?
+        let c = pt_compile(".")
+        assert c.is_ok()
+        let cp = bj.jq.vm.CompiledProgram.new(move c.program)
+        assert bj.jq.vm.CompiledProgram.worker_eligible(cp)
+        let cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+        let opts = ParallelOptions { exit_status: false, debug_dump_disasm: false }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        match run(move cp, "/small.json", 4, cfg, opts) {
+            .Done(rc) => assert rc == 0,
+            .Fallback(_) => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n2\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
