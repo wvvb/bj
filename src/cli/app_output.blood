@@ -1,0 +1,263 @@
+namespace bj.cli.app
+
+priv const OUTPUT_BUF_SIZE: u64 = 262144
+
+/// Buffered stdout writer matching jq's fwrite/fflush behavior: flush on
+/// ~256 KiB boundaries, after each result with `--unbuffered`, and at exit.
+pub struct OutputBuffer {
+    pub bytes: std.bytes.Bytes
+    pub scratch: bj.json.DumpScratch
+    pub failed: bool
+    pub error: str
+}
+
+pub fn OutputBuffer.new() -> OutputBuffer {
+    OutputBuffer {
+        bytes: std.bytes.Bytes.with_capacity(OUTPUT_BUF_SIZE),
+        scratch: bj.json.DumpScratch.new(),
+        failed: false,
+        error: "",
+    }
+}
+
+pub fn OutputBuffer.push_str(mut b: OutputBuffer, s: str) {
+    if !b.failed {
+        b.bytes.push_str(s)
+    }
+}
+
+pub fn OutputBuffer.push_byte(mut b: OutputBuffer, byte: u8) {
+    if !b.failed {
+        b.bytes.push_byte(byte)
+    }
+}
+
+pub fn OutputBuffer.push_bytes(mut b: OutputBuffer, bytes: [u8]) {
+    if !b.failed {
+        b.bytes.push_bytes(bytes)
+    }
+}
+
+pub fn OutputBuffer.flush(mut b: OutputBuffer) needs { std.sys.Stdio } {
+    if b.failed {
+        b.bytes.clear()
+        return
+    }
+    if b.bytes.len() == 0 {
+        return
+    }
+    match (try std.sys.Stdio.write_out(b.bytes.view_of())) {
+        .Ok(_) => {}
+        .Err(e) => {
+            b.failed = true
+            b.error = io_reason(e.kind)
+        }
+    }
+    b.bytes.clear()
+}
+
+pub fn OutputBuffer.maybe_flush(mut b: OutputBuffer, unbuffered: bool) needs { std.sys.Stdio } {
+    if b.failed {
+        b.bytes.clear()
+        return
+    }
+    if unbuffered || b.bytes.len() >= OUTPUT_BUF_SIZE {
+        b.flush()
+    }
+}
+
+/// Writes an externally owned byte slice, flushing any pending buffered bytes
+/// first. Used by bulk paths (parallel writer, canonical identity copy) to
+/// avoid copying chunk payloads into `bytes`.
+pub fn OutputBuffer.write_direct(mut b: OutputBuffer, bytes: [u8]) needs { std.sys.Stdio } {
+    if b.failed || bytes.len() == 0 {
+        return
+    }
+    if b.bytes.len() > 0 {
+        b.flush()
+        if b.failed {
+            return
+        }
+    }
+    match (try std.sys.Stdio.write_out(bytes)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            b.failed = true
+            b.error = io_reason(e.kind)
+        }
+    }
+}
+priv fn drain_side_effects(
+    mut vm: bj.jq.vm.Vm,
+    heap: bj.value.Heap,
+    cfg: bj.cli.output.OutputConfig,
+) needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    let running = true
+    while running {
+        match vm.take_side_effect() {
+            .Some(se) => {
+                let buf = std.bytes.Bytes.new()
+                if se.kind == 0 {
+                    bj.cli.output.append_debug(
+                        mut buf,
+                        heap,
+                        se.value,
+                        cfg.print,
+                        cfg.color,
+                        cfg.palette,
+                    )
+                } else if se.kind == 1 {
+                    bj.cli.output.append_stderr_value(mut buf, heap, se.value)
+                } else {
+                    match bj.value.string_bytes(heap, se.value) {
+                        .Some(bytes) => buf.push_bytes(bytes),
+                        .None => {}
+                    }
+                    buf.push_byte('\n')
+                }
+                if buf.len() > 0 {
+                    write_stderr_bytes(buf.view_of())
+                }
+            }
+            .None => running = false,
+        }
+    }
+}
+
+priv fn bytes_have_nul(bytes: [u8]) -> bool {
+    std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len()
+}
+
+/// Reproduces `bj.cli.output.append_result` byte for byte and with the same
+/// Ok/Err semantics, writing into reusable scratch + byte buffers. Shared by
+/// the sequential CLI output buffer and parallel workers.
+pub fn append_result_fields(
+    mut scratch: bj.json.DumpScratch,
+    mut bytes: std.bytes.Bytes,
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    cfg: bj.cli.output.OutputConfig,
+) -> Result<bool, bj.cli.output.OutputError> needs { bj.ffi.decnumber.DecNumber } {
+    // main.c's -j and --raw-output0 both set RAW_OUTPUT | RAW_NO_LF.
+    let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
+    let no_lf = cfg.join_output || cfg.raw_output0
+    let falsy = false
+    if raw && bj.value.kind(v) == .String {
+        if cfg.print.ascii_only {
+            // jq: jv_dumpf(result, stdout, JV_PRINT_ASCII) (no dumpopts).
+            let ascii_opts = bj.json.PrintOptions {
+                pretty: false,
+                indent: 2,
+                tab: false,
+                sort_keys: false,
+                ascii_only: true,
+            }
+            match (try bj.json.dump_colored_with_scratch(
+                h,
+                v,
+                ascii_opts,
+                false,
+                cfg.palette,
+                mut scratch,
+                mut bytes,
+            )) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        } else {
+            match bj.value.string_bytes(h, v) {
+                .Some(rawb) => {
+                    if cfg.raw_output0 && bytes_have_nul(rawb) {
+                        return .Err(bj.cli.output.OutputError.NulInRawOutput0)
+                    }
+                    bytes.push_bytes(rawb)
+                }
+                .None => {}
+            }
+        }
+    } else {
+        match v {
+            .Null | .False => {
+                falsy = true
+            }
+            _ => {}
+        }
+        if cfg.seq {
+            bytes.push_byte(0x1e)
+        }
+        match (try bj.json.dump_colored_with_scratch(
+            h,
+            v,
+            cfg.print,
+            cfg.color,
+            cfg.palette,
+            mut scratch,
+            mut bytes,
+        )) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    if !no_lf {
+        bytes.push_byte('\n')
+    }
+    if cfg.raw_output0 {
+        bytes.push_byte(0)
+    }
+    .Ok(falsy)
+}
+
+/// Reproduces `bj.cli.output.append_result` byte for byte and with the same
+/// Ok/Err semantics, but reuses `out.scratch` for the JSON dump frames.
+pub fn append_result_with_scratch(
+    mut out: OutputBuffer,
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    cfg: bj.cli.output.OutputConfig,
+) -> Result<bool, bj.cli.output.OutputError> needs { bj.ffi.decnumber.DecNumber } {
+    append_result_fields(mut out.scratch, mut out.bytes, h, v, cfg)
+}
+/// Copies a regular file to buffered stdout in 256 KiB chunks; returns false
+/// only if opening/reading fails before any output is written.
+pub fn copy_file_canonical(
+    path: str,
+    add_newline: bool,
+    mut out: OutputBuffer,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    let ok = true
+    let eof = false
+    while ok && !eof {
+        buf.clear()
+        match (try std.sys.Fs.read_some_max(fd, mut buf, 262144)) {
+            .Ok(n) => {
+                if n == 0 {
+                    eof = true
+                } else {
+                    out.write_direct(buf.view_of())
+                    if out.failed {
+                        ok = false
+                    }
+                }
+            }
+            .Err(_) => {
+                ok = false
+            }
+        }
+    }
+    match (try std.sys.Fs.close(move fd)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    if ok && add_newline {
+        out.write_direct(b"\n")
+        if out.failed {
+            ok = false
+        }
+    }
+    ok
+}
