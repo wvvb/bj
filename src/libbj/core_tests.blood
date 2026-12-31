@@ -873,3 +873,38 @@ test "libbj session null input, buffers, and huge stream" {
                     j += 1
                 }
             }
+        }
+        assert ct_text(acc) == "12345\n"
+        let ji = ct_zero_info()
+        assert session_info(sj, mut ji) == STATUS_OK
+        assert ji.out_len == 6
+        assert session_pull_out(sj, mut b2) == 0
+        assert session_free(sj) == STATUS_OK
+
+        // Huge-ish stream: 2000 compact string documents (> 64 KiB output).
+        let big = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < 2000 {
+            big.push_str("\"v-")
+            big.push_u64(i)
+            big.push_str("-0123456789012345678901234567890123456789\"\n")
+            i += 1
+        }
+        let one = eval_program(p, big.view_of(), ct_opts(FLAG_COMPACT))
+        assert one.status == STATUS_OK
+        assert one.out.len() > 65536
+        let sb = ct_session_new(p, FLAG_COMPACT)
+        let got = std.bytes.Bytes.new()
+        let pos: u64 = 0
+        let total = big.len()
+        let feed_chunk: u64 = 777
+        let pull_calls: u64 = 0
+        while pos < total {
+            let take = if total - pos < feed_chunk { total - pos } else { feed_chunk }
+            let last = pos + take >= total
+            assert session_feed(sb, big.view_of()[pos..pos + take], last) == STATUS_OK
+            pos += take
+            let buf: [u8; 1024] = [0; 1024]
+            let draining = true
+            while draining {
+                let n = session_pull_out(sb, mut buf)
