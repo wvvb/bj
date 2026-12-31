@@ -698,3 +698,38 @@ test "libbj session incremental byte feed and lifecycle" {
 test "libbj session errors, info, exit codes, halt and side effects" {
     provide {
         bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        // Runtime error continues; small-buffer output and error drains.
+        let pe = ct_compile_prog("if . == 1 then error(\"boom\") else . end")
+        let s = ct_session_new(pe, FLAG_COMPACT)
+        assert session_feed(s, std.bytes.of_str("1\n2\n").view_of(), true) == STATUS_OK
+        assert session_done(s)
+        let b2: [u8; 2] = [0; 2]
+        assert session_pull_out(s, mut b2) == 2
+        assert b2[0] == '2' && b2[1] == '\n'
+        assert session_pull_out(s, mut b2) == 0
+        let errs = std.bytes.Bytes.new()
+        let eb: [u8; 5] = [0; 5]
+        let erunning = true
+        while erunning {
+            let n = session_pull_err(s, mut eb)
+            assert n > 0
+            let nn = n.to_u64()
+            let j: u64 = 0
+            while j < nn {
+                errs.push_byte(eb[j])
+                j += 1
+            }
+            if nn < 5 {
+                erunning = false
+            }
+        }
+        let etext = "jq: error (at <stdin>:1): boom\n"
+        assert ct_text(errs) == etext
+        assert session_pull_err(s, mut eb) == 0
+        let info = ct_zero_info()
+        assert session_info(s, mut info) == STATUS_OK
+        assert info.out_len == 2
