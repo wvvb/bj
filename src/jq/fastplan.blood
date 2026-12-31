@@ -4580,65 +4580,34 @@ pub fn FastState.next(
         }
         .ReduceEach { opt, init_slot, op, elem_expr, defer_binop_err } => {
             if s.done {
-                        .Fallback => .Fallback,
-                        .Err(x) => .Err(x),
-                        .Zero => .Zero,
-                        .One(lv) => match bj.jq.ops.apply_binop(mut heap, binop_to_ops(op), lv, rv) {
-                            .Ok(v) => .One(v),
-                            .Err(msg) => error_from_str(mut heap, msg),
-                        }
-                    }
-                }
+                return .Done
             }
+            let out = eval_reduce_each(plan, mut s, mut heap, consts, opt, init_slot, op, elem_expr, defer_binop_err)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
         }
-        .ArrayLit { start, len } => {
-            let ob = bj.value.ArrayBuilder.new()
-            let i: u64 = 0
-            while i < len.to_u64() {
-                let eid = match plan.arg_exprs.get_cloned(start.to_u64() + i) {
-                    .Some(x) => x,
-                    .None => return .Fallback,
-                }
-                let out = eval_expr(plan, mut s, mut heap, consts, eid, input)
-                match out {
-                    .Fallback => return .Fallback,
-                    .Err(x) => return .Err(x),
-                    .Zero => return .Fallback,
-                    .One(v) => bj.value.ArrayBuilder.push(mut ob, v),
-                }
-                i += 1
+        .KeyedArrayOp { kind, key_expr } => {
+            if s.done {
+                return .Done
             }
-            .One(bj.value.array_finish(mut heap, ob))
+            let out = eval_keyed(plan, mut s, mut heap, consts, kind, key_expr)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
         }
-        .Format { arg, fmt_slot } => {
-            let aout = eval_expr(plan, mut s, mut heap, consts, arg, input)
-            match aout {
-                .Fallback => .Fallback,
-                .Err(x) => .Err(x),
-                .Zero => .Zero,
-                .One(v) => {
-                    let fmtv = match materialize_const(mut s, mut heap, consts, fmt_slot) {
-                        .Some(x) => x,
-                        .None => return .Fallback,
-                    }
-                    if bj.value.kind(fmtv) != .String {
-                        return .Fallback
-                    }
-                    let fbuf = bj.jq.native_util.copy_string_bytes(heap, fmtv)
-                    match bj.jq.formats.format_value(mut heap, v, fbuf.view_of()) {
-                        .Ok(x) => .One(x),
-                        .Err(msg) => error_from_str(mut heap, msg),
-                    }
-                }
+        .ToEntries => {
+            if s.done {
+                return .Done
             }
+            let out = eval_to_entries(mut heap, s.input)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
         }
-        .IfElse { cond, then, alt } => {
-            let cout = eval_expr(plan, mut s, mut heap, consts, cond, input)
-            match cout {
-                .Fallback => .Fallback,
-                .Err(x) => .Err(x),
-                .Zero => .Zero,
-                .One(cv) => {
+        .EachStream { opt, has_select, pred, body } => {
+            if s.done {
+                return .Done
+            }
+            let container = s.input
+            let ck = bj.value.kind(container)
                     if bj.value.is_truthy(cv) {
                         eval_expr(plan, mut s, mut heap, consts, then, input)
                     } else {
