@@ -1027,10 +1027,66 @@ priv fn FramerState.send_batch(
     let fi: u64 = st.src_cursor
     let nsrc = st.src_start.len()
     let raw_mode = st.mode == MODE_RAW
-    let base_line = st.nl_sent + 1
-    let base_col = if start_abs == 0 {
-        0
-    } else if st.line_start_sent == 0 {
+    while pos_abs < slot.end {
+        let found = false
+        while fi < nsrc && !found {
+            let s = st.src_start[fi]
+            if s != u64.MAX && s <= pos_abs {
+                let e = st.src_end[fi]
+                if e == OPEN_SOURCE_END || e > pos_abs {
+                    found = true
+                    break
+                }
+            }
+            fi += 1
+        }
+        if !found {
+            break
+        }
+        let fstart = st.src_start[fi]
+        let fend_decl = st.src_end[fi]
+        let seg_end_abs = if fend_decl == OPEN_SOURCE_END || fend_decl > slot.end {
+            slot.end
+        } else {
+            fend_decl
+        }
+        let boff = pos_abs - start_abs
+        let bend = seg_end_abs - start_abs
+        let seg_bytes = payload_bytes[boff..bend]
+        if raw_mode {
+            let saw = raw_saw_nl_count(seg_bytes)
+            let nl_before = st.src_nl[fi]
+            segs.push(FileSegment {
+                file_idx: fi,
+                batch_off: boff,
+                batch_end: bend,
+                file_abs_start: fstart,
+                file_abs_end: fend_decl,
+                nl_before: nl_before,
+                line_start_before: 0u64,
+                next_nl_dist: 0u64,
+            })
+            st.src_nl[fi] = nl_before + saw
+        } else {
+            let nl_before = st.src_nl[fi]
+            let line_before = st.src_line_start[fi]
+            let nls = std.bytes.count_byte(seg_bytes, '\n')
+            let last_nl_local: u64 = if nls > 0 {
+                match std.bytes.rfind_byte(seg_bytes, '\n') {
+                    .Some(x) => x,
+                    .None => 0u64,
+                }
+            } else {
+                0u64
+            }
+            let next_nl: u64 = if seg_end_abs == slot.end && seg_bytes.len() > 0
+                && seg_bytes[seg_bytes.len() - 1] != '\n'
+                && (fend_decl == OPEN_SOURCE_END || fend_decl > seg_end_abs) {
+                let rem = if fend_decl == OPEN_SOURCE_END {
+                    LOOKAHEAD_BYTES
+                } else if fend_decl - seg_end_abs < LOOKAHEAD_BYTES {
+                    fend_decl - seg_end_abs
+                } else {
         start_abs - st.bom_len
     } else {
         start_abs - st.line_start_sent
