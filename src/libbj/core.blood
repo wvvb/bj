@@ -1416,3 +1416,40 @@ priv enum DrainOutcome {
     Busy
     Drained { copied: u64, done: bool, program: u64 }
 }
+
+priv fn drain_session_out(session: u64, mut buf: [u8], offset: u64) -> DrainOutcome {
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => .Invalid,
+        .Busy => .Busy,
+        .Claimed { value } => {
+            let s = value
+            let mut_total = offset
+            if s.engine.out.len() > 0 {
+                let avail = s.engine.out.len()
+                let want = buf.len() - offset
+                let n = if avail < want { avail } else { want }
+                let data = s.engine.out.view_of()
+                let i: u64 = 0
+                while i < n {
+                    buf[offset + i] = data[i]
+                    i += 1
+                }
+                if n > 0 {
+                    s.engine.out.consume(n)
+                }
+                mut_total = offset + n
+            }
+            let done = s.engine.done
+            let program = s.program
+            std.hot.box_put<Session>(session, move s)
+            .Drained { copied: mut_total, done: done, program: program }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum PumpOutcome {
+    Invalid
+    Busy
+    NeedMore
+    Done
