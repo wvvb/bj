@@ -160,3 +160,27 @@ session.finish()?;
   exact-sized buffer to retrieve the full message (this means a failed compile
   whose diagnostic exceeds 8 KiB runs compilation twice).
 - `Error` exposes `kind` / `message` (fields and accessors) plus `new` and
+  `into_message`. `Error::Display` prints the message (jq error text for compile
+  errors), or the error kind label if the message is empty. `ErrorKind` maps
+  the C status codes plus `Abi` for unexpected statuses.
+
+## C ABI limitations
+
+- `input` / `inputs` builtins are not supported by the C ABI: `input` raises
+  `"break"` and `inputs` yields empty.
+- `modulemeta` is not supported.
+- Sessions are single-threaded; the safe wrapper keeps `Session` `!Send` and
+  `!Sync`.
+- Color output depends on `JQ_COLORS` in the process environment.
+
+## Environment for verification
+
+After `scripts/build-libbj.sh` succeeds:
+
+```sh
+cd bindings/rust
+cargo check --workspace
+cargo test --workspace
+# Optional alternate archive directory:
+LIBBJ_LIB_DIR=/abs/path/to/dir cargo test --workspace
+```
