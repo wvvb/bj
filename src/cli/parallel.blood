@@ -6111,6 +6111,38 @@ priv fn run_canonical_stripe_core(
                                                 ) {
                                                     write_failed = true
                                                     draining = false
+                                                    writer_running = false
+                                                }
+                                            }
+                                        }
+                                        .None => {
+                                            draining = false
+                                        }
+                                    }
+                                }
+                                if next_seq >= stripe_count {
+                                    writer_running = false
+                                }
+                            }
+                        }
+                    } else if msg.seq > next_seq && msg.seq < next_seq + window {
+                        canon_stripe_ring_store(mut slots, msg.seq % window, move msg)
+                    }
+                }
+            }
+        }
+        if next_seq < stripe_count && !unclean && !write_failed {
+            unclean = true
+        }
+        if unclean || write_failed {
+            stop.store(true, std.sync.Ordering.Release)
+        }
+        std.sync.Channel.close(result_ch)
+        std.sync.Channel.close(credit_ch)
+        std.sync.Channel.close(job_ch)
+        std.sync.Sink.close(credit_sink)
+        std.sync.Sink.close(job_sink)
+        tasks.drain_with { move t => t.join_ok() }
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
