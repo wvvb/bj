@@ -190,3 +190,31 @@ priv fn vwt_worker_env(sh: std.sync.Shared<CompiledProgram>) -> str needs {
                 .Value(v) => {
                     out = bj.jq.ops.dump_compact(heap, v)
                     break
+                }
+                .Done => break,
+                .Error(e) => {
+                    out = "ERR:${vwt_err_text(heap, e)}"
+                    break
+                }
+                .Halted => break,
+            }
+        }
+        VmState.clear_regex_cache(mut st)
+        out
+    }
+}
+
+test "vm compiled/state split isolates two states sharing one program" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot } {
+        let c = vwt_compile("map(.a + 1)")
+        assert c.is_ok()
+        let cp = CompiledProgram.new(move c.program)
+        assert CompiledProgram.worker_eligible(cp)
+        assert CompiledProgram.has_fast_plan(cp)
+        let st1 = VmState.new()
+        let st2 = VmState.new()
+        let h1 = bj.value.Heap.new()
+        let h2 = bj.value.Heap.new()
+        let io = bj.jq.native.IoState.none()
+
+        let in1 = vwt_parse(mut h1, "[{\"a\":1},{\"a\":2}]")
