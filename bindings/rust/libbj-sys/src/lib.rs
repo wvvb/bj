@@ -47,3 +47,27 @@ pub const BJ_EVAL_SLURP: u32 = 128;
 pub const BJ_EVAL_RAW_INPUT: u32 = 256;
 /// Eval flag: null input (`-n`).
 pub const BJ_EVAL_NULL_INPUT: u32 = 512;
+/// Eval flag: JSON sequence input/output (`--seq`).
+pub const BJ_EVAL_SEQ: u32 = 1024;
+/// Eval flag: colored output (`-C`).
+pub const BJ_EVAL_COLOR: u32 = 2048;
+/// Eval flag: disable colored output (`-M`).
+pub const BJ_EVAL_NO_COLOR: u32 = 4096;
+/// Eval flag: exit status based on output (`-e`).
+pub const BJ_EVAL_EXIT_STATUS: u32 = 8192;
+/// Eval flag: streaming parser (`--stream`).
+pub const BJ_EVAL_STREAM: u32 = 16384;
+/// Eval flag: streaming parser with errors (`--stream-errors`).
+pub const BJ_EVAL_STREAM_ERRORS: u32 = 32768;
+
+/// Required value for [`BjEvalOptions::struct_size`].
+pub const BJ_EVAL_OPTIONS_SIZE: u32 = 16;
+/// Size of [`BjEvalInfo`] in bytes.
+pub const BJ_EVAL_INFO_SIZE: u32 = 32;
+
+/// Options passed to evaluation and session creation.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct BjEvalOptions {
+    /// Must be [`BJ_EVAL_OPTIONS_SIZE`] (16).
+    pub struct_size: u32,
