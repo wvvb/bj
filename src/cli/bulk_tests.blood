@@ -214,3 +214,35 @@ test "bulk array sparse prefill and mixed fallback flags" {
         std.sys.Poll.Test,
         std.sys.Env.Snapshot,
         std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // >256 KiB single-array document: prefill path before materialize.
+        let arr = std.bytes.Bytes.with_capacity(500000)
+        arr.push_byte('[')
+        let ai: u64 = 0
+        while ai < 20000u64 {
+            if ai > 0u64 {
+                arr.push_byte(',')
+            }
+            arr.push_bytes(b"{\"id\":")
+            arr.push_u64(ai)
+            arr.push_bytes(b",\"name\":\"n")
+            arr.push_u64(ai)
+            arr.push_bytes(b"\"}")
+            ai += 1
+        }
+        arr.push_byte(']')
+        bt_write("/bt_arr", arr.view_of())?
+        let ra = bt_compare(["/bt_arr"], ["-c", "map(.id)"])
+        assert ra.rc == 0u8
+        assert ra.err.len() == 0u64
+        let expected_head = std.bytes.of_str("[0,1,2,3,4,5,6,7,8,9,")
+        assert ra.out.len() > expected_head.len()
+        assert ra.out[0..expected_head.len()] == expected_head.view_of()
+        let rn = bt_compare(["/bt_arr"], ["-c", "map(.name | length)"])
+        assert rn.rc == 0u8
+        assert rn.err.len() == 0u64
+
+        // Mixed docs: direct emit, escaped key fallback, exotic number
+        // fallback, canonical error, unicode strings, null/false/true and
+        // array-root runtime error; all output flags/framings.
