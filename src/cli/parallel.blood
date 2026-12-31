@@ -984,3 +984,39 @@ priv fn run_core(
                                 .Err(_) => {}
                             }
                             // Drain any already-buffered contiguous results.
+                            let draining = true
+                            while draining && writer_running {
+                                match pending.remove(next_seq) {
+                                    .Some(r) => {
+                                        if !wrote_prefix {
+                                            out.push_bytes(prefix.view_of())
+                                            wrote_prefix = true
+                                        }
+                                        write_stderr_bytes(r.err.view_of())
+                                        out.push_bytes(r.out.view_of())
+                                        if r.set_ret {
+                                            ret = r.ret
+                                        }
+                                        if r.set_last {
+                                            last_result = r.last_result
+                                        }
+                                        if r.fatal {
+                                            fatal = true
+                                            writer_running = false
+                                        }
+                                        if !out.failed && out.bytes.len() >= WRITE_BUF_BYTES {
+                                            out.flush()
+                                        }
+                                        if out.failed {
+                                            fatal = true
+                                            writer_running = false
+                                        }
+                                        next_seq += 1
+                                        match credit_sink.try_send(0) {
+                                            .Ok(_) => {}
+                                            .Err(_) => {}
+                                        }
+                                    }
+                                    .None => {
+                                        draining = false
+                                    }
