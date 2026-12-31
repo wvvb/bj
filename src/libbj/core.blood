@@ -35,3 +35,40 @@
 /// * `IoState` uses `has_input = false` (library has no CLI input cursor):
 ///   the v1 limitations are that jq's `input` builtin raises `"break"` and
 ///   `inputs` therefore yields empty, and `modulemeta` (which needs Fs) hits
+///   the worker-context error from `bj.jq.native.call_core`; other builtins
+///   are supported.
+///   Before each document, `input_filename`/`input_line_number` are updated
+///   like the CLI's `sync_io_input`: for normal input,
+///   `has_input_filename = true`, `input_filename = "<stdin>"` once reading
+///   started, and `has_input_line_number = true`,
+///   `input_line_number = current_line` (newline-terminated chunk count,
+///   matching `InputState.current_line`); for `-n` (null input),
+///   `has_input_filename = false` and `input_filename = ""`, with
+///   `has_input_line_number = true`, `input_line_number = 0`.
+/// * Runtime error positions use the input driver's `position()`:
+///   `"<stdin>:<current_line>"` once reading started, else `"<unknown>"`
+///   (always `"<unknown>"` for null input).
+/// * Output/err are owned `std.bytes.Bytes`; info totals are cumulative
+///   produced bytes (`total_out`/`total_err`) even after session pulls drain
+///   pending buffers. Parse errors, runtime errors, output errors and halt
+///   states follow `src/cli/app.blood`'s exact `ret`/`last_result` rules and
+///   `final_exit_code` mapping.
+///
+/// Sessions:
+/// * `session_new` with `FLAG_NULL_INPUT` evaluates `null` immediately and
+///   marks the session done; otherwise it waits for `session_feed`.
+/// * `session_feed` appends bytes, updates EOF when requested, and processes
+///   until more input is needed, done, or pending stdout reaches 65536 bytes.
+///   Feeding after done or after an EOF feed is rejected with
+///   `STATUS_INVALID_ARGUMENT` and is a no-op.
+/// * `session_pull_out` drains pending stdout first, then drives processing
+///   (65536-byte output budget per pump) while stdout is empty and the session
+///   isn't done, copying until the caller buffer is full, more input is
+///   needed, or the session is done. Returning 0 means no bytes are currently
+///   available: check `session_done` to distinguish "need more input" from
+///   completion. A zero-length buffer returns 0 without driving.
+/// * `session_pull_err` only drains pending stderr (it never drives the VM;
+///   `session_pull_out`/`session_feed` drive processing). It returns negative
+///   `-STATUS_*` on API errors; 0 means no pending stderr.
+/// * `session_info` and `session_exit_code` report the current values before
+///   done and the final values after done. `session_status` reports
