@@ -593,3 +593,38 @@ test "libbj input modes: slurp, raw, null, line numbering" {
             pinfo,
             std.bytes.of_str("1\n2\n").view_of(),
             ct_opts(FLAG_RAW_INPUT | FLAG_STREAM | FLAG_COMPACT | FLAG_NULL_INPUT),
+        )
+        assert ct_text(rstream_raw.out) == "[null,0]\n"
+
+        assert free_program(pdot) == STATUS_OK
+        assert free_program(pempty) == STATUS_OK
+        assert free_program(plen) == STATUS_OK
+        assert free_program(pinfo) == STATUS_OK
+        assert free_program(pfields) == STATUS_OK
+    }
+}
+
+test "libbj seq recovery and stream input" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let pdot = ct_compile_prog(".")
+        let seqin = std.bytes.Bytes.new()
+        seqin.push_bytes(b"\x1e1\n\x1e@\n\x1e2\n")
+        let rseq = eval_program(pdot, seqin.view_of(), ct_opts(FLAG_SEQ))
+        assert rseq.out.view_of() == b"\x1e1\n\x1e2\n"
+        assert ct_text(rseq.err) == "jq: ignoring parse error: Invalid numeric literal at line 3, column 0 (need RS to resync)\n"
+        assert rseq.info.had_parse_error == 0
+        assert rseq.info.exit_code == 0
+
+        let stream_in = std.bytes.of_str("{\"a\":[1,2]}\n")
+        let rstream = eval_program(pdot, stream_in.view_of(), ct_opts(FLAG_STREAM | FLAG_COMPACT))
+        assert ct_text(rstream.out) == "[[\"a\",0],1]\n[[\"a\",1],2]\n[[\"a\",1]]\n[[\"a\"]]\n"
+
+        assert free_program(pdot) == STATUS_OK
+    }
+}
+
