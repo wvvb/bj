@@ -1602,3 +1602,41 @@ pub fn session_exit_code(session: u64) -> i32 {
             let s = value
             let rc: u8 = final_exit_code(s.engine.ret, s.engine.opts.exit_status, s.engine.last_result)
             std.hot.box_put<Session>(session, move s)
+            rc.to_i32()
+        }
+    }
+}
+
+pub fn session_done(session: u64) -> bool {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return false,
+        .Busy => return false,
+    }
+    if program_live(program) != STATUS_OK {
+        return false
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => false,
+        .Busy => false,
+        .Claimed { value } => {
+            let s = value
+            let d = s.engine.done
+            std.hot.box_put<Session>(session, move s)
+            d
+        }
+    }
+}
+
+pub fn session_free(session: u64) -> i32 needs { bj.ffi.onig.Onig } {
+    if session == 0 {
+        return STATUS_INVALID_HANDLE
+    }
+    match (std.hot.try_box_into_inner<Session>(session)) {
+        .Some(s) => {
+            bj.jq.vm.VmState.clear_regex_cache(mut s.engine.vm)
+            STATUS_OK
+        }
+        .None => STATUS_INVALID_HANDLE,
+    }
+}
