@@ -46,11 +46,23 @@ priv fn b64_digit(c: u8) -> i32 {
 /// jq `escape_string` for @csv, @tsv, @html and @sh. NUL always becomes
 /// `\0` (`lookup[0] = "\\0"` in builtin.c); other ASCII mappings differ.
 priv fn escape_into(raw: [u8], mut out: std.bytes.Bytes, mode: u8) {
-    let i: u64 = 0
     let n = raw.len()
-    let run: u64 = 0
-    while i < n {
-        let c = raw[i]
+    if mode == 0 {
+        // csv: only `"` is doubled and NUL becomes `\0`; scan with SIMD
+        // find_byte2 for hits and bulk-copy untouched runs.
+        let i: u64 = 0
+        let run: u64 = 0
+        while i < n {
+            let hit = std.bytes.find_byte2(raw, i, n, 0, '"')
+            if hit >= n {
+                break
+            }
+            if hit > run {
+                out.push_bytes(raw[run..hit])
+            }
+            if raw[hit] == 0 {
+                out.push_bytes(b"\\0")
+            } else {
         if c == 0 {
             if i > run {
                 out.push_bytes(raw[run..i])
