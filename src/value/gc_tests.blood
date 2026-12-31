@@ -116,3 +116,43 @@ test "compact_ephemeral keeps pinned prefix bit-exact and drops empty garbage" {
         let _g2 = object_set(mut h, object_new(mut h), string_from_str(mut h, "gk"), num(9.0))?
         let before_len = Heap.byte_len(h)
         assert before_len > base_len
+        assert Heap.ephemeral_bytes(h) == before_len - base_len
+
+        let no_roots = Vec.new<Val>()
+        let roots = Heap.compact_ephemeral(mut h, move no_roots)
+        assert roots.len() == 0u64
+        assert Heap.mark(h) == base_mark
+        assert Heap.pin_mark(h) == pin
+        assert Heap.byte_len(h) == base_len
+        assert Heap.ephemeral_bytes(h) == 0u64
+        assert Heap.byte_cap(h) >= Heap.byte_len(h)
+        // Pinned prefix raw vectors/entries are bit-exact.
+        assert h.str_bytes.len() == pin.str_bytes
+        let ci0: u64 = 0
+        while ci0 < pin.str_bytes {
+            assert (h.str_bytes.get_cloned(ci0) ?? 0) == (sb0.get_cloned(ci0) ?? 1)
+            ci0 += 1
+        }
+        assert h.dec_raw.len() == pin.dec_raw
+        ci0 = 0
+        while ci0 < pin.dec_raw {
+            assert (h.dec_raw.get_cloned(ci0) ?? 0) == (dr0.get_cloned(ci0) ?? 1)
+            ci0 += 1
+        }
+        assert h.dec_words.len() == pin.dec_words
+        ci0 = 0
+        while ci0 < pin.dec_words {
+            assert (h.dec_words.get_cloned(ci0) ?? 0) == (dw0.get_cloned(ci0) ?? 1)
+            ci0 += 1
+        }
+        assert h.obj_entries.len() == pin.obj_entries
+        ci0 = 0
+        while ci0 < pin.obj_entries {
+            let e = h.obj_entries.get_cloned(ci0) ?? Entry { key: Val.Null, value: Val.Null, hash: 0 }
+            let e0 = oe0.get_cloned(ci0) ?? Entry { key: Val.Null, value: Val.Null, hash: 0 }
+            assert e.hash == e0.hash
+            assert identical(h, e.key, e0.key)
+            assert identical(h, e.value, e0.value)
+            ci0 += 1
+        }
+        assert pin.dec_words > 0u64
