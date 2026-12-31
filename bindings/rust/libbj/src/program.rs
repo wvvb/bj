@@ -163,3 +163,27 @@ impl Program {
             stdout,
             stderr,
             exit_code: info.exit_code,
+            halted: info.halted,
+            had_runtime_error: info.had_runtime_error,
+            had_parse_error: info.had_parse_error,
+            had_output_error: info.had_output_error,
+        })
+    }
+
+    /// Convenience wrapper around [`eval`](Self::eval) for string input.
+    pub fn eval_str(&self, input: &str, opts: &EvalOptions) -> Result<EvalOutput, Error> {
+        self.eval(input.as_bytes(), opts)
+    }
+
+    /// Creates a streaming [`Session`] borrowing this program.
+    pub fn session(&self, opts: &EvalOptions) -> Result<Session<'_>, Error> {
+        Session::new(self, opts)
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // SAFETY: `self.handle` is an owned program handle freed once.
+            let _ = unsafe { ffi::bj_program_free(self.handle) };
+        }
