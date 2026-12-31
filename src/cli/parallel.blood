@@ -1714,3 +1714,30 @@ pub fn run_canonical_identity_stream(
     let reader_status = std.sync.Atomic.new(0u8)
     let window = workers * 2 + 4
     let work_ch = std.sync.Channel.new<CanonBatch>(window)
+    let result_ch = std.sync.Channel.new<CanonResult>(window)
+    let credit_ch = std.sync.Channel.new<u64>(window)
+    let outcome = credit_ch.with_receiver { credit_rx =>
+        work_ch.with_receiver { work_rx =>
+            run_canonical_core(
+                path,
+                workers,
+                stop,
+                reader_status,
+                work_ch,
+                result_ch,
+                credit_ch,
+                work_rx,
+                credit_rx,
+            )
+        }
+    }
+    std.sync.Channel.release(move work_ch)
+    std.sync.Channel.release(move result_ch)
+    std.sync.Channel.release(move credit_ch)
+    outcome
+}
+
+/// Runs the canonical identity fast path for `--parallel`: two-pass
+/// validate+copy for small files, one-pass streaming validate+write for large
+/// files. Never writes on `.Fallback`; `.FallbackAfter(k)` means k canonical
+/// values were already written and the normal path must suppress them.
