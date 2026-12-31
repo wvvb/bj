@@ -539,6 +539,43 @@ pub fn Parser.parse_slice_step(
             .NeedMore => {
                 if p_len < in_len {
                     let next_len = if p_len == 0 { 1u64 } else { p_len * 2u64 }
+                    p_len = if next_len > in_len { in_len } else { next_len }
+                } else {
+                    result = .NeedMore
+                    running = false
+                }
+            }
+        }
+    }
+    result
+}
+/// Seeds stream coordinates for the next value on a clean parser. Marks BOM
+/// processing as complete so a mid-stream chunk is not mistaken for a BOM.
+pub fn Parser.set_position(
+    mut p: Parser,
+    line: u64,
+    column: u64,
+    offset: u64,
+) {
+    p.line = line
+    p.column = column
+    p.offset = offset
+    p.bom = 3
+}
+
+/// Current stream byte offset of the next unconsumed byte.
+pub fn Parser.position_offset(p: Parser) -> u64 {
+    p.offset
+}
+
+/// True when the parser holds no resumable mid-value state (frames, pending
+/// string/escape, staged builders, pending value). Used by slice/fallback
+/// callers to detect when a top-level scalar return speculatively consumed a
+/// delimiter byte of the next value.
+pub fn Parser.is_clean(p: Parser) -> bool {
+    fast_state_clean(p) && !p.in_string && !p.escaped && !p.have_next
+}
+
 @overflow(wrap)
 priv fn stack_pos(p: Parser) -> u64 {
     p.frames.len() + p.key_entries
@@ -571,7 +608,7 @@ priv fn parse_error_resync(p: Parser, move msg: str, at_eof: bool) -> ParseError
 /// Drops consumed input bytes once they dominate the buffer, retaining
 /// capacity for the common case where the whole buffer was consumed.
 priv fn compact_buf(mut p: Parser) {
-    if p.head == 0 {
+    if p.retain_input || p.head == 0 {
         return
     }
     if p.head >= p.input.len() {
@@ -888,10 +925,29 @@ priv fn top_is_array(p: Parser) -> bool {
     f.kind == FrameKind.Array
 }
 
-/// Saves object `key: next_val` into the top object builder.
+// O(1) prefiler tag for staged duplicate scanning: length plus edge bytes.
+// Equal keys always produce the same tag; collisions are resolved by exact
+// byte comparison, so this is purely a length/edge prefilter.
 @inline
-priv fn attach_object_value(mut p: Parser, h: bj.value.Heap, key: bj.value.Val, value: bj.value.Val) -> bool {
-    let idx = p.obj_builders.len() - 1
+priv fn key_prefilter_tag(kb: [u8]) -> u64 {
+    let n = kb.len()
+    let t: u64 = (n << 32)
+    if n > 0 {
+        t = t | (kb[0].to_u64() << 16)
+        t = t | (kb[n - 1].to_u64() << 8)
+    }
+    if n > 2 {
+        t = t | (kb[1].to_u64() << 24)
+    }
+    if n > 3 {
+        t = t | (kb[n - 2].to_u64() << 40)
+    }
+    t
+}
+
+// Cold object-attachment paths split out so the common staged small-object
+// path keeps a tiny frame and no builder/promotion logic in the hot loop.
+@cold
     match (try bj.value.object_builder_set(mut p.obj_builders[idx], h, key, value)) {
         .Ok(_) => true,
         .Err(_) => false,
