@@ -775,3 +775,20 @@ test "vm superinstructions builtin arithmetic and branch fusions" {
         assert vmt_run_canon("[.[] | if . then select(. > 1) else . end]", "[1,2,3]") == "V:[2,3]|DONE"
         assert vmt_run_canon("(.a // 1)", "{\"a\":2}") == "V:2|DONE"
         assert vmt_run_canon("(.a // 1)", "{\"a\":false}") == "V:1|DONE"
+        assert vmt_run_canon("[label $$out | range(10) | if . == 3 then break $$out else . end]", "null") ==
+            "V:[0,1,2]|DONE"
+        assert vmt_run_canon("[range(4) | {id: ., v: (.+1)} | .id + .v] | add", "null") == "V:16|DONE"
+        assert vmt_run_canon("def inc: . + 1; [range(5) | inc]", "null") == "V:[1,2,3,4,5]|DONE"
+        assert vmt_run_canon("reduce range(10) as $$x (0; . + $$x)", "null") == "V:45|DONE"
+        assert vmt_run_canon("[foreach range(3) as $$x (0; . + $$x; .)]", "null") == "V:[0,1,3]|DONE"
+        assert vmt_run_canon("[try (1, error(\"x\"), 2) catch .]", "null") == "V:[1,\"x\"]|DONE"
+    }
+}
+
+test "vm superinstructions with GC compaction active" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = vmt_compile("[range(600) | {id: ., v: (. + 1)} | .id + .v] | add")
+        assert c.is_ok()
+        let vm = Vm.new(move c.program)
+        vm.set_fast_plan_enabled(false)
+        vm.set_gc_enabled(true)
