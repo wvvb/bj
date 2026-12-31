@@ -1552,3 +1552,30 @@ priv fn canon_write_result(
 
 priv fn run_canonical_core(
     path: str,
+    workers: u64,
+    stop: std.sync.Atomic<bool>,
+    reader_status: std.sync.Atomic<u8>,
+    work_ch: std.sync.Channel<CanonBatch>,
+    result_ch: std.sync.Channel<CanonResult>,
+    credit_ch: std.sync.Channel<u64>,
+    work_rx: std.sync.Receiver<CanonBatch>,
+    credit_rx: std.sync.Receiver<u64>,
+) -> CanonicalParallelRun needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let outcome = CanonicalParallelRun.Fallback
+    let work_sink = work_ch.sink()
+    let result_sink = result_ch.sink()
+    let credit_sink = credit_ch.sink()
+    let window = workers * 2 + 4
+    let ci: u64 = 0
+    while ci < window {
+        match credit_sink.try_send(0) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        ci += 1
+    }
+    let scope_res: u8 = scope {
