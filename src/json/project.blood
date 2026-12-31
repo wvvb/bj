@@ -226,3 +226,79 @@ priv fn key_bytes_eq_str(bytes: [u8], name: view str) -> bool {
 }
 
 /// Finds the schema edge for raw key bytes in `node_id`; returns the global
+/// key index (into key_names/key_slots/key_children) or None. Uses `get_view`
+/// so Tier 1A matching performs no allocation.
+pub fn ProjectionPlan.edge_for_key(
+    p: ProjectionPlan,
+    node_id: u32,
+    key: [u8],
+) -> Option<u32> {
+    let node = match p.nodes.get_cloned(node_id.to_u64()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let first = node.key_first.to_u64()
+    let len = node.key_len.to_u64()
+    let i: u64 = 0
+    while i < len {
+        let gi = first + i
+        let name = match p.key_names.get_view(gi) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if key_bytes_eq_str(key, name) {
+            return .Some(gi.to_u32())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Output flags for Tier 1A direct scalar emit. Mirrors the string-relevant
+/// subset of `bj.cli.output.OutputConfig`: `raw_output` (`-r`), `join_output`
+/// (`-j`, implies raw for strings), `raw_output0` (implies raw for strings),
+/// `ascii_only` (`-a`), and `color` (`-C`; non-fast, always Fallback because
+/// colorized scalars need ANSI codes). With raw+ascii jq dumps the string as
+/// JSON with ASCII escaping (quoted), which this scanner mirrors or falls back
+/// from. Pretty indentation and sort-keys do not change scalar bytes.
+@derive(Copy, Eq, Show)
+pub struct EmitOptions {
+    pub raw_output: bool,
+    pub ascii_only: bool,
+    pub join_output: bool,
+    pub raw_output0: bool,
+    pub color: bool,
+}
+
+pub fn EmitOptions.new() -> EmitOptions {
+    EmitOptions {
+        raw_output: false,
+        ascii_only: false,
+        join_output: false,
+        raw_output0: false,
+        color: false,
+    }
+}
+
+pub fn EmitOptions.effective_raw(o: EmitOptions) -> bool {
+    o.raw_output || o.join_output || o.raw_output0
+}
+
+/// Scanner result. `.Emitted` carries Tier 1A value bytes already appended to
+/// the caller's output (`written` = appended bytes, `falsy` = null/false for
+/// `-e`). `.Value` carries Tier 1B materialized heap value. On NeedMore and
+/// Fallback: `out` is untouched and Tier 1B heap allocations are unspecified
+/// (caller must reset to its pre-call heap mark).
+@derive(Copy)
+pub enum ScanOutcome {
+    Emitted { consumed: u64, written: u64, falsy: bool },
+    Value { consumed: u64, value: bj.value.Val },
+    NeedMore,
+    Fallback,
+}
+
+// ---------------------------------------------------------------------------
+// SIMD string scanner and strict token scanners
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
