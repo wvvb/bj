@@ -163,3 +163,45 @@ static bj_program_t compile_ok_at(const char *file, int line,
         fail_msg(file, line, "compile(%s) status=%d err=%.*s", filter, rc,
                  (int)(elen < sizeof err ? elen : sizeof err), err);
         return 0;
+    }
+    if (elen != 0)
+        fail_msg(file, line, "compile(%s) unexpected err_len=%" PRIu64,
+                 filter, elen);
+    if (prog == 0)
+        fail_msg(file, line, "compile(%s) returned null handle", filter);
+    return prog;
+}
+
+#define COMPILE_OK(filter, config)                                             \
+    compile_ok_at(__FILE__, __LINE__, (filter), (config))
+
+static bj_eval_options opts_with_flags(uint32_t flags) {
+    bj_eval_options o;
+    memset(&o, 0xA5, sizeof o);
+    int rc = bj_eval_options_init(&o);
+    CHECK_INT(rc, BJ_OK);
+    o.flags = flags;
+    return o;
+}
+
+static bj_eval_options opts_with_flags_indent(uint32_t flags, int32_t indent) {
+    bj_eval_options o = opts_with_flags(flags);
+    o.indent = indent;
+    return o;
+}
+
+/* ----------------------------------------------------------------------- */
+/* Small growable byte buffer for session drains                           */
+/* ----------------------------------------------------------------------- */
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} Buf;
+
+static void buf_init(Buf *b) {
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
