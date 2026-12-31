@@ -4389,9 +4389,9 @@ priv fn eval_map_collect(
                                     }
                                 }
                             }
+                        } else {
+                            bj.value.ArrayBuilder.push(mut ob, bv)
                         }
-                    } else {
-                        bj.value.ArrayBuilder.push(mut ob, bv)
                     }
                 }
             }
@@ -4647,11 +4647,11 @@ pub fn FastState.next(
             s.done = true
             out_to_next(mut s, mut heap, out)
         }
-        .MapCollect { opt, has_select, pred, body } => {
+        .MapCollect { opt, has_select, pred, body, pre_select } => {
             if s.done {
                 return .Done
             }
-            let out = eval_map_collect(plan, mut s, mut heap, consts, opt, has_select, pred, body)
+            let out = eval_map_collect(plan, mut s, mut heap, consts, opt, has_select, pred, body, pre_select)
             s.done = true
             out_to_next(mut s, mut heap, out)
         }
@@ -4687,7 +4687,7 @@ pub fn FastState.next(
             s.done = true
             out_to_next(mut s, mut heap, out)
         }
-        .EachStream { opt, has_select, pred, body } => {
+        .EachStream { opt, has_select, pred, body, pre_select } => {
             if s.done {
                 return .Done
             }
@@ -4710,9 +4710,27 @@ pub fn FastState.next(
                     let idx = s.cursor
                     s.cursor = idx + 1
                     let elem = container_value(heap, container, ck, idx)
-                    let bout = eval_expr(plan, mut s, mut heap, consts, body, elem)
-                    match bout {
-                        .Fallback => {
+                    let keep_elem = true
+                    match pre_select {
+                        .Some(ps) => {
+                            let pre = eval_expr(plan, mut s, mut heap, consts, ps, elem)
+                            match pre {
+                                .Fallback => {
+                                    if !s.emitted {
+                                        s.done = true
+                                        return .Fallback
+                                    }
+                                    s.done = true
+                                    return .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
+                                }
+                                .Err(x) => {
+                                    s.done = true
+                                    return .Error(x)
+                                }
+                                .Zero => keep_elem = false,
+                                .One(pv) => if !bj.value.is_truthy(pv) {
+                                    keep_elem = false
+                                },
                             if !s.emitted {
                                 s.done = true
                                 return .Fallback
