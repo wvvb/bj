@@ -436,3 +436,39 @@ priv fn framer_main(
                             }
                         }
                     }
+                }
+            }
+            if running && eof {
+                spans.clear()
+                let fl = framer.finish(mut spans)
+                let scount = spans.len()
+                let si: u64 = 0
+                while si < scount {
+                    st.add_span(spans[si], true)
+                    si += 1
+                }
+                if st.sent_batches == 0
+                    && (fl.fallback || fl.malformed || fl.incomplete_tail
+                        || fl.single_doc_too_large || fl.whitespace_only) {
+                    framer_send_fallback(result_sink)
+                } else {
+                    let ok = st.flush(work_sink, credit_rx, stop, true)
+                    if ok && st.sent_batches == 0 {
+                        framer_send_fallback(result_sink)
+                    }
+                }
+            }
+            match (try std.sys.Fs.close(move fd)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    std.sync.Sink.close(work_sink)
+    std.sync.Sink.release(move work_sink)
+    std.sync.Sink.release(move result_sink)
+    std.sync.Receiver.release(move credit_rx)
+}
+
+// ---------------------------------------------------------------------------
+// Worker
