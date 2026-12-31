@@ -146,3 +146,28 @@ impl<'a> Session<'a> {
     pub fn info(&self) -> Result<EvalInfo, Error> {
         let mut raw = BjEvalInfo::default();
         // SAFETY: `self.handle` is live and `raw` is a valid out pointer.
+        let status = unsafe { ffi::bj_session_info(self.handle, &mut raw) };
+        if status != libbj_sys::BJ_OK {
+            return Err(Error::from_status(status, "bj_session_info"));
+        }
+        Ok(EvalInfo::from_sys(raw))
+    }
+
+    /// Returns whether the session has finished processing.
+    pub fn done(&self) -> bool {
+        // SAFETY: `self.handle` is live until `Drop`.
+        unsafe { ffi::bj_session_done(self.handle) != 0 }
+    }
+
+    /// Returns the current/final jq exit code.
+    pub fn exit_code(&self) -> Result<i32, Error> {
+        // SAFETY: `self.handle` is live until `Drop`.
+        let raw = unsafe { ffi::bj_session_exit_code(self.handle) };
+        if raw >= 0 {
+            return Ok(raw);
+        }
+        let status = match raw.checked_neg() {
+            Some(status) => status,
+            None => libbj_sys::BJ_ERR_INTERNAL,
+        };
+        Err(Error::from_status(status, "bj_session_exit_code"))
