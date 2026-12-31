@@ -5679,6 +5679,38 @@ priv fn canon_stripe_reader(
 }
 
 priv fn canon_stripe_compute_worker(
+    move job_rx: std.sync.Receiver<CanonStripeJob>,
+    move result_sink: std.sync.Sink<CanonStripeResult>,
+    stop: std.sync.Atomic<bool>,
+) {
+    let validator = bj.cli.input.CanonValidator.new()
+    let running = true
+    while running {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            running = false
+        } else {
+            match (try job_rx.recv()) {
+                .Err(_) => {
+                    running = false
+                }
+                .Ok(job) => {
+                    let CanonStripeJob {
+                        seq,
+                        start,
+                        end,
+                        last,
+                        ok,
+                        payload,
+                    } = move job
+                    let _ = start
+                    let _ = end
+                    if stop.load(std.sync.Ordering.Relaxed) {
+                        let _ = payload
+                        running = false
+                    } else if !ok {
+                        let bad = CanonStripeResult {
+                            seq: seq,
+                            clean: false,
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
