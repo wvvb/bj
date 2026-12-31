@@ -491,3 +491,34 @@ The Rust workspace is under `bindings/rust/` (no external crates):
   `stdout_lossy()`, `stderr_lossy()`, and `into_stdout()`. Runtime/parse
   errors are returned in `EvalOutput`; `Err` is reserved for API failures.
 - `libbj/tests/` — integration tests linking the library, not the CLI or
+  Blood toolchain.
+
+Run `scripts/build-libbj.sh` first. `libbj-sys/build.rs` looks for the static
+archive in `LIBBJ_LIB_DIR` when set, otherwise in `<repo_root>/target/libbj`,
+and links it with `static:+whole-archive=bj` (plus `m` on Linux). `cargo check`
+works before the archive exists; linking and `cargo test` need it.
+
+Basic compile and eval:
+
+```rust
+fn main() -> Result<(), libbj::Error> {
+    let program = libbj::Program::compile("map(.id)")?;
+    let out = program.eval(
+        b"[{\"id\":1},{\"id\":2}]",
+        &libbj::EvalOptions::default().compact(),
+    )?;
+    assert_eq!(out.exit_code, 0);
+    print!("{}", out.stdout_lossy());
+    Ok(())
+}
+```
+
+Compile options carry the same data as the C config JSON. `arg` and
+`positional` JSON-encode string values; `arg_json` and `positional_json` embed
+raw JSON text verbatim. `library_path`, `jq_origin`, `prog_origin`, and
+`filename` mirror the C config fields; `config_json()` returns the serialized
+config. Named arguments (such as `$x`) and positional values for
+`$ARGS.positional` are passed with `Program::compile_with`:
+
+```rust
+let opts = libbj::CompileOptions::default()
