@@ -843,15 +843,23 @@ priv fn drain_input_errors_into_effects(mut st: VmState, mut heap: bj.value.Heap
             }
             st.input = .Some(inp)
         }
+        .None => {}
     }
 }
 
 priv fn input_builtin_result(
-    mut vm: Vm,
+    mut st: VmState,
     mut heap: bj.value.Heap,
 ) -> bj.jq.native.NativeResult needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio, std.sys.Fs } {
-    let outcome = vm.input.next(mut heap)
-    drain_input_errors_into_effects(mut vm, mut heap)
+    let outcome = match std.Option.take(mut st.input) {
+        .Some(inp) => {
+            let out = inp.next(mut heap)
+            st.input = .Some(inp)
+            out
+        }
+        .None => bj.cli.input.InputOutcome.Eof,
+    }
+    drain_input_errors_into_effects(mut st, mut heap)
     match outcome {
         .Value(v) => .Value(v),
         .Eof => .Error(bj.value.string_from_str(mut heap, "break")),
@@ -930,11 +938,11 @@ priv fn cache_cfunc_native(c: ProgramCache, index: u64) -> Option<bj.jq.builtins
 
 @inline(always)
 @overflow(wrap)
-priv fn stack_push(mut vm: Vm, val: bj.value.Val) {
-    let seq = vm.phys_count
-    vm.phys_count = seq + 1
-    vm.data_stack.push(DataSlot { seq, prev: vm.data_top, val })
-    vm.data_top = (vm.data_stack.len() - 1).to_u32()
+priv fn stack_push(mut st: VmState, val: bj.value.Val) {
+    let seq = st.phys_count
+    st.phys_count = seq + 1
+    st.data_stack.push(DataSlot { seq, prev: st.data_top, val })
+    st.data_top = (st.data_stack.len() - 1).to_u32()
 }
 
 @inline(always)
