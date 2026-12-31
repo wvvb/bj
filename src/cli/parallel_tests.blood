@@ -1986,3 +1986,35 @@ test "parallel stripe boundaries, flags, BOM, whitespace and no-newline" {
         let _ = pt_compare_stripes([".", "/st_flags.json"], 4, cfg)
         let _ = pt_compare_stripes(["-c", "map(.id)", "/st_flags.json"], 4, cfg)
         // Also compare map(.id) over array documents and pretty output.
+        let arr = std.bytes.Bytes.with_capacity(2000)
+        let ai: u64 = 0
+        while ai < 30 {
+            arr.push_str("[{\"id\":")
+            arr.push_u64(ai)
+            arr.push_str("},{\"id\":")
+            arr.push_u64(ai + 100u64)
+            arr.push_str("}]\n")
+            ai += 1
+        }
+        pt_write_bytes("/st_arr.json", arr.into_vec())?
+        let _ = pt_compare_stripes(["-c", "map(.id)", "/st_arr.json"], 4, cfg)
+        let _ = pt_compare_stripes([".id", "/st_flags.json"], 4, cfg)
+
+        // No trailing newline (final stripe has no newline).
+        let no_nl = std.bytes.Bytes.with_capacity(2000)
+        pt_build_ndjson(mut no_nl, 25)
+        let nv = no_nl.view_of()
+        let cut = no_nl.len() - 1u64
+        let trimmed = std.bytes.Bytes.with_capacity(cut)
+        trimmed.push_bytes(nv[0..cut])
+        pt_write_bytes("/st_nonl.json", trimmed.into_vec())?
+        let _ = pt_compare_stripes(["-c", ".id", "/st_nonl.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".", "/st_nonl.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", "-r", ".name", "/st_nonl.json"], 4, cfg)
+
+        // BOM at stream start (valid canonical JSON after BOM) and malformed
+        // BOM / partial BOM fall back to exact parser behavior.
+        let base = std.sys.Fs.read("/st_flags.json")?
+        let with_bom = std.bytes.Bytes.with_capacity(base.len() + 3u64)
+        with_bom.push_bytes(b"\xef\xbb\xbf")
+        with_bom.push_bytes(base.view_of())
