@@ -693,16 +693,29 @@ priv fn sorted_slots(
                 .Ok(o) => o,
                 .Err(_) => return .Err("Comparison too deep"),
             }
-    let kvals = Vec.with_capacity<bj.value.Val>(n)
+            match ord {
+                .Greater => sorted = false,
+                _ => {}
+            }
+            p += 1
+        }
+        if sorted {
+            let order = Vec.with_capacity<u64>(n)
+            let q: u64 = 0
+            while q < n {
+                order.push(q)
+                q += 1
+            }
+            return .Ok(Sorted { order, keys: slots })
+        }
+    }
     let order = Vec.with_capacity<u64>(n)
     let tmp = Vec.with_capacity<u64>(n)
-    let i: u64 = 0
-    while i < n {
-        objs.push(bj.value.array_get(h, input, i) ?? bj.value.Val.Null)
-        kvals.push(bj.value.array_get(h, keys, i) ?? bj.value.Val.Null)
-        order.push(i)
+    let j: u64 = 0
+    while j < n {
+        order.push(j)
         tmp.push(0)
-        i += 1
+        j += 1
     }
     let width: u64 = 1
     let too_deep = false
@@ -717,9 +730,7 @@ priv fn sorted_slots(
             while li < mid && ri < right && !too_deep {
                 let oi = order.get_cloned(li) ?? 0
                 let oj = order.get_cloned(ri) ?? 0
-                let ki = kvals.get_cloned(oi) ?? bj.value.Val.Null
-                let kj = kvals.get_cloned(oj) ?? bj.value.Val.Null
-                let ord = match (try bj.value.cmp(h, ki, kj)) {
+                let ord = match cmp_slots(h, slots[oi], slots[oj], mut scratch) {
                     .Ok(o) => o,
                     .Err(_) => {
                         too_deep = true
@@ -767,10 +778,32 @@ priv fn sorted_slots(
     if too_deep {
         return .Err("Comparison too deep")
     }
-    let sorted_objs = Vec.with_capacity<bj.value.Val>(n)
-    let sorted_keys = Vec.with_capacity<bj.value.Val>(n)
-    let j: u64 = 0
-    while j < n {
+    .Ok(Sorted { order, keys: slots })
+}
+
+priv fn sorted_order(
+    h: bj.value.Heap,
+    keys: bj.value.Val,
+    n: u64,
+) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
+    let slots = Vec.with_capacity<KeySlot>(n)
+    let i: u64 = 0
+    while i < n {
+        let raw = bj.value.array_get(h, keys, i) ?? bj.value.Val.Null
+        slots.push(key_slot(h, raw))
+        i += 1
+    }
+    sorted_slots(h, move slots)
+}
+
+priv fn scalar_slots(keys: [bj.value.Val]) -> Vec<KeySlot> {
+    let n = keys.len()
+    let slots = Vec.with_capacity<KeySlot>(n)
+    let i: u64 = 0
+    while i < n {
+        slots.push(KeySlot.Scalar(keys[i]))
+        i += 1
+    }
         let idx = order.get_cloned(j) ?? 0
         sorted_objs.push(objs.get_cloned(idx) ?? bj.value.Val.Null)
         sorted_keys.push(kvals.get_cloned(idx) ?? bj.value.Val.Null)
