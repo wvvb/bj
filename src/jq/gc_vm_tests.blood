@@ -273,3 +273,37 @@ struct GcvWorkerRun {
     out: str,
     collections: u64,
     final_ep: u64,
+}
+
+priv fn gcv_run_worker(
+    cp: CompiledProgram,
+    input_json: str,
+    use_gc: bool,
+    threshold: u64,
+) -> GcvWorkerRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let st = VmState.new_for_worker()
+    let heap = bj.value.Heap.new()
+    let _m = VmState.pin_constants(mut st, cp, mut heap)
+    VmState.set_fast_plan_enabled(mut st, cp, false)
+    if use_gc {
+        VmState.set_gc_threshold(mut st, threshold)
+        VmState.set_gc_enabled(mut st, true)
+    }
+    let input = gcv_parse(mut heap, input_json)
+    VmState.start(mut st, cp, input)
+    let io = bj.jq.native.IoState.none()
+    let out = ""
+    let running = true
+    while running {
+        match exec_next(cp, mut st, mut heap, mut io) {
+            .Value(v) => {
+                if out.len() > 0 {
+                    out.push(";")
+                }
+                out.push(gcv_dump(heap, v))
+            }
+            .Done => running = false,
