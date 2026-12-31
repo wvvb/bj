@@ -40,3 +40,24 @@ fn config_json_escapes_strings() {
 #[test]
 fn duplicate_named_arg_replaces_and_clone_works() {
     let opts = CompileOptions::default().arg("x", "a").arg("x", "b");
+    assert_eq!(opts.config_json(), r#"{"args":{"x":"b"}}"#);
+    let cloned = opts.clone();
+    assert_eq!(cloned.config_json(), opts.config_json());
+}
+
+#[test]
+fn named_and_positional_args_are_available() {
+    let opts = CompileOptions::default()
+        .arg("name", "world")
+        .arg("num", "42")
+        .arg_json("obj", r#"{"k":[1,2]}"#)
+        .positional("first")
+        .positional_json(r#"{"p":true}"#);
+    let program = Program::compile_with(
+        "[$name, $num, $obj, $ARGS.named.name, $ARGS.named.num, $ARGS.named.obj, $ARGS.positional[0], $ARGS.positional[1]]",
+        &opts,
+    )
+    .unwrap();
+    let out = program.eval(b"null", &compact()).unwrap();
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr_lossy());
+    assert_eq!(
