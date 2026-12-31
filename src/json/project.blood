@@ -1024,26 +1024,23 @@ priv fn scan_leaf_string(data: [u8], pos: u64) -> u64 {
         let m: simd<bool, 32> = (v == q32) | (v == b32)
             | std.simd.u8x32.in_range(v, 0u8, 0x1fu8)
         let high: simd<bool, 32> = std.simd.u8x32.in_range(v, 0x80u8, 0xffu8)
-            } else {
-                i += 32
+        if m.any() {
+            let stop = str_stop_in32(d, i)
+            if d[stop] != '"' {
+                return SCAN_BAD
             }
-        }
-        if !found && i + 16 <= end {
-            let v: simd<u8, 16> = std.simd.u8x16.load(data, i)
-            let q: simd<u8, 16> = std.simd.u8x16.splat('"')
-            let b: simd<u8, 16> = std.simd.u8x16.splat('\\')
-            let m: simd<bool, 16> = (v == q) | (v == b)
-                | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
-            let bits = m.bitmask()
-            if bits != 0u32 {
-                stop = i + bits.trailing_zeros().to_u64()
-                found = true
-            } else {
-                i += 16
+            if high_acc.any() {
+                non_ascii = true
             }
-        }
-        if !found {
-            while i < end {
+            let lane = stop - i
+            if lane <= 16u64 {
+                let below: u32 = (1u32 << lane.to_u32()) - 1u32
+                if (high_bits16(d, i) & below) != 0u32 {
+                    non_ascii = true
+                }
+            } else {
+                if high_bits16(d, i) != 0u32 {
+                    non_ascii = true
                 let c = data[i]
                 if c < 0x20 || c == '"' || c == '\\' {
                     stop = i
