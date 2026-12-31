@@ -44,3 +44,26 @@ fn output_formatting_options() {
 
     // join (raw without newline)
     let twice = Program::compile("., .").unwrap();
+    let out = twice.eval(b"\"hi\"", &compact.join()).unwrap();
+    assert_eq!(out.stdout, b"hihi");
+
+    // raw_output0
+    let out = dot.eval(b"\"hi\"", &compact.raw_output0()).unwrap();
+    assert_eq!(out.stdout, b"hi\0");
+
+    // sort keys
+    let out = dot.eval(br#"{"b":1,"a":2}"#, &compact.sort_keys()).unwrap();
+    assert_eq!(out.stdout, b"{\"a\":2,\"b\":1}\n");
+
+    // ascii
+    let out = dot.eval("\"é\"".as_bytes(), &compact.ascii()).unwrap();
+    assert_eq!(out.stdout, b"\"\\u00e9\"\n");
+
+    // indent
+    let out = dot
+        .eval(b"{\"a\":1}", &EvalOptions::default().indent(4))
+        .unwrap();
+    assert_eq!(out.stdout, b"{\n    \"a\": 1\n}\n");
+    let out = dot
+        .eval(b"{\"a\":1}", &EvalOptions::default().indent(0))
+        .unwrap();
