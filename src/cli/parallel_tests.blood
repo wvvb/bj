@@ -2162,3 +2162,35 @@ test "parallel stripe parse/runtime errors, halts and -e" {
         // does not mark stripe unclean when caught.
         let rtry = pt_compare_stripes([
             "-c", "if .id == 65 then (try (.id | .x) catch -1) else .id end", "/st_rt.json"
+        ], 4, cfg)
+        assert rtry.rc == 0
+        // NUL raw-output0 failure midway.
+        let nul = "{\"id\":1}\n{\"id\":2,\"s\":\"a\\u0000b\"}\n{\"id\":3}\n"
+        pt_write("/st_nul.json", nul)?
+        let rn = pt_compare_stripes(["-c", "--raw-output0", ".s // .id", "/st_nul.json"], 4, cfg)
+        assert rn.rc == 0
+        assert rn.err.len() > 0
+
+        // Halt / halt_error at stripe k.
+        let rh = pt_compare_stripes([
+            "-c", "if .id == 70 then halt else .id end", "/st_rt.json"
+        ], 4, cfg)
+        let rhe = pt_compare_stripes([
+            "-c", "if .id == 70 then halt_error(7) else .id end", "/st_rt.json"
+        ], 4, cfg)
+        assert rh.rc == 0
+        assert rhe.rc == 7
+        let rhm = pt_compare_stripes([
+            "-c", "if .id == 70 then halt_error(\"boom\") else .id end", "/st_rt.json"
+        ], 4, cfg)
+        assert rhm.rc == 0
+        assert rhm.err.len() > 0
+
+        // -e falsy/nonfalsy across stripes and fallback.
+        let ef = ""
+        let ei: u64 = 0
+        while ei < 40 {
+            ef.push("{\"id\":")
+            std.text.push_u64(mut ef, ei)
+            ef.push("}\n")
+            ei += 1
