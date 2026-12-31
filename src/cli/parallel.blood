@@ -509,3 +509,40 @@ priv fn LineCache.runtime_line(
         0
     }
     if local_p > lc.local_pos {
+        let slice = payload[lc.local_pos..local_p]
+        let n = std.bytes.count_byte(slice, '\n')
+        if n > 0 {
+            let idx = match std.bytes.rfind_byte(slice, '\n') {
+                .Some(i) => i,
+                .None => 0,
+            }
+            lc.last_nl = .Some(lc.local_pos + idx)
+        }
+        lc.nl_count = lc.nl_count + n
+        lc.local_pos = local_p
+    }
+    let lines_before = batch.nl_before + lc.nl_count
+    let line_start_abs: u64 = match lc.last_nl {
+        .Some(idx) => start + idx + 1,
+        .None => batch.line_start_before,
+    }
+    let offset_in_line = p_abs - line_start_abs
+    let offset_in_chunk = offset_in_line % LOOKAHEAD_BYTES
+    let chunk_start = p_abs - offset_in_chunk
+    let window_end = chunk_start + LOOKAHEAD_BYTES
+    let local_end: u64 = if window_end <= start + payload.len() {
+        window_end - start
+    } else {
+        payload.len()
+    }
+    let hit = std.bytes.find_byte(payload, local_p, local_end, '\n')
+    let has_nl = hit < local_end
+    if !has_nl && window_end > start + payload.len() {
+        let rem = window_end - (start + payload.len())
+        if batch.next_nl_dist < rem {
+            has_nl = true
+        }
+    }
+    if has_nl {
+        lines_before + 1
+    } else {
