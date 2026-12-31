@@ -340,6 +340,79 @@ priv fn fuse_fast_at(
                 && span_no_target(targets, pc, 6) {
                 match slot_opt {
                     .Some(slot) => {
+                        if slot <= 4294967295 {
+                            let is_str = match p.consts.const_val(slot) {
+                                .Some(v) => match v { .Str(_) => true, _ => false },
+                                .None => false,
+                            }
+                            if is_str {
+                                let tag = if idxop == OP_INDEX { FOP_PUSH_STR_LOADV_INDEX } else { FOP_PUSH_STR_LOADV_INDEX_OPT }
+                                fast[base + pc] = FastInsn { tag, len: 6, native: .Length, ext: slot.to_u32() }
+                                return 6
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        // PUSHK_UNDER const + DUP + CALL_BUILTIN(_binary).
+        if starts[pc + 2] && next2 == OP_DUP && pc + 6 <= clen {
+            let cop = src_word(code, pc + 3)
+            if starts[pc + 3] && cop == OP_CALL_BUILTIN
+                && src_word(code, pc + 4).to_u64() == 3
+                && span_no_target(targets, pc, 6) {
+                let cidx = src_word(code, pc + 5).to_u64()
+                match p.cfuncs.get_view(cidx) {
+                    .Some(cf) => match cf.native {
+                        .Some(id) => {
+                            if fast_builtin_hot(id) {
+                                match slot_opt {
+                                    .Some(slot) => {
+                                        if slot <= 4294967295 {
+                                            let ok = match p.consts.const_val(slot) {
+                                                .Some(v) => match v {
+                                                    .Null | .False | .True | .Num(_) | .Dec(_) | .Str(_) => true,
+                                                    _ => false,
+                                                },
+                                                .None => false,
+                                            }
+                                            if ok {
+                                                fast[base + pc] = FastInsn { tag: FOP_PUSH_CONST_DUP_CALL, len: 6, native: id, ext: slot.to_u32() }
+                                                return 6
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+        }
+        // PUSHK_UNDER str/num + INDEX[_OPT].
+        if starts[pc + 2] && (next2 == OP_INDEX || next2 == OP_INDEX_OPT)
+            && span_no_target(targets, pc, 3) {
+            match slot_opt {
+                .Some(slot) => {
+                    if slot <= 4294967295 {
+                        let cv = p.consts.const_val(slot)
+                        match cv {
+                            .Some(v) => match v {
+                                .Str(_) => {
+                                    let tag = if next2 == OP_INDEX { FOP_PUSH_STR_INDEX } else { FOP_PUSH_STR_INDEX_OPT }
+                                    fast[base + pc] = FastInsn { tag, len: 3, native: .Length, ext: slot.to_u32() }
+                                    return 3
+                                }
+                                .Num(x) => {
+                                    if std.f64.is_finite(x) && std.f64.trunc(x) == x
+                                        && x >= -2147483648.0 && x <= 2147483647.0 {
+                                        let tag = if next2 == OP_INDEX { FOP_PUSH_NUM_INDEX } else { FOP_PUSH_NUM_INDEX_OPT }
+                                        fast[base + pc] = FastInsn { tag, len: 3, native: .Length, ext: slot.to_u32() }
+                                        return 3
 }
 
 priv fn build_program_cache(p: bj.jq.bytecode.Program) -> ProgramCache {
