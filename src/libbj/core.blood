@@ -259,3 +259,40 @@ priv fn resolve_options(opts: bj_eval_options) -> Option<ResolvedOptions> needs 
         if opts.indent < 0 || opts.indent > 7 {
             return .None
         }
+    }
+    let sort_keys = (flags & FLAG_SORT_KEYS) != 0
+    let ascii_only = (flags & FLAG_ASCII) != 0
+    let pretty = !compact
+    let print_tab = if compact { false } else { tab }
+    let indent_u8: u8 = if compact {
+        2
+    } else if tab {
+        0
+    } else {
+        opts.indent.to_u8()
+    }
+    let print = bj.json.PrintOptions {
+        pretty: pretty,
+        indent: indent_u8,
+        tab: print_tab,
+        sort_keys: sort_keys,
+        ascii_only: ascii_only,
+    }
+    let color = ((flags & FLAG_COLOR) != 0) && ((flags & FLAG_NO_COLOR) == 0)
+    let palette = bj.json.default_palette()
+    let jq_colors_failed = false
+    if color {
+        let spec: Option<str> = match std.os.env_bytes("JQ_COLORS") {
+            .Some(b) => .Some(std.text.from_utf8_lossy(b.view_of())),
+            .None => .None,
+        }
+        let parsed = bj.json.parse_jq_colors(spec)
+        let ok = parsed.ok
+        palette = parsed.palette
+        if !ok {
+            jq_colors_failed = true
+        }
+    }
+    let out_cfg = bj.cli.output.OutputConfig {
+        print: print,
+        color: color,
