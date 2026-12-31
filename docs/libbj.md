@@ -306,3 +306,34 @@ Lifecycle and buffer rules:
   EOF feed or after `done` returns `BJ_ERR_INVALID_ARGUMENT` and is a no-op.
 - `bj_session_pull_out` drains pending stdout first, then drives processing
   while stdout is empty and the session is not done. It copies up to
+  `buf_len` bytes and returns the number copied (`>= 0`), or a negative
+  `-BJ_ERR_*` status. A return of `0` means no bytes are currently available —
+  check `bj_session_done` to distinguish "needs more input" from completion.
+  A zero-length pull returns `0` without driving processing.
+- `bj_session_pull_err` only drains pending stderr; it never drives processing.
+  `bj_session_feed` and `bj_session_pull_out` drive the VM. It returns bytes
+  copied (`>= 0`) or a negative `-BJ_ERR_*` status; `0` means no pending
+  stderr.
+- `bj_session_info` reports cumulative `out_len`/`err_len` produced so far
+  (even after pulls drain those bytes), error/halt flags, and `exit_code`
+  (current before done, final after done).
+- `bj_session_done` returns `1` after EOF has been consumed and evaluation
+  has finished, and `0` otherwise (including invalid handles/busy sessions).
+  Buffers may still contain bytes; keep pulling stdout and stderr until both
+  return `0`.
+- `bj_session_status` returns `BJ_OK` for a valid handle, including when the
+  session is done or has reported jq errors, and `BJ_ERR_INVALID_HANDLE` /
+  `BJ_ERR_BUSY` otherwise. Runtime/parse errors do not change this status;
+  they appear in stderr, `info`, and `exit_code`.
+- `bj_session_exit_code` returns the current jq exit code (`0..255`, final
+  once done), or a negative `-BJ_ERR_*` for an API error.
+- `bj_session_free` releases the session; double-free or invalid handles
+  return `BJ_ERR_INVALID_HANDLE`.
+- Multiple input documents are drained incrementally through the pull calls;
+  a runtime error on one document does not stop later documents.
+
+## Memory, lifetime, and threading
+
+- All handles are caller-owned and released with `bj_program_free` /
+  `bj_session_free`. Caller buffers remain caller-owned, borrowed for the
+  duration of the call only, and never retained; no pointers into caller
