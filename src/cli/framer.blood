@@ -1349,32 +1349,48 @@ priv fn scan_string_run(mut f: Framer, data: [u8], at: u64, abs_base: u64) -> u6
     f.last_nl_abs = nl_last
     f.has_nl = nl_has
     f.escape_parity = false
+    f.scan_width = 0u32
+    check_active_size(mut f, abs_next)
+    next - at
+}
+
+@overflow(wrap)
+priv fn process_block32(mut f: Framer, data: [u8], at: u64, abs_base: u64, mut out: Vec<FrameSpan>) -> u64 {
     let v: simd<u8, 32> = std.simd.u8x32.load(data, at)
     let quote_raw: u32 = (v == std.simd.u8x32.splat('"')).bitmask()
     let bs_raw: u32 = (v == std.simd.u8x32.splat('\\')).bitmask()
-    let nl_raw: u32 = (v == std.simd.u8x32.splat('\n')).bitmask()
+    let nl_vec: simd<bool, 32> = v == std.simd.u8x32.splat('\n')
+    let nl_raw: u32 = nl_vec.bitmask()
     let base_nl = f.nl_count
     let base_last = f.last_nl_abs
     let base_has = f.has_nl
+    let base_in = f.in_string
+    let base_parity = f.escape_parity
     if nl_raw != 0u32 {
         f.nl_count += std.u32.popcount(nl_raw).to_u64()
         f.last_nl_abs = abs_base + (31u32 - std.u32.leading_zeros(nl_raw)).to_u64()
         f.has_nl = true
     }
     // Inside a string, ordinary bytes (no quote/backslash) cannot change any
-    // framing state; skip the remaining mask compares and cursor loop.
-    if f.in_string && quote_raw == 0u32 && bs_raw == 0u32 {
-        f.escape_parity = false
-        f.scan_width = 0u32
-        check_active_size(mut f, abs_base + 32u32.to_u64())
-        return
+    // framing state. The helper keeps scanning following clean blocks in pairs
+    // so long string runs avoid per-block dispatch and state round-trips.
+    if base_in && quote_raw == 0u32 && bs_raw == 0u32 {
+        return scan_string_run(mut f, data, at, abs_base)
     }
+    let width_mask: u32 = 0xFFFF_FFFFu32
     let open_raw: u32 = ((v == std.simd.u8x32.splat('{')) | (v == std.simd.u8x32.splat('['))).bitmask()
     let close_raw: u32 = ((v == std.simd.u8x32.splat('}')) | (v == std.simd.u8x32.splat(']'))).bitmask()
-    if f.depth > 0u32 && !f.in_string && quote_raw == 0u32 && bs_raw == 0u32
-        && open_raw == 0u32 && close_raw == 0u32 {
-        f.scan_width = 0u32
-        check_active_size(mut f, abs_base + 32u32.to_u64())
+    if bs_raw == 0u32 && !f.primitive {
+        process_clean32(
+            mut f,
+            data,
+            at,
+            quote_raw,
+            open_raw,
+            close_raw,
+            nl_raw,
+            base_nl,
+            base_last,
         return
     }
     if f.depth > 0u32 {
