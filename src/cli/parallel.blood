@@ -5639,6 +5639,46 @@ priv fn canon_stripe_reader(
                                 }
                                 let last = seq + 1u64 == stripe_count
                                 let slen = end - start
+                                let ok = stripe_read_full(
+                                    fd, start, slen, mut payload
+                                )
+                                if stop.load(std.sync.Ordering.Relaxed) {
+                                    let _ = payload
+                                    running = false
+                                } else {
+                                    let job = CanonStripeJob {
+                                        seq: seq,
+                                        start: start,
+                                        end: end,
+                                        last: last,
+                                        ok: ok,
+                                        payload: payload,
+                                    }
+                                    let sent = match job_sink.send(job) {
+                                        .Ok(_) => true,
+                                        .Err(_) => false,
+                                    }
+                                    if !ok || !sent {
+                                        running = false
+                                    } else {
+                                        seq += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    std.sync.Sink.close(job_sink)
+    std.sync.Sink.release(move job_sink)
+    std.sync.Receiver.release(move credit_rx)
+    std.sync.Shared.release(move bounds_sh)
+}
+
+priv fn canon_stripe_compute_worker(
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
