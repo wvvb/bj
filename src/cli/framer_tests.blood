@@ -870,6 +870,31 @@ priv fn ft_assert_chunk_invariant(data: [u8], cfg: FramerConfig) {
     }
 }
 
+priv fn ft_assert_stats_chunked(data: [u8], cfg: FramerConfig) {
+    let f = Framer.new(cfg)
+    let spans = Vec.new<FrameSpan>()
+    f.feed(data, 0u64, mut spans)
+    let _ = f.finish(mut spans)
+    let base = Framer.line_stats(f)
+    let chunks: Vec<u64> = [1u64, 2u64, 3u64, 7u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64]
+    for c in chunks {
+        let f2 = Framer.new(cfg)
+        let s2 = Vec.new<FrameSpan>()
+        let pos: u64 = 0
+        while pos < data.len() {
+            let rem = data.len() - pos
+            let take = if rem < c { rem } else { c }
+            f2.feed(data[pos..pos + take], pos, mut s2)
+            pos += take
+        }
+        let _ = f2.finish(mut s2)
+        let st = Framer.line_stats(f2)
+        assert st.nl_count == base.nl_count
+        assert st.has_nl == base.has_nl
+        assert st.last_nl_abs == base.last_nl_abs
+    }
+}
+
 priv fn ft_make_case(data: [u8]) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_bytes(data)
@@ -992,6 +1017,22 @@ test "framer feed chunk invariance on long strings and escapes" {
     assert r.spans.len() == 1
     assert !r.flags.incomplete_tail
     assert !r.flags.malformed
+}
+
+test "framer block boundary escapes, outside backslashes and depth return" {
+    let def = FramerConfig.new()
+    let cfg16 = ft_cfg(17u64, 100000u64)
+    let cases = Vec.new<std.bytes.Bytes>()
+    // Top-level and in-container outside backslashes around 16/32-byte block
+    // boundaries: try_depth_block and process_masks must find the same first
+    // malformed byte regardless of feed chunking.
+    let pads: Vec<u64> = [14u64, 15u64, 16u64, 17u64, 30u64, 31u64, 32u64, 33u64]
+    for pad in pads {
+        let a = std.bytes.Bytes.with_capacity(128)
+        a.push_str("{\"a\":1}")
+        let k: u64 = 0
+        while k < pad {
+            a.push_byte(' ')
 }
 
 test "framer feed chunk invariance on generated documents and thresholds" {
