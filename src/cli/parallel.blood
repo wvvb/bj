@@ -1721,17 +1721,77 @@ priv fn framer_main(
                 xi += 1
             }
             spans.clear()
-                .Ok(_) => {}
-                .Err(_) => {}
+            if st.sent_batches == 0
+                && (fl.fallback || fl.malformed || fl.incomplete_tail
+                    || fl.single_doc_too_large || fl.whitespace_only) {
+                framer_send_fallback(mut st, result_sink)
+            } else {
+                let ok = st.flush(work_sink, credit_rx, stop, true)
+                if ok && st.sent_batches == 0 {
+                    framer_send_fallback(mut st, result_sink)
+                }
+            }
+        } else if st.mode == MODE_RAW {
+            lspans.clear()
+            let fl = st.raw_framer.finish(mut lspans)
+            let sc = lspans.len()
+            let xi: u64 = 0
+            while xi < sc {
+                st.add_simple_span(lspans[xi].start, lspans[xi].end)
+                xi += 1
+            }
+            lspans.clear()
+            if st.sent_batches == 0 && (fl.single_line_too_large || fl.empty) {
+                framer_send_fallback(mut st, result_sink)
+            } else {
+                let ok = st.flush(work_sink, credit_rx, stop, true)
+                if ok && st.sent_batches == 0 {
+                    framer_send_fallback(mut st, result_sink)
+                }
+            }
+        } else {
+            sspans.clear()
+            let fl = st.seq_framer.finish(mut sspans)
+            let sc = sspans.len()
+            let xi: u64 = 0
+            while xi < sc {
+                st.add_simple_span(sspans[xi].start, sspans[xi].end)
+                xi += 1
+            }
+            sspans.clear()
+            if st.sent_batches == 0 && (fl.fallback || fl.single_doc_too_large || fl.empty) {
+                framer_send_fallback(mut st, result_sink)
+            } else {
+                let ok = st.flush(work_sink, credit_rx, stop, true)
+                if ok && st.sent_batches == 0 {
+                    framer_send_fallback(mut st, result_sink)
+                }
             }
         }
     }
+    close_framer_poll(move st.poll)
     std.sync.Sink.close(work_sink)
     std.sync.Sink.release(move work_sink)
     std.sync.Sink.release(move result_sink)
     std.sync.Receiver.release(move credit_rx)
 }
 
+/// Feeds bytes into the mode framer and enqueues emitted spans; returns true
+/// when the pipeline must abort (fallback or stop).
+priv fn feed_framer_bytes(
+    mut st: FramerState,
+    got: [u8],
+    base: u64,
+    result_sink: std.sync.Sink<WorkResult>,
+    work_sink: std.sync.Sink<WorkBatch>,
+    credit_rx: std.sync.Receiver<BufferToken>,
+    stop: std.sync.Atomic<bool>,
+    mut spans: Vec<bj.cli.framer.FrameSpan>,
+    mut lspans: Vec<bj.cli.framer.LineSpan>,
+    mut sspans: Vec<bj.cli.framer.SeqSpan>,
+) -> bool {
+    let aborted = false
+    if st.mode == MODE_JSON {
 // ---------------------------------------------------------------------------
 // Worker
 // ---------------------------------------------------------------------------
