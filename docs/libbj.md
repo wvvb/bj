@@ -584,3 +584,34 @@ borrows its `Program`.
   module imports/includes still work at compile time through
   `library_paths`.
 - No tty color auto-detection; color is controlled only by
+  `BJ_EVAL_COLOR`/`BJ_EVAL_NO_COLOR`, with `JQ_COLORS` read from the
+  environment.
+- No CLI flags, help/version output, or test-runner mode (`--run-tests`)
+  exposed by the library; options are passed through `bj_eval_options` and
+  compile config JSON.
+- No `--parallel` option. Concurrency is achieved by sharing an immutable
+  `Program` across threads and creating an independent eval or session per
+  thread.
+- `$ENV`/`env` and `JQ_COLORS` read the process environment.
+- `debug`, `stderr`, and `halt_error` output is captured into the stderr byte
+  stream rather than written directly to process stderr.
+- `BJ_EVAL_STREAM`/`BJ_EVAL_STREAM_ERRORS` provide jq's streaming parser
+  events; they do not provide file-based input.
+
+## Verification
+
+From the repository root, the libbj verification path uses:
+
+```sh
+scripts/build-libbj.sh
+
+# C ABI tests: static and dynamic
+cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
+  bindings/c/libbj_test.c target/libbj/libbj.a -pthread \
+  -o /tmp/libbj_test_static && /tmp/libbj_test_static
+cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
+  bindings/c/libbj_test.c -Ltarget/libbj -lbj \
+  -Wl,-rpath,$PWD/target/libbj -o /tmp/libbj_test_dynamic && /tmp/libbj_test_dynamic
+# libbj_thread_test.c uses the same two link forms
+cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
+  bindings/c/libbj_thread_test.c target/libbj/libbj.a -pthread \
