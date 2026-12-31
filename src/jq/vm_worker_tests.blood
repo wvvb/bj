@@ -300,3 +300,31 @@ test "vm compiled/state split isolates two states sharing one program" {
         }
         VmState.set_fast_plan_enabled(mut stf, cp, true)
         let inf2 = vwt_parse(mut hf, "[{\"a\":2}]")
+        VmState.start(mut stf, cp, inf2)
+        assert VmState.fast_plan_active(stf)
+        match exec_next(cp, mut stf, mut hf, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(hf, v) == "[3]",
+            _ => assert false,
+        }
+        VmState.clear_regex_cache(mut stf)
+
+        // Debug side effects queue per state, never leaking across states.
+        let cd = vwt_compile("debug | . + 1")
+        assert cd.is_ok()
+        let cpd = CompiledProgram.new(move cd.program)
+        assert !CompiledProgram.worker_eligible(cpd)
+        let sd1 = VmState.new()
+        let sd2 = VmState.new()
+        let hd1 = bj.value.Heap.new()
+        let hd2 = bj.value.Heap.new()
+        let iod1 = bj.jq.native.IoState.none()
+        let iod2 = bj.jq.native.IoState.none()
+        iod1.has_debug = true
+        iod2.has_debug = true
+        let id1 = vwt_parse(mut hd1, "1")
+        let id2 = vwt_parse(mut hd2, "5")
+        VmState.start(mut sd1, cpd, id1)
+        VmState.start(mut sd2, cpd, id2)
+        match exec_next(cpd, mut sd1, mut hd1, mut iod1) {
+            .Value(v) => assert bj.jq.ops.dump_compact(hd1, v) == "2",
+            _ => assert false,
