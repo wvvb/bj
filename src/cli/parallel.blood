@@ -5855,6 +5855,46 @@ priv fn canon_stripe_worker(
                                             .Ok(_) => {}
                                             .Err(_) => {}
                                         }
+                                        running = false
+                                    } else {
+                                        let nls = std.bytes.count_byte(
+                                            payload.view_of(), '\n'
+                                        )
+                                        let last = idx + 1u64 == stripe_count
+                                        validator.reset()
+                                        let feed_ok = validator.feed(payload.view_of())
+                                        let check = if feed_ok {
+                                            validator.finish(last)
+                                        } else {
+                                            bj.cli.input.CanonicalCheck {
+                                                status: bj.cli.input.CANON_REJECT,
+                                                needs_final_newline: false,
+                                            }
+                                        }
+                                        let clean = feed_ok
+                                            && check.status == bj.cli.input.CANON_OK
+                                        let needs_nl = clean
+                                            && check.needs_final_newline
+                                        let docs = if clean {
+                                            if last && payload.len() > 0u64
+                                                && payload.view_of()[payload.len() - 1u64] != '\n' {
+                                                nls + 1u64
+                                            } else {
+                                                nls
+                                            }
+                                        } else {
+                                            0u64
+                                        }
+                                        let res = CanonStripeResult {
+                                            seq: idx,
+                                            clean: clean,
+                                            needs_newline: needs_nl,
+                                            docs: docs,
+                                            nl_count: nls,
+                                            payload: payload,
+                                        }
+                                        let sent = match result_sink.send(res) {
+                                            .Ok(_) => true,
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
