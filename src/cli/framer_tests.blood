@@ -1575,6 +1575,41 @@ test "framer long in-string runs: thresholds, malformed stops and EOF" {
     bad2.push_byte('"')
     ft_push_repeat(mut bad2, 'n', 200u64)
     bad2.push_byte('"')
+    bad2.push_byte('\n')
+    bad2.push_byte('\\')
+    bad2.push_byte('x')
+    let bad2_nl = bad2.len()
+    bad2.push_byte('\n')
+    let b2r = scan_all(bad2.view_of(), def)
+    assert b2r.flags.malformed
+    assert !b2r.flags.incomplete_tail
+    let f2 = Framer.new(def)
+    let s2 = Vec.new<FrameSpan>()
+    f2.feed(bad2.view_of(), 0u64, mut s2)
+    let _ = f2.finish(mut s2)
+    let st2 = Framer.line_stats(f2)
+    assert st2.nl_count == 2u64
+    assert st2.last_nl_abs == bad2_nl
+    assert st2.has_nl
+    ft_assert_chunk_invariant(bad2.view_of(), def)
+    ft_assert_stats_chunked(bad2.view_of(), def)
+    ft_assert_differential(bad2.view_of(), def)?
+
+    // Unterminated long string at EOF still reports incomplete_tail and the
+    // same line stats under every chunking.
+    let inc = std.bytes.Bytes.with_capacity(300u64)
+    inc.push_byte('"')
+    ft_push_repeat(mut inc, 'o', 180u64)
+    let ir = scan_all(inc.view_of(), def)
+    assert ir.flags.incomplete_tail
+    assert !ir.flags.malformed
+    assert !ir.flags.fallback
+    ft_assert_chunk_invariant(inc.view_of(), def)
+    ft_assert_stats_chunked(inc.view_of(), def)
+    ft_assert_differential(inc.view_of(), def)?
+    }
+}
+
 /// Micro-benchmark: scan ~30 MB of synthetic NDJSON (similar line shape to
 /// bench/data/ndjson.jsonl) through the SIMD framer.
 pub fn bench_framer_scan_ndjson(mut b: std.perf.Bencher) -> u64 {
