@@ -782,12 +782,74 @@ priv fn try_depth_block(
         let bp = first_bit_ge(brackets, cursor, width)
         let mp = first_bit_ge(outside_bs, cursor, width)
         if mp < bp {
+            check_active_size(mut f, abs_base + mp.to_u64() + 1u64)
+            mark_malformed(mut f)
+            return true
+        }
+        if bp == width {
+            break
+        }
+        let bit = 1u32 << bp
+        if (open_active & bit) != 0u32 {
+            f.depth += 1u32
+        } else {
+            if f.depth > 0u32 {
+                f.depth -= 1u32
+            }
+            if f.depth == 0u32 {
+                // Restore state and let process_masks handle document close.
+                f.depth = d
+                return false
+            }
+        }
+        cursor = bp + 1u32
+    }
+    // No malformed byte and depth stayed > 0 throughout: no document
+    // boundary or primitive state can change, only string/escape state.
+    let top: u32 = (inside_after >> (width - 1u32)) & 1u32
+    f.in_string = top != 0u32
+    f.escape_parity = if f.in_string { esc.carry } else { false }
+    check_active_size(mut f, abs_base + width.to_u64())
+    true
+}
+
 priv fn process_block32(mut f: Framer, data: [u8], at: u64, abs_base: u64, mut out: Vec<FrameSpan>) {
     let v: simd<u8, 32> = std.simd.u8x32.load(data, at)
     let quote_raw: u32 = (v == std.simd.u8x32.splat('"')).bitmask()
     let bs_raw: u32 = (v == std.simd.u8x32.splat('\\')).bitmask()
+    let nl_raw: u32 = (v == std.simd.u8x32.splat('\n')).bitmask()
+    let base_nl = f.nl_count
+    let base_last = f.last_nl_abs
+    let base_has = f.has_nl
+    if nl_raw != 0u32 {
+        f.nl_count += std.u32.popcount(nl_raw).to_u64()
+        f.last_nl_abs = abs_base + (31u32 - std.u32.leading_zeros(nl_raw)).to_u64()
+        f.has_nl = true
+    }
+    // Inside a string, ordinary bytes (no quote/backslash) cannot change any
+    // framing state; skip the remaining mask compares and cursor loop.
+    if f.in_string && quote_raw == 0u32 && bs_raw == 0u32 {
+        f.escape_parity = false
+        f.scan_width = 0u32
+        check_active_size(mut f, abs_base + 32u32.to_u64())
+        return
+    }
     let open_raw: u32 = ((v == std.simd.u8x32.splat('{')) | (v == std.simd.u8x32.splat('['))).bitmask()
     let close_raw: u32 = ((v == std.simd.u8x32.splat('}')) | (v == std.simd.u8x32.splat(']'))).bitmask()
+    if f.depth > 0u32 && !f.in_string && quote_raw == 0u32 && bs_raw == 0u32
+        && open_raw == 0u32 && close_raw == 0u32 {
+        f.scan_width = 0u32
+        check_active_size(mut f, abs_base + 32u32.to_u64())
+        return
+    }
+    if f.depth > 0u32 {
+        if try_depth_block(mut f, quote_raw, bs_raw, open_raw, close_raw, 32u32, 0xFFFF_FFFFu32, abs_base) {
+            return
+        }
+    } else if f.in_string && !f.after_doc && !f.primitive {
+        let raw_bs = bs_raw & 0xFFFF_FFFFu32
+        let esc = escape_mask(raw_bs, f.escape_parity, 32u32)
+        let unesc = (quote_raw & 0xFFFF_FFFFu32) & ~esc.escaped
     let colon_raw: u32 = (v == std.simd.u8x32.splat(':')).bitmask()
     let comma_raw: u32 = (v == std.simd.u8x32.splat(',')).bitmask()
     let ws_raw: u32 = ((v == std.simd.u8x32.splat(' ')) | (v == std.simd.u8x32.splat('\t')) | (v == std.simd.u8x32.splat('\r')) | (v == std.simd.u8x32.splat('\n'))).bitmask()
