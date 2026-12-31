@@ -1379,7 +1379,17 @@ test "clone_into preserves raw and lazy literal representations" {
         assert vt_token(dst2, di)? == "-12345"
         assert vt_token(dst2, dd)? == "1.2300"
         assert dst2.dec_words.len() == 0
-        assert dst2.dec_raw.len() == 12
+        // Fast ints carry no raw text; the fast decimal copies its raw bytes.
+        assert dst2.dec_raw.len() == 6
+        match di {
+            .Dec(idx2) => {
+                let m2 = dst2.dec_meta.get_view(idx2) ?? DecMeta { off: 0, raw_off: 0, val: 0, raw_len: 0, words: 0, bits: 0, flags: 0 }
+                assert (m2.flags & DF_FAST_INT) != 0
+                assert (m2.flags & DF_RAW) == 0
+                assert m2.raw_len == 0
+            }
+            _ => assert false,
+        }
         // Cloning a cloned fallback value (raw + blob) keeps both usable.
         let dst3 = Heap.new()
         let gc = clone_into(dst, cl, mut dst3)
@@ -1653,3 +1663,7 @@ test "object_finish_reuse snapshots, clears and retains capacity" {
     }
 }
 
+
+test "object_from_small_pairs builds flat hashless objects with validation" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
