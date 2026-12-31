@@ -548,3 +548,37 @@ test "gc vm preserves path identity, errors, halt, constants and deep layouts" {
     provide {
         bj.ffi.decnumber.DecNumber,
         bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        // Path tracking through an inner garbage loop: value_at_path and path
+        // components must stay remapped while subexp_nest/path_is_array hold.
+        let p_src = r#"path(.a[(reduce range(30000) as $i (0; {v: .} | .v))].b)"#
+        let p_in = "{\"a\":[{\"b\":1}]}"
+        let p_off = gcv_run_doc(p_src, p_in, false, 8192, true, false)
+        let p_gc = gcv_run_doc(p_src, p_in, true, 8192, true, false)
+        assert p_off.out == "[\"a\",0,\"b\"]"
+        assert p_gc.out == p_off.out
+        assert p_gc.collections > 0u64
+
+        // Slice update with a garbage-producing inner expression.
+        let s_src = r#"(.a[1:3] |= map(. + (reduce range(30000) as $i (0; {v: .} | .v))))"#
+        let s_in = "{\"a\":[1,2,3,4]}"
+        let s_off = gcv_run_doc(s_src, s_in, false, 8192, true, false)
+        let s_gc = gcv_run_doc(s_src, s_in, true, 8192, true, false)
+        assert s_off.out == "{\"a\":[1,2,3,4]}"
+        assert s_gc.out == s_off.out
+        assert s_gc.collections > 0u64
+
+        // Error payload and catch result.
+        let e_src = r#"try (reduce range(30000) as $i (0; {v: .} | .v) | error({m: "boom", a: [1, 2]})) catch ."#
+        let e_off = gcv_run_doc(e_src, "null", false, 8192, true, false)
+        let e_gc = gcv_run_doc(e_src, "null", true, 8192, true, false)
+        assert e_off.out == "{\"m\":\"boom\",\"a\":[1,2]}"
+        assert e_gc.out == e_off.out
+        assert e_gc.collections > 0u64
+
+        // Halt payload/message after a garbage loop.
+        let h_src = r#"reduce range(30000) as $i (0; {v: .} | .v) | halt_error({why: "stop"})"#
