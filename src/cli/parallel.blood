@@ -1857,15 +1857,76 @@ priv fn flush_ready_framer(
     mut lspans: Vec<bj.cli.framer.LineSpan>,
     mut sspans: Vec<bj.cli.framer.SeqSpan>,
 ) -> bool {
+    if st.mode == MODE_JSON {
+        spans.clear()
+        st.flush_next = true
+        while st.json_framer.take_ready_line_span(mut spans) {
+            let sc = spans.len()
+            let xi: u64 = 0
+            while xi < sc {
+                st.add_json_span(spans[xi], false)
+                xi += 1
+            }
+            spans.clear()
+        }
+        st.flush_next = false
+        let fl = bj.cli.framer.Framer.flags(st.json_framer)
+        if st.sent_batches == 0
+            && (fl.fallback || fl.malformed || fl.incomplete_tail || fl.single_doc_too_large) {
+            framer_send_fallback(mut st, result_sink)
+            return true
+        }
+        if !st.queue.is_empty() {
+            return !st.flush(work_sink, credit_rx, stop, false)
+        }
+        return false
+    }
+    if st.mode == MODE_RAW {
+        lspans.clear()
+        let any = st.raw_framer.flush_ready(mut lspans)
+        st.flush_next = true
+        let sc = lspans.len()
+        let xi: u64 = 0
+        while xi < sc {
+            st.add_simple_span(lspans[xi].start, lspans[xi].end)
+            xi += 1
+        }
+        st.flush_next = false
+        lspans.clear()
+        if any && !st.queue.is_empty() {
+            return !st.flush(work_sink, credit_rx, stop, false)
+        }
+        return false
+    }
+    if st.mode == MODE_SEQ {
+        sspans.clear()
+        let any = st.seq_framer.flush_ready(mut sspans)
+        st.flush_next = true
+        let sc = sspans.len()
+        let xi: u64 = 0
+        while xi < sc {
+            st.add_simple_span(sspans[xi].start, sspans[xi].end)
+            xi += 1
+        }
+        st.flush_next = false
+        sspans.clear()
+        if any && !st.queue.is_empty() {
+            return !st.flush(work_sink, credit_rx, stop, false)
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
-// Worker
+// Worker positions and execution
 // ---------------------------------------------------------------------------
 
 @derive(Copy)
 priv struct LineCache {
+    seg_idx: u64,
     local_pos: u64,
     nl_count: u64,
-    last_nl: Option<u64>,
+    last_nl_local: Option<u64>,
 }
 
 priv fn LineCache.new() -> LineCache {
