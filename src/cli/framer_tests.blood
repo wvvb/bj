@@ -1154,6 +1154,25 @@ test "framer trailing whitespace absorption and flush_ready" {
     // No new document; idle whitespace keeps the completed batch ready.
     assert Framer.flush_ready(f)
     let fl = f.finish(mut spans)
+    assert !fl.malformed
+    assert spans.len() == 1
+    ft_assert_span(FramerResult { spans: spans, flags: fl }, 0, 0, 11, 2)
+
+    // Small threshold emits spans at absorbed newline boundaries and clears
+    // flush_ready because the batch already reached `out`.
+    let g = Framer.new(ft_cfg(2u64, 100000u64))
+    let gs = Vec.new<FrameSpan>()
+    g.feed(b"1\n", 0u64, mut gs)
+    assert gs.len() == 1
+    ft_assert_span(FramerResult { spans: gs, flags: Framer.flags(g) }, 0, 0, 2, 1)
+    assert !Framer.flush_ready(g)
+}
+
+test "framer inline newline stats and chunk invariance" {
+    let def = FramerConfig.new()
+    let cases: Vec<[u8]> = [
+        b"",
+        b"1",
 /// Micro-benchmark: scan ~30 MB of synthetic NDJSON (similar line shape to
 /// bench/data/ndjson.jsonl) through the SIMD framer.
 pub fn bench_framer_scan_ndjson(mut b: std.perf.Bencher) -> u64 {
