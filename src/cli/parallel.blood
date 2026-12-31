@@ -5823,6 +5823,38 @@ priv fn canon_stripe_worker(
                             if stop.load(std.sync.Ordering.Relaxed) {
                                 let _ = tok
                                 running = false
+                            } else {
+                                let idx = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                if idx >= stripe_count {
+                                    let _ = tok
+                                    running = false
+                                } else {
+                                    let payload = tok
+                                    if payload.cap() > limit {
+                                        payload = std.bytes.Bytes.with_capacity(pre)
+                                    } else {
+                                        payload.clear()
+                                    }
+                                    let start = std.sync.Shared.with(bounds_sh) { b =>
+                                        b[idx]
+                                    }
+                                    let end = std.sync.Shared.with(bounds_sh) { b =>
+                                        b[idx + 1u64]
+                                    }
+                                    let slen = end - start
+                                    if !stripe_read_full(fd, start, slen, mut payload) {
+                                        let bad = CanonStripeResult {
+                                            seq: idx,
+                                            clean: false,
+                                            needs_newline: false,
+                                            docs: 0,
+                                            nl_count: 0,
+                                            payload: payload,
+                                        }
+                                        match result_sink.send(bad) {
+                                            .Ok(_) => {}
+                                            .Err(_) => {}
+                                        }
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
