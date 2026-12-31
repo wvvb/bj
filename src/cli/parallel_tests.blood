@@ -1351,3 +1351,23 @@ test "parallel seq input modes, errors and batching" {
         // Batched sequence stream (> target) with multiline values and
         // recoverable errors exercises split boundaries and positions.
         let big = std.bytes.Bytes.with_capacity(200000)
+        let i: u64 = 0
+        while i < 2000 {
+            if i % 37 == 0 {
+                big.push_str("\x1e[1,]\x1e")
+            } else if i % 41 == 0 {
+                big.push_str("\x1e{\n \"a\": ")
+                big.push_u64(i)
+                big.push_str("\n}\n")
+            } else {
+                big.push_str("\x1e{\"a\":")
+                big.push_u64(i)
+                big.push_str("} ")
+            }
+            i += 1
+        }
+        pt_write_bytes("/sq_big", std.bytes.Bytes.into_vec(move big))?
+        let bigstr = std.sys.Fs.read_text("/sq_big")?
+        let rb1 = pt_compare(["--seq", "-c", "[., input_filename, input_line_number]", "/sq_big"], 4)
+        assert rb1.rc == 0
+        let rb2 = pt_compare(["--seq", "-c", ".a | .x", "/sq_big"], 4)
