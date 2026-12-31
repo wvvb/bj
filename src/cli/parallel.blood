@@ -1990,44 +1990,54 @@ priv fn LineCache.position(
         if n > 0 {
             match std.bytes.rfind_byte(slice, '\n') {
                 .Some(idx) => lc.last_nl_local = .Some(lc.local_pos + idx),
+                .None => {}
             }
-            lc.last_nl = .Some(lc.local_pos + idx)
         }
         lc.nl_count = lc.nl_count + n
         lc.local_pos = local_p
     }
-    let lines_before = batch.nl_before + lc.nl_count
-    let line_start_abs: u64 = match lc.last_nl {
-        .Some(idx) => start + idx + 1,
-        .None => batch.line_start_before,
+    let p_eff = start_abs + local_p
+    let lines_before = seg.nl_before + lc.nl_count
+    let line_start_abs: u64 = match lc.last_nl_local {
+        .Some(idx) => start_abs + idx + 1u64,
+        .None => seg.line_start_before,
     }
-    let offset_in_line = p_abs - line_start_abs
+    let offset_in_line: u64 = if p_eff >= line_start_abs { p_eff - line_start_abs } else { 0 }
     let offset_in_chunk = offset_in_line % LOOKAHEAD_BYTES
-    let chunk_start = p_abs - offset_in_chunk
+    let chunk_start = p_eff - offset_in_chunk
     let window_end = chunk_start + LOOKAHEAD_BYTES
-    let local_end: u64 = if window_end <= start + payload.len() {
-        window_end - start
+    let limit_abs = if window_end < seg.file_abs_end { window_end } else { seg.file_abs_end }
+    let batch_end_abs = start_abs + len
+    let search_end_abs = if limit_abs < batch_end_abs { limit_abs } else { batch_end_abs }
+    let local_end: u64 = if search_end_abs > start_abs {
+        let x = search_end_abs - start_abs
+        if x > len { len } else { x }
     } else {
-        payload.len()
+        local_p
     }
-    let hit = std.bytes.find_byte(payload, local_p, local_end, '\n')
-    let has_nl = hit < local_end
-    if !has_nl && window_end > start + payload.len() {
-        let rem = window_end - (start + payload.len())
-        if batch.next_nl_dist < rem {
+    let has_nl = false
+    if local_end > local_p {
+        let hit = std.bytes.find_byte(payload, local_p, local_end, '\n')
+        if hit < local_end {
             has_nl = true
         }
     }
-    if has_nl {
-        lines_before + 1
-    } else {
-        lines_before
+    if !has_nl && limit_abs > batch_end_abs {
+        let beyond = limit_abs - batch_end_abs
+        let seg_end_abs = start_abs + seg.batch_end
+        if seg_end_abs == batch_end_abs && seg.next_nl_dist < beyond {
+            has_nl = true
+        }
     }
+    let line = if has_nl { lines_before + 1u64 } else { lines_before }
+    (seg.file_idx, line)
 }
 
 priv fn adjust_parse_error(
     move e: bj.json.ParseError,
-    batch: WorkBatch,
+    start_abs: u64,
+    base_line: u64,
+    base_col: u64,
     guard: u64,
 ) -> bj.json.ParseError {
     let rel_line = e.line
@@ -2035,12 +2045,22 @@ priv fn adjust_parse_error(
     if rel_line == 1 && guard > 0 {
         rel_col = if rel_col >= guard { rel_col - guard } else { 0 }
     }
-    let adj_line = batch.base_line + rel_line - 1
+    let adj_line = base_line + rel_line - 1
     let adj_col = if rel_line == 1 {
-        batch.base_col + rel_col
+        base_col + rel_col
     } else {
         rel_col
     }
+    bj.json.ParseError {
+        message: e.message,
+        line: adj_line,
+        column: adj_col,
+        offset: start_abs + e.offset,
+        at_eof: e.at_eof,
+        has_position: e.has_position,
+        resync: e.resync,
+    }
+}
     bj.json.ParseError {
         message: e.message,
         line: adj_line,
