@@ -20,6 +20,46 @@ priv fn fptp_has_key(plan: bj.json.project.ProjectionPlan, node: u32, name: [u8]
     plan.edge_for_key(node, name) is .Some(_)
 }
 
+priv fn fptp_parse_doc(mut heap: bj.value.Heap, doc: [u8]) -> Option<bj.value.Val> needs { bj.ffi.decnumber.DecNumber } {
+    let p = bj.json.Parser.new()
+    p.feed(doc)
+    p.finish()
+    match p.next(mut heap) {
+        .Value(v) => match p.next(mut heap) {
+            .Eof => .Some(v),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn fptp_eval_all(
+    plan: FastPlan,
+    consts: bj.jq.ops.ConstPool,
+    input: bj.value.Val,
+    mut heap: bj.value.Heap,
+) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let state = FastState.start(input)
+    let out = ""
+    let running = true
+    while running {
+        match state.next(plan, mut heap, consts) {
+            .Value(v) => {
+                if out.len() > 0 {
+                    out.push(";")
+                }
+                out.push(bj.jq.ops.dump_compact(heap, v))
+            }
+            .Done => running = false,
+            .Error(e) => {
+                out.push("|E:")
+                out.push(bj.jq.ops.dump_compact(heap, e))
+                running = false
+            }
+            .Fallback => {
+                out.push("|FB")
+}
+
 test "projection analyzer field chain and object sparse shapes" {
     provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
         let p_a = fptp_proj(".a")
