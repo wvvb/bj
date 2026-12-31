@@ -594,7 +594,6 @@ pub fn Heap.reset_to(mut h: Heap, m: HeapMark) {
 
 @inline(always)
 priv fn truncate_arena(mut h: Heap, target: HeapMark) {
-    h.small_streak = next_streak
     h.str_bytes.truncate(target.str_bytes)
     h.str_meta.truncate(target.str_meta)
     h.array_nodes.truncate(target.array_nodes)
@@ -611,6 +610,24 @@ priv fn truncate_arena(mut h: Heap, target: HeapMark) {
     h.dec_meta.truncate(target.dec_meta)
     h.dec_words.truncate(target.dec_words)
     h.dec_raw.truncate(target.dec_raw)
+}
+
+// Fast capacity sum for reset_to_pin's shrink bypass. Wrapping is safe here:
+// real arena capacities cannot approach u64 overflow, and the result is only
+// compared against the 16 MiB gradual-shrink threshold.
+@inline(always)
+@overflow(wrap)
+priv fn heap_cap_bytes_fast(h: Heap) -> u64 {
+    let total: u64 = h.str_bytes.cap()
+    total += h.str_meta.cap() * std.mem.size_of<StrMeta>()
+    total += h.array_nodes.cap() * std.mem.size_of<ArrayNode>()
+    total += h.array_backings.cap() * std.mem.size_of<ArrayBacking>()
+    total += h.array_vals.cap() * std.mem.size_of<Val>()
+    total += h.array_grow.cap() * std.mem.size_of<Val>()
+    total += h.array_chunks.cap() * std.mem.size_of<Val>()
+    total += h.array_dirs.cap() * std.mem.size_of<u64>()
+    total += h.obj_nodes.cap() * std.mem.size_of<ObjectNode>()
+    total += h.obj_entries.cap() * std.mem.size_of<Entry>()
     if shrink {
         shrink_arena(mut h, target, pol)
     }
