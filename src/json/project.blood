@@ -1291,3 +1291,79 @@ pub fn scan_field_chain(
 
 @derive(Copy)
 priv enum ObjOut {
+    Ok { next: u64, value: bj.value.Val },
+    NeedMore,
+    Fallback,
+}
+
+@derive(Copy)
+priv enum ValueOut {
+    Ok { next: u64, value: bj.value.Val },
+    NeedMore,
+    Fallback,
+}
+
+priv fn parse_exact_value(
+    mut heap: bj.value.Heap,
+    data: [u8],
+    start: u64,
+    end: u64,
+) -> Option<bj.value.Val> needs { bj.ffi.decnumber.DecNumber } {
+    let p = bj.json.Parser.new()
+    p.feed(data[start..end])
+    p.finish()
+    let v = match p.next(mut heap) {
+        .Value(x) => x,
+        _ => return .None,
+    }
+    match p.next(mut heap) {
+        .Eof => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Scans one schema value edge. Child schema objects recurse into sparse
+/// object materialization (source must be object or null; null yields null);
+/// leaves skip/validate the complete value span then materialize it exactly
+/// with the canonical parser so strings/numbers/containers keep jq semantics.
+priv fn scan_schema_value(
+    plan: ProjectionPlan,
+    child: i32,
+    data: [u8],
+    at: u64,
+    end: u64,
+    mut heap: bj.value.Heap,
+    depth: u64,
+) -> ValueOut needs { bj.ffi.decnumber.DecNumber } {
+    if at >= end {
+        return .NeedMore
+    }
+    let c = data[at]
+    if child >= 0 {
+        if c == '{' {
+            let r = scan_object_node(plan, child.to_u32(), data, at, end, mut heap, depth + 1)
+            match r {
+                .Ok { next, value } => return .Ok { next, value },
+                .NeedMore => return .NeedMore,
+                .Fallback => return .Fallback,
+            }
+        }
+        if c == 'n' {
+            let lr = scan_literal_token(data, at, end, b"null")
+            if lr.kind == .NeedMore {
+                return .NeedMore
+            }
+            if lr.kind == .Bad {
+                return .Fallback
+            }
+            return .Ok { next: lr.next, value: bj.value.Val.Null }
+        }
+        return .Fallback
+    }
+    let sk = skip_value(data, at, end, depth)
+    if sk.kind == .NeedMore {
+        return .NeedMore
+    }
+    if sk.kind == .Bad {
+        return .Fallback
+    }
