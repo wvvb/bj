@@ -40,3 +40,24 @@ impl fmt::Display for ErrorKind {
             Self::InvalidArgument => "invalid argument",
             Self::InvalidHandle => "invalid handle",
             Self::Compile => "compile error",
+            Self::Internal => "internal error",
+            Self::BufferTooSmall => "buffer too small",
+            Self::Busy => "busy",
+            Self::Abi => "ABI error",
+        })
+    }
+}
+
+/// Error returned by the safe `libbj` API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    /// The error category.
+    pub kind: ErrorKind,
+    /// Human-readable error text (jq compile/error text where available).
+    pub message: String,
+}
+
+impl Error {
+    /// Creates an error with an explicit kind and message.
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
