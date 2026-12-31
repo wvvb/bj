@@ -413,22 +413,45 @@ priv fn dump_string_value(h: bj.value.Heap, v: bj.value.Val, ascii_only: bool, m
                                 } else {
                                     let v2 = cp - 0x10000
                                     let hi: u32 = 0xD800 + ((v2 >> 10) & 0x3FF)
+                                    let lo: u32 = 0xDC00 + (v2 & 0x3FF)
+                                    push_hex4(hi, mut out)
+                                    push_hex4(lo, mut out)
                                 }
                             }
-                            i
+                            pos = next
+                        } else if b < 0x20 || b == 0x7F {
+                            push_control_escape(b, mut out)
+                            pos += 1
+                        } else if b == '"' || b == '\\' {
+                            out.push_byte('\\')
+                            out.push_byte(b)
+                            pos += 1
                         } else {
-                            match std.bytes.ByteSet.find_first(ESCAPE_SET, bytes, pos + 1) {
-                                .Some(i) => i,
-                                .None => len,
-                            }
+                            let hit = find_escape_ascii(bytes, pos + 1)
+                            out.push_bytes(bytes[pos..hit])
+                            pos = hit
                         }
-                        out.push_bytes(bytes[pos..hit])
-                        pos = hit
+                    }
+                } else {
+                    while pos < len {
+                        let b = bytes[pos]
+                        if b == '"' || b == '\\' {
+                            out.push_byte('\\')
+                            out.push_byte(b)
+                            pos += 1
+                        } else if b < 0x20 || b == 0x7F {
+                            push_control_escape(b, mut out)
+                            pos += 1
+                        } else {
+                            let hit = find_escape_raw(bytes, pos + 1)
+                            out.push_bytes(bytes[pos..hit])
+                            pos = hit
+                        }
                     }
                 }
             }
         }
-        .None => {}
+        .None => {
     }
     out.push_byte('"')
 }
