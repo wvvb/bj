@@ -143,3 +143,76 @@ priv fn pjt_expected_emit(mut heap: bj.value.Heap, v: bj.value.Val, opts: EmitOp
     out
 }
 
+priv fn pjt_plan_for(src: str) -> (bj.jq.fastplan.FastPlan, bj.jq.ops.ConstPool) needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let c = pjt_compile(src)
+    assert c.is_ok()
+    let plan = bj.jq.fastplan.recognize(c.program)
+    assert !plan.is_none()
+    (plan, c.program.consts)
+}
+
+/// Differential check for one Tier 1A document:
+/// - if canonical parse+FastPlan yields a value, scanned Emitted bytes must
+///   equal the canonical serialization (no false accept);
+/// - if canonical parse+eval fails, the scanner must not emit.
+/// When `require_emit` is true the scanner must return Emitted.
+priv fn pjt_check_emit(
+    src: str,
+    doc: [u8],
+    opts: EmitOptions,
+    require_emit: bool,
+) needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, std.sys.Env } {
+    let (plan, consts) = pjt_plan_for(src)
+    let proj = plan.projection(consts)
+    assert proj.is_eligible()
+    assert proj.kind == .FieldChain
+
+    let hc = bj.value.Heap.new()
+    let parsed = pjt_parse_ok(mut hc, doc)
+    let canon_tag = pjt_parse_tag(doc)
+    let canon_ok = parsed is .Some(_)
+    let expected = std.bytes.Bytes.new()
+    let expected_valid = false
+    if parsed is .Some(cv) {
+        let er = pjt_eval_one(plan, consts, cv, mut hc)
+        if er.status == 1 {
+            expected_valid = true
+            let eb = pjt_expected_emit(mut hc, er.val, opts)
+            expected.push_bytes(eb.view_of())
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"PRE:")
+    let before_len = out.len()
+    let res = scan_field_chain(proj, doc, 0, mut out, opts)
+    match res {
+        .Emitted { consumed, written, falsy } => {
+            if !canon_ok || !expected_valid {
+                assert false
+                return
+            }
+            assert written == out.len() - before_len
+            assert out.view_of()[before_len..] == expected.view_of()
+            assert consumed <= doc.len()
+            assert !falsy || expected.view_of() == b"null" || expected.view_of() == b"false"
+        }
+        .NeedMore => {
+            assert !require_emit
+            assert out.len() == before_len
+            assert canon_tag.len() >= 0
+        }
+        .Fallback => {
+            assert !require_emit
+            assert out.len() == before_len
+        }
+        .Value { .. } => assert false,
+    }
+}
+
+/// Differential check for one Tier 1B document. Returns true when the scanner
+/// materialized a value. Always verifies no false accept and output parity
+/// between canonical and projected FastPlan evaluation.
+priv fn pjt_check_materialize(
+    plan: bj.jq.fastplan.FastPlan,
+    consts: bj.jq.ops.ConstPool,
