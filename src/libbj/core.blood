@@ -1565,3 +1565,40 @@ pub fn session_info(session: u64, mut info: bj_eval_info) -> i32 {
 }
 
 pub fn session_status(session: u64) -> i32 {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return STATUS_INVALID_HANDLE,
+        .Busy => return STATUS_BUSY,
+    }
+    let live = program_live(program)
+    if live != STATUS_OK {
+        return live
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Busy => STATUS_BUSY,
+        .Claimed { value } => {
+            let s = value
+            std.hot.box_put<Session>(session, move s)
+            STATUS_OK
+        }
+    }
+}
+
+pub fn session_exit_code(session: u64) -> i32 {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return -STATUS_INVALID_HANDLE,
+        .Busy => return -STATUS_BUSY,
+    }
+    let live = program_live(program)
+    if live != STATUS_OK {
+        return -live
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => -STATUS_INVALID_HANDLE,
+        .Busy => -STATUS_BUSY,
+        .Claimed { value } => {
+            let s = value
+            let rc: u8 = final_exit_code(s.engine.ret, s.engine.opts.exit_status, s.engine.last_result)
+            std.hot.box_put<Session>(session, move s)
