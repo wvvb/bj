@@ -1495,3 +1495,65 @@ priv fn SeqFramer.try_split(mut f: SeqFramer, mut out: Vec<SeqSpan>) {
             })
             f.pending.consume(idx)
             f.pending_abs += idx
+            // The last RS is now at offset 0 of the retained tail.
+            f.last_rs_abs = f.pending_abs
+        }
+    }
+    if f.pending.len() > f.cfg.max_single_record_bytes {
+        f.single_doc_too_large = true
+    }
+}
+
+pub fn SeqFramer.feed(mut f: SeqFramer, bytes: [u8], base_abs: u64, mut out: Vec<SeqSpan>) {
+    if f.finished || bytes.len() == 0 || f.stopped {
+        return
+    }
+    if !f.started {
+        f.started = true
+        f.pending_abs = base_abs
+        f.stream_end_abs = base_abs
+    }
+    let old_len = f.pending.len()
+    let was_scanning = f.bom_done
+    f.any_bytes = true
+    f.pending.push_bytes(bytes)
+    f.stream_end_abs = base_abs + bytes.len()
+    if !f.bom_done {
+        let view = f.pending.view_of()
+        let n = view.len()
+        if n >= 1 && view[0] != 0xEFu8 {
+            f.bom_done = true
+        } else if n >= 2 && view[1] != 0xBBu8 {
+            f.fallback = true
+            f.stopped = true
+            return
+        } else if n >= 3 && view[2] != 0xBFu8 {
+            f.fallback = true
+            f.stopped = true
+            return
+        } else if n >= 3 {
+            f.bom_done = true
+        }
+    }
+    if !f.bom_done || f.stopped {
+        return
+    }
+    let scan_from = if was_scanning { old_len } else { 0u64 }
+    if scan_from < f.pending.len() {
+        let view = f.pending.view_of()
+        match std.bytes.rfind_byte(view[scan_from..f.pending.len()], 0x1Eu8) {
+            .Some(pos) => {
+                f.last_rs_abs = f.pending_abs + scan_from + pos
+            }
+            .None => {}
+        }
+    }
+    f.try_split(mut out)
+}
+
+/// Flushes a newline-terminated prefix before the last real RS byte when a
+/// polled pipe producer pauses. The split still ends immediately before a
+/// real RS (kept as the next span start), and only fires when the byte before
+/// that RS is a newline so per-document line positions need no future chunk
+/// lookahead.
+pub fn SeqFramer.flush_ready(mut f: SeqFramer, mut out: Vec<SeqSpan>) -> bool {
