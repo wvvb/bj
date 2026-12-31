@@ -269,3 +269,71 @@ priv fn bulk_read_more(mut r: BulkReader) -> bool needs { std.sys.Fs } {
                         return true
                     }
                 }
+                .Err(e) => {
+                    let fd2 = std.os.from_raw(r.cur_fd_raw)
+                    std.sys.Fs.close_quiet(move fd2)
+                    r.cur_fd_raw = -1
+                    r.cur_file_open = false
+                    r.cur_file_done = true
+                    r.io_err = .Some("jq: error: ${bulk_reason_of(e.kind)}")
+                    r.eof_stream = true
+                    return false
+                }
+            }
+        } else {
+            if r.next_file >= r.files.len() {
+                r.eof_stream = true
+                return false
+            }
+            let idx = r.next_file
+            r.next_file += 1
+            let path = r.files[idx].clone()
+            match (try std.sys.Fs.open(path, .Read)) {
+                .Ok(fd) => {
+                    r.cur_fd_raw = std.os.into_raw(move fd)
+                    r.cur_file_open = true
+                    r.cur_file_idx = idx
+                    r.cur_file_read_pos = 0
+                    r.cur_file_done = false
+                    r.cur_file_nl = 0
+                    r.cur_file_line_start = 0
+                    r.cur_file_size = u64.MAX
+                    match (try std.sys.Fs.stat(path)) {
+                        .Ok(st) => {
+                            if st.kind == .File {
+                                r.cur_file_size = st.len
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .Err(e) => {
+                    r.io_err = .Some(
+                        "jq: error: Could not open file ${path}: ${bulk_reason_of(e.kind)}",
+                    )
+                    r.eof_stream = true
+                    return false
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn compact_to(mut r: BulkReader, keep_from: u64) {
+    if keep_from == 0 {
+        return
+    }
+    let old = r.buf.view_of()
+    let old_base = r.buf_stream_abs
+    let newsegs = Vec.with_capacity<BulkSeg>(r.segs.len())
+    let si: u64 = 0
+    while si < r.segs.len() {
+        let s = r.segs[si]
+        let s_end = s.buf_off + s.len
+        if s_end <= keep_from {
+            let dropped = old[s.buf_off..s_end]
+            let n = std.bytes.count_byte(dropped, '\n')
+            let mut_s = s
+            if n > 0 {
+                match std.bytes.rfind_byte(dropped, '\n') {
