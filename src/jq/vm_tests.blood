@@ -28,7 +28,7 @@ priv fn vmt_err_text(h: bj.value.Heap, e: VmError) -> str needs { bj.ffi.decnumb
     }
 }
 
-priv fn vmt_run(src: str, input_json: str) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn vmt_run_mode(src: str, input_json: str, fast_plan: bool) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let c = vmt_compile(src)
     if !c.is_ok() {
         let msgs = c.messages()
@@ -38,6 +38,9 @@ priv fn vmt_run(src: str, input_json: str) -> str needs { bj.ffi.decnumber.DecNu
     let heap = bj.value.Heap.new()
     let input = vmt_parse(mut heap, input_json)
     let vm = Vm.new(move c.program)
+    if !fast_plan {
+        vm.set_fast_plan_enabled(false)
+    }
     vm.start(input)
     let io = bj.jq.native.IoState.none()
     let outs = ""
@@ -91,6 +94,14 @@ priv fn vmt_run(src: str, input_json: str) -> str needs { bj.ffi.decnumber.DecNu
         return "V:${outs}|HALT:${halt_code}:${halt_msg}"
     }
     "V:${outs}|DONE"
+}
+
+priv fn vmt_run(src: str, input_json: str) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    vmt_run_mode(src, input_json, true)
+}
+
+priv fn vmt_run_canon(src: str, input_json: str) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    vmt_run_mode(src, input_json, false)
 }
 
 test "vm literals, pipes, comma, arrays and objects" {
@@ -671,3 +682,7 @@ test "vm fast plan fallback replays canonical before output" {
         vm.clear_regex_cache()
     }
 }
+
+test "vm superinstructions field, dynamic index and path semantics" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run_canon(".a", "{\"a\":1}") == "V:1|DONE"
