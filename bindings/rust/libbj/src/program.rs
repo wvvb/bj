@@ -92,3 +92,27 @@ impl Program {
                     filter_bytes.len(),
                     slice_ptr(filename_bytes),
                     filename_bytes.len(),
+                    slice_ptr(config_bytes),
+                    config_bytes.len(),
+                    &mut out_program,
+                    mut_slice_ptr(&mut err_buf),
+                    err_cap,
+                    &mut err_len,
+                )
+            };
+
+            if status == libbj_sys::BJ_OK {
+                if out_program == 0 {
+                    return Err(Error::new(
+                        ErrorKind::Abi,
+                        "bj_program_compile returned a null program handle",
+                    ));
+                }
+                return Ok(Self {
+                    handle: out_program,
+                });
+            }
+
+            let needed = match usize::try_from(err_len) {
+                Ok(needed) => needed,
+                Err(_) => {
