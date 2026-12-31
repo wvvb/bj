@@ -809,6 +809,38 @@ priv fn scan_json_string(data: [u8], pos: u64) -> u64 {
 @inline(always)
 @overflow(wrap)
 priv fn scan_key_string(data: [u8], pos: u64) -> u64 {
+    let end = data.len()
+    if pos >= end {
+        return SCAN_NEEDMORE
+    }
+    let d = data
+    if d[pos] != '"' {
+        return SCAN_BAD
+    }
+    let i = pos + 1
+    if i + 8u64 <= end {
+        let w = std.bytes.load_u64_le(d, i)
+        let markers = swar_eq_markers(w, SWAR_QUOTE)
+            | swar_eq_markers(w, SWAR_SLASH)
+            | swar_eq_markers(w, SWAR_DEL)
+            | swar_ctrl_markers(w)
+            | (w & SWAR_HIGHS)
+        if markers != 0u64 {
+            let stop = i + swar_first_byte(markers)
+            let c = d[stop]
+            if c == '"' {
+                return stop + 1u64
+            }
+            if c < 0x20 || c >= 0x7f || c == '\\' {
+                return SCAN_BAD
+            }
+        } else {
+            i += 8
+        }
+    }
+    if i >= end {
+        return SCAN_NEEDMORE
+    }
             } else {
                 i += 32
             }
