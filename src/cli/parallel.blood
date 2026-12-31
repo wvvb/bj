@@ -3719,6 +3719,38 @@ priv struct StripePlan {
     planned_fallback: bool,
     status: u8,
 }
+
+/// Plans stripe boundaries from fixed positions `k * stripe_bytes`, using
+/// bounded positional reads only. Stops at the first boundary whose 64 KiB
+/// search window finds no newline before EOF; earlier stripes remain valid
+/// and `bounds[stripe_count]` is then the exact fallback offset. When the
+/// stripe is wider than the search window, fixed probes are independent
+/// (`prev < s` always) and large plans probe them concurrently.
+priv fn plan_stripes(
+    path: str,
+    size: u64,
+    cfg: StripeConfig,
+    workers: u64,
+) -> StripePlan needs { std.sys.Fs, std.tasks.Tasks } {
+    let stripe_bytes = if cfg.stripe_bytes == 0u64 { 1u64 } else { cfg.stripe_bytes }
+    let k_count = if size == 0u64 { 0u64 } else { (size - 1u64) / stripe_bytes }
+    if stripe_bytes > cfg.max_search && k_count >= 64u64 && workers > 1u64 {
+        return plan_stripes_parallel(path, size, cfg, stripe_bytes, k_count, workers)
+    }
+    let bounds = Vec.with_capacity<u64>(64)
+    bounds.push(0u64)
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            return StripePlan {
+                bounds: bounds,
+                stripe_count: 0,
+                planned_fallback: false,
+                status: STRIPE_PLAN_IO,
+            }
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
     }
 }
 
