@@ -1192,3 +1192,40 @@ priv fn run_eval(
             e.last_result = if pr != JQ_OK_NULL_KIND { 1 } else { 0 }
         }
         e.done = true
+        if !e.halted {
+            bj.value.Heap.reset_to(mut e.heap, e.mark)
+        }
+    } else {
+        bj.libbj.input.InputSource.feed(mut e.input, input, true)
+        let _ = pump(mut e, ps.compiled, 0)
+    }
+    let info = engine_info(e)
+    bj.jq.vm.VmState.clear_regex_cache(mut e.vm)
+    EvalOutcome {
+        status: STATUS_OK,
+        out: e.out,
+        err: e.err,
+        info: info,
+    }
+}
+
+pub fn eval_program(
+    program: u64,
+    input: [u8],
+    opts: bj_eval_options,
+) -> EvalOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+} {
+    let resolved = match (resolve_options(opts)) {
+        .Some(r) => r,
+        .None => return api_fail_eval(STATUS_INVALID_ARGUMENT, "libbj: invalid options\n"),
+    }
+    match (with_program_shared(program, { ps => run_eval(ps, input, resolved) })) {
+        .Done(o) => o,
+        .Invalid => api_fail_eval(STATUS_INVALID_HANDLE, "libbj: invalid handle\n"),
+        .Busy => api_fail_eval(STATUS_BUSY, "libbj: busy\n"),
+    }
+}
