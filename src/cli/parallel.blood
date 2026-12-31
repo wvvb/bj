@@ -1471,3 +1471,30 @@ priv fn canon_reader_main(
 }
 
 priv fn canon_worker_main(
+    move rx: std.sync.Receiver<CanonBatch>,
+    move result_sink: std.sync.Sink<CanonResult>,
+    stop: std.sync.Atomic<bool>,
+) {
+    let running = true
+    while running {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            running = false
+        } else {
+            match (try rx.recv()) {
+                .Ok(batch) => {
+                    let CanonBatch { seq, kind, last, payload } = move batch
+                    if kind == 0 {
+                        let bytes = payload.view_of()
+                        let check = bj.cli.input.validate_canonical_bytes(bytes, last)
+                        let newlines = std.bytes.count_byte(bytes, '\n')
+                        let docs = if last && payload.len() > 0
+                            && bytes[payload.len() - 1] != '\n' {
+                            newlines + 1
+                        } else {
+                            newlines
+                        }
+                        let res = CanonResult {
+                            seq: seq,
+                            kind: 0,
+                            status: if check.status == bj.cli.input.CANON_OK { 1 } else { 0 },
+                            needs_newline: check.needs_final_newline,
