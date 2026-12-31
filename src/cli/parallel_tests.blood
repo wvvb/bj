@@ -1730,3 +1730,43 @@ test "parallel projected fallback mixed docs and exact positions" {
         let many = std.bytes.Bytes.with_capacity(800000)
         let reps: u64 = 6000
         let i: u64 = 0
+        while i < reps {
+            many.push_str("{\"a\":1}\n")
+            many.push_str("{\"\\u0061\":[")
+            let k: u64 = 0
+            while k < 24 {
+                if k > 0 {
+                    many.push_byte(',')
+                }
+                many.push_u64(k)
+                k += 1
+            }
+            many.push_str("]}\n")
+            if i % 5 == 0 {
+                many.push_str("{\n  \"x\": [1,2,3],\n  \"\\u0061\": 2\n}\n")
+            }
+            i += 1
+        }
+        pt_write_bytes("/proj_fb_many", std.bytes.Bytes.into_vec(move many))?
+        let r1 = pt_compare(["-c", ".a", "/proj_fb_many"], 4)
+        assert r1.rc == 0
+        let r2 = pt_compare(["-c", ".a | .b", "/proj_fb_many"], 4)
+        assert r2.rc == 5
+        assert r2.err.len() > 0
+        let r3 = pt_compare(["-c", "-e", ".a | .b", "/proj_fb_many"], 4)
+        assert r3.rc == 5
+
+        // Scalar speculative delimiter boundaries in fallback documents.
+        let delim = std.bytes.Bytes.with_capacity(200000)
+        let di: u64 = 0
+        while di < 2500 {
+            delim.push_str("{\"a\":1}\n")
+            delim.push_str("1\"y\"\n")
+            delim.push_str("1[2]\n")
+            delim.push_str("{\"\\u0061\":2}\n")
+            di += 1
+        }
+        pt_write_bytes("/proj_fb_delim", std.bytes.Bytes.into_vec(move delim))?
+        let rd = pt_compare(["-c", ".a", "/proj_fb_delim"], 4)
+        assert rd.rc == 0
+        assert rd.err.len() > 0
