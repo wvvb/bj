@@ -140,3 +140,26 @@ impl Program {
             let raw_message = String::from_utf8_lossy(&err_buf[..written]).into_owned();
             if raw_message.is_empty() {
                 return Err(Error::from_status(status, "bj_program_compile"));
+            }
+            return Err(Error::new(kind, raw_message));
+        }
+    }
+
+    /// Evaluates the program once over `input` with `opts`.
+    ///
+    /// This uses a streaming session internally so evaluation runs exactly
+    /// once regardless of output size. Runtime/parse errors are reported in
+    /// the returned [`EvalOutput`] (with the corresponding flags and exit
+    /// code), not as `Err`; `Err` is reserved for API failures.
+    pub fn eval(&self, input: &[u8], opts: &EvalOptions) -> Result<EvalOutput, Error> {
+        let mut session = self.session(opts)?;
+        if !opts.is_null_input() {
+            session.feed_eof(input)?;
+        }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let info = drain_session(&mut session, &mut stdout, &mut stderr)?;
+        Ok(EvalOutput {
+            stdout,
+            stderr,
+            exit_code: info.exit_code,
