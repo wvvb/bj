@@ -1,0 +1,241 @@
+namespace bj.json
+
+// ---------------------------------------------------------------------------
+// Pinned key-string cache and event materialization for StreamFast
+// ---------------------------------------------------------------------------
+
+priv fn sf_cache_reset(mut st: StreamFast) {
+    st.cache_ready = false
+    st.root_val = bj.value.Val.Null
+    st.k_off.clear()
+    st.k_len.clear()
+    st.k_val.clear()
+    st.k_bytes.clear()
+    st.k_count = 0
+    st.k_used = 0
+    st.k_ht.clear()
+    let i: u64 = 0
+    while i < st.p_kval.len() {
+        st.p_kval[i] = SF_K_NONE
+        i += 1
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_cache_validate(mut st: StreamFast, h: bj.value.Heap) {
+    if !st.cache_ready {
+        return
+    }
+    match bj.value.string_bytes(h, st.cache_sentinel) {
+        .Some(b) => {
+            if b != b"bj.streamfast.path-cache.v1" {
+                sf_cache_reset(mut st)
+            }
+        }
+        .None => sf_cache_reset(mut st),
+    }
+}
+
+@overflow(wrap)
+priv fn sf_cache_init(mut st: StreamFast, mut h: bj.value.Heap) -> bool {
+    if bj.value.Heap.mark(h) != bj.value.Heap.pin_mark(h) {
+        return false
+    }
+    let sent = bj.value.string_from_str(mut h, SF_CACHE_MARKER)
+    let root = bj.value.array_new(mut h)
+    st.k_off.clear()
+    st.k_len.clear()
+    st.k_val.clear()
+    st.k_bytes.clear()
+    st.k_ht.clear()
+    st.k_count = 0
+    st.k_used = 0
+    let i: u64 = 0
+    while i < SF_KEY_HT_SIZE {
+        st.k_ht.push(0u32)
+        i += 1
+    }
+    st.cache_sentinel = sent
+    st.root_val = root
+    st.cache_pin = bj.value.Heap.pin(mut h)
+    st.cache_ready = true
+    let j: u64 = 0
+    while j < st.p_kval.len() {
+        st.p_kval[j] = SF_K_NONE
+        j += 1
+    }
+    true
+}
+
+priv fn sf_cache_touch(mut st: StreamFast, mut h: bj.value.Heap) {
+    if st.cache_ready {
+        return
+    }
+    let _ = sf_cache_init(mut st, mut h)
+}
+
+@overflow(wrap)
+priv fn sf_key_hash(key: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while i < key.len() {
+        h = (h ^ key[i].to_u64()) * 0x100000001b3
+        i += 1
+    }
+    h
+}
+
+@overflow(wrap)
+@inline
+priv fn sf_key_lookup(st: StreamFast, key: [u8]) -> u32 {
+    if !st.cache_ready || st.k_count == 0 {
+        return SF_K_NONE
+    }
+    let slot = sf_key_hash(key) & SF_KEY_HT_MASK
+    let start = slot
+    let probing = true
+    while probing {
+        let ent = st.k_ht[slot]
+        if ent == 0 {
+            return SF_K_NONE
+        }
+        let idx = ent - 1
+        let off = st.k_off[idx.to_u64()]
+        let len = st.k_len[idx.to_u64()]
+        if len == key.len() && st.k_bytes.view_of()[off..off + len] == key {
+            return idx
+        }
+        slot = (slot + 1) & SF_KEY_HT_MASK
+        if slot == start {
+            return SF_K_NONE
+        }
+    }
+    SF_K_NONE
+}
+
+/// Interns a key string into the pinned cache if possible; returns the cache
+/// index or SF_K_NONE. Existing entries are reused even when the heap has
+/// live ephemeral values; new entries are only added when the heap holds
+/// pinned data so sealing cannot capture ephemeral values.
+@overflow(wrap)
+priv fn sf_key_intern(
+    mut st: StreamFast,
+    mut h: bj.value.Heap,
+    key: [u8],
+) -> u32 {
+    if !st.cache_ready {
+        if bj.value.Heap.mark(h) != bj.value.Heap.pin_mark(h) {
+            return SF_K_NONE
+        }
+        sf_cache_touch(mut st, mut h)
+    }
+    let found = sf_key_lookup(st, key)
+    if found != SF_K_NONE {
+        return found
+    }
+    if !st.cache_ready || bj.value.Heap.mark(h) != bj.value.Heap.pin_mark(h) {
+        return SF_K_NONE
+    }
+    if key.len() > SF_KEY_MAX || st.k_count >= SF_KEY_CACHE_MAX ||
+        st.k_used + key.len() > SF_KEY_BYTES_MAX {
+        return SF_K_NONE
+    }
+    let v = bj.value.string_from_valid_utf8(mut h, key)
+    let idx = st.k_count
+    let off = st.k_bytes.len()
+    st.k_bytes.push_bytes(key)
+    st.k_used += key.len()
+    st.k_off.push(off)
+    st.k_len.push(key.len())
+    st.k_val.push(v)
+    st.k_count += 1
+    let slot = sf_key_hash(key) & SF_KEY_HT_MASK
+    let inserted = false
+    while !inserted {
+        let ent = st.k_ht.get_cloned(slot) ?? 0u32
+        if ent == 0 {
+            st.k_ht[slot] = idx.to_u32() + 1
+            inserted = true
+        } else {
+            slot = (slot + 1) & SF_KEY_HT_MASK
+        }
+    }
+    let _ = bj.value.Heap.pin(mut h)
+    st.cache_pin = bj.value.Heap.pin_mark(h)
+    idx.to_u32()
+}
+
+@overflow(wrap)
+priv fn sf_key_intern_top(mut st: StreamFast, mut h: bj.value.Heap) {
+    let n = st.p_kind.len()
+    if n == 0 || sf_path_top_kind(st) != SF_PK_KEY {
+        return
+    }
+    let i = n - 1
+    let off = st.p_off[i]
+    let len = st.p_len[i]
+    let key = st.path_bytes.view_of()[off..off + len]
+    let idx = sf_key_intern(mut st, mut h, key)
+    st.p_kval[i] = idx
+}
+
+@overflow(wrap)
+priv fn sf_materialize_path(mut st: StreamFast, mut h: bj.value.Heap) -> bj.value.Val {
+    let depth = st.p_kind.len()
+    if depth == 0 {
+        if st.cache_ready {
+            return st.root_val
+        }
+        return bj.value.array_new(mut h)
+    }
+    st.mat_vals.clear()
+    let i: u64 = 0
+    while i < depth {
+        let kind = st.p_kind[i]
+        if kind == SF_PK_INDEX {
+            st.mat_vals.push(bj.value.num(st.p_num[i].to_f64()))
+        } else if kind == SF_PK_KEY {
+            let kidx = st.p_kval[i]
+            if kidx != SF_K_NONE && st.cache_ready {
+                st.mat_vals.push(st.k_val[kidx.to_u64()])
+            } else {
+                let off = st.p_off[i]
+                let len = st.p_len[i]
+                let bytes = st.path_bytes.view_of()[off..off + len]
+                let sv = bj.value.string_from_valid_utf8(mut h, bytes)
+                st.mat_vals.push(sv)
+            }
+        } else {
+            st.mat_vals.push(bj.value.Val.Null)
+        }
+        i += 1
+    }
+    bj.value.array_from_slice(mut h, st.mat_vals.view_of())
+}
+
+/// Builds `[path, val]` with the current path. The path value must already be
+/// materialized (or cached) because callers may mutate the path afterward.
+@overflow(wrap)
+priv fn sf_emit_path_val(
+    mut st: StreamFast,
+    mut h: bj.value.Heap,
+    path_val: bj.value.Val,
+    val: bj.value.Val,
+) -> bj.value.Val {
+    st.ev_vals.clear()
+    st.ev_vals.push(path_val)
+    st.ev_vals.push(val)
+    bj.value.array_from_slice(mut h, st.ev_vals.view_of())
+}
+
+@overflow(wrap)
+priv fn sf_emit_path_only(
+    mut st: StreamFast,
+    mut h: bj.value.Heap,
+    path_val: bj.value.Val,
+) -> bj.value.Val {
+    st.ev_vals.clear()
+    st.ev_vals.push(path_val)
+    bj.value.array_from_slice(mut h, st.ev_vals.view_of())
+}

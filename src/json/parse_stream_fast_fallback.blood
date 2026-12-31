@@ -1,0 +1,118 @@
+namespace bj.json
+
+// ---------------------------------------------------------------------------
+// Canonical-state handoff for StreamFast fallback
+// ---------------------------------------------------------------------------
+
+priv fn sf_map_last_seen(ls: u8) -> LastSeen {
+    if ls == SF_LS_OPEN_ARRAY {
+        LastSeen.OpenArray
+    } else if ls == SF_LS_OPEN_OBJECT {
+        LastSeen.OpenObject
+    } else if ls == SF_LS_COLON {
+        LastSeen.Colon
+    } else if ls == SF_LS_COMMA {
+        LastSeen.Comma
+    } else if ls == SF_LS_VALUE {
+        LastSeen.Value
+    } else {
+        LastSeen.None
+    }
+}
+
+/// Transfers the current streaming state into `Parser` at (pos,line,column,
+/// offset) inside `p.input`. Leaves `p.token`/`p.in_string` for the caller to
+/// finish for mid-token / mid-string handoffs.
+@overflow(wrap)
+priv fn sf_fallback_base(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) {
+    if st.cache_ready {
+        // Cache values stay pinned in the heap; Parser never references them.
+        st.cache_ready = false
+    }
+    if st.key_pending {
+        let off = st.key_off
+        let len = st.key_len
+        let bytes = st.path_bytes.view_of()[off..off + len]
+        let kv = bj.value.string_from_valid_utf8(mut h, bytes)
+        st.have_next = true
+        st.next_val = kv
+        st.last_seen = SF_LS_VALUE
+        st.key_pending = false
+        let n = st.p_base.len()
+        if n > 0 {
+            let base = st.p_base.get_cloned(n - 1) ?? 0
+            st.path_bytes.truncate(base)
+        }
+    }
+    p.path.clear()
+    let n = st.p_kind.len()
+    let i: u64 = 0
+    while i < n {
+        let kind = st.p_kind.get_cloned(i) ?? SF_PK_NULL
+        if kind == SF_PK_INDEX {
+            let num = st.p_num.get_cloned(i) ?? 0
+            p.path.push(PathElem.Index(num))
+        } else if kind == SF_PK_KEY {
+            let off = st.p_off.get_cloned(i) ?? 0
+            let len = st.p_len.get_cloned(i) ?? 0
+            let bytes = st.path_bytes.view_of()[off..off + len]
+            let ks = std.text.from_utf8_lossy(bytes)
+            p.path.push(PathElem.Key(ks))
+        } else {
+            p.path.push(PathElem.Null)
+        }
+        i += 1
+    }
+    p.last_seen = sf_map_last_seen(st.last_seen)
+    p.have_next = st.have_next
+    p.next_val = st.next_val
+    p.in_string = false
+    p.escaped = false
+    p.token.clear()
+    p.head = pos
+    p.line = line
+    p.column = column
+    p.offset = offset
+    p.bom = if st.started { 3 } else { 0 }
+    p.dead = false
+    p.eof_done = false
+    p.fast_active = false
+    p.waiting_rs = false
+    p.last_ch_was_ws = false
+    p.out_kind = 0
+    p.out_path.clear()
+    p.out_val = bj.value.Val.Null
+    p.retain_input = false
+}
+
+/// Keeps the first `keep` unread bytes of `p.input` (starting at `p.head`)
+/// for canonical Parser and returns the remaining bytes for source pushback.
+/// Never adjusts p.head/line/column/offset: p.head becomes 0 and the cursor
+/// coordinates already point at the first kept byte.
+@overflow(wrap)
+pub fn stream_fast_split_input(mut p: Parser, keep: u64) -> std.bytes.Bytes {
+    let len = p.input.len()
+    let head = p.head
+    let avail = if len > head { len - head } else { 0 }
+    let k = if keep < avail { keep } else { avail }
+    let kept = std.bytes.Bytes.with_capacity(k)
+    let rem = std.bytes.Bytes.with_capacity(avail - k)
+    let view = p.input.view_of()
+    if k > 0 {
+        kept.push_bytes(view[head..head + k])
+    }
+    if avail > k {
+        rem.push_bytes(view[head + k..len])
+    }
+    p.input = kept
+    p.head = 0
+    rem
+}

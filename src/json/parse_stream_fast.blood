@@ -1,0 +1,263 @@
+namespace bj.json
+
+/// Fast bounded-memory streaming parser state for plain `--stream` mode
+/// (PARSE_STREAMING without PARSE_SEQ / PARSE_STREAM_ERRORS). The canonical
+/// Parser stays authoritative for all anomalies: `StreamFast.next` either
+/// produces an event, asks for more bytes, reports clean EOF, or transfers a
+/// canonical-equivalent state into `Parser` and returns `.Fallback`.
+pub struct StreamFast {
+    // Flat path arena: path elements are parallel vectors; key bytes live in
+    // `path_bytes` once per active path element (never copied per event).
+    p_kind: Vec<u8>,
+    p_num: Vec<u64>,
+    p_off: Vec<u64>,
+    p_len: Vec<u64>,
+    p_base: Vec<u64>,
+    p_kval: Vec<u32>,
+    path_bytes: Vec<u8>,
+    // Canonical-equivalent streaming state.
+    have_next: bool,
+    next_val: bj.value.Val,
+    last_seen: u8,
+    key_pending: bool,
+    key_off: u64,
+    key_len: u64,
+    // Pending close marker after emitting `[path, val]` for a non-empty close.
+    pend: u8,
+    // Scanner continuation state.
+    mode: u8,
+    started: bool,
+    str_off: u64,
+    str_start: u64,
+    str_ascii: bool,
+    str_chunked: bool,
+    s_chunks: Vec<std.bytes.Bytes>,
+    s_cur: std.bytes.Bytes,
+    s_total: u64,
+    tok: Vec<u8>,
+    // Reusable scratch for event/materialization arrays.
+    mat_vals: Vec<bj.value.Val>,
+    ev_vals: Vec<bj.value.Val>,
+    // Logical fgets-chunk line tracker for input_line_number.
+    line_marks: Vec<u64>,
+    line_head: u64,
+    line_visible: u64,
+    tr_chunk_start: u64,
+    tr_chunk_count: u64,
+    tr_pos: u64,
+    line_ce: Vec<u64>,
+    line_ce_head: u64,
+    // Pinned key-string cache (sentinel-validated against heap resets).
+    cache_ready: bool,
+    cache_pin: bj.value.HeapMark,
+    cache_sentinel: bj.value.Val,
+    root_val: bj.value.Val,
+    k_off: Vec<u64>,
+    k_len: Vec<u64>,
+    k_val: Vec<bj.value.Val>,
+    k_bytes: Vec<u8>,
+    k_count: u64,
+    k_used: u64,
+    k_ht: Vec<u32>,
+}
+
+@derive(Copy)
+pub enum StreamOutcome {
+    Value(bj.value.Val)
+    NeedMore
+    Eof
+    Fallback
+}
+
+priv const SF_PK_NULL: u8 = 0
+priv const SF_PK_INDEX: u8 = 1
+priv const SF_PK_KEY: u8 = 2
+
+priv const SF_LS_NONE: u8 = 0
+priv const SF_LS_OPEN_ARRAY: u8 = 1
+priv const SF_LS_OPEN_OBJECT: u8 = 2
+priv const SF_LS_COLON: u8 = 3
+priv const SF_LS_COMMA: u8 = 4
+priv const SF_LS_VALUE: u8 = 5
+
+priv const SF_MODE_NORMAL: u8 = 0
+priv const SF_MODE_VALUE_STR: u8 = 1
+priv const SF_MODE_KEY_STR: u8 = 2
+priv const SF_MODE_TOKEN: u8 = 3
+
+priv const SF_PEND_NONE: u8 = 0
+priv const SF_PEND_CLOSE_ARRAY: u8 = 1
+priv const SF_PEND_CLOSE_OBJECT: u8 = 2
+
+priv const SF_K_NONE: u32 = 0xFFFFFFFF
+priv const SF_KEY_CACHE_MAX: u64 = 2048
+priv const SF_KEY_MAX: u64 = 1024
+priv const SF_KEY_BYTES_MAX: u64 = 256 * 1024
+priv const SF_KEY_HT_SIZE: u64 = 4096
+priv const SF_KEY_HT_MASK: u64 = SF_KEY_HT_SIZE - 1
+priv const SF_CACHE_MARKER: str = "bj.streamfast.path-cache.v1"
+priv const SF_STR_DIRECT_LIMIT: u64 = 1024 * 1024
+priv const SF_STR_SEGMENT: u64 = 64 * 1024 * 1024
+
+@overflow(wrap)
+pub fn StreamFast.new() -> StreamFast {
+    StreamFast {
+        p_kind: Vec.new<u8>(),
+        p_num: Vec.new<u64>(),
+        p_off: Vec.new<u64>(),
+        p_len: Vec.new<u64>(),
+        p_base: Vec.new<u64>(),
+        p_kval: Vec.new<u32>(),
+        path_bytes: Vec.new<u8>(),
+        have_next: false,
+        next_val: bj.value.Val.Null,
+        last_seen: SF_LS_NONE,
+        key_pending: false,
+        key_off: 0,
+        key_len: 0,
+        pend: SF_PEND_NONE,
+        mode: SF_MODE_NORMAL,
+        started: false,
+        str_off: 0,
+        str_start: 0,
+        str_ascii: true,
+        str_chunked: false,
+        s_chunks: Vec.new<std.bytes.Bytes>(),
+        s_cur: std.bytes.Bytes.new(),
+        s_total: 0,
+        tok: Vec.new<u8>(),
+        mat_vals: Vec.new<bj.value.Val>(),
+        ev_vals: Vec.new<bj.value.Val>(),
+        line_marks: Vec.new<u64>(),
+        line_head: 0,
+        line_visible: 0,
+        tr_chunk_start: 0,
+        tr_chunk_count: 0,
+        tr_pos: 0,
+        line_ce: Vec.new<u64>(),
+        line_ce_head: 0,
+        cache_ready: false,
+        cache_pin: bj.value.HeapMark {
+            str_bytes: 0, str_meta: 0, array_nodes: 0, array_backings: 0,
+            array_vals: 0, array_grow: 0, array_chunks: 0, array_dirs: 0,
+            obj_nodes: 0, obj_entries: 0, obj_chunks: 0, obj_dirs: 0,
+            obj_index: 0, dec_meta: 0, dec_words: 0, dec_raw: 0,
+        },
+        cache_sentinel: bj.value.Val.Null,
+        root_val: bj.value.Val.Null,
+        k_off: Vec.new<u64>(),
+        k_len: Vec.new<u64>(),
+        k_val: Vec.new<bj.value.Val>(),
+        k_bytes: Vec.new<u8>(),
+        k_count: 0,
+        k_used: 0,
+        k_ht: Vec.new<u32>(),
+    }
+}
+
+/// Drops large parser-owned buffers after fallback/close.
+@overflow(wrap)
+pub fn StreamFast.release(mut st: StreamFast) {
+    if st.path_bytes.cap() > 65536 {
+        let _ = std.mem.replace(mut st.path_bytes, Vec.new<u8>())
+    }
+    let _ = std.mem.replace(mut st.tok, Vec.new<u8>())
+    let _ = std.mem.replace(mut st.s_chunks, Vec.new<std.bytes.Bytes>())
+    let _ = std.mem.replace(mut st.s_cur, std.bytes.Bytes.new())
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_path_depth(st: StreamFast) -> u64 {
+    st.p_kind.len()
+}
+
+priv fn sf_path_push(mut st: StreamFast, kind: u8, num: u64) {
+    st.p_kind.push(kind)
+    st.p_num.push(num)
+    st.p_off.push(0)
+    st.p_len.push(0)
+    st.p_base.push(st.path_bytes.len())
+    st.p_kval.push(SF_K_NONE)
+}
+
+@overflow(wrap)
+priv fn sf_path_pop(mut st: StreamFast) {
+    let n = st.p_kind.len()
+    if n == 0 {
+        return
+    }
+    let i = n - 1
+    let base = st.p_base[i]
+    st.path_bytes.truncate(base)
+    st.p_kind.truncate(i)
+    st.p_num.truncate(i)
+    st.p_off.truncate(i)
+    st.p_len.truncate(i)
+    st.p_base.truncate(i)
+    st.p_kval.truncate(i)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_path_top_kind(st: StreamFast) -> u8 {
+    let n = st.p_kind.len()
+    if n == 0 {
+        return SF_PK_NULL
+    }
+    st.p_kind[n - 1]
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_top_is_index(st: StreamFast) -> bool {
+    sf_path_top_kind(st) == SF_PK_INDEX
+}
+
+@overflow(wrap)
+priv fn sf_clear_top_to_null(mut st: StreamFast) {
+    let n = st.p_kind.len()
+    if n == 0 {
+        return
+    }
+    let i = n - 1
+    let base = st.p_base[i]
+    st.path_bytes.truncate(base)
+    st.p_kind[i] = SF_PK_NULL
+    st.p_num[i] = 0
+    st.p_off[i] = 0
+    st.p_len[i] = 0
+    st.p_kval[i] = SF_K_NONE
+}
+
+@overflow(wrap)
+priv fn sf_advance_index(mut st: StreamFast) {
+    let n = st.p_kind.len()
+    if n == 0 {
+        return
+    }
+    let i = n - 1
+    let old = st.p_num[i]
+    let base = st.p_base[i]
+    st.path_bytes.truncate(base)
+    st.p_kind[i] = SF_PK_INDEX
+    st.p_num[i] = old + 1
+    st.p_off[i] = 0
+    st.p_len[i] = 0
+    st.p_kval[i] = SF_K_NONE
+}
+
+@overflow(wrap)
+priv fn sf_set_top_key(mut st: StreamFast, off: u64, len: u64) {
+    let n = st.p_kind.len()
+    if n == 0 {
+        return
+    }
+    let i = n - 1
+    st.p_kind[i] = SF_PK_KEY
+    st.p_off[i] = off
+    st.p_len[i] = len
+    st.p_base[i] = off
+    st.p_kval[i] = SF_K_NONE
+}
+

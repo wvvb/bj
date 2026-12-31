@@ -1,0 +1,196 @@
+namespace bj.cli.input
+
+/// Fast source read path for plain `--stream`: one source read per chunk
+/// instead of fgets 4091-byte framing. File switching, preload/resume, and
+/// read-error timing mirror `read_more`.
+@overflow(wrap)
+priv fn fast_read_more(mut s: InputState) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    if s.src_kind == SRC_NONE || s.src_eof || s.src_error {
+        if s.src_kind != SRC_NONE && s.src_error {
+            s.errors.push("jq: error: ${s.src_err_msg}")
+        }
+        if s.src_kind != SRC_NONE {
+            close_source(mut s)
+        }
+        if s.implicit_stdin && s.files.len() == 0 {
+            s.implicit_stdin = false
+            s.files.push("-")
+        }
+        if s.curr_file < s.files.len() {
+            let f = s.files.get_cloned(s.curr_file) ?? ""
+            s.curr_file += 1
+            s.has_current_filename = true
+            s.current_filename_value = f.clone()
+            s.current_line_value = 0
+            if f == "-" {
+                s.src_kind = SRC_STDIN
+                s.current_filename_value = "<stdin>"
+                s.src_eof = false
+                s.src_error = false
+                bj.json.StreamFast.line_begin_file(
+                    mut s.fast_stream,
+                    bj.json.Parser.position_offset(s.parser),
+                    s.current_line_value,
+                )
+            } else {
+                let opened = try std.sys.Fs.open(f, .Read)
+                match opened {
+                    .Ok(fd) => {
+                        s.src_fd = std.os.into_raw(move fd)
+                        s.src_kind = SRC_FILE
+                        s.src_eof = false
+                        s.src_error = false
+                        if s.resume_pending {
+                            s.resume_pending = false
+                            s.src_at_mode = true
+                            s.src_at_pos = s.resume_offset
+                            s.current_line_value = s.resume_current_line
+                        }
+                        bj.json.StreamFast.line_begin_file(
+                            mut s.fast_stream,
+                            bj.json.Parser.position_offset(s.parser),
+                            s.current_line_value,
+                        )
+                    }
+                    .Err(e) => {
+                        s.src_kind = SRC_NONE
+                        s.src_fd = -1
+                        s.failures += 1
+                        s.errors.push("jq: error: Could not open file ${f}: ${reason_of(e)}")
+                    }
+                }
+            }
+        }
+    }
+    s.chunk.clear()
+    if s.src_kind != SRC_NONE {
+        if src_avail(s) == 0 && !s.src_eof && !s.src_error {
+            src_compact(mut s)
+            let n = source_read_underlying(mut s)
+            if s.src_error {
+                s.failures += 1
+            } else if n == 0 {
+                s.src_eof = true
+            }
+        }
+        if !s.src_error && src_avail(s) > 0 {
+            let take = src_avail(s)
+            let start = s.src_pos
+            s.chunk.push_bytes(s.src_buf.view_of()[start..start + take])
+            s.src_pos = start + take
+            bj.json.StreamFast.line_feed(mut s.fast_stream, s.chunk.view_of())
+        }
+    }
+    s.curr_file == s.files.len() && s.src_kind == SRC_NONE
+}
+
+@overflow(wrap)
+priv fn push_back_source(mut s: InputState, rem: std.bytes.Bytes) {
+    if rem.len() == 0 {
+        return
+    }
+    let avail = src_avail(s)
+    let nb = std.bytes.Bytes.with_capacity(rem.len() + avail)
+    nb.push_bytes(rem.view_of())
+    if avail > 0 {
+        nb.push_bytes(s.src_buf.view_of()[s.src_pos..s.src_pos + avail])
+    }
+    s.src_buf = nb
+    s.src_pos = 0
+    // Pushed-back bytes belong to the current file; let the canonical reader
+    // drain them before observing EOF again.
+    if s.src_eof {
+        s.src_eof = false
+    }
+}
+
+priv fn next_json_stream_fast(
+    mut s: InputState,
+    mut h: bj.value.Heap,
+) -> InputOutcome needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio, std.sys.Fs } {
+    let running = true
+    while running {
+        if bj.json.Parser.remaining(s.parser) == 0 && !s.parser_finished {
+            let is_last = fast_read_more(mut s)
+            if s.chunk.len() > 0 {
+                bj.json.Parser.feed(mut s.parser, s.chunk.view_of())
+            }
+            if is_last && !s.parser_finished {
+                s.parser_finished = true
+                bj.json.Parser.finish(mut s.parser)
+            }
+        }
+        match bj.json.StreamFast.next(mut s.fast_stream, mut s.parser, mut h) {
+            .Value(v) => {
+                if s.config.slurp {
+                    bj.value.ArrayBuilder.push(mut s.slurp_builders[0], v)
+                } else {
+                    s.current_line_value = bj.json.StreamFast.line_visible(
+                        mut s.fast_stream,
+                        bj.json.Parser.position_offset(s.parser),
+                    )
+                    return .Value(v)
+                }
+            }
+            .NeedMore => {
+                s.current_line_value = bj.json.StreamFast.line_visible(
+                    mut s.fast_stream,
+                    bj.json.Parser.position_offset(s.parser),
+                )
+            }
+            .Eof => {
+                s.current_line_value = bj.json.StreamFast.line_visible(
+                    mut s.fast_stream,
+                    bj.json.Parser.position_offset(s.parser),
+                )
+                if s.config.slurp {
+                    s.all_done = true
+                    let b = s.slurp_builders.try_pop() ?? bj.value.ArrayBuilder.new()
+                    let arr = bj.value.array_finish(mut h, b)
+                    return .Value(arr)
+                }
+                s.all_done = true
+                return .Eof
+            }
+            .Fallback => {
+                s.fast_active = false
+                let at = bj.json.Parser.position_offset(s.parser)
+                let file_eof = s.parser_finished || s.src_eof || s.src_error
+                let b = bj.json.StreamFast.line_chunk_end_for(
+                    mut s.fast_stream, at, file_eof,
+                )
+                let chunk_end = b
+                let fb_running = b == 0
+                while fb_running {
+                    // Need more source bytes to finish the logical jq chunk
+                    // containing `at`; this only reads from the current file.
+                    let _ = fast_read_more(mut s)
+                    if s.chunk.len() > 0 {
+                        bj.json.Parser.feed(mut s.parser, s.chunk.view_of())
+                    }
+                    let eof_now = s.parser_finished || s.src_eof || s.src_error
+                    let b2 = bj.json.StreamFast.line_chunk_end_for(
+                        mut s.fast_stream, at, eof_now,
+                    )
+                    if b2 != 0 {
+                        chunk_end = b2
+                        fb_running = false
+                    } else if eof_now {
+                        chunk_end = at
+                        fb_running = false
+                    }
+                }
+                let keep = if chunk_end > at { chunk_end - at } else { 0 }
+                let rem = bj.json.stream_fast_split_input(mut s.parser, keep)
+                push_back_source(mut s, rem)
+                s.current_line_value = bj.json.StreamFast.line_visible_for_fallback(
+                    mut s.fast_stream,
+                    at,
+                )
+                bj.json.StreamFast.release(mut s.fast_stream)
+                return next_json(mut s, mut h)
+            }
+        }
+    }
+    .Eof
+}

@@ -1,0 +1,143 @@
+namespace bj.json
+
+// ---------------------------------------------------------------------------
+// Fast streaming scanner entry point
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_value_context_ok(st: StreamFast) -> bool {
+    if st.have_next || st.key_pending || st.last_seen == SF_LS_VALUE {
+        return false
+    }
+    if st.p_kind.len() == 0 {
+        return st.last_seen == SF_LS_NONE
+    }
+    let top = sf_path_top_kind(st)
+    if st.last_seen == SF_LS_COLON {
+        return top == SF_PK_KEY
+    }
+    if st.last_seen == SF_LS_OPEN_ARRAY || st.last_seen == SF_LS_COMMA {
+        return top == SF_PK_INDEX
+    }
+    false
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_open_context_ok(st: StreamFast) -> bool {
+    if st.have_next || st.key_pending {
+        return false
+    }
+    if st.last_seen == SF_LS_NONE || st.last_seen == SF_LS_OPEN_ARRAY ||
+        st.last_seen == SF_LS_COLON {
+        return true
+    }
+    st.last_seen == SF_LS_COMMA && sf_top_is_index(st)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_key_context_ok(st: StreamFast) -> bool {
+    if st.have_next || st.key_pending || st.p_kind.len() == 0 {
+        return false
+    }
+    if sf_path_top_kind(st) != SF_PK_NULL {
+        return false
+    }
+    st.last_seen == SF_LS_OPEN_OBJECT || st.last_seen == SF_LS_COMMA
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_commit(mut p: Parser, pos: u64, line: u64, column: u64, offset: u64) {
+    p.head = pos
+    p.line = line
+    p.column = column
+    p.offset = offset
+}
+
+/// Handles a completed token followed by `term`. The cursor is positioned
+/// immediately before `term` (after all token bytes).
+@overflow(wrap)
+priv fn sf_handle_token(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    tok: [u8],
+    term: u8,
+    term_pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SfStep {
+    let root = st.p_kind.len() == 0
+    let ws = is_json_ws(term)
+    let valid = false
+    if root {
+        valid = ws
+    } else if ws {
+        valid = true
+    } else if term == ',' {
+        let tk = sf_path_top_kind(st)
+        valid = tk == SF_PK_INDEX || tk == SF_PK_KEY
+    } else if term == ']' {
+        valid = sf_path_top_kind(st) == SF_PK_INDEX
+    } else if term == '}' {
+        valid = sf_path_top_kind(st) == SF_PK_KEY
+    }
+    if !valid {
+        sf_fallback_base(mut st, mut p, mut h, term_pos, line, column, offset)
+        p.token.push_bytes(tok)
+        return sf_step_fb(term_pos, line, column, offset)
+    }
+    sf_cache_touch(mut st, mut h)
+    let ft = fast_parse_literal(mut h, tok, 0, tok.len())
+    if ft.end == 0 || ft.end != tok.len() {
+        // No heap allocation happened on failure; hand token to canonical.
+        sf_fallback_base(mut st, mut p, mut h, term_pos, line, column, offset)
+        p.token.push_bytes(tok)
+        return sf_step_fb(term_pos, line, column, offset)
+    }
+    let v = ft.val
+    let line2 = if term == '\n' { line + 1 } else { line }
+    let col2 = if term == '\n' { 0u64 } else { column + 1 }
+    let off2 = offset + 1
+    if root {
+        let pv = sf_materialize_path(mut st, mut h)
+        let ev = sf_emit_path_val(mut st, mut h, pv, v)
+        st.have_next = false
+        st.next_val = bj.value.Val.Null
+        st.last_seen = SF_LS_NONE
+        return sf_step_val(ev, term_pos + 1, line2, col2, off2)
+    }
+    st.have_next = true
+    st.next_val = v
+    st.last_seen = SF_LS_VALUE
+    if ws {
+        return sf_step_cont(term_pos + 1, line2, col2, off2)
+    }
+    if term == ',' {
+        let pv = sf_materialize_path(mut st, mut h)
+        let ev = sf_emit_path_val(mut st, mut h, pv, v)
+        st.have_next = false
+        st.next_val = bj.value.Val.Null
+        if sf_top_is_index(st) {
+            sf_advance_index(mut st)
+        } else {
+            sf_clear_top_to_null(mut st)
+        }
+        st.last_seen = SF_LS_COMMA
+        return sf_step_val(ev, term_pos + 1, line2, col2, off2)
+    }
+    let pv = sf_materialize_path(mut st, mut h)
+    let ev = sf_emit_path_val(mut st, mut h, pv, v)
+    st.have_next = false
+    st.next_val = bj.value.Val.Null
+    st.pend = if term == ']' {
+        SF_PEND_CLOSE_ARRAY
+    } else {
+        SF_PEND_CLOSE_OBJECT
+    }
+    sf_step_val(ev, term_pos + 1, line2, col2, off2)
+}

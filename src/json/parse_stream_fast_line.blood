@@ -1,0 +1,120 @@
+namespace bj.json
+
+// ---------------------------------------------------------------------------
+// jq util.c fgets-chunk line/end tracker (for input_line_number + fallback)
+// ---------------------------------------------------------------------------
+//
+// jq reads input in 4091-byte or through-newline chunks and increments
+// current_line for each chunk containing a newline. The fast input path feeds
+// much larger chunks, so we track the same logical chunk boundaries behind
+// the parser: newline chunks give visibility marks for input_line_number and
+// every chunk end lets fallback hand canonical Parser exactly one logical
+// chunk (plus source pushback) so PARSE_RECOVER discards only its remainder.
+
+@overflow(wrap)
+pub fn StreamFast.line_begin_file(
+    mut st: StreamFast,
+    base_abs: u64,
+    start_line: u64,
+) {
+    st.line_marks.clear()
+    st.line_head = 0
+    st.line_ce.clear()
+    st.line_ce_head = 0
+    st.line_visible = start_line
+    st.tr_chunk_start = base_abs
+    st.tr_chunk_count = 0
+    st.tr_pos = base_abs
+}
+
+@overflow(wrap)
+pub fn StreamFast.line_feed(mut st: StreamFast, bytes: [u8]) {
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let remain = 4091 - st.tr_chunk_count
+        let scan_end = if i + remain < n { i + remain } else { n }
+        let nl = std.bytes.find_byte(bytes, i, scan_end, '\n')
+        if nl < scan_end {
+            let take = nl - i + 1
+            i = nl + 1
+            st.tr_pos += take
+            st.tr_chunk_count += take
+            st.line_marks.push(st.tr_chunk_start)
+            st.line_ce.push(st.tr_pos)
+            st.tr_chunk_start = st.tr_pos
+            st.tr_chunk_count = 0
+        } else {
+            let take = scan_end - i
+            i = scan_end
+            st.tr_pos += take
+            st.tr_chunk_count += take
+            if st.tr_chunk_count == 4091 {
+                st.line_ce.push(st.tr_pos)
+                st.tr_chunk_start = st.tr_pos
+                st.tr_chunk_count = 0
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn StreamFast.line_visible(mut st: StreamFast, consumed: u64) -> u64 {
+    while st.line_head < st.line_marks.len() &&
+        st.line_marks[st.line_head] < consumed {
+        st.line_visible += 1
+        st.line_head += 1
+    }
+    if st.line_head == st.line_marks.len() && st.line_head > 0 {
+        st.line_marks.clear()
+        st.line_head = 0
+    }
+    while st.line_ce_head < st.line_ce.len() &&
+        st.line_ce[st.line_ce_head] <= consumed {
+        st.line_ce_head += 1
+    }
+    if st.line_ce_head == st.line_ce.len() && st.line_ce_head > 0 {
+        st.line_ce.clear()
+        st.line_ce_head = 0
+    }
+    st.line_visible
+}
+
+@overflow(wrap)
+pub fn StreamFast.line_visible_for_fallback(mut st: StreamFast, at: u64) -> u64 {
+    while st.line_head < st.line_marks.len() &&
+        st.line_marks[st.line_head] <= at {
+        st.line_visible += 1
+        st.line_head += 1
+    }
+    if st.line_head == st.line_marks.len() && st.line_head > 0 {
+        st.line_marks.clear()
+        st.line_head = 0
+    }
+    st.line_visible
+}
+
+/// End offset of the logical jq input chunk containing byte offset `at`, or 0
+/// if the chunk has not ended in the bytes fed so far and the file is not at
+/// EOF. When `file_eof` is true a trailing partial chunk ends at `tr_pos`.
+@overflow(wrap)
+pub fn StreamFast.line_chunk_end_for(
+    mut st: StreamFast,
+    at: u64,
+    file_eof: bool,
+) -> u64 {
+    while st.line_ce_head < st.line_ce.len() &&
+        st.line_ce[st.line_ce_head] <= at {
+        st.line_ce_head += 1
+    }
+    if st.line_ce_head < st.line_ce.len() {
+        return st.line_ce[st.line_ce_head]
+    }
+    if file_eof {
+        if st.tr_pos > at {
+            return st.tr_pos
+        }
+        return at
+    }
+    0
+}

@@ -1,0 +1,401 @@
+namespace bj.json
+
+@derive(Copy)
+priv struct SfStep {
+    kind: u8, // 0 continue, 1 value, 2 fallback
+    val: bj.value.Val,
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+}
+
+priv fn sf_step_cont(pos: u64, line: u64, col: u64, off: u64) -> SfStep {
+    SfStep { kind: 0, val: bj.value.Val.Null, pos, line, column: col, offset: off }
+}
+
+priv fn sf_step_val(v: bj.value.Val, pos: u64, line: u64, col: u64, off: u64) -> SfStep {
+    SfStep { kind: 1, val: v, pos, line, column: col, offset: off }
+}
+
+priv fn sf_step_fb(pos: u64, line: u64, col: u64, off: u64) -> SfStep {
+    SfStep { kind: 2, val: bj.value.Val.Null, pos, line, column: col, offset: off }
+}
+
+@overflow(wrap)
+priv fn sf_sanitize_path_tail(mut st: StreamFast, start: u64, ascii_only: bool) {
+    if ascii_only {
+        return
+    }
+    let view = st.path_bytes.view_of()
+    if bj.value.utf8.is_valid(view[start..]) {
+        return
+    }
+    let bad = Vec.new<u8>()
+    bad.push_bytes(view[start..])
+    st.path_bytes.truncate(start)
+    bj.value.utf8.sanitize_into(bad.view_of(), mut st.path_bytes)
+}
+
+/// Starts a key string at the opening quote `pos`.
+@overflow(wrap)
+priv fn sf_start_key(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SfStep {
+    let len = data.len()
+    let content = pos + 1
+    st.str_start = st.path_bytes.len()
+    st.str_ascii = true
+    st.mode = SF_MODE_KEY_STR
+    let scan = scan_str_stop(data, content, len)
+    let hit = scan.stop
+    if scan.non_ascii {
+        st.str_ascii = false
+    }
+    let n = hit - content
+    let q1_off = offset + 1 + n
+    let q1_col = column + 1 + n
+    if hit >= len {
+        if len > content {
+            st.path_bytes.push_bytes(data[content..len])
+        }
+        return sf_step_cont(len, line, q1_col, q1_off)
+    }
+    if data[hit] == '"' {
+        if hit > content {
+            st.path_bytes.push_bytes(data[content..hit])
+        }
+        sf_sanitize_path_tail(mut st, st.str_start, st.str_ascii)
+        st.key_off = st.str_start
+        st.key_len = st.path_bytes.len() - st.str_start
+        st.key_pending = true
+        st.last_seen = SF_LS_VALUE
+        st.mode = SF_MODE_NORMAL
+        return sf_step_cont(hit + 1, line, q1_col + 1, q1_off + 1)
+    }
+    // Backslash or control: hand the prefix to the canonical parser.
+    sf_fallback_base(mut st, mut p, mut h, hit, line, q1_col, q1_off)
+    if st.path_bytes.len() > st.str_start {
+        p.token.push_bytes(st.path_bytes.view_of()[st.str_start..])
+    }
+    if hit > content {
+        p.token.push_bytes(data[content..hit])
+    }
+    p.in_string = true
+    st.mode = SF_MODE_NORMAL
+    sf_step_fb(hit, line, q1_col, q1_off)
+}
+
+/// Continues a key string whose opening quote/prefix was consumed earlier.
+@overflow(wrap)
+priv fn sf_continue_key(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SfStep {
+    let len = data.len()
+    let scan = scan_str_stop(data, pos, len)
+    let hit = scan.stop
+    if scan.non_ascii {
+        st.str_ascii = false
+    }
+    let n = hit - pos
+    let off2 = offset + n
+    let col2 = column + n
+    if hit >= len {
+        if len > pos {
+            st.path_bytes.push_bytes(data[pos..len])
+        }
+        return sf_step_cont(len, line, col2, off2)
+    }
+    if data[hit] == '"' {
+        if hit > pos {
+            st.path_bytes.push_bytes(data[pos..hit])
+        }
+        sf_sanitize_path_tail(mut st, st.str_start, st.str_ascii)
+        st.key_off = st.str_start
+        st.key_len = st.path_bytes.len() - st.str_start
+        st.key_pending = true
+        st.last_seen = SF_LS_VALUE
+        st.mode = SF_MODE_NORMAL
+        return sf_step_cont(hit + 1, line, col2 + 1, off2 + 1)
+    }
+    sf_fallback_base(mut st, mut p, mut h, hit, line, col2, off2)
+    p.token.push_bytes(st.path_bytes.view_of()[st.str_start..])
+    if hit > pos {
+        p.token.push_bytes(data[pos..hit])
+    }
+    p.in_string = true
+    st.mode = SF_MODE_NORMAL
+    sf_step_fb(hit, line, col2, off2)
+}
+
+/// Accepts a completed value string: root values emit immediately, nested
+/// values stay pending until the next delimiter byte.
+@overflow(wrap)
+priv fn sf_value_string_done(
+    mut st: StreamFast,
+    mut h: bj.value.Heap,
+    v: bj.value.Val,
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SfStep {
+    if sf_path_depth(st) == 0 {
+        let pv = sf_materialize_path(mut st, mut h)
+        let ev = sf_emit_path_val(mut st, mut h, pv, v)
+        st.have_next = false
+        st.next_val = bj.value.Val.Null
+        st.last_seen = SF_LS_NONE
+        return sf_step_val(ev, pos, line, column, offset)
+    }
+    st.have_next = true
+    st.next_val = v
+    st.last_seen = SF_LS_VALUE
+    sf_step_cont(pos, line, column, offset)
+}
+
+/// Starts a value string at the opening quote `pos`.
+@overflow(wrap)
+priv fn sf_start_value(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SfStep {
+    sf_cache_touch(mut st, mut h)
+    let len = data.len()
+    let content = pos + 1
+    let scan = scan_str_stop(data, content, len)
+    let hit = scan.stop
+    let n = hit - content
+    let off2 = offset + 1 + n
+    let col2 = column + 1 + n
+    if hit < len && data[hit] == '"' {
+        let v = if !scan.non_ascii {
+            bj.value.string_from_valid_utf8(mut h, data[content..hit])
+        } else {
+            bj.value.string_from_bytes(mut h, data[content..hit])
+        }
+        return sf_value_string_done(mut st, mut h, v, hit + 1, line, col2 + 1, off2 + 1)
+    }
+    if hit < len {
+        sf_fallback_base(mut st, mut p, mut h, hit, line, col2, off2)
+        p.token.push_bytes(data[content..hit])
+        p.in_string = true
+        return sf_step_fb(hit, line, col2, off2)
+    }
+    st.str_off = bj.value.string_raw_start(h)
+    st.str_chunked = false
+    st.str_ascii = !scan.non_ascii
+    if len > content {
+        sf_string_append(mut st, mut h, data[content..len])
+    }
+    st.mode = SF_MODE_VALUE_STR
+    sf_step_cont(len, line, col2, off2)
+}
+
+/// Continues a value string accumulated directly in the heap string arena.
+@overflow(wrap)
+priv fn sf_continue_value(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SfStep {
+    let len = data.len()
+    let scan = scan_str_stop(data, pos, len)
+    let hit = scan.stop
+    if scan.non_ascii {
+        st.str_ascii = false
+    }
+    let n = hit - pos
+    let off2 = offset + n
+    let col2 = column + n
+    if hit >= len {
+        if len > pos {
+            sf_string_append(mut st, mut h, data[pos..len])
+        }
+        return sf_step_cont(len, line, col2, off2)
+    }
+    if data[hit] == '"' {
+        if hit > pos {
+            sf_string_append(mut st, mut h, data[pos..hit])
+        }
+        let v = if st.str_chunked {
+            sf_string_finish_chunked(mut st, mut h)
+        } else {
+            bj.value.string_raw_finish(mut h, st.str_off, st.str_ascii)
+        }
+        st.mode = SF_MODE_NORMAL
+        return sf_value_string_done(mut st, mut h, v, hit + 1, line, col2 + 1, off2 + 1)
+    }
+    sf_fallback_base(mut st, mut p, mut h, hit, line, col2, off2)
+    sf_string_take_prefix(mut st, mut p, mut h, data[pos..hit])
+    p.in_string = true
+    st.mode = SF_MODE_NORMAL
+    sf_step_fb(hit, line, col2, off2)
+}
+
+// ---------------------------------------------------------------------------
+// Large value-string accumulation: sparse segment -> single heap copy
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sf_chunks_release(mut st: StreamFast) {
+    let _ = std.mem.replace(mut st.s_chunks, Vec.new<std.bytes.Bytes>())
+    let _ = std.mem.replace(mut st.s_cur, std.bytes.Bytes.new())
+    st.s_total = 0
+    st.str_chunked = false
+}
+
+@overflow(wrap)
+priv fn sf_seg_append(mut st: StreamFast, bytes: [u8]) {
+    if bytes.len() == 0 {
+        return
+    }
+    let cap = st.s_cur.cap()
+    if st.s_cur.len() + bytes.len() <= cap {
+        st.s_cur.push_bytes(bytes)
+        st.s_total += bytes.len()
+        return
+    }
+    // String exceeded one large segment: spill this segment into the list and
+    // start a new one. (Only very large >64 MiB strings take this path.)
+    let old = std.mem.replace(mut st.s_cur, std.bytes.Bytes.new())
+    st.s_chunks.push(old)
+    st.s_cur = std.bytes.Bytes.with_capacity(SF_STR_SEGMENT)
+    let cap2 = st.s_cur.cap()
+    if st.s_cur.len() + bytes.len() <= cap2 {
+        st.s_cur.push_bytes(bytes)
+        st.s_total += bytes.len()
+        return
+    }
+    let take = cap2
+    st.s_cur.push_bytes(bytes[0..take])
+    st.s_total += take
+    sf_seg_append(mut st, bytes[take..])
+}
+
+/// Appends raw value-string bytes. Small strings go straight to the heap
+/// string arena; once a string crosses SF_STR_DIRECT_LIMIT it switches to a
+/// large sparse segment so the final heap copy is a single exact allocation
+/// instead of crossing arena growth cliffs.
+@overflow(wrap)
+priv fn sf_string_append(mut st: StreamFast, mut h: bj.value.Heap, bytes: [u8]) {
+    if bytes.len() == 0 {
+        return
+    }
+    if st.str_chunked {
+        sf_seg_append(mut st, bytes)
+        return
+    }
+    let raw_len = bj.value.string_raw_view(h, st.str_off).len()
+    if raw_len + bytes.len() <= SF_STR_DIRECT_LIMIT {
+        bj.value.string_raw_append(mut h, bytes)
+        return
+    }
+    if st.s_chunks.len() > 0 || st.s_cur.len() > 0 {
+        sf_chunks_release(mut st)
+    }
+    st.s_cur = std.bytes.Bytes.with_capacity(SF_STR_SEGMENT)
+    st.s_total = 0
+    let raw = bj.value.string_raw_view(h, st.str_off)
+    if raw.len() > 0 {
+        sf_seg_append(mut st, raw)
+    }
+    bj.value.string_raw_truncate(mut h, st.str_off)
+    st.str_chunked = true
+    sf_seg_append(mut st, bytes)
+}
+
+@overflow(wrap)
+priv fn sf_string_take_prefix(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    extra: [u8],
+) {
+    if st.str_chunked {
+        let i: u64 = 0
+        while i < st.s_chunks.len() {
+            p.token.push_bytes(st.s_chunks[i].view_of())
+            i += 1
+        }
+        if st.s_cur.len() > 0 {
+            p.token.push_bytes(st.s_cur.view_of())
+        }
+        sf_chunks_release(mut st)
+    } else {
+        p.token.push_bytes(bj.value.string_raw_view(h, st.str_off))
+        bj.value.string_raw_truncate(mut h, st.str_off)
+    }
+    if extra.len() > 0 {
+        p.token.push_bytes(extra)
+    }
+}
+
+@overflow(wrap)
+priv fn sf_string_finish_chunked(
+    mut st: StreamFast,
+    mut h: bj.value.Heap,
+) -> bj.value.Val {
+    if st.s_chunks.len() == 0 {
+        // Common huge-string case: one segment, no concatenation copy.
+        let v = if st.str_ascii {
+            bj.value.string_from_valid_utf8(mut h, st.s_cur.view_of())
+        } else {
+            bj.value.string_from_bytes(mut h, st.s_cur.view_of())
+        }
+        sf_chunks_release(mut st)
+        return v
+    }
+    let contig = sf_string_build_contig(mut st)
+    if st.str_ascii {
+        bj.value.string_from_valid_utf8(mut h, contig.view_of())
+    } else {
+        bj.value.string_from_bytes(mut h, contig.view_of())
+    }
+}
+
+/// Multi-segment fallback (>64 MiB strings): concatenate into one exact buffer.
+@overflow(wrap)
+priv fn sf_string_build_contig(mut st: StreamFast) -> std.bytes.Bytes {
+    if st.s_cur.len() > 0 {
+        let old = std.mem.replace(mut st.s_cur, std.bytes.Bytes.new())
+        st.s_chunks.push(old)
+    }
+    let total = st.s_total
+    let contig = std.bytes.Bytes.with_capacity(total)
+    let i: u64 = 0
+    while i < st.s_chunks.len() {
+        contig.push_bytes(st.s_chunks[i].view_of())
+        i += 1
+    }
+    let _old_chunks = std.mem.replace(mut st.s_chunks, Vec.new<std.bytes.Bytes>())
+    let _old_cur = std.mem.replace(mut st.s_cur, std.bytes.Bytes.new())
+    st.s_total = 0
+    st.str_chunked = false
+    contig
+}
