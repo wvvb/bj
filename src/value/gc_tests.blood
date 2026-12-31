@@ -195,3 +195,43 @@ test "compact_ephemeral reclaims large garbage and keeps live values" {
         let pin = Heap.pin(mut h)
         let base_len = Heap.byte_len(h)
 
+        let live_s = string_from_str(mut h, "live-string")
+        let live_a = array_from_slice(mut h, [num(11.0), live_s, num(22.0)])
+        let live_o = object_set(
+            mut h,
+            object_new(mut h),
+            string_from_str(mut h, "live"),
+            live_a,
+        )?
+        // Huge unreachable garbage: strings, arrays, objects.
+        let gi: u64 = 0
+        while gi < 2500 {
+            let gs = string_from_str(mut h, "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            let ga = array_from_slice(mut h, [gs, num(gi.to_f64())])
+            let _go = object_set(
+                mut h,
+                object_new(mut h),
+                string_from_str(mut h, "g"),
+                ga,
+            )?
+            gi += 1
+        }
+        let before_len = Heap.byte_len(h)
+        let before_ep = Heap.ephemeral_bytes(h)
+        assert before_ep == before_len - base_len
+        let roots = Vec.new<Val>()
+        roots.push(live_s)
+        roots.push(live_a)
+        roots.push(live_o)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let after_len = Heap.byte_len(h)
+        assert after_len < before_len / 8u64
+        assert after_len == base_len + Heap.ephemeral_bytes(h)
+        assert Heap.byte_cap(h) >= after_len
+        assert gc_str(h, out[0]) == "live-string"
+        assert gc_str(h, array_get(h, out[1], 1) ?? Val.Null) == "live-string"
+        assert gc_arr_get_num(h, out[1], 2) == 22.0
+        let out_key = object_key_at(h, out[2], 0) ?? Val.Null
+        assert gc_str(h, out_key) == "live"
+        let out_live = object_get(h, out[2], out_key) ?? Val.Null
+        assert gc_arr_get_num(h, out_live, 0) == 11.0
