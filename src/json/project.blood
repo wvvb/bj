@@ -517,6 +517,13 @@ priv fn skip_ws_count(data: [u8], mut pos: u64, mut nl: u64) {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn skip_ws_pos(data: [u8], mut pos: u64) {
+    let end = data.len()
+    if pos < end && data[pos] <= 0x20u8 {
+        pos = skip_ws_slow(data, pos).pos
+    }
 }
 
 priv fn hex_val(c: u8) -> i32 {
@@ -602,6 +609,38 @@ priv fn scan_escape(data: [u8], pos: u64, end: u64) -> EscScan {
     EscScan { kind: .Ok, next: h.next }
 }
 
+/// Slow path for strings containing escapes: validates escape/surrogate pairs
+/// and resumes scalar scanning after each escape. Cold because escaped strings
+/// are rare and unselected strings still only need stop-byte validation.
+@cold
+@overflow(wrap)
+priv fn scan_json_string_escaped(data: [u8], first_stop: u64) -> u64 {
+    let d = data
+    let end = d.len()
+    let i = first_stop
+    while true {
+        let c = d[i]
+        if c == '"' {
+            return i + 1u64
+        }
+        if c < 0x20 {
+            return SCAN_BAD
+        }
+        let er = scan_escape(d, i + 1, end)
+        if er.kind != .Ok {
+            if er.kind == .NeedMore {
+                return SCAN_NEEDMORE
+            }
+            return SCAN_BAD
+        }
+        i = er.next
+        let backslash = false
+        while i < end {
+            let b = d[i]
+            if b == '"' {
+                return i + 1u64
+            }
+            if b < 0x20 {
 /// Validates a complete JSON string starting at `pos` (which must be `"`).
 /// Raw bytes >= 0x80 are allowed (jq accepts and sanitizes only when
 /// materializing); raw controls < 0x20 are rejected. `\uXXXX` validates hex
