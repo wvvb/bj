@@ -1229,3 +1229,40 @@ pub fn eval_program(
         .Busy => api_fail_eval(STATUS_BUSY, "libbj: busy\n"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Incremental sessions
+// ---------------------------------------------------------------------------
+
+priv struct Session {
+    program: u64
+    engine: Engine
+}
+
+priv fn make_session(
+    program: u64,
+    ps: ProgramState,
+    opts: ResolvedOptions,
+) -> Session needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+} {
+    let e = engine_new(ps, opts)
+    if e.opts.null_input {
+        update_io_input(mut e)
+        let pr = process_document(mut e, ps.compiled, bj.value.Val.Null)
+        e.ret = pr
+        if pr <= 0 && pr != JQ_OK_NO_OUTPUT {
+            e.last_result = if pr != JQ_OK_NULL_KIND { 1 } else { 0 }
+        }
+        e.done = true
+        if !e.halted {
+            bj.value.Heap.reset_to(mut e.heap, e.mark)
+        }
+    }
+    Session { program: program, engine: e }
+}
+
+pub fn session_new(program: u64, opts: bj_eval_options) -> SessionNewOutcome needs {
