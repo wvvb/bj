@@ -1107,43 +1107,60 @@ priv enum RegexEntry {
     Sub3,
 }
 
-@derive(Copy)
-priv struct ScanOut {
-    expr: u32,
-    optional: bool,
-    each_seen: bool,
-    each_opt: bool,
-    x_seen: bool,
+priv fn func_sub_len(p: bj.jq.bytecode.Program, fid: u64) -> u64 {
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.subfunctions.len(),
+        .None => 0,
+    }
 }
 
-@derive(Copy)
-priv struct ExprAt {
-    expr: u32,
-    next: u64,
-    optional: bool,
+priv fn sub_fn_at(p: bj.jq.bytecode.Program, fid: u64, idx: u64) -> Option<u64> {
+    let f = match p.funcs.get_view(fid) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if idx >= f.subfunctions.len() {
+        return .None
+    }
+    let child = f.subfunctions.get_cloned(idx) ?? return .None
+    if child >= p.funcs.len() {
+        return .None
+    }
+    .Some(child)
 }
 
-@derive(Copy)
-priv struct CollectorLayout {
-    body_start: u64,
-    body_end: u64,
-    exit_pc: u64,
-    after_pc: u64,
-    collect_var: u64,
+priv fn func_const_len(p: bj.jq.bytecode.Program, fid: u64) -> u64 {
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.constants.len(),
+        .None => 0,
+    }
 }
 
-priv struct IfLayout {
-    cond_kind: u8,
-    cond_imm: u64,
-    cond_start: u64,
-    cond_end: u64,
-    then_start: u64,
-    then_end: u64,
-    else_start: u64,
-    else_end: u64,
-    end_pc: u64,
+priv fn code_equals(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    expected: [u16],
+) -> bool {
+    if code_len(p, fid) != expected.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < expected.len() {
+        if code_at(p, fid, i) != expected[i] {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
+priv fn in_skip_index(i: u64, skip: [u64]) -> bool {
+    let k: u64 = 0
+    while k < skip.len() {
+        if skip[k] == i {
+            return true
+        }
+        k += 1
 priv fn collector_layout(
     p: bj.jq.bytecode.Program,
     fid: u64,
