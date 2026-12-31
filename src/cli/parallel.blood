@@ -1482,20 +1482,63 @@ priv fn framer_main(
                                                 let fl = bj.cli.framer.LineFramer.flags(st.raw_framer)
                                                 if st.sent_batches == 0 && fl.single_line_too_large {
                                                     framer_send_fallback(mut st, result_sink)
-                                spans.clear()
-                                let fl = bj.cli.framer.Framer.flags(framer)
-                                if st.sent_batches == 0
-                                    && (fl.fallback || fl.malformed || fl.incomplete_tail
-                                        || fl.single_doc_too_large) {
-                                    framer_send_fallback(result_sink)
-                                    running = false
-                                } else if !st.flush(work_sink, credit_rx, stop, false) {
-                                    running = false
+                                                    aborted = true
+                                                }
+                                            } else {
+                                                sspans.clear()
+                                                st.seq_framer.feed(got, base, mut sspans)
+                                                let sc = sspans.len()
+                                                let xi: u64 = 0
+                                                while xi < sc {
+                                                    st.add_simple_span(sspans[xi].start, sspans[xi].end)
+                                                    xi += 1
+                                                }
+                                                sspans.clear()
+                                                let fl = bj.cli.framer.SeqFramer.flags(st.seq_framer)
+                                                if st.sent_batches == 0
+                                                    && (fl.fallback || fl.single_doc_too_large) {
+                                                    framer_send_fallback(mut st, result_sink)
+                                                    aborted = true
+                                                }
+                                            }
+                                            if !aborted && !st.flush(work_sink, credit_rx, stop, false) {
+                                                aborted = true
+                                            }
+                                        }
+                                    }
+                                    .Err(e) => {
+                                        if st.sent_batches == 0 {
+                                            framer_send_fallback(mut st, result_sink)
+                                        } else {
+                                            let line = "jq: error: ${bj.cli.app.io_reason(e.kind)}"
+                                            framer_send_io_error(result_sink, credit_rx, stop, st.seq, line)
+                                        }
+                                        aborted = true
+                                    }
                                 }
                             }
                         }
-                        .Err(_) => {
-                            if st.sent_batches == 0 {
+                        match (try std.sys.Fs.close(move fd)) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                    }
+                }
+            } else {
+                // stdin source
+                if st.stdin_consumed_eof {
+                    // Duplicate "-" after stdin was already exhausted is a
+                    // zero-byte source in sequential jq.
+                } else if st.stdin_mode == STDIN_POLL {
+                    let running = true
+                    while running && !aborted {
+                        if stop.load(std.sync.Ordering.Relaxed) {
+                            aborted = true
+                            running = false
+                        } else {
+                            let w = poll_wait_ready(move st.poll, stop, false)
+                            st.poll = w.0
+                            let status = w.1
                                 framer_send_fallback(result_sink)
                                 running = false
                             } else {
