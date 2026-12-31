@@ -931,3 +931,23 @@ test "parallel multi-file errors, positions, context and fallback builtins" {
         longline.push_str("{\"a\":1}")
         let li: u64 = 0
         while li < 5000 {
+            longline.push_byte(' ')
+            li += 1
+        }
+        longline.push_str("{\"a\":2}\n{\"a\":3}\n")
+        pt_write_bytes("/long1.json", std.bytes.Bytes.into_vec(move longline))?
+        pt_write("/long2.json", "{\"a\":4}\n")?
+        let rl = pt_compare([
+            "-c", "[.a, input_filename, input_line_number]",
+            "/long1.json", "/long2.json",
+        ], 4)
+        assert rl.rc == 0
+
+        // Context builtins receive the snapshot and per-document filename/line.
+        let ctxprog = r#"[input_filename, input_line_number, env.BJ_MF, $ENV.BJ_MF, get_search_list, get_prog_origin, get_jq_origin]"#
+        let rctx = pt_compare([
+            "-c", ctxprog, "/p1.json", "/empty.json", "/p2.json",
+        ], 4)
+        assert rctx.rc == 0
+        assert rctx.err.len() == 0
+        assert rctx.out.len() > 0
