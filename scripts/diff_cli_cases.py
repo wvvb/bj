@@ -1,0 +1,274 @@
+"""Case loading and fixture materialization for the diff-cli harness."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+CASES_DIR = REPO_ROOT / "tests" / "cli" / "cases"
+FIXTURES_DIR = REPO_ROOT / "tests" / "cli" / "fixtures"
+
+DEFAULT_TIMEOUT_MS = 10_000
+ALLOWED_CASE_KEYS = {
+    "name",
+    "args",
+    "stdin",
+    "files",
+    "env",
+    "timeout_ms",
+    "check_only",
+    "skip",
+    "description",
+}
+
+
+class HarnessError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class FileSpec:
+    data: bytes
+    mode: int
+
+
+@dataclass(frozen=True)
+class Case:
+    category: str
+    name: str
+    args: tuple[str, ...]
+    stdin: bytes
+    files: dict[str, FileSpec]
+    env: dict[str, str | None]
+    timeout_ms: int | None
+    check_only: bool
+    skip_reason: str | None
+    description: str | None
+
+    @property
+    def test_id(self) -> str:
+        return f"{self.category}/{self.name}"
+
+def load_blob(spec: Any, where: str) -> bytes:
+    if isinstance(spec, str):
+        return spec.encode("utf-8")
+    if not isinstance(spec, dict):
+        raise HarnessError(f"{where}: content must be a string or object")
+    allowed = {"text", "base64", "fixture"}
+    extra = set(spec) - allowed
+    if extra:
+        raise HarnessError(f"{where}: unknown content field(s): {sorted(extra)}")
+    present = [key for key in allowed if key in spec]
+    if len(present) != 1:
+        raise HarnessError(f"{where}: specify exactly one of text/base64/fixture")
+    key = present[0]
+    value = spec[key]
+    if not isinstance(value, str):
+        raise HarnessError(f"{where}: {key} must be a string")
+    if key == "text":
+        return value.encode("utf-8")
+    if key == "base64":
+        try:
+            return base64.b64decode(value, validate=True)
+        except Exception as exc:  # binascii.Error is an Exception subclass
+            raise HarnessError(f"{where}: invalid base64: {exc}") from exc
+    fixture_path = (FIXTURES_DIR / value).resolve()
+    try:
+        fixture_path.relative_to(FIXTURES_DIR.resolve())
+    except ValueError as exc:
+        raise HarnessError(f"{where}: fixture path escapes fixtures/: {value}") from exc
+    if not fixture_path.is_file():
+        raise HarnessError(f"{where}: fixture not found: {value}")
+    return fixture_path.read_bytes()
+
+
+def parse_mode(value: Any, where: str) -> int:
+    if isinstance(value, bool):
+        raise HarnessError(f"{where}: mode must be an octal string like \"0644\"")
+    if isinstance(value, int):
+        mode = value
+    elif isinstance(value, str):
+        try:
+            mode = int(value, 8)
+        except ValueError as exc:
+            raise HarnessError(f"{where}: invalid octal mode {value!r}") from exc
+    else:
+        raise HarnessError(f"{where}: mode must be an octal string")
+    if mode < 0 or mode > 0o777:
+        raise HarnessError(f"{where}: mode out of range: {value!r}")
+    return mode
+
+
+def validate_rel_path(path: str, where: str) -> str:
+    if not isinstance(path, str) or not path:
+        raise HarnessError(f"{where}: path must be a non-empty string")
+    if "\x00" in path:
+        raise HarnessError(f"{where}: path contains NUL")
+    pure = PurePosixPath(path)
+    if pure.is_absolute() or path.startswith("/"):
+        raise HarnessError(f"{where}: path must be relative: {path!r}")
+    if any(part in ("", ".", "..") for part in pure.parts):
+        raise HarnessError(f"{where}: path must not contain '.' or '..': {path!r}")
+    return pure.as_posix()
+
+
+def parse_file_spec(spec: Any, where: str) -> FileSpec:
+    if isinstance(spec, str):
+        return FileSpec(spec.encode("utf-8"), 0o644)
+    if not isinstance(spec, dict):
+        raise HarnessError(f"{where}: file content must be a string or object")
+    extra = set(spec) - {"text", "base64", "fixture", "mode"}
+    if extra:
+        raise HarnessError(f"{where}: unknown file field(s): {sorted(extra)}")
+    mode = parse_mode(spec["mode"], where) if "mode" in spec else 0o644
+    content_spec = {k: v for k, v in spec.items() if k != "mode"}
+    if not content_spec:
+        raise HarnessError(f"{where}: file needs text, base64, or fixture content")
+    return FileSpec(load_blob(content_spec, where), mode)
+
+
+def parse_skip(data: dict[str, Any], where: str) -> str | None:
+    if "skip" not in data:
+        return None
+    value = data["skip"]
+    if value is False:
+        return None
+    if value is True:
+        return "skipped"
+    if isinstance(value, str) and value:
+        return value
+    raise HarnessError(f"{where}: skip must be false, true, or a non-empty reason string")
+
+
+def parse_case(data: Any, category: str, where: str) -> Case:
+    if not isinstance(data, dict):
+        raise HarnessError(f"{where}: case must be a JSON object")
+    extra = set(data) - ALLOWED_CASE_KEYS
+    if extra:
+        raise HarnessError(f"{where}: unknown field(s): {sorted(extra)}")
+    name = data.get("name")
+    if not isinstance(name, str) or not name:
+        raise HarnessError(f"{where}: name must be a non-empty string")
+    if any(ch in name for ch in ("/", "\\", "\x00")) or name.strip() != name:
+        raise HarnessError(f"{where}: invalid case name {name!r}")
+    args = data.get("args")
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise HarnessError(f"{where}: args must be an array of strings")
+    if any("\x00" in a for a in args):
+        raise HarnessError(f"{where}: argv cannot contain NUL")
+
+    stdin = load_blob(data["stdin"], f"{where}: stdin") if "stdin" in data else b""
+
+    files: dict[str, FileSpec] = {}
+    raw_files = data.get("files", {})
+    if not isinstance(raw_files, dict):
+        raise HarnessError(f"{where}: files must be an object")
+    for raw_path, spec in raw_files.items():
+        rel = validate_rel_path(raw_path, f"{where}: files")
+        files[rel] = parse_file_spec(spec, f"{where}: files[{rel!r}]")
+    # Reject a file/symlink path conflicting with a parent directory entry.
+    for path in files:
+        parts = PurePosixPath(path).parts
+        for i in range(1, len(parts)):
+            prefix = "/".join(parts[:i])
+            if prefix in files:
+                raise HarnessError(f"{where}: file path {path!r} is under file {prefix!r}")
+
+    env: dict[str, str | None] = {}
+    raw_env = data.get("env", {})
+    if not isinstance(raw_env, dict):
+        raise HarnessError(f"{where}: env must be an object")
+    for key, value in raw_env.items():
+        if not isinstance(key, str) or not key or "=" in key or "\x00" in key:
+            raise HarnessError(f"{where}: invalid env variable name {key!r}")
+        if value is not None and not isinstance(value, str):
+            raise HarnessError(f"{where}: env[{key!r}] must be a string or null")
+        if value is not None and "\x00" in value:
+            raise HarnessError(f"{where}: env[{key!r}] contains NUL")
+        env[key] = value
+
+    timeout_ms = data.get("timeout_ms")
+    if timeout_ms is not None:
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
+            raise HarnessError(f"{where}: timeout_ms must be a positive integer")
+
+    check_only = data.get("check_only", False)
+    if not isinstance(check_only, bool):
+        raise HarnessError(f"{where}: check_only must be a boolean")
+
+    description = data.get("description")
+    if description is not None and not isinstance(description, str):
+        raise HarnessError(f"{where}: description must be a string")
+
+    return Case(
+        category=category,
+        name=name,
+        args=tuple(args),
+        stdin=stdin,
+        files=files,
+        env=env,
+        timeout_ms=timeout_ms,
+        check_only=check_only,
+        skip_reason=parse_skip(data, where),
+        description=description,
+    )
+
+
+def load_cases() -> list[Case]:
+    if not CASES_DIR.is_dir():
+        raise HarnessError(f"cases directory not found: {CASES_DIR}")
+    cases: list[Case] = []
+    seen: set[str] = set()
+    manifests = sorted(CASES_DIR.glob("*.jsonl"))
+    if not manifests:
+        raise HarnessError(f"no *.jsonl case manifests found in {CASES_DIR}")
+    for manifest in manifests:
+        category = manifest.stem
+        text = manifest.read_text(encoding="utf-8")
+        for lineno, raw_line in enumerate(text.splitlines(), 1):
+            if not raw_line.strip():
+                continue
+            where = f"{manifest.relative_to(REPO_ROOT)}:{lineno}"
+            try:
+                data = json.loads(raw_line)
+            except json.JSONDecodeError as exc:
+                raise HarnessError(f"{where}: invalid JSON: {exc}") from exc
+            case = parse_case(data, category, where)
+            if case.test_id in seen:
+                raise HarnessError(f"{where}: duplicate case {case.test_id!r}")
+            seen.add(case.test_id)
+            cases.append(case)
+    return cases
+
+
+def resolve_binary(value: str, label: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    path = path.resolve()
+    if not path.exists():
+        raise HarnessError(
+            f"{label} binary not found: {path}\n"
+            f"  pass --{label} PATH or build it first"
+        )
+    if not path.is_file():
+        raise HarnessError(f"{label} binary is not a regular file: {path}")
+    if not os.access(path, os.X_OK):
+        raise HarnessError(f"{label} binary is not executable: {path}")
+    return path
+
+
+def materialize_files(cwd: Path, files: dict[str, FileSpec]) -> None:
+    for rel, spec in sorted(files.items()):
+        dest = cwd / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "wb") as fh:
+            fh.write(spec.data)
+        os.chmod(dest, spec.mode)
