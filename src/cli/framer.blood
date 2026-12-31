@@ -1433,3 +1433,65 @@ pub fn SeqFramerConfig.new() -> SeqFramerConfig {
 
 @derive(Copy, Eq, Show)
 pub struct SeqSpan {
+    pub start: u64,
+    pub end: u64,
+    /// True when the span ends immediately before a real RS byte (kept at
+    /// the start of the next span). Non-final workers append a synthetic RS
+    /// before finishing to reproduce the delimiter at the same position.
+    pub seq_terminated_by_rs: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SeqFramerFlags {
+    pub fallback: bool,
+    pub single_doc_too_large: bool,
+    pub empty: bool,
+}
+
+/// Incremental JSON-sequence framer. Batches end just before an RS byte and
+/// keep that RS as the start of the next batch; the final batch is flushed at
+/// EOF with `seq_terminated_by_rs=false`. Leading BOM handling falls back to
+/// the sequential parser on malformed/partial BOMs.
+pub struct SeqFramer {
+    cfg: SeqFramerConfig,
+    pending: std.bytes.Bytes,
+    pending_abs: u64,
+    started: bool,
+    finished: bool,
+    fallback: bool,
+    single_doc_too_large: bool,
+    bom_done: bool,
+    stopped: bool,
+    any_bytes: bool,
+    stream_end_abs: u64,
+    last_rs_abs: u64,
+}
+
+pub fn SeqFramer.new(cfg: SeqFramerConfig) -> SeqFramer {
+    SeqFramer {
+        cfg: cfg,
+        pending: std.bytes.Bytes.with_capacity(cfg.target_batch_bytes + 4096u64),
+        pending_abs: 0,
+        started: false,
+        finished: false,
+        fallback: false,
+        single_doc_too_large: false,
+        bom_done: false,
+        stopped: false,
+        any_bytes: false,
+        stream_end_abs: 0,
+        last_rs_abs: 0,
+    }
+}
+
+priv fn SeqFramer.try_split(mut f: SeqFramer, mut out: Vec<SeqSpan>) {
+    if f.pending.len() >= f.cfg.target_batch_bytes && f.last_rs_abs >= f.pending_abs {
+        let idx = f.last_rs_abs - f.pending_abs
+        if idx > 0 && idx < f.pending.len() {
+            out.push(SeqSpan {
+                start: f.pending_abs,
+                end: f.pending_abs + idx,
+                seq_terminated_by_rs: true,
+            })
+            f.pending.consume(idx)
+            f.pending_abs += idx
