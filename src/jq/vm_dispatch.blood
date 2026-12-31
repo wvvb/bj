@@ -1,0 +1,150 @@
+/// jq VM step entry points and sequential/worker native dispatch (namespace `bj.jq.vm`).
+namespace bj.jq.vm
+
+/// Sequential native dispatch: exact pre-split behavior, including CLI input
+/// callbacks, live environment/modulemeta and debug/stderr side effects.
+priv fn dispatch_sequential(
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    id: bj.jq.builtins.NativeBuiltin,
+    input: bj.value.Val,
+    args: [bj.value.Val],
+    ctx: bj.jq.native.NativeCtx,
+    mut io: bj.jq.native.IoState,
+) -> bj.jq.native.NativeOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if id == .Input && ctx.input_available {
+        return bj.jq.native.NativeOutcome {
+            result: input_builtin_result(mut st, mut heap),
+            path_update: .None,
+        }
+    }
+    match side_effect_outcome(mut st, id, input, io) {
+        .Some(out) => return out,
+        .None => {}
+    }
+    sync_io_input(st, mut io)
+    bj.jq.native.call(mut heap, id, input, args, ctx, io)
+}
+
+/// Worker-safe native dispatch: only decNumber/Onig/time services and pure
+/// context snapshot fields; no Env/Stdio/Fs calls. Debug/stderr side effects
+/// still queue in the worker state when the snapshot enables them.
+priv fn dispatch_worker(
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    id: bj.jq.builtins.NativeBuiltin,
+    input: bj.value.Val,
+    args: [bj.value.Val],
+    ctx: bj.jq.native.NativeCtx,
+    io: bj.jq.native.IoState,
+) -> bj.jq.native.NativeOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    match side_effect_outcome(mut st, id, input, io) {
+        .Some(out) => out,
+        .None => bj.jq.native.call_core(mut heap, id, input, args, ctx, io),
+    }
+}
+
+/// Debug/stderr callback handling shared by sequential and worker dispatch.
+/// Returns Some outcome only when the corresponding callback is enabled.
+priv fn side_effect_outcome(
+    mut st: VmState,
+    id: bj.jq.builtins.NativeBuiltin,
+    input: bj.value.Val,
+    io: bj.jq.native.IoState,
+) -> Option<bj.jq.native.NativeOutcome> {
+    if id == .Debug && io.has_debug {
+        st.side_effects.push(SideEffect { kind: 0, value: input })
+        return .Some(bj.jq.native.NativeOutcome { result: .Value(input), path_update: .None })
+    }
+    if id == .Stderr && io.has_stderr {
+        st.side_effects.push(SideEffect { kind: 1, value: input })
+        return .Some(bj.jq.native.NativeOutcome { result: .Value(input), path_update: .None })
+    }
+    .None
+}
+
+/// Runs the sequential VM until the next yield, error, halt or exhaustion.
+@overflow(wrap)
+pub fn Vm.next(
+    mut vm: Vm,
+    mut heap: bj.value.Heap,
+    mut io: bj.jq.native.IoState,
+) -> Next needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    match fast_try_step(vm.compiled, mut vm.state, mut heap) {
+        .Some(n) => return n,
+        .None => {}
+    }
+    next_engine(
+        vm.compiled,
+        mut vm.state,
+        mut heap,
+        mut io,
+        { (
+            mut st: VmState,
+            mut heap: bj.value.Heap,
+            id: bj.jq.builtins.NativeBuiltin,
+            input: bj.value.Val,
+            args: [bj.value.Val],
+            ctx: bj.jq.native.NativeCtx,
+            mut io: bj.jq.native.IoState,
+        ) -> bj.jq.native.NativeOutcome =>
+            dispatch_sequential(mut st, mut heap, id, input, args, ctx, mut io)
+        },
+    )
+}
+
+/// Worker-safe execution step: runs one document step on a shared immutable
+/// `CompiledProgram` with worker-owned `VmState` and `Heap`. Needs only
+/// shareable services (`DecNumber`, `Onig`, `Time`); no Env/Stdio/Fs.
+@overflow(wrap)
+pub fn exec_next(
+    compiled: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    mut io: bj.jq.native.IoState,
+) -> Next needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    match fast_try_step(compiled, mut st, mut heap) {
+        .Some(n) => return n,
+        .None => {}
+    }
+    next_engine(
+        compiled,
+        mut st,
+        mut heap,
+        mut io,
+        { (
+            mut st: VmState,
+            mut heap: bj.value.Heap,
+            id: bj.jq.builtins.NativeBuiltin,
+            input: bj.value.Val,
+            args: [bj.value.Val],
+            ctx: bj.jq.native.NativeCtx,
+            mut io: bj.jq.native.IoState,
+        ) -> bj.jq.native.NativeOutcome =>
+            dispatch_worker(mut st, mut heap, id, input, args, ctx, io)
+        },
+    )
+}
+
