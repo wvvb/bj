@@ -3162,6 +3162,15 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 p.column = abs_end - fr.line_start
                 p.last_ch_was_ws = false
                 compact_buf(mut p)
+            }
+            p.fast_active = true
+            p.fast_depth = fr.depth
+            p.fast_need_key = fr.need_key
+            p.fast_pending = fr.pending
+            p.fast_pending_val = fr.val
+            return .NeedMore
+        }
+        p.fast_active = false
         return next_plain(mut p, mut h)
     }
     let scanning = true
@@ -3304,3 +3313,59 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
     }
     .Eof
 }
+
+// ---------------------------------------------------------------------------
+// Slice entry points (additive fast APIs)
+// ---------------------------------------------------------------------------
+
+priv fn parse_one_canonical(
+    mut h: bj.value.Heap,
+    input: [u8],
+    eof: bool,
+) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    p.feed(input)
+    if eof {
+        p.finish()
+    }
+    p.next(mut h)
+}
+
+/// Parses the first plain top-level JSON value from a borrowed slice using
+/// the tight fast path (no buffering/copy on success). BOM stripping and
+/// plain parser semantics match `Parser.new()` fed with `input` and finished
+/// when `eof` is true; trailing bytes after the first value are ignored just
+/// like a single `Parser.next` call. Any incomplete (`NeedMore`/`Eof`),
+/// unsupported fast-syntax, or error case rolls back the heap and returns the
+/// canonical parser's exact `ParseOutcome` (including error line/column/offset
+/// and `NeedMore` consumption rules).
+pub fn parse_one_fast(
+    mut h: bj.value.Heap,
+    input: [u8],
+    eof: bool,
+) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    let len = input.len()
+    let bom: u8 = 0
+    let pos: u64 = 0
+    while bom < 3 && pos < len {
+        let want: u8 = if bom == 0 {
+            0xEF
+        } else if bom == 1 {
+            0xBB
+        } else {
+            0xBF
+        }
+        if input[pos] == want {
+            pos += 1
+            bom += 1
+        } else if bom == 0 {
+            bom = 3
+        } else {
+            return parse_one_canonical(mut h, input, eof)
+        }
+    }
+    if bom < 3 {
+        return parse_one_canonical(mut h, input, eof)
+    }
+    let mark = bj.value.Heap.mark(h)
