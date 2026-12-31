@@ -1,0 +1,269 @@
+// jq 1.8.2 operator error helpers and additive binary operators (`+`, `-`).
+namespace bj.jq.ops
+
+// ---------------------------------------------------------------------------
+// Error helpers
+// ---------------------------------------------------------------------------
+
+pub fn type_name_of(v: bj.value.Val) -> str {
+    bj.value.type_name(v)
+}
+
+priv fn type_error(h: bj.value.Heap, bad: bj.value.Val, msg: str) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let badkind = bj.value.type_name(bad)
+    let rendered = dump_trunc(h, bad, TYPE_ERR_BUF)
+    "${badkind} (${rendered}) ${msg}"
+}
+
+priv fn type_error2(
+    h: bj.value.Heap,
+    bad1: bj.value.Val,
+    bad2: bj.value.Val,
+    msg: str,
+) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let k1 = bj.value.type_name(bad1)
+    let k2 = bj.value.type_name(bad2)
+    let d1 = dump_trunc(h, bad1, TYPE_ERR_BUF)
+    let d2 = dump_trunc(h, bad2, TYPE_ERR_BUF)
+    "${k1} (${d1}) and ${k2} (${d2}) ${msg}"
+}
+
+priv fn num_f64(h: bj.value.Heap, v: bj.value.Val) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    match v {
+        .Num(x) => x,
+        .Dec(_) => match (try bj.value.num_to_f64(h, v)) {
+            .Ok(x) => x,
+            .Err(_) => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+priv fn str_bytes(h: bj.value.Heap, v: bj.value.Val) -> [u8] {
+    bj.value.string_bytes(h, v) ?? b""
+}
+
+priv fn bytes_find(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0 || from > hlen || nlen > hlen - from {
+        return .None
+    }
+    let at = std.bytes.find(hay, from, hlen, needle)
+    if at == hlen {
+        .None
+    } else {
+        .Some(at)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+// ---------------------------------------------------------------------------
+
+pub fn binop_plus(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ka = bj.value.kind(a)
+    let kb = bj.value.kind(b)
+    if ka == .Null {
+        return .Ok(b)
+    }
+    if kb == .Null {
+        return .Ok(a)
+    }
+    if ka == .Number && kb == .Number {
+        return .Ok(bj.value.num(num_f64(h, a) + num_f64(h, b)))
+    }
+    if ka == .String && kb == .String {
+        let ab = str_bytes(h, a)
+        let bb = str_bytes(h, b)
+        if ab.len() > STRING_LIMIT || bb.len() > STRING_LIMIT - ab.len() {
+            return .Err("String too long")
+        }
+        let out = std.bytes.Bytes.with_capacity(ab.len() + bb.len())
+        out.push_bytes(ab)
+        out.push_bytes(bb)
+        let v = bj.value.string_from_bytes(mut h, out.view_of())
+        return .Ok(v)
+    }
+    if ka == .Array && kb == .Array {
+        let alen = bj.value.array_len(h, a) ?? 0
+        let blen = bj.value.array_len(h, b) ?? 0
+        if alen > MAX_ARRAY_LEN || blen > MAX_ARRAY_LEN - alen {
+            return .Err("Array index too large")
+        }
+        return match (try bj.value.array_concat(mut h, a, b)) {
+            .Ok(v) => .Ok(v),
+            .Err(_) => .Err("Array index too large"),
+        }
+    }
+    if ka == .Object && kb == .Object {
+        return object_merge(mut h, a, b)
+    }
+    .Err(type_error2(h, a, b, "cannot be added"))
+}
+
+priv fn object_merge(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> {
+    let ob = bj.value.ObjectBuilder.new()
+    let alen = bj.value.object_len(h, a) ?? 0
+    let i: u64 = 0
+    while i < alen {
+        let k = bj.value.object_key_at(h, a, i) ?? bj.value.Val.Null
+        let v = bj.value.object_value_at(h, a, i) ?? bj.value.Val.Null
+        match (try bj.value.object_builder_set(mut ob, h, k, v)) {
+            .Ok(_) => {}
+            .Err(_) => return .Err("Object too big"),
+        }
+        i += 1
+    }
+    let blen = bj.value.object_len(h, b) ?? 0
+    let j: u64 = 0
+    while j < blen {
+        let k = bj.value.object_key_at(h, b, j) ?? bj.value.Val.Null
+        let v = bj.value.object_value_at(h, b, j) ?? bj.value.Val.Null
+        match (try bj.value.object_builder_set(mut ob, h, k, v)) {
+            .Ok(_) => {}
+            .Err(_) => return .Err("Object too big"),
+        }
+        j += 1
+    }
+    .Ok(bj.value.object_finish(mut h, ob))
+}
+
+pub fn binop_minus(mut h: bj.value.Heap, a: bj.value.Val, b: bj.value.Val) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ka = bj.value.kind(a)
+    let kb = bj.value.kind(b)
+    if ka == .Number && kb == .Number {
+        return .Ok(bj.value.num(num_f64(h, a) - num_f64(h, b)))
+    }
+    if ka == .Array && kb == .Array {
+        let alen = bj.value.array_len(h, a) ?? 0
+        let blen = bj.value.array_len(h, b) ?? 0
+        let out = bj.value.ArrayBuilder.new()
+        if alen >= 8 && blen >= 8 && alen * blen >= 64 {
+            // Scalar index shares exact jv_equal semantics: native/literal
+            // numbers compare by f64 against native numbers, so Num lookups
+            // use canonical f64 keys; literal x still falls back to the exact
+            // decNumber comparison below.
+            let has_null = false
+            let has_false = false
+            let has_true = false
+            let nums = Set.new<u64>()
+            let strs = Set.new<str>()
+            let index_ok = true
+            let j: u64 = 0
+            while j < blen && index_ok {
+                let y = bj.value.array_get(h, b, j) ?? bj.value.Val.Null
+                match y {
+                    .Null => {
+                        has_null = true
+                    }
+                    .False => {
+                        has_false = true
+                    }
+                    .True => {
+                        has_true = true
+                    }
+                    .Num(f) => {
+                        if !std.f64.is_nan(f) {
+                            let norm = if f == 0.0 { 0.0 } else { f }
+                            nums.insert(std.f64.to_bits(norm))
+                        }
+                    }
+                    .Dec(_) => {
+                        match (try bj.value.num_to_f64(h, y)) {
+                            .Ok(f) => {
+                                if !std.f64.is_nan(f) {
+                                    let norm = if f == 0.0 { 0.0 } else { f }
+                                    nums.insert(std.f64.to_bits(norm))
+                                }
+                            }
+                            .Err(_) => {
+                                index_ok = false
+                            }
+                        }
+                    }
+                    .Str(_) => {
+                        match (try bj.value.string_to_str(h, y)) {
+                            .Ok(s) => {
+                                strs.insert(s)
+                            }
+                            .Err(_) => {
+                                index_ok = false
+                            }
+                        }
+                    }
+                    .Arr(_) | .Obj(_) => {}
+                }
+                j += 1
+            }
+            if index_ok {
+                let i: u64 = 0
+                while i < alen {
+                    let x = bj.value.array_get(h, a, i) ?? bj.value.Val.Null
+                    let include = match x {
+                        .Null => !has_null,
+                        .False => !has_false,
+                        .True => !has_true,
+                        .Num(f) => if std.f64.is_nan(f) {
+                            true
+                        } else {
+                            let norm = if f == 0.0 { 0.0 } else { f }
+                            !nums.contains(std.f64.to_bits(norm))
+                        },
+                        .Str(_) => {
+                            let xb = bj.value.string_bytes(h, x) ?? b""
+                            !strs.contains_bytes(xb)
+                        },
+                        .Dec(_) | .Arr(_) | .Obj(_) => {
+                            let inc = true
+                            let k: u64 = 0
+                            while k < blen && inc {
+                                let y = bj.value.array_get(h, b, k) ?? bj.value.Val.Null
+                                match (try bj.value.equal(h, x, y)) {
+                                    .Ok(eq) => {
+                                        if eq {
+                                            inc = false
+                                        }
+                                    }
+                                    .Err(_) => return .Err("Equality check too deep"),
+                                }
+                                k += 1
+                            }
+                            inc
+                        }
+                    }
+                    if include {
+                        bj.value.ArrayBuilder.push(mut out, x)
+                    }
+                    i += 1
+                }
+                return .Ok(bj.value.array_finish(mut h, out))
+            }
+        }
+        let i: u64 = 0
+        while i < alen {
+            let x = bj.value.array_get(h, a, i) ?? bj.value.Val.Null
+            let include = true
+            let j: u64 = 0
+            while j < blen && include {
+                let y = bj.value.array_get(h, b, j) ?? bj.value.Val.Null
+                match (try bj.value.equal(h, x, y)) {
+                    .Ok(eq) => {
+                        if eq {
+                            include = false
+                        }
+                    }
+                    .Err(_) => return .Err("Equality check too deep"),
+                }
+                j += 1
+            }
+            if include {
+                bj.value.ArrayBuilder.push(mut out, x)
+            }
+            i += 1
+        }
+        return .Ok(bj.value.array_finish(mut h, out))
+    }
+    .Err(type_error2(h, a, b, "cannot be subtracted"))
+}
+
