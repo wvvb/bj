@@ -1304,6 +1304,46 @@ priv fn it_canon_chunked(data: [u8], chunk: u64, allow_no_nl: bool) -> Canonical
     let pos: u64 = 0
     let n = data.len()
     while pos < n {
+        let rem = n - pos
+        let take = if rem < chunk { rem } else { chunk }
+        if !v.feed(data[pos..pos + take]) {
+            return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+        }
+        pos += take
+    }
+    v.finish(allow_no_nl)
+}
+
+priv fn it_canon_chunk_matrix_one(data: [u8], allow_no_nl: bool) {
+    let whole = validate_canonical_bytes(data, allow_no_nl)
+    let sizes: [u64; 8] = [1, 2, 3, 7, 16, 31, 32, 33]
+    let si: u64 = 0
+    while si < 8 {
+        let got = it_canon_chunked(data, sizes[si], allow_no_nl)
+        assert got.status == whole.status
+        assert got.needs_final_newline == whole.needs_final_newline
+        si += 1
+    }
+    // Deterministic pseudo-random chunk boundaries, including inside UTF-8
+    // sequences and object keys.
+    let seed = (0x9E3779B97F4A7C15u64 ^ data.len()) ^
+        (if allow_no_nl { 0x5A5A5A5A5A5A5A5Au64 } else { 0xA5A5A5A5A5A5A5A5u64 })
+    let v = CanonValidator.new()
+    let pos: u64 = 0
+    let n = data.len()
+    let failed = false
+    while pos < n && !failed {
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let proposed = ((seed >> 24) % 23u64) + 1u64
+        let rem = n - pos
+        let take = if proposed < rem { proposed } else { rem }
+        if !v.feed(data[pos..pos + take]) {
+            failed = true
+        } else {
+            pos += take
+        }
+    }
+    let got = if failed {
 test "input canonical identity validator accepts strict streams only" {
     provide { std.sys.MemFs } {
         assert it_canon_bytes("", false).status == CANON_OK
