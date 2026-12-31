@@ -32,6 +32,10 @@
 ///   `<unknown>` before a file is selected; `current_filename(s) ->
 ///   Option<str>`; `current_line(s) -> Option<u64>` (Some for a live state,
 ///   line starts at 0 and increments per read chunk containing a newline).
+/// * `InputState.preload_stdin(s, bytes, eof, err)` seeds stdin with bytes
+///   already consumed by a failed parallel run, then optionally ends stdin
+///   (`eof`) or reports one read error (`err`) before continuing on the live
+///   descriptor.
 /// * `InputState.close(s)` releases the open file descriptor (call on exit).
 /// * File loaders matching `jv_load_file`:
 ///   `read_all_file(path) -> Result<Bytes, str>` (error `Could not open
@@ -136,6 +140,12 @@ pub struct InputState {
     chunk: std.bytes.Bytes,
     // Reusable scratch accumulator for multi-chunk / slurped raw lines.
     raw_acc: Vec<u8>,
+    // Optional replay prefix for stdin consumed by an aborted parallel run.
+    preload: std.bytes.Bytes,
+    preload_pos: u64,
+    preload_eof: bool,
+    preload_err: Option<str>,
+    preload_active: bool,
     // Position tracking (jq_util_input_get_*).
     has_current_filename: bool,
     current_filename_value: str,
@@ -171,6 +181,10 @@ pub fn InputState.new(config: InputConfig, files: [str]) -> InputState {
         src_pos: 0,
         chunk: std.bytes.Bytes.new(),
         raw_acc: Vec.new<u8>(),
+        preload: std.bytes.Bytes.new(),
+        preload_pos: 0,
+        preload_eof: false,
+        preload_err: .None,
         has_current_filename: false,
         current_filename_value: "",
         current_line_value: 0,
