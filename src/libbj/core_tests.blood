@@ -978,3 +978,38 @@ test "libbj session invalid handles and freed program" {
         assert session_status(s2) == STATUS_INVALID_HANDLE
         assert session_feed(s2, std.bytes.of_str("1\n").view_of(), false) == STATUS_INVALID_HANDLE
         assert session_pull_out(s2, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_pull_err(s2, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_info(s2, mut zi) == STATUS_INVALID_HANDLE
+        assert session_exit_code(s2) == -STATUS_INVALID_HANDLE
+        assert !session_done(s2)
+        assert session_free(s2) == STATUS_OK
+        assert session_free(s2) == STATUS_INVALID_HANDLE
+
+        // Feed after EOF is invalid even when the session is not done yet.
+        let p3 = ct_compile_prog(".")
+        let s3 = ct_session_new(p3, FLAG_COMPACT)
+        assert session_feed(s3, std.bytes.of_str("1\n").view_of(), true) == STATUS_OK
+        assert session_feed(s3, b"", true) == STATUS_INVALID_ARGUMENT
+        assert session_feed(s3, b"2\n", false) == STATUS_INVALID_ARGUMENT
+        assert session_done(s3)
+        assert session_free(s3) == STATUS_OK
+        assert free_program(p3) == STATUS_OK
+    }
+}
+
+test "libbj map(.id) eval" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let p = ct_compile_prog("map(.id)")
+        let inb = std.bytes.of_str("[{\"id\":1},{\"id\":2}]\n")
+        let r = eval_program(p, inb.view_of(), ct_opts(FLAG_COMPACT))
+        assert r.status == STATUS_OK
+        assert ct_text(r.out) == "[1,2]\n"
+        assert r.err.len() == 0
+        assert free_program(p) == STATUS_OK
+    }
+}
