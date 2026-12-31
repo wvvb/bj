@@ -474,3 +474,63 @@ test "fastplan opt scalar keys and inline numerics diff match canonical" {
         for src in [
             "sort_by(.a)", "group_by(.a)", "unique_by(.a)",
             "min_by(.a)", "max_by(.a)", "sort_by(.a + .b)",
+        ] {
+            assert fpo_same(src, key_inputs)
+        }
+        let num_inputs = [
+            "0", "-0", "1", "-1", "1.2300", "1.0000000000000000000000000001",
+            "9007199254740993", "1e400", "1e-400", "\"x\"", "null", "[]",
+        ]
+        for src in [
+            ". + 1", ". - 1", ". * 2", ". / 2", ". % 2", ". == 1",
+            ". != 1", ". < 2", ". <= 2", ". > -1", ". >= 1",
+            "if . > 0 then 1 else 2 end", "map(. + 1)",
+            "reduce .[] as $$x (0; . + $$x)",
+        ] {
+            assert fpo_same(src, num_inputs)
+        }
+        assert fpo_same(".a / .b", ["{\"a\":1,\"b\":0}", "{\"a\":1,\"b\":2}", "{\"a\":\"x\",\"b\":2}"])
+        assert fpo_same(".a % .b", ["{\"a\":5,\"b\":2}", "{\"a\":5,\"b\":0}", "{\"a\":\"x\",\"b\":2}"])
+    }
+}
+
+test "fastplan opt eval_single and reset_keep_consts" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+    } {
+        let c = fpo_compile(". + \"x\"")
+        assert c.is_ok()
+        let plan = recognize(c.program)
+        match plan.kind {
+            .Single { .. } => assert true,
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let in1 = fpo_json(mut heap, "\"a\"")
+        let st = FastState.start(in1)
+        match plan.eval_single(mut st, mut heap, c.program.consts, in1) {
+            .Value(v) => assert fpo_payload(heap, v) == "\"ax\"",
+            _ => assert false,
+        }
+        let in2 = fpo_json(mut heap, "\"b\"")
+        st.reset_keep_consts(in2)
+        match plan.eval_single(mut st, mut heap, c.program.consts, in2) {
+            .Value(v) => assert fpo_payload(heap, v) == "\"bx\"",
+            _ => assert false,
+        }
+        // Non-Single plans reject the direct driver.
+        let c2 = fpo_compile("map(. + 1)")
+        assert c2.is_ok()
+        let p2 = recognize(c2.program)
+        let in3 = fpo_json(mut heap, "[1,2]")
+        let st2 = FastState.start(in3)
+        match p2.eval_single(mut st2, mut heap, c2.program.consts, in3) {
+            .Fallback => assert true,
+            _ => assert false,
+        }
+    }
+}
+
