@@ -810,3 +810,21 @@ test "vm superinstructions with GC compaction active" {
         let hp = bj.value.Heap.new()
         let inp = vmt_parse(mut hp, "null")
         vmp.start(inp)
+        assert vmt_collect_outs(mut vmp, mut hp) == "124750"
+        assert vmp.gc_collection_count() > 0
+        vmp.clear_regex_cache()
+    }
+}
+
+test "vm superinstructions trace and disassembly stay canonical" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = vmt_compile(".a + 1")
+        assert c.is_ok()
+        let dis = bj.jq.bytecode.dump_disassembly(c.program, 0)
+        assert dis.contains("PUSHK_UNDER \"a\"")
+        assert dis.contains("INDEX")
+        assert dis.contains("CALL_BUILTIN _plus")
+        let vm = Vm.new(move c.program)
+        vm.set_fast_plan_enabled(false)
+        vm.set_debug_trace(true)
+        let heap = bj.value.Heap.new()
