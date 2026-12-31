@@ -687,6 +687,23 @@ priv fn process_value_at(
                         }
                     }
                 }
+                match vm.error_message() {
+                    .Some(msg) => {
+                        let ebuf = std.bytes.Bytes.new()
+                        bj.cli.output.append_halt_error(mut ebuf, heap, msg)
+                        if ebuf.len() > 0 {
+                            write_stderr_bytes(ebuf.view_of())
+                        }
+                    }
+                    .None => {}
+                }
+                running = false
+            }
+        }
+    }
+    ret
+}
+
 /// Copies a regular file to buffered stdout in 256 KiB chunks; returns false
 /// only if opening/reading fails before any output is written.
 pub fn copy_file_canonical(
@@ -742,7 +759,7 @@ priv fn canonical_identity_eligible(
         && !in_cfg.stream && !in_cfg.stream_errors
         && !opts.unbuffered && !opts.debug_trace && !opts.debug_dump_disasm
         && !opts.exit_status
-        && opts.files.len() == 1 && opts.files[0] != "-"
+        && opts.files.len() >= 1
         && !cfg.print.pretty && !cfg.print.sort_keys && !cfg.print.ascii_only
         && !cfg.color && !cfg.raw_output && !cfg.join_output && !cfg.raw_output0
         && !cfg.seq
@@ -839,6 +856,7 @@ pub fn run(args: [str]) -> u8 needs {
     std.sys.Stdio,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Poll,
     std.tasks.Tasks,
 } {
     let opts = match bj.cli.options.parse_options(args) {
@@ -978,6 +996,9 @@ pub fn run(args: [str]) -> u8 needs {
         return 3
     }
     let compiled_program = cres.program
+    // Derive the selective-projection schema while the Program still exposes
+    // its constant pool; `CompiledProgram` keeps its FastPlan private.
+    let program_projection = bj.cli.parallel.program_projection(compiled_program)
     let cp = bj.jq.vm.CompiledProgram.new(move compiled_program)
 
     let indent_u8: u8 = if opts.indent < 0 {
