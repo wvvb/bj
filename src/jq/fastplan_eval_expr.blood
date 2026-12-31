@@ -1,0 +1,363 @@
+namespace bj.jq.fastplan
+
+priv fn eval_expr(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    id: u32,
+    input: bj.value.Val,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let e = match plan.exprs.get_cloned(id.to_u64()) {
+        .Some(x) => x,
+        .None => return .Fallback,
+    }
+    match e {
+        .Identity => .One(input),
+        .Const { slot } => match materialize_const(mut s, mut heap, consts, slot) {
+            .Some(v) => .One(v),
+            .None => .Fallback,
+        },
+        .FieldStr { base, slot, opt } => {
+            let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
+            match bout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(bv) => {
+                    let cit = match consts.const_val(slot) {
+                        .Some(v) => v,
+                        .None => return .Fallback,
+                    };
+                    if bj.value.kind(cit) != .String {
+                        return .Fallback
+                    }
+                    let bk = bj.value.kind(bv)
+                    if bk == .Object {
+                        let kb = bj.value.string_bytes(consts.heap, cit) ?? b""
+                        match bj.value.object_get_bytes(heap, bv, kb) {
+                            .Some(v) => .One(v),
+                            .None => .One(bj.value.Val.Null),
+                        }
+                    } else if bk == .Null {
+                        .One(bj.value.Val.Null)
+                    } else {
+                        let kv = match materialize_const(mut s, mut heap, consts, slot) {
+                            .Some(v) => v,
+                            .None => return .Fallback,
+                        }
+                        match bj.jq.vops.jv_get(mut heap, bv, kv) {
+                            .Ok(v) => .One(v),
+                            .Err(msg) => if opt {
+                                .Zero
+                            } else {
+                                error_from_str(mut heap, msg)
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        .FieldIdx { base, idx, opt } => {
+            // Key expression is evaluated first (matching canonical bytecode
+            // error order), then the base; both see the same input.
+            let kout = eval_expr(plan, mut s, mut heap, consts, idx, input)
+            match kout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(kv) => {
+                    let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
+                    match bout {
+                        .Fallback => .Fallback,
+                        .Err(x) => .Err(x),
+                        .Zero => .Zero,
+                        .One(bv) => {
+                            match bj.jq.vops.jv_get(mut heap, bv, kv) {
+                                .Ok(v) => .One(v),
+                                .Err(msg) => {
+                                    if opt {
+                                        .Zero
+                                    } else {
+                                        error_from_str(mut heap, msg)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Unary { op, arg } => {
+            let aout = eval_expr(plan, mut s, mut heap, consts, arg, input)
+            match aout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(v) => match op {
+                    .Not => .One(bj.value.bool_val(!bj.value.is_truthy(v))),
+                    .TypeName => .One(bj.value.string_from_str(mut heap, bj.value.type_name(v))),
+                    .ToString => .One(bj.jq.native_util.tostring_val(mut heap, v)),
+                    .Negate => match v {
+                        .Num(x) => .One(bj.value.num(-x)),
+                        _ => match bj.jq.ops.negate(mut heap, v) {
+                            .Ok(x) => .One(x),
+                            .Err(msg) => error_from_str(mut heap, msg),
+                        },
+                    },
+                    .Utf8ByteLength => match bj.value.kind(v) {
+                        .String => {
+                            let n = bj.value.string_len(heap, v) ?? 0
+                            .One(bj.value.num(n.to_f64()))
+                        }
+                        _ => {
+                            let msg = bj.jq.native_util.type_error(heap, v, "only strings have UTF-8 byte length")
+                            error_from_str(mut heap, msg)
+                        }
+                    },
+                    .Length => match bj.value.kind(v) {
+                        .Array => {
+                            let n = bj.value.array_len(heap, v) ?? 0
+                            .One(bj.value.num(n.to_f64()))
+                        }
+                        .Object => {
+                            let n = bj.value.object_len(heap, v) ?? 0
+                            .One(bj.value.num(n.to_f64()))
+                        }
+                        .String => {
+                            // Heap strings are valid UTF-8; use the SIMD
+                            // codepoint counter like the VM fast builtin.
+                            let bytes = bj.value.string_bytes(heap, v) ?? b""
+                            let n = bj.value.utf8.valid_utf8_codepoint_len(bytes)
+                            .One(bj.value.num(n.to_f64()))
+                        }
+                        .Number => match (try bj.value.num_abs(mut heap, v)) {
+                            .Ok(x) => .One(x),
+                            .Err(_) => {
+                                let msg = bj.jq.native_util.type_error(heap, v, "has no length")
+                                error_from_str(mut heap, msg)
+                            }
+                        },
+                        .Null => .One(bj.value.num(0.0)),
+                        .Boolean => {
+                            let msg = bj.jq.native_util.type_error(heap, v, "has no length")
+                            error_from_str(mut heap, msg)
+                        }
+                    }
+                }
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            // jq compiles binary operands right-first; preserve that error order.
+            let rout = eval_expr(plan, mut s, mut heap, consts, rhs, input)
+            match rout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(rv) => {
+                    let lout = eval_expr(plan, mut s, mut heap, consts, lhs, input)
+                    match lout {
+                        .Fallback => .Fallback,
+                        .Err(x) => .Err(x),
+                        .Zero => .Zero,
+                        .One(lv) => match fast_binary(mut heap, op, lv, rv) {
+                            .Ok(v) => .One(v),
+                            .Err(msg) => error_from_str(mut heap, msg),
+                        }
+                    }
+                }
+            }
+        }
+        .ArrayLit { start, len } => {
+            let n = len.to_u64()
+            if n <= 8 {
+                let vals: [bj.value.Val; 8] = [bj.value.Val.Null; 8]
+                let i: u64 = 0
+                while i < n {
+                    let eid = match plan.arg_exprs.get_cloned(start.to_u64() + i) {
+                        .Some(x) => x,
+                        .None => return .Fallback,
+                    }
+                    let out = eval_expr(plan, mut s, mut heap, consts, eid, input)
+                    match out {
+                        .Fallback => return .Fallback,
+                        .Err(x) => return .Err(x),
+                        .Zero => return .Fallback,
+                        .One(v) => vals[i] = v,
+                    }
+                    i += 1
+                }
+                return .One(bj.value.array_from_slice(mut heap, vals[0..n]))
+            }
+            let ob = bj.value.ArrayBuilder.new()
+            let i: u64 = 0
+            while i < n {
+                let eid = match plan.arg_exprs.get_cloned(start.to_u64() + i) {
+                    .Some(x) => x,
+                    .None => return .Fallback,
+                }
+                let out = eval_expr(plan, mut s, mut heap, consts, eid, input)
+                match out {
+                    .Fallback => return .Fallback,
+                    .Err(x) => return .Err(x),
+                    .Zero => return .Fallback,
+                    .One(v) => bj.value.ArrayBuilder.push(mut ob, v),
+                }
+                i += 1
+            }
+            .One(bj.value.array_finish(mut heap, ob))
+        }
+        .Format { arg, fmt_slot, fmt } => {
+            if fmt == .Csv || fmt == .Tsv {
+                match plan.exprs.get_cloned(arg.to_u64()) {
+                    .Some(.ArrayLit { start, len }) => {
+                        if len.to_u64() <= 8 {
+                            return eval_fused_csv(
+                                plan,
+                                mut s,
+                                mut heap,
+                                consts,
+                                start,
+                                len,
+                                fmt == .Csv,
+                                input,
+                            )
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let aout = eval_expr(plan, mut s, mut heap, consts, arg, input)
+            match aout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(v) => {
+                    if fmt != .Unknown {
+                        match bj.jq.formats.format_known(mut heap, v, fmt) {
+                            .Ok(x) => .One(x),
+                            .Err(msg) => error_from_str(mut heap, msg),
+                        }
+                    } else {
+                        let fmtv = match materialize_const(mut s, mut heap, consts, fmt_slot) {
+                            .Some(x) => x,
+                            .None => return .Fallback,
+                        }
+                        if bj.value.kind(fmtv) != .String {
+                            return .Fallback
+                        }
+                        let fbuf = bj.jq.native_util.copy_string_bytes(heap, fmtv)
+                        match bj.jq.formats.format_value(mut heap, v, fbuf.view_of()) {
+                            .Ok(x) => .One(x),
+                            .Err(msg) => error_from_str(mut heap, msg),
+                        }
+                    }
+                }
+            }
+        }
+        .RegexReplace {
+            arg,
+            pat_slot,
+            rep_slot,
+            flags_slot,
+            flags_present,
+            global,
+            literal,
+        } => {
+            let aout = eval_expr(plan, mut s, mut heap, consts, arg, input)
+            match aout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(v) => {
+                    if bj.value.kind(v) != .String {
+                        return .Fallback
+                    }
+                    let pv = match consts.const_val(pat_slot) {
+                        .Some(x) => x,
+                        .None => return .Fallback,
+                    }
+                    let rv = match consts.const_val(rep_slot) {
+                        .Some(x) => x,
+                        .None => return .Fallback,
+                    }
+                    if bj.value.kind(pv) != .String || bj.value.kind(rv) != .String {
+                        return .Fallback
+                    }
+                    let pb = bj.value.string_bytes(consts.heap, pv) ?? b""
+                    let rb = bj.value.string_bytes(consts.heap, rv) ?? b""
+                    if literal {
+                        match bj.jq.regex.literal_replace(mut heap, v, pb, rb, global) {
+                            .Some(x) => .One(x),
+                            .None => .Fallback,
+                        }
+                    } else {
+                        let fb: [u8] = b""
+                        if flags_present {
+                            let fv = match consts.const_val(flags_slot) {
+                                .Some(x) => x,
+                                .None => return .Fallback,
+                            }
+                            let fk = bj.value.kind(fv)
+                            if fk == .String {
+                                fb = bj.value.string_bytes(consts.heap, fv) ?? b""
+                            } else if fk != .Null {
+                                return .Fallback
+                            }
+                        }
+                        match bj.jq.regex.replace_regex(
+                            mut heap,
+                            mut s.regex_cache,
+                            v,
+                            pb,
+                            fb,
+                            rb,
+                            global,
+                        ) {
+                            .Some(x) => .One(x),
+                            .None => .Fallback,
+                        }
+                    }
+                }
+            }
+        }
+        .IfElse { cond, then, alt } => {
+            let cout = eval_expr(plan, mut s, mut heap, consts, cond, input)
+            match cout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(cv) => {
+                    if bj.value.is_truthy(cv) {
+                        eval_expr(plan, mut s, mut heap, consts, then, input)
+                    } else {
+                        eval_expr(plan, mut s, mut heap, consts, alt, input)
+                    }
+                }
+            }
+        }
+        .Select { pred, base } => {
+            let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
+            match bout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(bv) => {
+                    let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
+                    match pout {
+                        .Fallback => .Fallback,
+                        .Err(x) => .Err(x),
+                        .Zero => .Zero,
+                        .One(pv) => {
+                            if bj.value.is_truthy(pv) {
+                                .One(bv)
+                            } else {
+                                .Zero
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
