@@ -329,3 +329,44 @@ static void test_abi_and_options(void) {
     EXPECT_OK(prog, "1\n", &compact8, "1\n");
     bj_eval_options tabneg = opts_with_flags_indent(BJ_EVAL_TAB, -3);
     EXPECT_OK(prog, "1\n", &tabneg, "1\n");
+
+    /* Invalid options with a real error buffer copy the API diagnostic. */
+    uint8_t errbuf[64];
+    memset(errbuf, 0xEE, sizeof errbuf);
+    memset(&eval_info, 0x5A, sizeof eval_info);
+    rc = bj_program_eval(prog, (const uint8_t *)"1\n", 2, &bad, NULL, 0,
+                         errbuf, sizeof errbuf, &eval_info);
+    CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+    CHECK_INT(eval_info.err_len, strlen(invalid_options_err));
+    check_bytes(__FILE__, __LINE__, "invalid opts err", errbuf,
+                (size_t)eval_info.err_len, invalid_options_err,
+                strlen(invalid_options_err));
+
+    CHECK_INT(bj_program_free(prog), BJ_OK);
+    CHECK_INT(bj_program_free(prog), BJ_ERR_INVALID_HANDLE);
+    CHECK_INT(bj_program_free(0), BJ_ERR_INVALID_HANDLE);
+}
+
+/* ----------------------------------------------------------------------- */
+/* 2. Compile/eval basics and output modes                                 */
+/* ----------------------------------------------------------------------- */
+
+static void test_basics(void) {
+    bj_program_t mapid = COMPILE_OK("map(.id)", NULL);
+    bj_eval_options pretty = opts_with_flags(0);
+    bj_eval_options compact = opts_with_flags(BJ_EVAL_COMPACT);
+    bj_eval_options indent4 = opts_with_flags_indent(0, 4);
+    bj_eval_options tab = opts_with_flags(BJ_EVAL_TAB);
+
+    EXPECT_OK(mapid, "[{\"id\":1},{\"id\":2}]\n", &pretty,
+              "[\n  1,\n  2\n]\n");
+    EXPECT_OK(mapid, "[{\"id\":1},{\"id\":2}]\n", &compact, "[1,2]\n");
+    EXPECT_OK(mapid, "[{\"id\":1},{\"id\":2}]\n", &indent4,
+              "[\n    1,\n    2\n]\n");
+    EXPECT_OK(mapid, "[{\"id\":1},{\"id\":2}]\n", &tab,
+              "[\n\t1,\n\t2\n]\n");
+    CHECK_INT(bj_program_free(mapid), BJ_OK);
+
+    bj_program_t dot = COMPILE_OK(".", NULL);
+    EXPECT_OK(dot, "{\"b\":1,\"a\":[true,null,\"x\"]}\n", &pretty,
+              "{\n  \"b\": 1,\n  \"a\": [\n    true,\n    null,\n    \"x\"\n  ]\n}\n");
