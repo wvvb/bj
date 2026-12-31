@@ -282,3 +282,31 @@ priv fn append_raw_bytes(mut s: InputSource, bytes: [u8]) {
 
 priv fn next_raw(mut s: InputSource, mut h: bj.value.Heap) -> InputPull {
     if s.config.slurp {
+        while true {
+            match (pull_chunk(mut s)) {
+                .Chunk(chunk) => {
+                    append_raw_bytes(mut s, chunk.view_of())
+                }
+                .NeedMore => return .NeedMore,
+                .End => {
+                    s.all_done = true
+                    let v = bj.value.string_from_bytes(mut h, s.raw_acc.view_of())
+                    return .Value(v)
+                }
+            }
+        }
+        return .Eof
+    }
+    while true {
+        match (pull_chunk(mut s)) {
+            .Chunk(chunk) => {
+                let cv = chunk.view_of()
+                let clen = cv.len()
+                if clen > 0 {
+                    if cv[clen - 1] == '\n' {
+                        let part = cv[0..clen - 1]
+                        if !s.raw_have_acc {
+                            return .Value(bj.value.string_from_bytes(mut h, part))
+                        }
+                        append_raw_bytes(mut s, part)
+                        let v = bj.value.string_from_bytes(mut h, s.raw_acc.view_of())
