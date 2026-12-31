@@ -1200,3 +1200,30 @@ priv fn canon_find_boundary(
         let want = if rem < 4096 { rem } else { 4096 }
         buf.clear()
         match (try std.sys.Fs.read_at(fd, pos, want, mut buf)) {
+            .Ok(n) => {
+                if n == 0 {
+                    return 0
+                }
+                let hit = std.bytes.find_byte(buf.view_of(), 0, buf.len(), '\n')
+                if hit < buf.len() {
+                    return pos + hit + 1
+                }
+                pos += n
+                searched += n
+            }
+            .Err(_) => return 0,
+        }
+    }
+    if pos >= size {
+        size + 1
+    } else {
+        0
+    }
+}
+
+/// Parallel version of `bj.cli.input.validate_canonical_file`: splits at
+/// newline boundaries into up to `workers` independent canonical value ranges
+/// and validates them concurrently. Falls back to the single-thread validator
+/// when the file is small, single-line, or a boundary cannot be found.
+pub fn validate_canonical_parallel(
+    path: str,
