@@ -168,3 +168,37 @@ static void *worker(void *arg) {
     if (a->use_enter) {
         int rc = blood_thread_enter();
         if (rc != 0) {
+            thread_fail(a->tid, -1, "blood_thread_enter returned %d", rc);
+            return NULL;
+        }
+    }
+
+    int failures_before = atomic_load_explicit(&failures, memory_order_relaxed);
+    for (int i = 0; i < a->iterations; i++) {
+        int v = a->tid * 1000 + i;
+        int w = v + 1;
+        bj_eval_options opts;
+        bj_eval_options_init(&opts);
+        int mode = i % 3;
+        if (mode == 0)
+            opts.flags = BJ_EVAL_COMPACT;
+        else if (mode == 2)
+            opts.indent = 4;
+
+        char in[64];
+        int in_len = snprintf(in, sizeof in, "[%d,%d]\n", v, w);
+        char want[128];
+        int want_len;
+        if (mode == 0) {
+            want_len = snprintf(want, sizeof want, "[%d,%d]\n", 2 * v, 2 * w);
+        } else if (mode == 1) {
+            want_len = snprintf(want, sizeof want,
+                                "[\n  %d,\n  %d\n]\n", 2 * v, 2 * w);
+        } else {
+            want_len = snprintf(want, sizeof want,
+                                "[\n    %d,\n    %d\n]\n", 2 * v, 2 * w);
+        }
+        uint8_t out[256], err[128];
+        bj_eval_info info;
+        memset(&info, 0xA5, sizeof info);
+        int rc = bj_program_eval(shared_prog, (const uint8_t *)in,
