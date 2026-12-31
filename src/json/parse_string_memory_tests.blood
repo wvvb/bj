@@ -1,0 +1,316 @@
+namespace bj.json
+
+priv fn psm_long_ascii(n: u64, prefix_escape: bool, suffix_escape: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n + 64u64)
+    b.push_byte('"')
+    if prefix_escape {
+        b.push_bytes(b"\\n")
+    }
+    let i: u64 = 0
+    while i < n {
+        b.push_byte('a')
+        i += 1
+    }
+    if suffix_escape {
+        b.push_bytes(b"\\n")
+    }
+    b.push_byte('"')
+    b
+}
+
+priv fn psm_descend(h: bj.value.Heap, v: bj.value.Val, depth: u64) -> bj.value.Val {
+    let cur = v
+    let i: u64 = 0
+    while i < depth {
+        cur = bj.value.array_get(h, cur, 0) ?? bj.value.Val.Null
+        i += 1
+    }
+    cur
+}
+
+priv fn psm_chunked_value_bytes(
+    mut h: bj.value.Heap,
+    input: [u8],
+    chunk: u64,
+) -> std.bytes.Bytes needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let finished = false
+    let running = true
+    while running {
+        if Parser.remaining(p) == 0 {
+            if pos < input.len() {
+                let rem = input.len() - pos
+                let take = if rem < chunk { rem } else { chunk }
+                p.feed(input[pos..pos + take])
+                pos += take
+            } else if !finished {
+                p.finish()
+                finished = true
+            }
+        }
+        match p.next(mut h) {
+            .Value(v) => match bj.value.string_bytes(h, v) {
+                .Some(bs) => {
+                    out.push_bytes(bs)
+                    running = false
+                }
+                .None => {
+                    out.push_bytes(b"ERR:not-string")
+                    running = false
+                }
+            },
+            .Error(e) => {
+                out.push_bytes(b"ERR:")
+                out.push_str(e.jq_message())
+                running = false
+            }
+            .NeedMore => {}
+            .Eof => running = false,
+        }
+    }
+    out
+}
+
+test "parser chunked giant strings across 1, 4091 and 64KiB boundaries" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let n: u64 = 66u64 * 1024u64
+        let chunks: Vec<u64> = [1, 4091, 65536]
+        let cases: Vec<std.bytes.Bytes> = [
+            psm_long_ascii(n, false, false),
+            psm_long_ascii(n, true, false),
+            psm_long_ascii(n, false, true),
+        ]
+        for inp in cases {
+            let esc = if inp.len() > n + 2u64 { 1u64 } else { 0u64 }
+            for c in chunks {
+                let got = psm_chunked_value_bytes(mut h, inp.view_of(), c)
+                assert got.len() == n + esc
+                if got.view_of()[0] != '\n' {
+                    assert got.view_of()[0] == 'a'
+                }
+                if got.view_of()[got.len() - 1u64] != '\n' {
+                    assert got.view_of()[got.len() - 1u64] == 'a'
+                }
+            }
+            let full = psm_chunked_value_bytes(mut h, inp.view_of(), n + 2u64)
+            for c in chunks {
+                let got = psm_chunked_value_bytes(mut h, inp.view_of(), c)
+                assert got.view_of() == full.view_of()
+            }
+        }
+        // Keys, UTF-8, invalid UTF-8 and escapes split across boundaries.
+        let key = std.bytes.Bytes.with_capacity(n + 32u64)
+        key.push_byte('{')
+        key.push_byte('"')
+        let i: u64 = 0
+        while i < n {
+            key.push_byte('k')
+            i += 1
+        }
+        key.push_bytes(b"\":1}")
+        let kfull = pt_run_all(mut h, key.view_of(), 0)?
+        assert kfull.view_of()[0] == '{'
+        for c in [4091u64, 65536u64] {
+            let got = pt_chunked_run(mut h, key.view_of(), 0, c)?
+            assert got.view_of() == kfull.view_of()
+        }
+
+        let utf8 = std.bytes.Bytes.with_capacity(n + 64u64)
+        utf8.push_byte('"')
+        i = 0
+        while i < 4090u64 {
+            utf8.push_byte('a')
+            i += 1
+        }
+        utf8.push_bytes(b"\xC3\xA9") // splits at the 4091 boundary
+        i = 0
+        while i < 65530u64 {
+            utf8.push_byte('b')
+            i += 1
+        }
+        utf8.push_bytes(b"\xFF\xFE\\n\xF0\x9F\x98\x80")
+        utf8.push_byte('"')
+        let ufull = psm_chunked_value_bytes(mut h, utf8.view_of(), utf8.len())
+        assert ufull.len() == 4090u64 + 2u64 + 65530u64 + 3u64 + 3u64 + 1u64 + 4u64
+        for c in [1u64, 4091u64, 65536u64] {
+            let got = psm_chunked_value_bytes(mut h, utf8.view_of(), c)
+            assert got.view_of() == ufull.view_of()
+        }
+
+        // Bad escape error text and position stay exact across chunks.
+        let bad = std.bytes.Bytes.with_capacity(4200u64)
+        bad.push_byte('"')
+        i = 0
+        while i < 4090u64 {
+            bad.push_byte('x')
+            i += 1
+        }
+        bad.push_bytes(b"\\q\"")
+        let bref = pt_run_all(mut h, bad.view_of(), 0)?
+        for c in [1u64, 4091u64] {
+            let got = pt_chunked_run(mut h, bad.view_of(), 0, c)?
+            assert got.view_of() == bref.view_of()
+        }
+    }
+}
+
+test "parser chunked deep escaped and unclosed giant strings" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let n: u64 = 66u64 * 1024u64
+        let inner = psm_long_ascii(n, false, true)
+        let deep = std.bytes.Bytes.with_capacity(inner.len() + 160u64)
+        let i: u64 = 0
+        while i < 65u64 {
+            deep.push_byte('[')
+            i += 1
+        }
+        deep.push_bytes(inner.view_of())
+        i = 0
+        while i < 65u64 {
+            deep.push_byte(']')
+            i += 1
+        }
+        let full = pt_chunked_run(mut h, deep.view_of(), 0, deep.len())?
+        for c in [1u64, 4091u64, 65536u64] {
+            let got = pt_chunked_run(mut h, deep.view_of(), 0, c)?
+            assert got.view_of() == full.view_of()
+        }
+        let p = Parser.new()
+        let pos: u64 = 0
+        while pos < deep.len() {
+            let rem = deep.len() - pos
+            let take = if rem < 4091u64 { rem } else { 4091u64 }
+            p.feed(deep.view_of()[pos..pos + take])
+            pos += take
+            match p.next(mut h) {
+                .NeedMore => {}
+                .Value(v) => {
+                    assert (bj.value.array_len(h, v) ?? 0u64) == 1u64
+                    let leaf = psm_descend(h, v, 65u64)
+                    assert (bj.value.string_len(h, leaf) ?? 0u64) == n + 1u64
+                }
+                _ => assert false,
+            }
+        }
+        p.finish()
+        match p.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
+        // Unclosed giant strings report the exact EOF error in chunked mode.
+        let open = psm_long_ascii(n, false, false)
+        let half = std.bytes.Bytes.with_capacity(n)
+        half.push_bytes(open.view_of()[0..n + 1u64])
+        let oref = pt_run_all(mut h, half.view_of(), 0)?
+        assert oref.view_of() == b"ERR:Unfinished string at EOF at line 1, column 67585\n"
+        for c in [1u64, 4091u64, 65536u64] {
+            let got = pt_chunked_run(mut h, half.view_of(), 0, c)?
+            assert got.view_of() == oref.view_of()
+        }
+    }
+}
+
+test "parser string arena slack avoids exact-capacity doubling cliff" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let n: u64 = 2u64 * 1024u64 * 1024u64
+        let inp = std.bytes.Bytes.with_capacity(n + 32u64)
+        inp.push_bytes(b"{\"a\":\"")
+        let i: u64 = 0
+        while i < n {
+            inp.push_byte('x')
+            i += 1
+        }
+        inp.push_bytes(b"\",\"b\":1}")
+        let p = Parser.new()
+        p.feed(inp.view_of())
+        p.finish()
+        match p.next(mut h) {
+            .Value(v) => {
+                let av = bj.value.object_get_bytes(h, v, b"a") ?? bj.value.Val.Null
+                assert (bj.value.string_len(h, av) ?? 0u64) == n
+                let bv = bj.value.object_get_bytes(h, v, b"b") ?? bj.value.Val.Null
+                assert dump_compact(h, bv) == "1"
+            }
+            _ => assert false,
+        }
+        // Exact-fit 2 MiB arena + key "b": old code doubled to ~4 MiB.
+        assert bj.value.Heap.byte_cap(h) < 3u64 * 1024u64 * 1024u64
+    }
+}
+
+test "parser idle scratch release keeps normal streaming capacities" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let big: u64 = 17u64 * 1024u64 * 1024u64
+        let p = Parser.new()
+        p.token = std.bytes.Bytes.with_capacity(big)
+        p.input = std.bytes.Bytes.with_capacity(big)
+        p.input.push_bytes(b"\"x\"")
+        p.finish()
+        match p.next(mut h) {
+            .Value(v) => assert dump_compact(h, v) == "\"x\"",
+            _ => assert false,
+        }
+        assert p.token.cap() < big
+        assert p.input.cap() < big
+        assert Parser.is_clean(p)
+
+        let p2 = Parser.new()
+        p2.token = std.bytes.Bytes.with_capacity(1024u64)
+        p2.input = std.bytes.Bytes.with_capacity(1024u64)
+        p2.input.push_bytes(b"\"x\"")
+        p2.finish()
+        match p2.next(mut h) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert p2.token.cap() >= 1024u64
+        assert p2.input.cap() >= 1024u64
+    }
+}
+
+test "parser slice handoff parses deep escaped huge string without input copy" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let n: u64 = 200u64 * 1024u64
+        let inner = psm_long_ascii(n, false, true)
+        let deep = std.bytes.Bytes.with_capacity(inner.len() + 160u64)
+        let i: u64 = 0
+        while i < 65u64 {
+            deep.push_byte('[')
+            i += 1
+        }
+        deep.push_bytes(inner.view_of())
+        i = 0
+        while i < 65u64 {
+            deep.push_byte(']')
+            i += 1
+        }
+        let p = Parser.new()
+        match Parser.parse_slice_step(
+            mut p, mut h, deep.view_of(), true, 1, 0, 0,
+        ) {
+            .Value { value, consumed } => {
+                assert consumed == deep.len()
+                let leaf = psm_descend(h, value, 65u64)
+                assert (bj.value.string_len(h, leaf) ?? 0u64) == n + 1u64
+                match bj.value.string_bytes(h, leaf) {
+                    .Some(bs) => {
+                        assert bs[0] == 'a'
+                        assert bs[n] == '\n'
+                    }
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert Parser.is_clean(p)
+        assert p.input.cap() < 4096u64
+    }
+}
