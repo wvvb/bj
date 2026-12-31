@@ -1,0 +1,370 @@
+namespace bj.libbj
+
+test "libbj session incremental byte feed and lifecycle" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let p = ct_compile_prog(".id")
+        let sn = session_new(p, ct_opts(FLAG_COMPACT))
+        assert sn.status == STATUS_OK && sn.session != 0
+        let s = sn.session
+        assert session_status(s) == STATUS_OK
+        assert !session_done(s)
+        let src = std.bytes.of_str("{\"id\":1}\n{\"id\":2}\n")
+        let acc = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < src.len() {
+            assert session_feed(s, src.view_of()[i..i + 1], false) == STATUS_OK
+            ct_append(mut acc, ct_pull_out_all(s))
+            if i == 8 {
+                assert ct_text(acc) == "1\n"
+                assert !session_done(s)
+            }
+            i += 1
+        }
+        assert ct_text(acc) == "1\n2\n"
+        assert !session_done(s)
+        let eof_data = std.bytes.Bytes.new()
+        assert session_feed(s, eof_data.view_of(), true) == STATUS_OK
+        assert ct_pull_out_all(s).len() == 0
+        assert session_done(s)
+        assert session_status(s) == STATUS_OK
+
+        let info = ct_zero_info()
+        assert session_info(s, mut info) == STATUS_OK
+        assert info.out_len == 4
+        assert info.err_len == 0
+        assert info.exit_code == 0
+        assert info.halted == 0
+        assert info.had_runtime_error == 0
+        assert info.had_parse_error == 0
+        assert info.had_output_error == 0
+        assert ct_pull_err_all(s).len() == 0
+
+        let one = eval_program(p, src.view_of(), ct_opts(FLAG_COMPACT))
+        assert acc.view_of() == one.out.view_of()
+
+        // Feeding after EOF or done is rejected and is a no-op.
+        assert session_feed(s, b"1\n", false) == STATUS_INVALID_ARGUMENT
+        assert session_feed(s, b"", true) == STATUS_INVALID_ARGUMENT
+        let buf: [u8; 4] = [0; 4]
+        assert session_pull_out(s, mut buf) == 0
+
+        assert session_free(s) == STATUS_OK
+        assert session_free(s) == STATUS_INVALID_HANDLE
+        assert session_status(s) == STATUS_INVALID_HANDLE
+        assert !session_done(s)
+        assert session_feed(s, b"1\n", false) == STATUS_INVALID_HANDLE
+        assert session_pull_out(s, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_pull_err(s, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        let zi = ct_zero_info()
+        assert session_info(s, mut zi) == STATUS_INVALID_HANDLE
+        assert session_exit_code(s) == -STATUS_INVALID_HANDLE
+        assert free_program(p) == STATUS_OK
+    }
+}
+
+test "libbj session errors, info, exit codes, halt and side effects" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        // Runtime error continues; small-buffer output and error drains.
+        let pe = ct_compile_prog("if . == 1 then error(\"boom\") else . end")
+        let s = ct_session_new(pe, FLAG_COMPACT)
+        assert session_feed(s, std.bytes.of_str("1\n2\n").view_of(), true) == STATUS_OK
+        assert session_done(s)
+        let b2: [u8; 2] = [0; 2]
+        assert session_pull_out(s, mut b2) == 2
+        assert b2[0] == '2' && b2[1] == '\n'
+        assert session_pull_out(s, mut b2) == 0
+        let errs = std.bytes.Bytes.new()
+        let eb: [u8; 5] = [0; 5]
+        let erunning = true
+        while erunning {
+            let n = session_pull_err(s, mut eb)
+            assert n > 0
+            let nn = n.to_u64()
+            let j: u64 = 0
+            while j < nn {
+                errs.push_byte(eb[j])
+                j += 1
+            }
+            if nn < 5 {
+                erunning = false
+            }
+        }
+        let etext = "jq: error (at <stdin>:1): boom\n"
+        assert ct_text(errs) == etext
+        assert session_pull_err(s, mut eb) == 0
+        let info = ct_zero_info()
+        assert session_info(s, mut info) == STATUS_OK
+        assert info.out_len == 2
+        assert info.err_len == etext.len()
+        assert info.exit_code == 0
+        assert info.had_runtime_error == 1
+        assert info.had_parse_error == 0
+        assert info.had_output_error == 0
+        assert session_status(s) == STATUS_OK
+        assert session_exit_code(s) == 0
+        assert session_free(s) == STATUS_OK
+
+        // Parse error session.
+        let pp = ct_compile_prog(".")
+        let sp = ct_session_new(pp, FLAG_COMPACT)
+        assert session_feed(sp, std.bytes.of_str("bogus\n").view_of(), true) == STATUS_OK
+        assert session_done(sp)
+        let perr = ct_pull_err_all(sp)
+        let ptext = ct_text(perr)
+        assert ptext.starts_with("jq: parse error: ")
+        assert ptext.ends_with("\n")
+        let pinfo = ct_zero_info()
+        assert session_info(sp, mut pinfo) == STATUS_OK
+        assert pinfo.had_parse_error == 1
+        assert pinfo.had_runtime_error == 0
+        assert pinfo.exit_code == 5
+        assert pinfo.out_len == 0
+        assert pinfo.err_len == ptext.len()
+        assert session_pull_out(sp, mut b2) == 0
+        assert session_free(sp) == STATUS_OK
+
+        // Exit status with -e updates across documents.
+        let pd = ct_compile_prog(".")
+        let sd = ct_session_new(pd, FLAG_EXIT_STATUS | FLAG_COMPACT)
+        let i0 = ct_zero_info()
+        assert session_info(sd, mut i0) == STATUS_OK
+        assert i0.exit_code == 4
+        assert session_exit_code(sd) == 4
+        assert session_feed(sd, std.bytes.of_str("true\n").view_of(), false) == STATUS_OK
+        assert session_exit_code(sd) == 0
+        assert session_feed(sd, std.bytes.of_str("false\n").view_of(), true) == STATUS_OK
+        assert session_done(sd)
+        assert session_exit_code(sd) == 1
+        let i1 = ct_zero_info()
+        assert session_info(sd, mut i1) == STATUS_OK
+        assert i1.exit_code == 1
+        assert session_free(sd) == STATUS_OK
+
+        // Halt session.
+        let ph = ct_compile_prog("\"msg\" | halt_error(7)")
+        let sh = ct_session_new(ph, FLAG_COMPACT)
+        assert session_feed(sh, std.bytes.of_str("null\n").view_of(), true) == STATUS_OK
+        assert session_done(sh)
+        assert ct_text(ct_pull_err_all(sh)) == "msg"
+        assert session_pull_out(sh, mut b2) == 0
+        let hi = ct_zero_info()
+        assert session_info(sh, mut hi) == STATUS_OK
+        assert hi.halted == 1
+        assert hi.exit_code == 7
+        assert hi.err_len == 3
+        assert session_exit_code(sh) == 7
+        assert session_free(sh) == STATUS_OK
+
+        // debug/stderr side effects are available before EOF and before pull_out.
+        let pdbg = ct_compile_prog("debug")
+        let sde = ct_session_new(pdbg, FLAG_COMPACT)
+        assert session_feed(sde, std.bytes.of_str("1\n").view_of(), false) == STATUS_OK
+        assert !session_done(sde)
+        assert ct_text(ct_pull_err_all(sde)) == "[\"DEBUG:\",1]\n"
+        assert ct_text(ct_pull_out_all(sde)) == "1\n"
+        let di = ct_zero_info()
+        assert session_info(sde, mut di) == STATUS_OK
+        assert di.out_len == 2 && di.err_len == 13
+        assert session_feed(sde, b"", true) == STATUS_OK
+        assert session_done(sde)
+        assert session_free(sde) == STATUS_OK
+
+        // No-output program must not spin in pull_out.
+        let pempty = ct_compile_prog("empty")
+        let se = ct_session_new(pempty, FLAG_COMPACT)
+        assert session_feed(se, std.bytes.of_str("1\n").view_of(), false) == STATUS_OK
+        assert session_pull_out(se, mut b2) == 0
+        assert !session_done(se)
+        assert session_feed(se, b"", true) == STATUS_OK
+        assert session_done(se)
+        assert session_pull_out(se, mut b2) == 0
+        let ei = ct_zero_info()
+        assert session_info(se, mut ei) == STATUS_OK
+        assert ei.out_len == 0 && ei.exit_code == 0
+        assert session_free(se) == STATUS_OK
+
+        assert free_program(pe) == STATUS_OK
+        assert free_program(pp) == STATUS_OK
+        assert free_program(pd) == STATUS_OK
+        assert free_program(ph) == STATUS_OK
+        assert free_program(pdbg) == STATUS_OK
+        assert free_program(pempty) == STATUS_OK
+    }
+}
+
+test "libbj session null input, buffers, and huge stream" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        // Null input session is done immediately after new.
+        let p = ct_compile_prog(".")
+        let sn = session_new(p, ct_opts(FLAG_NULL_INPUT | FLAG_COMPACT))
+        assert sn.status == STATUS_OK
+        let s = sn.session
+        assert session_done(s)
+        assert ct_text(ct_pull_out_all(s)) == "null\n"
+        let ni = ct_zero_info()
+        assert session_info(s, mut ni) == STATUS_OK
+        assert ni.out_len == 5 && ni.err_len == 0 && ni.exit_code == 0
+        assert session_feed(s, std.bytes.of_str("1\n").view_of(), false) == STATUS_INVALID_ARGUMENT
+        assert session_free(s) == STATUS_OK
+
+        // Small output buffer, zero-length buffer, and cumulative info totals.
+        let pj = ct_compile_prog(".")
+        let sj = ct_session_new(pj, FLAG_COMPACT)
+        assert session_feed(sj, std.bytes.of_str("12345\n").view_of(), true) == STATUS_OK
+        assert session_done(sj)
+        let z = std.bytes.Bytes.new()
+        assert session_pull_out(sj, mut z.slice_mut(0, 0)) == 0
+        let acc = std.bytes.Bytes.new()
+        let b2: [u8; 2] = [0; 2]
+        let running = true
+        while running {
+            let n = session_pull_out(sj, mut b2)
+            assert n >= 0
+            if n == 0 {
+                running = false
+            } else {
+                let nn = n.to_u64()
+                let j: u64 = 0
+                while j < nn {
+                    acc.push_byte(b2[j])
+                    j += 1
+                }
+            }
+        }
+        assert ct_text(acc) == "12345\n"
+        let ji = ct_zero_info()
+        assert session_info(sj, mut ji) == STATUS_OK
+        assert ji.out_len == 6
+        assert session_pull_out(sj, mut b2) == 0
+        assert session_free(sj) == STATUS_OK
+
+        // Huge-ish stream: 2000 compact string documents (> 64 KiB output).
+        let big = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < 2000 {
+            big.push_str("\"v-")
+            big.push_u64(i)
+            big.push_str("-0123456789012345678901234567890123456789\"\n")
+            i += 1
+        }
+        let one = eval_program(p, big.view_of(), ct_opts(FLAG_COMPACT))
+        assert one.status == STATUS_OK
+        assert one.out.len() > 65536
+        let sb = ct_session_new(p, FLAG_COMPACT)
+        let got = std.bytes.Bytes.new()
+        let pos: u64 = 0
+        let total = big.len()
+        let feed_chunk: u64 = 777
+        let pull_calls: u64 = 0
+        while pos < total {
+            let take = if total - pos < feed_chunk { total - pos } else { feed_chunk }
+            let last = pos + take >= total
+            assert session_feed(sb, big.view_of()[pos..pos + take], last) == STATUS_OK
+            pos += take
+            let buf: [u8; 1024] = [0; 1024]
+            let draining = true
+            while draining {
+                let n = session_pull_out(sb, mut buf)
+                assert n >= 0
+                pull_calls += 1
+                if n == 0 {
+                    draining = false
+                } else {
+                    let nn = n.to_u64()
+                    let j: u64 = 0
+                    while j < nn {
+                        got.push_byte(buf[j])
+                        j += 1
+                    }
+                }
+            }
+        }
+        assert session_done(sb)
+        assert pull_calls < 100000
+        assert got.view_of() == one.out.view_of()
+        let bi = ct_zero_info()
+        assert session_info(sb, mut bi) == STATUS_OK
+        assert bi.out_len == one.out.len()
+        assert bi.err_len == 0
+        assert bi.exit_code == 0
+        assert session_free(sb) == STATUS_OK
+        assert free_program(p) == STATUS_OK
+        assert free_program(pj) == STATUS_OK
+    }
+}
+
+test "libbj session invalid handles and freed program" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let p = ct_compile_prog(".")
+        let bad_opts = session_new(p, ct_opts(70000))
+        assert bad_opts.status == STATUS_INVALID_ARGUMENT && bad_opts.session == 0
+        let bad_root = session_new(0, ct_opts(0))
+        assert bad_root.status == STATUS_INVALID_HANDLE && bad_root.session == 0
+        let bogus = 999999
+        let bad_bogus = session_new(bogus, ct_opts(0))
+        assert bad_bogus.status == STATUS_INVALID_HANDLE && bad_bogus.session == 0
+        assert free_program(p) == STATUS_OK
+        let bad_freed = session_new(p, ct_opts(0))
+        assert bad_freed.status == STATUS_INVALID_HANDLE
+
+        let buf: [u8; 4] = [0; 4]
+        let zi = ct_zero_info()
+        assert session_feed(bogus, b"1\n", false) == STATUS_INVALID_HANDLE
+        assert session_pull_out(bogus, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_pull_err(bogus, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_info(bogus, mut zi) == STATUS_INVALID_HANDLE
+        assert session_status(bogus) == STATUS_INVALID_HANDLE
+        assert session_exit_code(bogus) == -STATUS_INVALID_HANDLE
+        assert !session_done(bogus)
+        assert session_free(bogus) == STATUS_INVALID_HANDLE
+        let z = std.bytes.Bytes.new()
+        assert session_pull_out(bogus, mut z.slice_mut(0, 0)) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_pull_err(bogus, mut z.slice_mut(0, 0)) == ct_neg_status(STATUS_INVALID_HANDLE)
+
+        // A session whose program is freed reports invalid handle for
+        // processing but remains a valid session handle until freed.
+        let p2 = ct_compile_prog(".")
+        let s2 = ct_session_new(p2, FLAG_COMPACT)
+        assert session_status(s2) == STATUS_OK
+        assert free_program(p2) == STATUS_OK
+        assert session_status(s2) == STATUS_INVALID_HANDLE
+        assert session_feed(s2, std.bytes.of_str("1\n").view_of(), false) == STATUS_INVALID_HANDLE
+        assert session_pull_out(s2, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_pull_err(s2, mut buf) == ct_neg_status(STATUS_INVALID_HANDLE)
+        assert session_info(s2, mut zi) == STATUS_INVALID_HANDLE
+        assert session_exit_code(s2) == -STATUS_INVALID_HANDLE
+        assert !session_done(s2)
+        assert session_free(s2) == STATUS_OK
+        assert session_free(s2) == STATUS_INVALID_HANDLE
+
+        // Feed after EOF is invalid even when the session is not done yet.
+        let p3 = ct_compile_prog(".")
+        let s3 = ct_session_new(p3, FLAG_COMPACT)
+        assert session_feed(s3, std.bytes.of_str("1\n").view_of(), true) == STATUS_OK
+        assert session_feed(s3, b"", true) == STATUS_INVALID_ARGUMENT
+        assert session_feed(s3, b"2\n", false) == STATUS_INVALID_ARGUMENT
+        assert session_done(s3)
+        assert session_free(s3) == STATUS_OK
+        assert free_program(p3) == STATUS_OK
+    }
+}
