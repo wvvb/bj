@@ -4079,6 +4079,38 @@ priv fn stripe_read_full(
         match (try std.sys.Fs.read_at(fd, start + done, rem, mut buf)) {
             .Ok(n) => {
                 if n == 0u64 {
+                    ok = false
+                } else {
+                    done += n
+                }
+            }
+            .Err(_) => {
+                ok = false
+            }
+        }
+    }
+    ok && done == len && buf.len() == before + len
+}
+
+priv struct GeneralStripeJob {
+    seq: u64,
+    start: u64,
+    end: u64,
+    last: bool,
+    ok: bool,
+    token: BufferToken,
+}
+
+/// Dedicated sequential stripe reader: one descriptor, one token per stripe,
+/// preads in file order while compute workers run the kernel from jobs.
+priv fn general_stripe_reader(
+    path: str,
+    move credit_rx: std.sync.Receiver<BufferToken>,
+    move job_sink: std.sync.Sink<GeneralStripeJob>,
+    move bounds_sh: std.sync.Shared<Vec<u64>>,
+    stop: std.sync.Atomic<bool>,
+    stripe_cfg: StripeConfig,
+    stripe_count: u64,
     }
 }
 
