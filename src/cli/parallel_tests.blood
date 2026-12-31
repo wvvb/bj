@@ -1331,3 +1331,23 @@ test "parallel seq input modes, errors and batching" {
         let _ = rdup
         // Halt suppresses later errors; runtime errors continue.
         pt_write("/sq_halt", "\x1e1 \x1ebad \x1e2 ")?
+        let rh = pt_compare(["--seq", "-c", "if . == 1 then halt else . end", "/sq_halt"], 4)
+        assert rh.rc == 0
+        let rht = pt_compare(["--seq", "-c", "if . == 1 then halt_error(7) else . end", "/sq_halt"], 4)
+        assert rht.rc == 7
+        let rrun = pt_compare(["--seq", "-c", "if . == 1 then error(\"boom\") else . end", "/sq_halt"], 4)
+        let _ = rrun
+        let rraw = pt_compare(["--seq", "-r", ".", "/sq_a", "/sq_b"], 4)
+        let _ = rraw
+        let rseqraw = pt_compare(["--seq", "-R", "-c", ".", "/sq_a", "/sq_b"], 4)
+        let _ = rseqraw
+        let rctx = pt_compare_input(
+            ["--seq", "-c", "[., input_filename, input_line_number]"],
+            "\x1e{\n \"a\": 1\n}\x1e2 ",
+            4,
+        )
+        assert rctx.rc == 0
+
+        // Batched sequence stream (> target) with multiline values and
+        // recoverable errors exercises split boundaries and positions.
+        let big = std.bytes.Bytes.with_capacity(200000)
