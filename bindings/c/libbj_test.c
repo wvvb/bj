@@ -909,3 +909,44 @@ static void test_multidoc_and_parse_errors(void) {
     EXPECT_OK(dot, "1 2 3", &compact, "1\n2\n3\n");
 
     const char *bad_in = "1\nbogus\n2\n";
+    int rc = eval_once(dot, bad_in, strlen(bad_in), &compact);
+    CHECK_INT(rc, BJ_OK);
+    CHECK_OUT_STR("1\n");
+    const char *want_err =
+        "jq: parse error: Invalid numeric literal at line 3, column 0\n";
+    CHECK_ERR_STR(want_err);
+    CHECK_INT(eval_info.out_len, 2);
+    CHECK_INT(eval_info.err_len, strlen(want_err));
+    CHECK_INT(eval_info.exit_code, 5);
+    CHECK_INT(eval_info.had_parse_error, 1);
+    CHECK_INT(eval_info.had_runtime_error, 0);
+    CHECK_INT(eval_info.had_output_error, 0);
+    CHECK_INT(eval_info.halted, 0);
+
+    /* --seq recovers across records after ignoring a parse error. */
+    {
+        bj_eval_options seq = opts_with_flags(BJ_EVAL_SEQ);
+        const uint8_t seq_in[] = {0x1e, '1', '\n', 0x1e, '@', '\n',
+                                  0x1e, '2', '\n'};
+        const uint8_t seq_want[] = {0x1e, '1', '\n', 0x1e, '2', '\n'};
+        const char *seq_err =
+            "jq: ignoring parse error: Invalid numeric literal at line 3, column 0 (need RS to resync)\n";
+        rc = eval_once(dot, seq_in, sizeof seq_in, &seq);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_OUT(seq_want, sizeof seq_want);
+        CHECK_ERR_STR(seq_err);
+        CHECK_INT(eval_info.exit_code, 0);
+        CHECK_INT(eval_info.had_parse_error, 0);
+        CHECK_INT(eval_info.had_runtime_error, 0);
+        CHECK_INT(eval_info.had_output_error, 0);
+    }
+
+    CHECK_INT(bj_program_free(dot), BJ_OK);
+}
+
+/* ----------------------------------------------------------------------- */
+/* 6. Runtime errors, halt, side effects, and -e exit status               */
+/* ----------------------------------------------------------------------- */
+
+static void test_runtime_errors_and_exit_status(void) {
+    bj_eval_options compact = opts_with_flags(BJ_EVAL_COMPACT);
