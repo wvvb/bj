@@ -1127,3 +1127,43 @@ test "tier1a batch scanner parity framing and limits" {
             }
             _ => assert false,
         }
+        let before = out.len()
+        match scan_field_chain_batch(
+            proj, mix.view_of(), 7u64, mut out, c, 100000u64, u64.MAX, true,
+        ) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        assert out.len() == before
+
+        // Color is always canonical fallback and leaves output untouched.
+        let colored = EmitOptions {
+            raw_output: false, ascii_only: false, join_output: false, raw_output0: false, color: true,
+        }
+        out.clear()
+        match scan_field_chain_batch(proj, data, 0, mut out, colored, 100000u64, u64.MAX, true) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        assert out.len() == 0u64
+
+        // Every proper prefix of a valid single doc never emits.
+        let single = b"{\"a\":1}"
+        let k: u64 = 0
+        while k < single.len() {
+            out.clear()
+            match scan_field_chain_batch(
+                proj, single[0..k], 0, mut out, c, 100000u64, u64.MAX, true,
+            ) {
+                .Emitted { .. } => assert false,
+                .Fallback => {}
+                .NeedMore => {}
+            }
+            assert out.len() == 0u64
+            k += 1
+        }
+    }
+}
+
+test "tier1a scanner zero allocation budgets" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
