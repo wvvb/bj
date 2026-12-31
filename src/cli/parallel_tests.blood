@@ -2554,3 +2554,35 @@ test "parallel canonical stripe valid, strict rejects and app parity" {
                 .Done(rc) => assert rc == 0,
                 _ => assert false,
             }
+            assert std.sys.Stdio.Capture.stdout_text()? == stress
+            si2 += 1
+        }
+    }
+}
+
+test "parallel stripe production thresholds on 4MiB files" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // ~4.3 MiB canonical NDJSON: every line is a strict canonical value.
+        let data = std.bytes.Bytes.with_capacity(4400000)
+        let line = "{\"id\":12345,\"name\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\n"
+        while data.len() < 4300000u64 {
+            data.push_str(line)
+        }
+        let size = data.len()
+        assert size >= 4194304u64
+        pt_write_bytes("/prod_canon.json", data.into_vec())?
+        let cfg = StripeConfig.default()
+        let plan = plan_stripes("/prod_canon.json", size, cfg, 4)
+        assert plan.status == 0
+        assert !plan.planned_fallback
+        assert plan.stripe_count > 1u64
+
