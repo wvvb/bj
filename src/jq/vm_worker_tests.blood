@@ -218,3 +218,31 @@ test "vm compiled/state split isolates two states sharing one program" {
         let io = bj.jq.native.IoState.none()
 
         let in1 = vwt_parse(mut h1, "[{\"a\":1},{\"a\":2}]")
+        VmState.start(mut st1, cp, in1)
+        assert VmState.fast_plan_active(st1)
+        match exec_next(cp, mut st1, mut h1, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(h1, v) == "[2,3]",
+            _ => assert false,
+        }
+
+        // Second state errors on a different document; state 1 keeps its own
+        // stream, error state, and FastState untouched.
+        let in2 = vwt_parse(mut h2, "1")
+        VmState.start(mut st2, cp, in2)
+        assert VmState.fast_plan_active(st2)
+        match exec_next(cp, mut st2, mut h2, mut io) {
+            .Error(e) => assert vwt_err_text(h2, e) == "Cannot iterate over number (1)",
+            _ => assert false,
+        }
+        assert VmState.error_message(st1) is .None
+        assert !VmState.is_halted(st1)
+        match exec_next(cp, mut st1, mut h1, mut io) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        match exec_next(cp, mut st2, mut h2, mut io) {
+            .Done => assert true,
+            _ => assert false,
+        }
+
+        // Reuse state 2 for a fresh document after the error, with its own
