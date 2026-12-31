@@ -862,15 +862,7 @@ priv fn pull_fieldchain(
                 }
                 .NeedMore => {
                     if r.eof_stream {
-                        if agg_count > 0 {
-                            result = BulkItem.Emitted {
-                                ret: agg_ret,
-                                last_result: agg_last,
-                                count: agg_count,
-                            }
-                        } else {
-                            result = fallback_parse_doc(mut r, mut heap)
-                        }
+                        result = fallback_parse_doc(mut r, mut heap)
                         running = false
                     } else {
                         if r.pos > 0 {
@@ -922,6 +914,7 @@ priv fn pull_general(
             || r.plan.kind == bj.json.project.ProjRootKind.ArrayElemSparse) {
         let running = true
         let item: BulkItem = BulkItem.Eof
+        let pre_grown = false
         while running {
             match r.io_err {
                 .Some(msg) => {
@@ -935,7 +928,29 @@ priv fn pull_general(
             if running {
                 let eof = r.eof_stream
                 let doc_pos = r.pos
-                match bj.json.project.materialize(r.plan, r.buf.view_of(), doc_pos, mut heap) {
+                if !pre_grown {
+                    pre_grown = true
+                    // For a single large projected document, fill the current
+                    // file suffix up to the 64 MiB streaming threshold before
+                    // the first parse attempt instead of scanning a 256 KiB
+                    // prefix, resetting the heap and growing afterwards.
+                    if doc_pos < r.buf.len() && r.cur_file_open
+                        && r.cur_file_size != u64.MAX
+                        && r.cur_file_size >= r.cur_file_read_pos
+                        && r.cur_file_size - r.cur_file_read_pos + r.buf.len() <= 67108864u64 {
+                        let first = r.buf.view_of()[doc_pos]
+                        let kind_match = (r.plan.kind == bj.json.project.ProjRootKind.ArrayElemSparse
+                            && first == '[')
+                            || (r.plan.kind == bj.json.project.ProjRootKind.ObjectSparse
+                            && first == '{')
+                        if kind_match && r.cur_file_read_pos < r.cur_file_size {
+                            grow_doc_complete(mut r)
+                        }
+                    }
+                }
+                match bj.json.project.materialize_with_parser(
+                    r.plan, r.buf.view_of(), doc_pos, mut heap, mut r.parser,
+                ) {
                     .Value { consumed, value } => {
                         let end_pos = doc_pos + consumed
                         let fi = file_at(r, end_pos - 1u64)
