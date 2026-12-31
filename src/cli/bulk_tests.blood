@@ -174,3 +174,43 @@ test "bulk batch newline checkpoint across large pretty prefixes" {
     } {
         // 30k multi-line Tier 1A docs (>256 KiB) before a malformed document:
         // exercises batch newline counting and lazy parse seed (line 90003).
+        let pretty = std.bytes.Bytes.with_capacity(500000)
+        let di: u64 = 0
+        while di < 30000u64 {
+            pretty.push_bytes(b"{\n \"a\": 1\n}\n")
+            di += 1
+        }
+        pretty.push_bytes(b"{\n \"a\":\n")
+        bt_write("/bt_pretty_bad", pretty.view_of())?
+        let rb = bt_compare(["/bt_pretty_bad"], ["-c", ".a"])
+        assert rb.rc == 5u8
+        assert rb.out.len() == 60000u64
+        assert bt_text(rb.err) ==
+            "jq: parse error: Unfinished JSON term at EOF at line 90003, column 0\n"
+
+        // Fast-plan field chain docs (>256 KiB) then a fallback doc whose VM
+        // runtime error reports the lazy position (line 50001).
+        let chain = std.bytes.Bytes.with_capacity(400000)
+        let ci: u64 = 0
+        while ci < 10000u64 {
+            chain.push_bytes(b"{\n \"a\": {\n  \"b\": 1\n }\n}\n")
+            ci += 1
+        }
+        chain.push_bytes(b"{\"a\":2}\n")
+        bt_write("/bt_pretty_err", chain.view_of())?
+        let rr = bt_compare(["/bt_pretty_err"], ["-c", ".a | .b"])
+        assert rr.out.len() == 20000u64
+        assert bt_text(rr.err) ==
+            "jq: error (at /bt_pretty_err:50001): Cannot index number with string (\"b\")\n"
+    }
+}
+
+test "bulk array sparse prefill and mixed fallback flags" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
