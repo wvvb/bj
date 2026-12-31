@@ -5018,33 +5018,70 @@ priv fn proj_analyze_value(
             }
             if !proj_complete(plan, mut st, alt, ctx, consts) {
                 return .None
-                .Ok(nv) => acc = nv,
-                .Err(msg) => return error_from_str(mut heap, msg),
             }
-            fi += 1
+            .Some(.Val)
         }
-        .One(acc)
-    } else {
-        let i: u64 = 0
-        while i < len {
-            let elem = container_value(heap, container, ck, i)
-            let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
-            match eo {
-                .Fallback => return .Fallback,
-                .Err(x) => return .Err(x),
-                .Zero => return .Fallback,
-                .One(v) => match bj.jq.ops.apply_binop(mut heap, bop, acc, v) {
-                    .Ok(nv) => acc = nv,
-                    .Err(msg) => return error_from_str(mut heap, msg),
+        .Select { pred, base } => {
+            st.plan.has_select = true
+            let bs = match proj_analyze_value(plan, mut st, base, ctx, consts) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            match bs {
+                .Val => {
+                    if !proj_complete(plan, mut st, pred, .Full, consts) {
+                        return .None
+                    }
+                    .Some(.Val)
+                }
+                .Obj(n) => {
+                    if !proj_complete(plan, mut st, pred, .Node(n), consts) {
+                        return .None
+                    }
+                    .Some(.Obj(n))
+                }
+                .Ref(_, ki) => {
+                    // The base is a complete field value, not the root
+                    // object: materialize the whole field and evaluate the
+                    // predicate against it as a full value. This keeps scalar
+                    // comparisons like `.a | select(. > 1)` safe and avoids
+                    // forcing a nested sparse schema onto scalar fields.
+                    if !proj_mark_full(mut st, ki) {
+                        return .None
+                    }
+                    if !proj_complete(plan, mut st, pred, .Full, consts) {
+                        return .None
+                    }
+                    .Some(.Val)
                 },
             }
-            i += 1
         }
-        .One(acc)
     }
 }
 
-priv fn eval_keyed(
+/// True when an expression is exactly Identity with zero or more FieldStr
+/// wrappers (rooted at Identity), used to select Tier 1A direct emit.
+priv fn proj_is_field_chain(plan: FastPlan, expr: u32) -> bool {
+    let cur = expr
+    let steps: u64 = 0
+    while steps <= 4096 {
+        let e = match plan.exprs.get_cloned(cur.to_u64()) {
+            .Some(x) => x,
+            .None => return false,
+        }
+        match e {
+            .Identity => return true,
+            .FieldStr { base, slot: _, opt: _ } => {
+                cur = base
+                steps += 1
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn proj_build_field_chain(
     plan: FastPlan,
     mut s: FastState,
     mut heap: bj.value.Heap,
