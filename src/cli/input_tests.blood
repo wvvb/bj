@@ -2229,3 +2229,35 @@ test "input resume_file continues JSON at line-aligned offset exactly" {
     }
 }
 
+test "input resume_file long lines and >4091 byte chunk positions" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let long = "{\"id\":1,\"s\":\""
+        let k: u64 = 0
+        while k < 5000 {
+            long.push_byte('x')
+            k += 1
+        }
+        long.push("\"}\n")
+        let mid = "{\"id\":2,\"t\":\""
+        let k2: u64 = 0
+        while k2 < 4300 {
+            mid.push_byte('y')
+            k2 += 1
+        }
+        mid.push("\"}\n")
+        let tail = "{\"id\":3}\n{\"id\":4}\n"
+        let all = ""
+        all.push(long)
+        all.push(mid)
+        all.push(tail)
+        it_write_text("/resume_long.json", all)?
+
+        let h = bj.value.Heap.new()
+        let sf = InputState.new(it_json_config(), ["/resume_long.json"])
+        let seq_vals = ""
+        let seq_suffix_pos = ""
+        let fi: u64 = 0
+        let run = true
+        while run {
+            match sf.next(mut h) {
+                .Value(v) => {
