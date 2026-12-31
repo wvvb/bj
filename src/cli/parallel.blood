@@ -4151,6 +4151,38 @@ priv fn general_stripe_reader(
                         }
                         .Ok(tok) => {
                             if stop.load(std.sync.Ordering.Relaxed) {
+                                let _ = tok
+                                running = false
+                            } else {
+                                let work_tok = tok
+                                normalize_stripe_token(mut work_tok, stripe_cfg)
+                                let (start, end) = std.sync.Shared.with(bounds_sh) { b =>
+                                    (b[seq], b[seq + 1u64])
+                                }
+                                let last = seq + 1u64 == stripe_count
+                                let slen = end - start
+                                let ok = stripe_read_full(
+                                    fd, start, slen, mut work_tok.payload
+                                )
+                                if stop.load(std.sync.Ordering.Relaxed) {
+                                    let _ = work_tok
+                                    running = false
+                                } else {
+                                    let job = GeneralStripeJob {
+                                        seq: seq,
+                                        start: start,
+                                        end: end,
+                                        last: last,
+                                        ok: ok,
+                                        token: work_tok,
+                                    }
+                                    let sent = match job_sink.send(job) {
+                                        .Ok(_) => true,
+                                        .Err(_) => false,
+                                    }
+                                    if !ok || !sent {
+                                        running = false
+                                    } else {
     }
 }
 
