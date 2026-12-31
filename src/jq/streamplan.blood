@@ -1,0 +1,301 @@
+/// Bytecode recognizer for single-document streaming execution.
+///
+/// Accepts a straight-line navigation prefix (root input, constant string
+/// field indexes, optional hoisted constant stack entries) ending in
+/// `EACH`/`EACH_OPT`, plus `.nav | length` metadata plans. Tail code is
+/// arbitrary and runs on the canonical VM from `tail_start`; a non-streaming
+/// tail expression can also yield a standalone FastPlan range/projection.
+namespace bj.jq.streamplan
+
+@derive(Copy, Eq, Show)
+pub enum StreamKind {
+    None,
+    Each,
+    Length,
+}
+
+pub struct StreamPlan {
+    pub kind: StreamKind,
+    pub each_opt: bool,
+    pub path: Vec<str>,
+    pub tail_start: u64,
+    pub tail_end: u64,
+    /// Prefix constants left on the data stack under the iterator element,
+    /// bottom-to-top, to be materialized before each per-element VM start.
+    pub pre_slots: Vec<u64>,
+    pub tail_fast: bj.jq.fastplan.FastPlan,
+    pub tail_projection: bj.json.project.ProjectionPlan,
+}
+
+pub fn StreamPlan.none() -> StreamPlan {
+    StreamPlan {
+        kind: .None,
+        each_opt: false,
+        path: Vec.new<str>(),
+        tail_start: 0,
+        tail_end: 0,
+        pre_slots: Vec.new<u64>(),
+        tail_fast: bj.jq.fastplan.FastPlan.none(),
+        tail_projection: bj.json.project.ProjectionPlan.none(),
+    }
+}
+
+pub fn StreamPlan.is_valid(p: StreamPlan) -> bool {
+    p.kind != .None
+}
+
+pub fn StreamPlan.has_fast_single(p: StreamPlan) -> bool {
+    match p.tail_fast.kind {
+        .Single { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn StreamPlan.has_object_projection(p: StreamPlan) -> bool {
+    p.tail_projection.is_eligible() && p.tail_projection.kind == .ObjectSparse
+}
+
+@derive(Copy)
+priv struct Tok {
+    kind: u8, // 0 root, 1 nav, 2 const slot
+    slot: u64,
+}
+
+priv fn reject_unsafe_builtins(program: bj.jq.bytecode.Program) -> bool {
+    let nf = program.funcs.len()
+    let fid: u64 = 0
+    while fid < nf {
+        match program.funcs.get_view(fid) {
+            .Some(f) => {
+                let code = f.code.view_of()
+                let clen = f.code.len()
+                let pc: u64 = 0
+                while pc < clen {
+                    match bj.jq.bytecode.code_op(code[pc]) {
+                        .Some(.CallBuiltin) => {
+                            if pc + 2 < clen {
+                                let cidx = code[pc + 2].to_u64()
+                                match program.cfuncs.get_view(cidx) {
+                                    .Some(c) => match c.native {
+                                        .Some(.Input) | .Some(.Debug) | .Some(.Stderr)
+                                        | .Some(.Modulemeta) => return false,
+                                        _ => {}
+                                    },
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .Some(.Deps) | .Some(.Modulemeta) | .Some(.StoreGlobal) => return false,
+                        _ => {}
+                    }
+                    let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+                    if step == 0 {
+                        pc += 1
+                    } else {
+                        pc += step
+                    }
+                }
+            }
+            .None => {}
+        }
+        fid += 1
+    }
+    true
+}
+
+priv fn const_string_bytes(program: bj.jq.bytecode.Program, slot: u64) -> Option<[u8]> {
+    let v = match program.consts.const_val(slot) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if bj.value.kind(v) != .String {
+        return .None
+    }
+    .Some(bj.value.string_bytes(program.consts.heap, v) ?? b"")
+}
+
+fn build_path(program: bj.jq.bytecode.Program, nav_slots: Vec<u64>) -> Option<Vec<str>> {
+    let out = Vec.with_capacity<str>(nav_slots.len())
+    let i: u64 = 0
+    while i < nav_slots.len() {
+        let slot = nav_slots[i]
+        let bytes = match const_string_bytes(program, slot) {
+            .Some(b) => b,
+            .None => return .None,
+        }
+        out.push(std.text.from_utf8_lossy(bytes))
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn recognize(program: bj.jq.bytecode.Program) -> StreamPlan {
+    if !program.is_valid() || !reject_unsafe_builtins(program) {
+        return StreamPlan.none()
+    }
+    let root = program.root
+    let f = match program.funcs.get_view(root) {
+        .Some(x) => x,
+        .None => return StreamPlan.none(),
+    }
+    let code = f.code.view_of()
+    let clen = f.code.len()
+    if clen < 3 {
+        return StreamPlan.none()
+    }
+    match bj.jq.bytecode.code_op(code[0]) {
+        .Some(.Top) => {}
+        _ => return StreamPlan.none(),
+    }
+    let ret_pc = clen - 1
+    match bj.jq.bytecode.code_op(code[ret_pc]) {
+        .Some(.Ret) => {}
+        _ => return StreamPlan.none(),
+    }
+    let stack = Vec.new<Tok>()
+    stack.push(Tok { kind: 0, slot: 0 })
+    let nav_slots = Vec.new<u64>()
+    let pc: u64 = 1
+    let running = true
+    while running && pc < clen {
+        let op = match bj.jq.bytecode.code_op(code[pc]) {
+            .Some(o) => o,
+            .None => return StreamPlan.none(),
+        }
+        match op {
+            .PushkUnder => {
+                if pc + 2 > clen {
+                    return StreamPlan.none()
+                }
+                let imm = code[pc + 1].to_u64()
+                let slot = match f.constants.get_cloned(imm) {
+                    .Some(s) => s,
+                    .None => return StreamPlan.none(),
+                }
+                if slot >= program.consts.len() {
+                    return StreamPlan.none()
+                }
+                let top = match stack.try_pop() {
+                    .Some(t) => t,
+                    .None => return StreamPlan.none(),
+                }
+                stack.push(Tok { kind: 2, slot: slot })
+                stack.push(top)
+                pc += 2
+            }
+            .Index => {
+                if stack.len() < 2 {
+                    return StreamPlan.none()
+                }
+                let t = stack.try_pop() ?? Tok { kind: 3, slot: 0 }
+                let k = stack.try_pop() ?? Tok { kind: 3, slot: 0 }
+                if k.kind != 2 || (t.kind != 0 && t.kind != 1) {
+                    return StreamPlan.none()
+                }
+                if t.kind == 0 && nav_slots.len() != 0 {
+                    return StreamPlan.none()
+                }
+                if t.kind == 1 && nav_slots.len() == 0 {
+                    return StreamPlan.none()
+                }
+                if const_string_bytes(program, k.slot).is_none() {
+                    return StreamPlan.none()
+                }
+                nav_slots.push(k.slot)
+                stack.push(Tok { kind: 1, slot: 0 })
+                pc += 1
+            }
+            .Each | .EachOpt => {
+                let opt = op == .EachOpt
+                let container = match stack.try_pop() {
+                    .Some(t) => t,
+                    .None => return StreamPlan.none(),
+                }
+                if container.kind != 0 && container.kind != 1 {
+                    return StreamPlan.none()
+                }
+                if container.kind == 0 && nav_slots.len() != 0 {
+                    return StreamPlan.none()
+                }
+                if container.kind == 1 && nav_slots.len() == 0 {
+                    return StreamPlan.none()
+                }
+                let pre = Vec.new<u64>()
+                let si: u64 = 0
+                while si < stack.len() {
+                    let t = stack[si]
+                    if t.kind != 2 {
+                        return StreamPlan.none()
+                    }
+                    pre.push(t.slot)
+                    si += 1
+                }
+                let path = match build_path(program, nav_slots) {
+                    .Some(x) => x,
+                    .None => return StreamPlan.none(),
+                }
+                let tail_start = pc + 1
+                if tail_start > ret_pc {
+                    return StreamPlan.none()
+                }
+                let tail_fast = bj.jq.fastplan.FastPlan.none()
+                let tail_projection = bj.json.project.ProjectionPlan.none()
+                if pre.len() == 0 && tail_start < ret_pc {
+                    let fp = bj.jq.fastplan.recognize_range(program, root, tail_start, ret_pc)
+                    if !fp.is_none() {
+                        let pr = fp.projection(program.consts)
+                        if pr.is_eligible() && pr.kind == .ObjectSparse {
+                            tail_projection = pr
+                        }
+                        tail_fast = fp
+                    }
+                }
+                return StreamPlan {
+                    kind: .Each,
+                    each_opt: opt,
+                    path: path,
+                    tail_start: tail_start,
+                    tail_end: ret_pc,
+                    pre_slots: pre,
+                    tail_fast: tail_fast,
+                    tail_projection: tail_projection,
+                }
+            }
+            .CallBuiltin => {
+                if pc + 3 != ret_pc {
+                    return StreamPlan.none()
+                }
+                if stack.len() != 1 || stack[0].kind != 1 {
+                    return StreamPlan.none()
+                }
+                if code[pc + 1].to_u64() != 1 {
+                    return StreamPlan.none()
+                }
+                let cidx = code[pc + 2].to_u64()
+                match program.cfuncs.get_view(cidx) {
+                    .Some(c) => match c.native {
+                        .Some(.Length) => {}
+                        _ => return StreamPlan.none(),
+                    },
+                    .None => return StreamPlan.none(),
+                }
+                let path = match build_path(program, nav_slots) {
+                    .Some(x) => x,
+                    .None => return StreamPlan.none(),
+                }
+                return StreamPlan {
+                    kind: .Length,
+                    each_opt: false,
+                    path: path,
+                    tail_start: pc,
+                    tail_end: ret_pc,
+                    pre_slots: Vec.new<u64>(),
+                    tail_fast: bj.jq.fastplan.FastPlan.none(),
+                    tail_projection: bj.json.project.ProjectionPlan.none(),
+                }
+            }
+            _ => return StreamPlan.none(),
+        }
+    }
+    StreamPlan.none()
+}

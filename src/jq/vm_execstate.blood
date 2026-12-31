@@ -207,3 +207,133 @@ priv fn trace_line(
     line.push("\n")
     line
 }
+
+// ---------------------------------------------------------------------------
+// Tail-range execution (streaming split-at-iter support)
+// ---------------------------------------------------------------------------
+
+/// Starts a document at bytecode `start_pc` (normally right after EACH/EACH_OPT)
+/// with `input` on the stack, leaving the initial fork return PC retargeted so
+/// the unmodified VM executes only the suffix. No prefix constants are pushed.
+pub fn VmState.start_at(
+    mut st: VmState,
+    compiled: CompiledProgram,
+    input: bj.value.Val,
+    start_pc: u64,
+) {
+    st.gc_check_ticks = 0
+    st.gc_trigger_bytes = st.gc_threshold_bytes
+    if !st.const_pinned {
+        st.const_cache.clear()
+    }
+    st.fast_emitted = false
+    st.fast_done = false
+    st.fast_input = input
+    st.fast_active = false
+    st.fast_state.reset(input)
+    st.fast_const_cache_valid = false
+    if st.canonical_dirty {
+        reset_execution_state(mut st)
+    }
+    if compiled.program.is_valid() {
+        canonical_begin(compiled, mut st, input)
+        st.canonical_dirty = true
+        if st.fork_top != NONE32 && st.fork_top.to_u64() < st.forks.len() {
+            st.forks[st.fork_top.to_u64()].retaddr = start_pc.to_u32()
+        }
+    } else {
+        st.canonical_dirty = false
+    }
+}
+
+pub fn Vm.start_at(mut vm: Vm, input: bj.value.Val, start_pc: u64) {
+    VmState.start_at(mut vm.state, vm.compiled, input, start_pc)
+}
+
+priv fn canonical_begin_at_pre(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    input: bj.value.Val,
+    start_pc: u64,
+    pre_slots: [u64],
+) {
+    if !cp.program.is_valid() {
+        return
+    }
+    let root_func = cp.program.root
+    let nlocals = cache_nlocals(cp.cache, root_func)
+    let closures_off = st.frame_closures.len().to_u32()
+    let vars_off = st.frame_vars.len().to_u32()
+    let i: u64 = 0
+    while i < nlocals {
+        st.frame_vars.push(bj.value.Val.Null)
+        i += 1
+    }
+    st.frames.push(FrameSlot {
+        seq: 0,
+        prev: NONE32,
+        env: NONE32,
+        retdata: NONE32,
+        retaddr: NONE32,
+        func: root_func.to_u32(),
+        nclosures: 0,
+        nlocals: nlocals.to_u32(),
+        closures_off,
+        vars_off,
+    })
+    st.phys_count = 1
+    st.curr_frame = 0
+    let pi: u64 = 0
+    while pi < pre_slots.len() {
+        let v = materialize_slot(cp, mut st, mut heap, pre_slots[pi]) ?? bj.value.Val.Null
+        stack_push(mut st, v)
+        pi += 1
+    }
+    stack_push(mut st, input)
+    let sp_data = st.data_top
+    let sp_frame = st.curr_frame
+    stack_save(mut st, start_pc, sp_data, sp_frame)
+}
+
+/// Tail-range start with prefix constants (hoisted PUSHK_UNDER leftovers)
+/// materialized below `input`. Slots are passed bottom-to-top.
+pub fn VmState.start_at_with(
+    mut st: VmState,
+    compiled: CompiledProgram,
+    mut heap: bj.value.Heap,
+    input: bj.value.Val,
+    start_pc: u64,
+    pre_slots: [u64],
+) {
+    st.gc_check_ticks = 0
+    st.gc_trigger_bytes = st.gc_threshold_bytes
+    if !st.const_pinned {
+        st.const_cache.clear()
+    }
+    st.fast_emitted = false
+    st.fast_done = false
+    st.fast_input = input
+    st.fast_active = false
+    st.fast_state.reset(input)
+    st.fast_const_cache_valid = false
+    if st.canonical_dirty {
+        reset_execution_state(mut st)
+    }
+    if compiled.program.is_valid() {
+        canonical_begin_at_pre(compiled, mut st, mut heap, input, start_pc, pre_slots)
+        st.canonical_dirty = true
+    } else {
+        st.canonical_dirty = false
+    }
+}
+
+pub fn Vm.start_at_with(
+    mut vm: Vm,
+    mut heap: bj.value.Heap,
+    input: bj.value.Val,
+    start_pc: u64,
+    pre_slots: [u64],
+) {
+    VmState.start_at_with(mut vm.state, vm.compiled, mut heap, input, start_pc, pre_slots)
+}

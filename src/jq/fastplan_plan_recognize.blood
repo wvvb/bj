@@ -329,3 +329,31 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> FastPlan {
     let kind = PlanKind.Single { expr: out.expr }
     FastPlan { kind, exprs: b.exprs, arg_exprs: b.args }
 }
+
+/// Recognizes a standalone single-input expression from bytecode range
+/// `[start, end)` of `fid` (no top-level RET/TOP). Used by streaming
+/// split-at-iter tails; returns the empty plan when the range is not a
+/// recognized non-streaming expression.
+pub fn recognize_range(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    start: u64,
+    end: u64,
+) -> FastPlan {
+    if !program.is_valid() || !program_guard(program) {
+        return FastPlan.none()
+    }
+    if fid >= program.funcs.len() || start > end || end > code_len(program, fid) {
+        return FastPlan.none()
+    }
+    let b = Build.new()
+    let opts = ScanOpts { allow_each: true, x_var: .None, allow_pre_select: true }
+    let out = match scan_range(program, fid, mut b, start, end, opts) {
+        .Some(x) => x,
+        .None => return FastPlan.none(),
+    }
+    if out.each_seen {
+        return FastPlan.none()
+    }
+    FastPlan { kind: .Single { expr: out.expr }, exprs: b.exprs, arg_exprs: b.args }
+}

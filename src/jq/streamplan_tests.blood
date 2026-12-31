@@ -1,0 +1,108 @@
+namespace bj.jq.streamplan
+
+priv fn sp_compile(src: str) -> bj.jq.compile.CompileResult needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+priv fn sp_compile_arg(src: str, name: str, value: str) -> bj.jq.compile.CompileResult needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    let parsed = bj.jq.parse.parse_str(src, "<top-level>")
+    args.add_named_str(mut parsed.consts, name, value)
+    bj.jq.compile.jq_compile(move parsed, args)
+}
+
+priv fn sp_plan(src: str) -> StreamPlan needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let c = sp_compile(src)
+    assert c.is_ok()
+    recognize(c.program)
+}
+
+test "streamplan recognizes navigation each and tail metadata" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let p = sp_plan(".records[] | .id")
+        assert p.kind == .Each && !p.each_opt
+        assert p.path.len() == 1u64 && p.path[0] == "records"
+        assert p.pre_slots.len() == 0u64
+        assert p.has_fast_single()
+        assert p.tail_end > p.tail_start
+
+        let p2 = sp_plan(".a.b[] | .c")
+        assert p2.kind == .Each && p2.path.len() == 2u64
+        assert p2.path[0] == "a" && p2.path[1] == "b"
+        assert p2.has_fast_single()
+
+        let p3 = sp_plan(".records[]? | .id")
+        assert p3.kind == .Each && p3.each_opt
+
+        let p4 = sp_plan(".[] | .id")
+        assert p4.kind == .Each && p4.path.len() == 0u64 && p4.has_fast_single()
+
+        let p5 = sp_plan(".records[] | .id + 1")
+        assert p5.kind == .Each && p5.has_fast_single()
+        assert p5.has_object_projection()
+
+        let p6 = sp_plan(".records[] | empty")
+        assert p6.kind == .Each && !p6.has_fast_single()
+
+        let p7 = sp_plan(".records[] | {id: .id}")
+        assert p7.kind == .Each
+
+        let p8 = sp_plan(".records[] | .id, .x")
+        assert p8.kind == .Each
+    }
+}
+
+test "streamplan pre-EACH hoisted constants and length plans" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let p = sp_plan(".records[].id")
+        assert p.kind == .Each && p.path.len() == 1u64 && p.path[0] == "records"
+        assert p.pre_slots.len() == 1u64
+        assert !p.has_fast_single()
+
+        let p2 = sp_plan(".a.b[].c")
+        assert p2.kind == .Each && p2.path.len() == 2u64
+        assert p2.pre_slots.len() == 1u64
+
+        let p3 = sp_plan(".records[].a.b")
+        assert p3.kind == .Each && p3.pre_slots.len() == 2u64
+
+        let p4 = sp_plan(".[].id")
+        assert p4.kind == .Each && p4.path.len() == 0u64 && p4.pre_slots.len() == 1u64
+
+        let l = sp_plan(".records | length")
+        assert l.kind == .Length && l.path.len() == 1u64 && l.path[0] == "records"
+        let l2 = sp_plan(".a.b | length")
+        assert l2.kind == .Length && l2.path.len() == 2u64
+    }
+}
+
+test "streamplan args and unsafe prologue fallbacks" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let c = sp_compile_arg(r#".records[] | .id, $x"#, "x", "hi")
+        assert c.is_ok()
+        let p = recognize(c.program)
+        assert p.kind == .Each && p.path[0] == "records" && !p.has_fast_single()
+
+        let c2 = sp_compile_arg(r#"$x | .records[] | .id"#, "x", "hi")
+        assert c2.is_ok()
+        assert recognize(c2.program).kind == .None
+
+        assert sp_plan(".records").kind == .None
+        assert sp_plan(".records[] | debug").kind == .None
+        assert sp_plan(".records[] | input").kind == .None
+        assert sp_plan("[.records[]]").kind == .None
+        assert sp_plan(".records[] | .id").kind == .Each
+    }
+}

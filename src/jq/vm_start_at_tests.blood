@@ -1,0 +1,118 @@
+namespace bj.jq.vm
+
+priv fn vs_compile(src: str) -> bj.jq.compile.CompileResult needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+priv fn vs_parse(mut h: bj.value.Heap, json: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let b = std.bytes.of_str(json)
+    let p = bj.json.Parser.new()
+    p.feed(b.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn vs_dump(h: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    bj.jq.ops.dump_compact(h, v)
+}
+
+test "vm start_at executes tail with pinned constants and prefix slots" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let c = vs_compile(".records[] | .id")
+        assert c.is_ok()
+        let plan = bj.jq.streamplan.recognize(c.program)
+        assert plan.kind == .Each && plan.pre_slots.len() == 0u64
+        let cp = CompiledProgram.new(move c.program)
+        let st = VmState.new_for_worker()
+        let h = bj.value.Heap.new()
+        let mark = VmState.pin_constants(mut st, cp, mut h)
+        let elem = vs_parse(mut h, "{\"id\":5}")
+        VmState.start_at_with(mut st, cp, mut h, elem, plan.tail_start, plan.pre_slots.view_of())
+        let io = bj.jq.native.IoState.none()
+        match exec_next(cp, mut st, mut h, mut io) {
+            .Value(v) => assert vs_dump(h, v) == "5",
+            _ => assert false,
+        }
+        match exec_next(cp, mut st, mut h, mut io) {
+            .Done => {}
+            _ => assert false,
+        }
+        bj.value.Heap.reset_to(mut h, mark)
+
+        // Hoisted pre-EACH constants must be pushed below the element.
+        let c2 = vs_compile(".records[].a.b")
+        assert c2.is_ok()
+        let p2 = bj.jq.streamplan.recognize(c2.program)
+        assert p2.kind == .Each && p2.pre_slots.len() == 2u64
+        let cp2 = CompiledProgram.new(move c2.program)
+        let st2 = VmState.new_for_worker()
+        let h2 = bj.value.Heap.new()
+        let m2 = VmState.pin_constants(mut st2, cp2, mut h2)
+        let elem2 = vs_parse(mut h2, "{\"a\":{\"b\":7}}")
+        VmState.start_at_with(mut st2, cp2, mut h2, elem2, p2.tail_start, p2.pre_slots.view_of())
+        let io2 = bj.jq.native.IoState.none()
+        match exec_next(cp2, mut st2, mut h2, mut io2) {
+            .Value(v) => assert vs_dump(h2, v) == "7",
+            _ => assert false,
+        }
+        bj.value.Heap.reset_to(mut h2, m2)
+
+        // Plain start_at (no heap/pre-slot hook) works on a tail expression.
+        let c3 = vs_compile(".records[] | .id")
+        assert c3.is_ok()
+        let p3 = bj.jq.streamplan.recognize(c3.program)
+        let vm = Vm.new_compiled(CompiledProgram.new(move c3.program))
+        let h3 = bj.value.Heap.new()
+        let elem3 = vs_parse(mut h3, "{\"id\":9}")
+        vm.start_at(elem3, p3.tail_start)
+        let io3 = bj.jq.native.IoState.none()
+        match vm.next(mut h3, mut io3) {
+            .Value(v) => assert vs_dump(h3, v) == "9",
+            _ => assert false,
+        }
+        match vm.next(mut h3, mut io3) {
+            .Done => {}
+            _ => assert false,
+        }
+
+        // Fork/backtracking tail yields multiple values and then Done.
+        let c4 = vs_compile(".records[] | .id, .x")
+        assert c4.is_ok()
+        let p4 = bj.jq.streamplan.recognize(c4.program)
+        let cp4 = CompiledProgram.new(move c4.program)
+        let st4 = VmState.new_for_worker()
+        let h4 = bj.value.Heap.new()
+        let _ = VmState.pin_constants(mut st4, cp4, mut h4)
+        let elem4 = vs_parse(mut h4, "{\"id\":1,\"x\":2}")
+        VmState.start_at_with(mut st4, cp4, mut h4, elem4, p4.tail_start, p4.pre_slots.view_of())
+        let io4 = bj.jq.native.IoState.none()
+        let vals = Vec.new<str>()
+        let running = true
+        while running {
+            match exec_next(cp4, mut st4, mut h4, mut io4) {
+                .Value(v) => vals.push(vs_dump(h4, v)),
+                .Done => running = false,
+                _ => {
+                    assert false
+                    running = false
+                }
+            }
+        }
+        assert vals.len() == 2u64 && vals[0] == "1" && vals[1] == "2"
+    }
+}
