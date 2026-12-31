@@ -2125,7 +2125,70 @@ priv fn exec_doc(
     let cancelled = false
     let ev_checks: u64 = 0
     while ev_running {
-        message: e.message,
+        ev_checks += 1
+        if (ev_checks & 63u64) == 0u64 && stop.load(std.sync.Ordering.Relaxed) {
+            cancelled = true
+            ev_running = false
+        } else {
+            match bj.jq.vm.exec_next(cp, mut vmst, mut heap, mut io) {
+                .Value(rv) => {
+                    match bj.cli.app.append_result_fields(
+                        mut scratch,
+                        mut out,
+                        heap,
+                        rv,
+                        cfg,
+                    ) {
+                        .Ok(falsy) => {
+                            if raw && bj.value.kind(rv) == .String {
+                                doc_ret = bj.cli.app.JQ_OK
+                            } else if falsy {
+                                doc_ret = bj.cli.app.JQ_OK_NULL_KIND
+                            } else {
+                                doc_ret = bj.cli.app.JQ_OK
+                            }
+                        }
+                        .Err(_) => {
+                            let pos = make_position(pos_file, pos_line)
+                            let msgb = bj.value.string_from_str(
+                                mut heap,
+                                "Cannot dump a string containing NUL with --raw-output0 option",
+                            )
+                            let er = bj.cli.app.format_runtime_error(heap, pos, msgb)
+                            err.push_bytes(er.view_of())
+                            doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                            ev_running = false
+                        }
+                    }
+                }
+                .Done => {
+                    ev_running = false
+                }
+                .Error(e) => {
+                    let pos = make_position(pos_file, pos_line)
+                    let er = bj.cli.app.format_runtime_error(heap, pos, e.payload)
+                    err.push_bytes(er.view_of())
+                    doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                    ev_running = false
+                }
+                .Halted => {
+                    match bj.jq.vm.VmState.exit_code(vmst) {
+                        .None => doc_ret = bj.cli.app.JQ_OK,
+                        .Some(code) => {
+                            if bj.value.kind(code) == .Number {
+                                doc_ret = bj.cli.app.halt_number_to_i32(heap, code)
+                            } else {
+                                doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                            }
+                        }
+                    }
+                    match bj.jq.vm.VmState.error_message(vmst) {
+                        .Some(msg) => {
+                            let eb = std.bytes.Bytes.new()
+                            bj.cli.output.append_halt_error(mut eb, heap, msg)
+                            if eb.len() > 0 {
+                                err.push_bytes(eb.view_of())
+                            }
         line: adj_line,
         column: adj_col,
         offset: batch.start_abs + e.offset,
