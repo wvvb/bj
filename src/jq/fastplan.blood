@@ -1718,27 +1718,78 @@ priv fn decode_regex_call(
         .Some(x) => x,
         .None => return .None,
     }
-            } else {
-                body_end
-            }
-            if jt != want {
-                return .None
-            }
-        }
-        let out = match parse_expr_region(p, fid, mut b, st, en) {
+    if bj.value.kind(pv) != .String || bj.value.kind(rv) != .String {
+        return .None
+    }
+    let pb = bj.value.string_bytes(p.consts.heap, pv) ?? b""
+    if pb.len() == 0 {
+        return .None
+    }
+    let flags_slot: u64 = 0
+    let flags_present = false
+    let fb: [u8] = b""
+    let global = false
+    if entry == .Gsub2 {
+        global = true
+    } else if entry == .Sub2 {
+        global = false
+    } else {
+        let fslot = match constant_arg_slot(
+            p,
+            fid,
+            code_at(p, fid, pc + 8),
+            code_at(p, fid, pc + 9),
+        ) {
             .Some(x) => x,
             .None => return .None,
         }
-        if out.optional {
+        flags_slot = fslot
+        flags_present = true
+        let fv = match p.consts.const_val(fslot) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let fk = bj.value.kind(fv)
+        if fk == .String {
+            fb = bj.value.string_bytes(p.consts.heap, fv) ?? b""
+            if !flags_valid(fb) {
+                return .None
+            }
+        } else if fk != .Null {
             return .None
         }
-        b.args.push(out.expr)
-        ei += 1
+        if entry == .Gsub3 {
+            global = true
+        } else {
+            global = flags_has_global(fb)
+        }
     }
-    let id = b_add(mut b, .ArrayLit { start: args_start, len: n.to_u32() }, false)
-    .Some(id)
+    let literal = pattern_literal_safe(pb) && flags_only_global(fb)
+    .Some(RegexCall {
+        pat_slot,
+        rep_slot,
+        flags_slot,
+        flags_present,
+        global,
+        literal,
+    })
 }
 
+// ---------------------------------------------------------------------------
+// Expression bytecode scanner
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ScanOpts {
+    allow_each: bool,
+    x_var: Option<u64>,
+}
+
+@derive(Copy)
+priv struct ScanOut {
+    expr: u32,
+    optional: bool,
+    each_seen: bool,
 priv fn parse_lambda_expr(
     p: bj.jq.bytecode.Program,
     fid: u64,
