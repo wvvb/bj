@@ -46,3 +46,17 @@ norm="$OUT/libbj.header.tmp"
 sed -e 's/bj_libbj_bj_eval_options/bj_eval_options/g' \
     -e 's/bj_libbj_bj_eval_info/bj_eval_info/g' \
     "$raw" > "$norm"
+
+if grep -q 'bj_libbj_' "$norm"; then
+    echo "build-libbj: unexpected namespace-prefixed type name in generated header:" >&2
+    grep -n 'bj_libbj_' "$norm" >&2
+    rm -f "$norm"
+    exit 1
+fi
+if ! grep -q 'typedef struct bj_eval_options' "$norm" ||
+   ! grep -q 'typedef struct bj_eval_info' "$norm"; then
+    echo "build-libbj: generated header is missing the expected struct typedefs" >&2
+    rm -f "$norm"
+    exit 1
+fi
+
