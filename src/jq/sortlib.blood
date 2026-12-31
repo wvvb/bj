@@ -633,9 +633,66 @@ priv fn generic_cmp(
 }
 
 priv fn cmp_slots(
+    h: bj.value.Heap,
+    a: KeySlot,
+    b: KeySlot,
+    mut scratch: CmpScratch,
+) -> Result<Ordering, str> needs { bj.ffi.decnumber.DecNumber } {
+    match (a, b) {
+        (.Scalar(x), .Scalar(y)) => scalar_cmp(h, x, y),
+        (.Wrapped(_, x), .Wrapped(_, y)) => scalar_cmp(h, x, y),
+        _ => generic_cmp(h, slot_raw(a), slot_raw(b), mut scratch),
+    }
+}
+
+priv fn slots_equal(
+    h: bj.value.Heap,
+    a: KeySlot,
+    b: KeySlot,
+) -> Result<bool, str> needs { bj.ffi.decnumber.DecNumber } {
+    match (a, b) {
+        (.Scalar(x), .Scalar(y)) => scalar_equal(h, x, y),
+        (.Wrapped(_, x), .Wrapped(_, y)) => scalar_equal(h, x, y),
+        _ => match (try bj.value.equal(h, slot_raw(a), slot_raw(b))) {
+            .Ok(v) => .Ok(v),
+            .Err(_) => .Err("Equality check too deep"),
+        },
+    }
+}
+
+/// Stable iterative bottom-up merge sort of original indices by key (ties
+/// keep input order, matching jq's `index` tie-break). Only indices are moved;
+/// keys stay in input order and sorted values are fetched from `input` later.
+/// Fails with "Comparison too deep".
+priv fn sorted_slots(
+    h: bj.value.Heap,
+    move slots: Vec<KeySlot>,
 ) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
-    let n = bj.value.array_len(h, input) ?? 0
-    let objs = Vec.with_capacity<bj.value.Val>(n)
+    let n = slots.len()
+    let all_fast = true
+    let fi: u64 = 0
+    while fi < n {
+        match slots[fi] {
+            .Other(_) => all_fast = false,
+            _ => {}
+        }
+        fi += 1
+    }
+    if n == 0 {
+        return .Ok(Sorted { order: Vec.new<u64>(), keys: slots })
+    }
+    let scratch = new_cmp_scratch()
+    if n > 1 && all_fast {
+        // Scalar/one-element-array scalar keys cannot hit depth errors.
+        // Adjacent non-decreasing fast keys mean the stable sort is identity;
+        // random input usually stops this scan after a couple comparisons.
+        let sorted = true
+        let p: u64 = 0
+        while p + 1 < n && sorted {
+            let ord = match cmp_slots(h, slots[p], slots[p + 1], mut scratch) {
+                .Ok(o) => o,
+                .Err(_) => return .Err("Comparison too deep"),
+            }
     let kvals = Vec.with_capacity<bj.value.Val>(n)
     let order = Vec.with_capacity<u64>(n)
     let tmp = Vec.with_capacity<u64>(n)
