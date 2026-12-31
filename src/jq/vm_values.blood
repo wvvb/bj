@@ -1,0 +1,247 @@
+/// jq VM value materialization, errors, paths and numeric helpers (namespace `bj.jq.vm`).
+namespace bj.jq.vm
+
+// ---------------------------------------------------------------------------
+// Constants, errors, paths
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn materialize_slot(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    slot: u64,
+) -> Option<bj.value.Val> {
+    if slot < st.const_cache.len() {
+        let cs = st.const_cache[slot]
+        if cs.ready {
+            return .Some(cs.val)
+        }
+    }
+    materialize_slow(cp, mut st, mut heap, slot)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn materialize(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    func: u64,
+    index: u64,
+) -> Option<bj.value.Val> {
+    let slot = cache_const_slot(cp.cache, func, index) ?? return .None
+    materialize_slot(cp, mut st, mut heap, slot)
+}
+
+@cold
+@overflow(wrap)
+priv fn materialize_slow(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    slot: u64,
+) -> Option<bj.value.Val> {
+    if slot >= cp.cache.const_vals.len() {
+        return .None
+    }
+    let raw = cp.cache.const_vals[slot]
+    let v = match raw {
+        .Null | .False | .True | .Num(_) => raw,
+        _ => bj.value.clone_into(cp.program.consts.heap, raw, mut heap),
+    }
+    let need = slot + 1
+    let extra = if need > st.const_cache.len() { need - st.const_cache.len() } else { 0 }
+    st.const_cache.reserve(extra)
+    while st.const_cache.len() < need {
+        st.const_cache.push(ConstSlot { ready: false, val: bj.value.Val.Null })
+    }
+    st.const_cache[slot] = ConstSlot { ready: true, val: v }
+    .Some(v)
+}
+
+@inline(always)
+priv fn set_error(mut st: VmState, payload: bj.value.Val) {
+    st.has_error = true
+    st.err_value = payload
+    st.err_wrap = 1
+}
+
+@inline(always)
+priv fn clear_error(mut st: VmState) {
+    st.has_error = false
+    st.err_value = bj.value.Val.Null
+    st.err_wrap = 0
+}
+
+priv fn set_error_msg(mut st: VmState, mut heap: bj.value.Heap, msg: str) {
+    let v = bj.value.string_from_str(mut heap, msg)
+    set_error(mut st, v)
+}
+
+@inline(always)
+priv fn path_intact(st: VmState, heap: bj.value.Heap, curr: bj.value.Val) -> bool {
+    if st.subexp_nest == 0 && st.path_is_array {
+        bj.value.identical(heap, curr, st.value_at_path)
+    } else {
+        true
+    }
+}
+
+@inline(always)
+priv fn path_append(mut st: VmState, component: bj.value.Val, value_at_path: bj.value.Val) {
+    if st.subexp_nest == 0 && st.path_is_array {
+        st.path.push(component)
+        st.value_at_path = value_at_path
+    }
+}
+
+priv fn path_as_val(mut heap: bj.value.Heap, st: VmState) -> bj.value.Val {
+    if st.path_is_array {
+        bj.value.array_from_slice(mut heap, st.path.view_of())
+    } else {
+        bj.value.Val.Null
+    }
+}
+
+priv fn restore_path(mut st: VmState, heap: bj.value.Heap, v: bj.value.Val) {
+    st.path.clear()
+    match v {
+        .Arr(_) => {
+            st.path_is_array = true
+            let n = bj.value.array_len(heap, v) ?? 0
+            let i: u64 = 0
+            while i < n {
+                st.path.push(bj.value.array_get(heap, v, i) ?? bj.value.Val.Null)
+                i += 1
+            }
+        }
+        _ => {
+            st.path_is_array = false
+        }
+    }
+}
+
+priv fn path_extend(mut st: VmState, heap: bj.value.Heap, p: bj.value.Val, value: bj.value.Val) {
+    if bj.value.kind(p) == .Array {
+        let n = bj.value.array_len(heap, p) ?? 0
+        let i: u64 = 0
+        while i < n {
+            st.path.push(bj.value.array_get(heap, p, i) ?? bj.value.Val.Null)
+            i += 1
+        }
+    } else {
+        st.path.push(p)
+    }
+    st.value_at_path = value
+}
+
+@inline(always)
+priv fn is_number_val(v: bj.value.Val) -> bool {
+    match v {
+        .Num(_) | .Dec(_) => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn is_truthy_val(v: bj.value.Val) -> bool {
+    match v {
+        .Null | .False => false,
+        _ => true,
+    }
+}
+
+@inline(always)
+priv fn num_to_f64(h: bj.value.Heap, v: bj.value.Val) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    match v {
+        .Num(x) => x,
+        .Dec(_) => match bj.value.fast_num_f64(h, v) {
+            .Some(x) => x,
+            .None => num_to_f64_slow(h, v),
+        },
+        _ => 0.0,
+    }
+}
+
+@cold
+priv fn num_to_f64_slow(h: bj.value.Heap, v: bj.value.Val) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.value.num_to_f64(h, v)) {
+        .Ok(x) => x,
+        .Err(_) => 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generator helpers
+// ---------------------------------------------------------------------------
+
+/// Shared EACH/EACH_OPT iteration step (fresh run or backtrack resume).
+@inline(always)
+@overflow(wrap)
+priv fn each_step(
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    container: bj.value.Val,
+    prev_idx: i64,
+    fresh: bool,
+    opt: bool,
+    raising: bool,
+    op_index: u64,
+) -> Flow needs { bj.ffi.decnumber.DecNumber } {
+    let keep_going = false
+    let is_last = false
+    let key = bj.value.Val.Null
+    let value = bj.value.Val.Null
+    let next_idx: i64 = 0
+    match container {
+        .Arr(_) => {
+            let idx = if fresh { 0 } else { prev_idx + 1 }
+            let len = (bj.value.array_len(heap, container) ?? 0).to_i64()
+            keep_going = idx < len
+            is_last = idx == len - 1
+            next_idx = idx
+            if keep_going {
+                key = bj.value.Val.Num(idx.to_f64())
+                value = bj.value.array_get(heap, container, idx.to_u64()) ?? bj.value.Val.Null
+            }
+        }
+        .Obj(_) => {
+            let iter = if fresh { 0 } else { prev_idx + 1 }
+            let len = (bj.value.object_len(heap, container) ?? 0).to_i64()
+            keep_going = iter < len
+            is_last = iter == len - 1
+            next_idx = iter
+            if keep_going {
+                let kv = bj.value.object_entry_at(heap, container, iter.to_u64()) ?? (bj.value.Val.Null, bj.value.Val.Null)
+                key = kv.0
+                value = kv.1
+            }
+        }
+        _ => {
+            if fresh && !opt {
+                let kname = bj.value.type_name(container)
+                let d = bj.jq.ops.dump_trunc(heap, container, 30)
+                set_error_msg(mut st, mut heap, "Cannot iterate over ${kname} (${d})")
+            }
+            keep_going = false
+        }
+    }
+    if !keep_going || raising {
+        return Flow.Backtrack
+    }
+    if is_last {
+        path_append(mut st, key, value)
+        stack_push(mut st, value)
+        return Flow.Continue
+    }
+    let sp_data = st.data_top
+    let sp_frame = st.curr_frame
+    stack_push(mut st, container)
+    stack_push(mut st, bj.value.Val.Num(next_idx.to_f64()))
+    stack_save(mut st, op_index, sp_data, sp_frame)
+    path_append(mut st, key, value)
+    stack_push(mut st, value)
+    Flow.Continue
+}
