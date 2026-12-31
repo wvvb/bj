@@ -143,3 +143,14 @@ typedef uint64_t bj_session_t;
 #define BJ_EVAL_STREAM_ERRORS 32768u
 
 EOF
+cat "$norm"
+cat <<'EOF'
+
+#endif /* LIBBJ_H */
+EOF
+} > "$out"
+
+mv "$out" include/libbj.h
+cp include/libbj.h "$OUT/libbj.h"
+rm -f "$norm"
+
