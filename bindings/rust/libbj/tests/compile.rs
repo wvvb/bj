@@ -1,0 +1,21 @@
+use libbj::{CompileOptions, ErrorKind, EvalOptions, Program};
+
+fn compact() -> EvalOptions {
+    EvalOptions::default().compact()
+}
+
+#[test]
+fn default_config_is_empty_object() {
+    assert_eq!(CompileOptions::default().config_json(), "{}");
+    let program = Program::compile_with(".", &CompileOptions::default()).unwrap();
+    let out = program.eval(b"1", &compact()).unwrap();
+    assert_eq!(out.stdout, b"1\n");
+}
+
+#[test]
+fn config_json_encodes_all_fields() {
+    let opts = CompileOptions::default()
+        .arg("a", "b")
+        .arg_json("obj", r#"{"k":[1,2]}"#)
+        .positional("p1")
+        .positional_json("42")
