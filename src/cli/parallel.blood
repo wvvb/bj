@@ -2689,6 +2689,7 @@ priv fn process_json_projected_batch(
                             running = false
                         }
                         .Eof => {
+                            clean_end = false
                             running = false
                         }
                     }
@@ -2704,6 +2705,9 @@ priv fn process_json_projected_batch(
         set_last: acc.set_last,
         last_result: acc.last_result,
         fatal: acc.fatal,
+        clean_end: clean_end && !acc.stop_now && !acc.fatal && batch_err.len() == 0
+            && !stop.load(std.sync.Ordering.Relaxed),
+        nl_count: 0,
         replay_eof: false,
         replay_err: .None,
         flush_out: flush_out,
@@ -2803,19 +2807,24 @@ priv fn process_batch(
     let total_fed = payload_len + guard
     let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
     let lc = LineCache.new()
+    let clean_end = true
+    let reached_eof = false
     let running = true
     let docs_checked: u64 = 0
     while running {
         docs_checked += 1
         if (docs_checked & 63u64) == 0u64 && stop.load(std.sync.Ordering.Relaxed) {
+            clean_end = false
             running = false
         } else {
             bj.value.Heap.reset_to(mut heap, mark)
             match parser.next(mut heap) {
                 .Eof => {
+                    reached_eof = true
                     running = false
                 }
                 .NeedMore => {
+                    clean_end = false
                     running = false
                 }
                 .Error(e) => {
@@ -2826,6 +2835,7 @@ priv fn process_batch(
                     set_ret = true
                     ret_val = bj.cli.app.JQ_ERROR_UNKNOWN
                     fatal = true
+                    clean_end = false
                     running = false
                 }
                 .Value(v) => {
@@ -2962,15 +2972,18 @@ priv fn process_batch(
                     }
                     if doc_halted {
                         fatal = true
+                        clean_end = false
                         running = false
                     }
                     if cancelled {
+                        clean_end = false
                         running = false
                     }
                 }
             }
         }
     }
+    let all_consumed = bj.json.Parser.position_offset(parser) == total_fed
     WorkResult {
         kind: RESULT_BATCH,
         seq: seq,
@@ -2979,6 +2992,9 @@ priv fn process_batch(
         set_last: set_last,
         last_result: last_val,
         fatal: fatal,
+        clean_end: clean_end && reached_eof && all_consumed && !fatal
+            && batch_err.len() == 0 && !stop.load(std.sync.Ordering.Relaxed),
+        nl_count: 0,
         replay_eof: false,
         replay_err: .None,
         flush_out: flush_out,
@@ -3129,12 +3145,16 @@ priv fn writer_emit(
         set_last,
         last_result,
         fatal,
+        clean_end,
+        nl_count,
         replay_eof,
         replay_err,
         flush_out,
         token,
     } = r
     let _ = seq
+    let _ = clean_end
+    let _ = nl_count
     let _ = replay_eof
     let _ = replay_err
     if !ws.wrote_prefix {
@@ -3188,6 +3208,8 @@ priv fn capture_fallback(mut outcome: WriterOutcome, move r: WorkResult) {
         set_last,
         last_result,
         fatal,
+        clean_end,
+        nl_count,
         replay_eof,
         replay_err,
         flush_out,
@@ -3200,6 +3222,8 @@ priv fn capture_fallback(mut outcome: WriterOutcome, move r: WorkResult) {
     let _ = set_last
     let _ = last_result
     let _ = fatal
+    let _ = clean_end
+    let _ = nl_count
     let _ = flush_out
     outcome.fallback = true
     outcome.replay = token.payload
@@ -3465,6 +3489,22 @@ pub fn run_files_projected(
     std.sys.Poll,
     std.tasks.Tasks,
 } {
+    run_files_projected_with_stripe_config(
+        move cp, move files, workers, cfg, options, io_template, projection,
+        StripeConfig.default(),
+    )
+}
+
+/// Entry point used by tests to exercise stripe boundaries/fallback with
+/// smaller stripe sizes and file thresholds.
+pub fn run_files_projected_with_stripe_config(
+    move cp: bj.jq.vm.CompiledProgram,
+    move files: ParallelFiles,
+    workers: u64,
+    cfg: bj.cli.output.OutputConfig,
+    options: ParallelOptions,
+    io_template: bj.jq.native.IoState,
+    projection: bj.json.project.ProjectionPlan,
     let prefix = std.bytes.Bytes.new()
     if options.debug_dump_disasm {
         prefix.push_str(bj.jq.vm.CompiledProgram.program_disassembly(cp, 0))
