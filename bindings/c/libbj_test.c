@@ -702,3 +702,44 @@ static void test_compile_config_and_errors(void) {
         prog = 99;
         elen = 0;
         rc = compile_raw(filt, sizeof filt, NULL, 0, NULL, 0, &prog, NULL, 0,
+                         &elen);
+        CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+        CHECK(prog == 0);
+        CHECK_INT(elen, strlen(want));
+    }
+
+    /* Compile with NULL empty config/filename is accepted. */
+    {
+        bj_program_t p = 0;
+        uint64_t elen = 99;
+        int rc = compile_raw(".", 1, NULL, 0, NULL, 0, &p, NULL, 0, &elen);
+        CHECK_INT(rc, BJ_OK);
+        CHECK(p != 0);
+        CHECK_INT(elen, 0);
+        CHECK_INT(bj_program_free(p), BJ_OK);
+    }
+}
+
+/* ----------------------------------------------------------------------- */
+/* 4. One-shot eval buffer protocol and empty inputs                       */
+/* ----------------------------------------------------------------------- */
+
+static void test_eval_buffer_protocol(void) {
+    bj_program_t dot = COMPILE_OK(".", NULL);
+    bj_eval_options pretty = opts_with_flags(0);
+    bj_eval_options compact = opts_with_flags(BJ_EVAL_COMPACT);
+
+    /* Size query with (NULL, 0) output and error buffers. */
+    bj_eval_info info;
+    memset(&info, 0xA5, sizeof info);
+    const uint8_t one[] = "1\n";
+    int rc = bj_program_eval(dot, one, 2, &pretty, NULL, 0, NULL, 0, &info);
+    CHECK_INT(rc, BJ_ERR_BUFFER_TOO_SMALL);
+    CHECK_INT(info.out_len, 2);
+    CHECK_INT(info.err_len, 0);
+    CHECK_INT(info.exit_code, 0);
+    CHECK_INT(info.halted, 0);
+    CHECK_INT(info.had_runtime_error, 0);
+    CHECK_INT(info.had_parse_error, 0);
+    CHECK_INT(info.had_output_error, 0);
+    CHECK_INT(info.reserved, 0);
