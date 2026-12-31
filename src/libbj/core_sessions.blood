@@ -1,0 +1,413 @@
+/// libbj incremental session handles and streaming API.
+namespace bj.libbj
+
+// ---------------------------------------------------------------------------
+// Incremental sessions
+// ---------------------------------------------------------------------------
+
+priv struct Session {
+    program: u64
+    engine: Engine
+}
+
+priv fn make_session(
+    program: u64,
+    ps: ProgramState,
+    opts: ResolvedOptions,
+) -> Session needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+} {
+    let e = engine_new(ps, opts)
+    if e.opts.null_input {
+        update_io_input(mut e)
+        let pr = process_document(mut e, ps.compiled, bj.value.Val.Null)
+        e.ret = pr
+        if pr <= 0 && pr != JQ_OK_NO_OUTPUT {
+            e.last_result = if pr != JQ_OK_NULL_KIND { 1 } else { 0 }
+        }
+        e.done = true
+        if !e.halted {
+            bj.value.Heap.reset_to(mut e.heap, e.mark)
+        }
+    }
+    Session { program: program, engine: e }
+}
+
+pub fn session_new(program: u64, opts: bj_eval_options) -> SessionNewOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+} {
+    let resolved = match (resolve_options(opts)) {
+        .Some(r) => r,
+        .None => return api_fail_session(STATUS_INVALID_ARGUMENT, "libbj: invalid options\n"),
+    }
+    let made = with_program_shared(program, { ps => make_session(program, ps, resolved) })
+    match made {
+        .Invalid => api_fail_session(STATUS_INVALID_HANDLE, "libbj: invalid handle\n"),
+        .Busy => api_fail_session(STATUS_BUSY, "libbj: busy\n"),
+        .Done(sess) => match std.hot.try_box_new_shared<Session>(move sess) {
+            .Ok(handle) => SessionNewOutcome {
+                status: STATUS_OK,
+                session: handle,
+                err: std.bytes.Bytes.new(),
+            },
+            .Err(back) => {
+                let b = back
+                bj.jq.vm.VmState.clear_regex_cache(mut b.engine.vm)
+                api_fail_session(STATUS_INTERNAL, "libbj: internal error\n")
+            }
+        },
+    }
+}
+
+@derive(Copy)
+priv enum SessionProg {
+    Ok(u64)
+    Invalid
+    Busy
+}
+
+priv fn session_program(session: u64) -> SessionProg {
+    if session == 0 {
+        return .Invalid
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => .Invalid,
+        .Busy => .Busy,
+        .Claimed { value } => {
+            let s = value
+            let p = s.program
+            std.hot.box_put<Session>(session, move s)
+            .Ok(p)
+        }
+    }
+}
+
+priv fn feed_session_inner(
+    mut s: Session,
+    ps: ProgramState,
+    data: [u8],
+    eof: bool,
+) -> i32 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    if s.engine.done || bj.libbj.input.InputSource.is_eof(s.engine.input) {
+        return STATUS_INVALID_ARGUMENT
+    }
+    bj.libbj.input.InputSource.feed(mut s.engine.input, data, eof)
+    let _ = pump(mut s.engine, ps.compiled, SESSION_OUTPUT_BUDGET)
+    STATUS_OK
+}
+
+priv fn feed_session_box(session: u64, ps: ProgramState, data: [u8], eof: bool) -> i32 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Busy => STATUS_BUSY,
+        .Claimed { value } => {
+            let s = value
+            let status = feed_session_inner(mut s, ps, data, eof)
+            std.hot.box_put<Session>(session, move s)
+            status
+        }
+    }
+}
+
+pub fn session_feed(session: u64, data: [u8], eof: bool) -> i32 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    if session == 0 {
+        return STATUS_INVALID_HANDLE
+    }
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return STATUS_INVALID_HANDLE,
+        .Busy => return STATUS_BUSY,
+    }
+    match (with_program_shared(program, { ps => feed_session_box(session, ps, data, eof) })) {
+        .Done(status) => status,
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Busy => STATUS_BUSY,
+    }
+}
+
+priv fn drain_bytes(mut src: std.bytes.Bytes, mut buf: [u8]) -> i64 {
+    let avail = src.len()
+    let want = buf.len()
+    let n = if avail < want { avail } else { want }
+    if n > 0 {
+        let data = src.view_of()
+        let i: u64 = 0
+        while i < n {
+            buf[i] = data[i]
+            i += 1
+        }
+        src.consume(n)
+    }
+    n.to_i64()
+}
+
+pub fn session_pull_err(session: u64, mut buf: [u8]) -> i64 {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return neg_status(STATUS_INVALID_HANDLE),
+        .Busy => return neg_status(STATUS_BUSY),
+    }
+    let live = program_live(program)
+    if live != STATUS_OK {
+        return neg_status(live)
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => neg_status(STATUS_INVALID_HANDLE),
+        .Busy => neg_status(STATUS_BUSY),
+        .Claimed { value } => {
+            let s = value
+            let n = drain_bytes(mut s.engine.err, mut buf)
+            std.hot.box_put<Session>(session, move s)
+            n
+        }
+    }
+}
+
+@derive(Copy)
+priv enum DrainOutcome {
+    Invalid
+    Busy
+    Drained { copied: u64, done: bool, program: u64 }
+}
+
+priv fn drain_session_out(session: u64, mut buf: [u8], offset: u64) -> DrainOutcome {
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => .Invalid,
+        .Busy => .Busy,
+        .Claimed { value } => {
+            let s = value
+            let mut_total = offset
+            if s.engine.out.len() > 0 {
+                let avail = s.engine.out.len()
+                let want = buf.len() - offset
+                let n = if avail < want { avail } else { want }
+                let data = s.engine.out.view_of()
+                let i: u64 = 0
+                while i < n {
+                    buf[offset + i] = data[i]
+                    i += 1
+                }
+                if n > 0 {
+                    s.engine.out.consume(n)
+                }
+                mut_total = offset + n
+            }
+            let done = s.engine.done
+            let program = s.program
+            std.hot.box_put<Session>(session, move s)
+            .Drained { copied: mut_total, done: done, program: program }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum PumpOutcome {
+    Invalid
+    Busy
+    NeedMore
+    Done
+    Budget
+}
+
+priv fn pump_session_box(session: u64, ps: ProgramState) -> PumpOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => .Invalid,
+        .Busy => .Busy,
+        .Claimed { value } => {
+            let s = value
+            let pr = pump(mut s.engine, ps.compiled, SESSION_OUTPUT_BUDGET)
+            std.hot.box_put<Session>(session, move s)
+            match pr {
+                .NeedMore => .NeedMore,
+                .Done => .Done,
+                .Budget => .Budget,
+            }
+        }
+    }
+}
+
+pub fn session_pull_out(session: u64, mut buf: [u8]) -> i64 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return neg_status(STATUS_INVALID_HANDLE),
+        .Busy => return neg_status(STATUS_BUSY),
+    }
+    let live = program_live(program)
+    if live != STATUS_OK {
+        return neg_status(live)
+    }
+    let copied: u64 = 0
+    let last_need_more = false
+    let running = true
+    while running {
+        let program: u64 = 0
+        match (drain_session_out(session, mut buf, copied)) {
+            .Invalid => return neg_status(STATUS_INVALID_HANDLE),
+            .Busy => return neg_status(STATUS_BUSY),
+            .Drained { copied: nc, done: d, program: p } => {
+                copied = nc
+                program = p
+                if copied >= buf.len() {
+                    return copied.to_i64()
+                }
+                if d {
+                    return copied.to_i64()
+                }
+                if last_need_more {
+                    return copied.to_i64()
+                }
+            }
+        }
+        match (with_program_shared(program, { ps => pump_session_box(session, ps) })) {
+            .Invalid => return neg_status(STATUS_INVALID_HANDLE),
+            .Busy => return neg_status(STATUS_BUSY),
+            .Done(po) => match po {
+                .Invalid => return neg_status(STATUS_INVALID_HANDLE),
+                .Busy => return neg_status(STATUS_BUSY),
+                .NeedMore => {
+                    last_need_more = true
+                }
+                .Done => {
+                    last_need_more = false
+                }
+                .Budget => {
+                    last_need_more = false
+                }
+            },
+        }
+    }
+    copied.to_i64()
+}
+
+pub fn session_info(session: u64, mut info: bj_eval_info) -> i32 {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return STATUS_INVALID_HANDLE,
+        .Busy => return STATUS_BUSY,
+    }
+    let live = program_live(program)
+    if live != STATUS_OK {
+        return live
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Busy => STATUS_BUSY,
+        .Claimed { value } => {
+            let s = value
+            let got = engine_info(s.engine)
+            info.out_len = got.out_len
+            info.err_len = got.err_len
+            info.exit_code = got.exit_code
+            info.halted = got.halted
+            info.had_runtime_error = got.had_runtime_error
+            info.had_parse_error = got.had_parse_error
+            info.had_output_error = got.had_output_error
+            info.reserved = got.reserved
+            std.hot.box_put<Session>(session, move s)
+            STATUS_OK
+        }
+    }
+}
+
+pub fn session_status(session: u64) -> i32 {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return STATUS_INVALID_HANDLE,
+        .Busy => return STATUS_BUSY,
+    }
+    let live = program_live(program)
+    if live != STATUS_OK {
+        return live
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Busy => STATUS_BUSY,
+        .Claimed { value } => {
+            let s = value
+            std.hot.box_put<Session>(session, move s)
+            STATUS_OK
+        }
+    }
+}
+
+pub fn session_exit_code(session: u64) -> i32 {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return -STATUS_INVALID_HANDLE,
+        .Busy => return -STATUS_BUSY,
+    }
+    let live = program_live(program)
+    if live != STATUS_OK {
+        return -live
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => -STATUS_INVALID_HANDLE,
+        .Busy => -STATUS_BUSY,
+        .Claimed { value } => {
+            let s = value
+            let rc: u8 = final_exit_code(s.engine.ret, s.engine.opts.exit_status, s.engine.last_result)
+            std.hot.box_put<Session>(session, move s)
+            rc.to_i32()
+        }
+    }
+}
+
+pub fn session_done(session: u64) -> bool {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return false,
+        .Busy => return false,
+    }
+    if program_live(program) != STATUS_OK {
+        return false
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => false,
+        .Busy => false,
+        .Claimed { value } => {
+            let s = value
+            let d = s.engine.done
+            std.hot.box_put<Session>(session, move s)
+            d
+        }
+    }
+}
+
+pub fn session_free(session: u64) -> i32 needs { bj.ffi.onig.Onig } {
+    if session == 0 {
+        return STATUS_INVALID_HANDLE
+    }
+    match (std.hot.try_box_into_inner<Session>(session)) {
+        .Some(s) => {
+            bj.jq.vm.VmState.clear_regex_cache(mut s.engine.vm)
+            STATUS_OK
+        }
+        .None => STATUS_INVALID_HANDLE,
+    }
+}
