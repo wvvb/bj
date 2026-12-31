@@ -275,3 +275,42 @@ test "compact_ephemeral preserves shared handles and distinct equal handles" {
         roots.push(db1b)
         roots.push(db2)
         roots.push(child_arr)
+        roots.push(child_sh)
+        roots.push(child_arr2)
+        roots.push(o1)
+        roots.push(o1b)
+        roots.push(o2)
+        roots.push(o3)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+
+        // Same string/dec/array/object handles map identically; equal but
+        // distinct handles remain distinct.
+        assert identical(h, out[0], out[1])
+        assert !identical(h, out[0], out[2])
+        assert gc_str(h, out[0]) == "shared"
+        assert gc_str(h, out[2]) == "shared"
+        assert identical(h, out[3], out[4])
+        assert !identical(h, out[3], out[5])
+        assert (gc_token(h, out[3])?) == "12345"
+        assert (gc_token(h, out[5])?) == "12345"
+        assert identical(h, out[6], out[7])
+        assert !identical(h, out[6], out[8])
+        assert (gc_token(h, out[6])?) == "1.5E+1000"
+        assert identical(h, out[9], out[10])
+        assert !identical(h, out[9], out[11])
+        assert equal(h, out[9], out[11])?
+        assert identical(h, out[12], out[13])
+        assert !identical(h, out[12], out[14])
+        assert !identical(h, out[12], out[15])
+        assert equal(h, out[12], out[15])?
+        // Shared sub-values inside objects/arrays map to the same mapped handle.
+        assert identical(h, out[9], object_get(h, out[12], string_from_str(mut h, "k")) ?? Val.Null)
+        match object_value_at(h, out[12], 0) {
+            .Some(v) => {
+                assert identical(h, v, out[9])
+                assert identical(h, array_get(h, v, 0) ?? Val.Null, out[0])
+                assert identical(h, array_get(h, v, 1) ?? Val.Null, out[3])
+                assert identical(h, array_get(h, v, 2) ?? Val.Null, out[2])
+                assert !identical(h, array_get(h, v, 2) ?? Val.Null, out[0])
+            }
+            .None => assert false,
