@@ -2946,3 +2946,33 @@ test "parallel stripe planner chunked probing matches sequential" {
         assert n1.status == STRIPE_PLAN_OK && n4.status == STRIPE_PLAN_OK
         assert !n1.planned_fallback && !n4.planned_fallback
         assert n4.stripe_count >= 64u64
+        assert n4.stripe_count == n1.stripe_count
+        assert n4.bounds == n1.bounds
+        assert n4.bounds[0] == 0u64
+        assert n4.bounds.len() == n4.stripe_count + 1u64
+
+        // A long line crossing a fixed probe makes the window invalid.
+        let fb = std.bytes.Bytes.with_capacity(5000)
+        i = 0
+        while i < 500 {
+            fb.push_str("{\"id\":1}\n")
+            i += 1
+        }
+        let k: u64 = 0
+        while k < 100 {
+            fb.push_byte('x')
+            k += 1
+        }
+        fb.push_byte('\n')
+        let fsize = fb.len()
+        std.sys.Fs.write("/pl_fallback.json", std.bytes.Bytes.into_vec(move fb))?
+        let f1 = plan_stripes("/pl_fallback.json", fsize, cfg, 1)
+        let f4 = plan_stripes("/pl_fallback.json", fsize, cfg, 4)
+        assert f1.status == STRIPE_PLAN_OK && f4.status == STRIPE_PLAN_OK
+        assert f1.planned_fallback && f4.planned_fallback
+        assert f4.stripe_count > 0u64
+        assert f4.stripe_count == f1.stripe_count
+        assert f4.bounds == f1.bounds
+
+        // Final window reaches EOF with no newline: valid final boundary.
+        let nonl = std.bytes.Bytes.with_capacity(5200)
