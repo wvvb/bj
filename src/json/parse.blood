@@ -2562,6 +2562,70 @@ priv fn fast_parse_plain(
                 return fast_anomaly(pos, line, line_start, depth, false, true, val)
             }
             // Object pending key/value.
+            if pos < len {
+                let c0 = data[pos]
+                if c0 != ',' && c0 != '}' && is_json_ws(c0) {
+                    let ws = fast_skip_ws(data, FastWs { pos, line, line_start }, len, abs_delta)
+                    pos = ws.pos
+                    line = ws.line
+                    line_start = ws.line_start
+                }
+            }
+            if pos >= len {
+                if eof {
+                    return fast_anomaly(pos, line, line_start, depth, false, true, val)
+                }
+                return fast_pause(pos, line, line_start, depth, false, true, val)
+            }
+            let d = data[pos]
+            if d != ',' && d != '}' {
+                return fast_anomaly(pos, line, line_start, depth, false, true, val)
+            }
+            let key = bj.value.Val.Str(fr.key_idx)
+            if fr.wide {
+                match (try bj.value.object_builder_set(mut p.obj_builders[fr.base], h, key, val)) {
+                    .Ok(_) => {}
+                    .Err(_) => return fast_anomaly(pos, line, line_start, depth, false, true, val),
+                }
+            } else {
+                let kb = match bj.value.string_bytes(h, key) {
+                    .Some(x) => x,
+                    .None => return fast_anomaly(pos, line, line_start, depth, false, true, val),
+                }
+                let ktag = key_prefilter_tag(kb)
+                let bit = 1u64 << (ktag & 63u64)
+                let maybe_dup = (fr.bloom & bit) != 0u64
+                p.fast_stack[fi].bloom = fr.bloom | bit
+                let stage_start = fr.base
+                let end = p.obj_stage.len()
+                let found = false
+                if maybe_dup {
+                    let i = stage_start
+                    while i < end {
+                        if p.obj_stage_lens[i] == ktag {
+                            let ek = p.obj_stage[i].key
+                            match bj.value.string_bytes(h, ek) {
+                                .Some(eb) => {
+                                    if eb == kb {
+                                        p.obj_stage[i].value = val
+                                        found = true
+                                        break
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        i += 1
+                    }
+                }
+                if !found {
+                    if end - stage_start >= OBJ_SMALL_MAX {
+                        if !fast_promote_object(mut p, h, fi, key, val) {
+                            return fast_anomaly(pos, line, line_start, depth, false, true, val)
+                        }
+                    } else {
+                        p.obj_stage.push(bj.value.SmallPair { key, value: val })
+                        p.obj_stage_lens.push(ktag)
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
