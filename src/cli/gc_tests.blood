@@ -101,3 +101,29 @@ test "gc CLI default threshold garbage loop matches sequential and parallel" {
         std.sys.Env.Snapshot,
         std.sys.MemFs,
         std.tasks.PoolTasks,
+    } {
+        let prog = r#"reduce range(1200000) as $i (0; {v: .} | .v)"#
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc = bj.cli.app.run(["-n", "-c", prog.clone()])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "0\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        std.sys.Fs.write("/gc_par.jsonl", std.bytes.of_str("null\n"))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rseq = bj.cli.app.run(["-c", prog.clone(), "/gc_par.jsonl"])
+        assert rseq == 0
+        let seq_out = std.sys.Stdio.Capture.stdout_text()?
+        assert seq_out == "0\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rpar = bj.cli.app.run(["-c", "--parallel=2", prog.clone(), "/gc_par.jsonl"])
+        assert rpar == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == seq_out
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
