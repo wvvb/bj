@@ -1167,3 +1167,35 @@ test "tier1a batch scanner parity framing and limits" {
 
 test "tier1a scanner zero allocation budgets" {
     provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let (plan, consts) = pjt_plan_for(".a")
+        let proj = plan.projection(consts)
+        let c = EmitOptions.new()
+        let out = std.bytes.Bytes.with_capacity(128)
+        pjt_budget_scan_single(proj, b"{\"a\":1}", mut out, c)
+        assert out.view_of() == b"1"
+        out.clear()
+        let batch = pjt_budget_scan_batch(proj, b"{\"a\":1}\n{\"a\":2}\n", mut out, c)
+        match batch {
+            .Emitted { count, .. } => assert count == 2u64,
+            _ => assert false,
+        }
+        assert out.view_of() == b"1\n2\n"
+    }
+}
+
+test "tier1b interned keys scratch parser and gc" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let (plan, consts) = pjt_plan_for("map(.id)")
+        let proj = plan.projection(consts)
+        assert proj.kind == .ArrayElemSparse
+        let doc = std.bytes.Bytes.with_capacity(32768)
+        doc.push_byte('[')
+        let i: u64 = 0
+        while i < 1000u64 {
+            if i > 0u64 {
+                doc.push_byte(',')
+            }
+            doc.push_bytes(b"{\"id\":")
+            doc.push_u64(i)
+            doc.push_byte('}')
+            i += 1
