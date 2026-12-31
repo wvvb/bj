@@ -5178,37 +5178,66 @@ priv fn proj_build_field_chain(
 ///   no FieldIdx/dynamic index, <=8 schema depth, <=16 keys/node, <=64 nodes;
 /// * Tier 1B `ArrayElemSparse`: `EachStream`/`MapCollect`/`CountWhere`/
 ///   `ReduceEach` element expressions consuming object fields (no whole
-    mut s: FastState,
+///   element leak).
+/// Any other shape returns an ineligible plan with a reject reason.
+pub fn FastPlan.projection(
     plan: FastPlan,
-    mut heap: bj.value.Heap,
     consts: bj.jq.ops.ConstPool,
-) -> FastNext needs { bj.ffi.decnumber.DecNumber } {
+) -> bj.json.project.ProjectionPlan {
+    if plan.is_none() {
+        return bj.json.project.ProjectionPlan.rejected(.PlanNone)
+    }
     match plan.kind {
-        .None => .Fallback,
+        .None => bj.json.project.ProjectionPlan.rejected(.PlanNone),
+        .ToEntries => bj.json.project.ProjectionPlan.rejected(.UnsupportedPlanKind),
         .Single { expr } => {
-            if s.done {
-                return .Done
+            if proj_is_field_chain(plan, expr) {
+                return proj_build_field_chain(plan, expr, consts)
             }
-            let inp = s.input
-            let out = eval_expr(plan, mut s, mut heap, consts, expr, inp)
-            s.done = true
-            out_to_next(mut s, mut heap, out)
+            let st = ProjState {
+                plan: bj.json.project.ProjectionPlan.empty(.ObjectSparse),
+                reason: .None,
+            }
+            let root = match proj_add_node(mut st, 0) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            if !proj_complete(plan, mut st, expr, .Node(root), consts) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
+            }
+            let nlen = match st.plan.nodes.get_cloned(root.to_u64()) {
+                .Some(n) => n.key_len.to_u64(),
+                .None => 0,
+            }
+            if nlen == 0 {
+                return bj.json.project.ProjectionPlan.rejected(.NoRootFields)
+            }
+            st.plan.kind = .ObjectSparse
+            st.plan.eligible = true
+            st.plan.reject = .None
+            st.plan
         }
-        .MapCollect { opt, has_select, pred, body } => {
-            if s.done {
-                return .Done
+        .EachStream { opt: _, has_select, pred, body } => {
+            let st = ProjState {
+                plan: bj.json.project.ProjectionPlan.empty(.ArrayElemSparse),
+                reason: .None,
             }
-            let out = eval_map_collect(plan, mut s, mut heap, consts, opt, has_select, pred, body)
-            s.done = true
-            out_to_next(mut s, mut heap, out)
-        }
-        .CountWhere { opt, pred } => {
-            if s.done {
-                return .Done
+            let root = match proj_add_node(mut st, 0) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
             }
-            let out = eval_count_where(plan, mut s, mut heap, consts, opt, pred)
-            s.done = true
-            out_to_next(mut s, mut heap, out)
+            if !proj_complete(plan, mut st, body, .Node(root), consts) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
+            }
+            if has_select {
+                if !proj_complete(plan, mut st, pred, .Full, consts) {
+                    return bj.json.project.ProjectionPlan.rejected(st.reason)
+                }
+            }
+            let freason = proj_finish_array_plan(mut st, root)
+            if freason != .None {
+                return bj.json.project.ProjectionPlan.rejected(freason)
+            }
         }
         .ReduceEach { opt, init_slot, op, elem_expr, defer_binop_err } => {
             if s.done {
