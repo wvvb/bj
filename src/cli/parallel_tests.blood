@@ -2090,3 +2090,35 @@ test "parallel stripe parse/runtime errors, halts and -e" {
             std.text.push_u64(mut perr, i)
             perr.push(",\"pad\":\"aaaa\"}\n")
             i += 1
+        }
+        let mid = perr.len()
+        perr.push("{\"id\":99, \"x\": }\n")
+        let j: u64 = 0
+        while j < 10 {
+            perr.push("{\"id\":")
+            std.text.push_u64(mut perr, 100 + j)
+            perr.push("}\n")
+            j += 1
+        }
+        let _ = mid
+        pt_write("/st_perrk.json", perr)?
+        let ek = pt_compare_stripes(["-c", ".id", "/st_perrk.json"], 4, cfg)
+        assert ek.rc == 5
+        let ek2 = pt_compare_stripes(["-c", ".", "/st_perrk.json"], 4, cfg)
+        assert ek2.rc == 5
+
+        // Parse error exactly in stripe 1 after a clean first stripe.
+        let p1 = ""
+        let pi1: u64 = 0
+        while pi1 < 9 {
+            p1.push("{\"a\":1}\n")
+            pi1 += 1
+        }
+        p1.push("@bad\n{\"a\":2}\n")
+        pt_write("/st_perr1.json", p1)?
+        let e1p = pt_compare_stripes(["-c", ".a", "/st_perr1.json"], 4, cfg)
+        assert e1p.rc == 5
+        // Runtime error in stripe 1 with docs before/after in same/later.
+        let r1d = ""
+        let r1i: u64 = 0
+        while r1i < 9 {
