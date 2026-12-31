@@ -1,5 +1,15 @@
 namespace bj.cli.input
 
+@inline(always)
+priv fn canon_is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline(always)
+priv fn canon_is_value_delim(b: u8, allow_ws: bool) -> bool {
+    canon_is_delim(b) || (allow_ws && canon_is_ws_byte(b))
+}
+
 priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
     let end = data.len()
     let i: u64 = 0
@@ -12,6 +22,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
     let utf8_rem = cs.utf8_rem
     let utf8_lo = cs.utf8_lo
     let utf8_hi = cs.utf8_hi
+    let allow_ws = cs.allow_ws
     while i < end {
         if state == CS_STR {
             while i < end && state == CS_STR {
@@ -102,7 +113,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
         }
         if state == CS_LIT_END {
             let b = data[i]
-            if !canon_is_delim(b) {
+            if !canon_is_value_delim(b, allow_ws) {
                 return false
             }
             state = canon_after_state(cs)
@@ -115,7 +126,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                 i += 1
                 continue
             }
-            if canon_is_delim(b) {
+            if canon_is_value_delim(b, allow_ws) {
                 state = canon_after_state(cs)
                 continue
             }
@@ -134,7 +145,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                 i += 1
                 continue
             }
-            if canon_is_delim(b) {
+            if canon_is_value_delim(b, allow_ws) {
                 state = canon_after_state(cs)
                 continue
             }
@@ -155,7 +166,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                 break
             }
             let b = data[i]
-            if canon_is_delim(b) {
+            if canon_is_value_delim(b, allow_ws) {
                 state = canon_after_state(cs)
                 continue
             }
@@ -173,6 +184,20 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                 continue
             }
             return false
+        }
+        let ws_byte = allow_ws && canon_is_ws_byte(data[i])
+        if ws_byte
+            && (state == CS_START || state == CS_VALUE
+                || state == CS_ARR_FIRST || state == CS_ARR_AFTER
+                || state == CS_OBJ_FIRST || state == CS_OBJ_KEY
+                || state == CS_OBJ_COLON || state == CS_OBJ_AFTER) {
+            i += 1
+            continue
+        }
+        if ws_byte && state == CS_TOP_AFTER {
+            state = CS_START
+            i += 1
+            continue
         }
         let b = data[i]
         if state == CS_START {

@@ -1,0 +1,364 @@
+/// Whitespace-tolerant streaming compact identity (`-c .`) for regular files.
+///
+/// The validator accepts single/multi-value canonical JSON lexemes (the same
+/// strict canonical forms as `validate_canonical_file`, including unique object
+/// keys) with JSON whitespace allowed between tokens and an optional leading
+/// BOM. It runs in O(depth) RAM and never writes stdout. Only after the whole
+/// file validates does the transcoder stream it again, stripping whitespace
+/// outside strings and emitting one newline per top-level value, matching
+/// jq -c . byte for byte. Escapes, exotic numbers, duplicate keys, malformed
+/// BOMs and parser errors return `.Fallback` so the normal path preserves
+/// exact jq behavior and diagnostics.
+namespace bj.cli.input
+
+@derive(Copy)
+priv struct WsOutState {
+    in_string: bool,
+    depth: u64,
+    prim: bool,
+}
+
+@derive(Copy, Eq)
+pub enum CompactWsRun {
+    Done(u8)
+    Fallback
+}
+
+@inline(always)
+priv fn ws_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Checks the optional leading UTF-8 BOM on a slice: returns the content start
+/// (0 or 3), u64.MAX for a malformed/partial BOM, and sets `saw_bom`.
+priv fn ws_slice_bom_start(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0 {
+        return 0
+    }
+    if bytes[0] != 0xEFu8 {
+        return 0
+    }
+    if n < 2 {
+        return u64.MAX
+    }
+    if bytes[1] != 0xBBu8 {
+        return u64.MAX
+    }
+    if n < 3 {
+        return u64.MAX
+    }
+    if bytes[2] != 0xBFu8 {
+        return u64.MAX
+    }
+    3
+}
+
+/// Validates a complete whitespace-tolerant canonical byte buffer.
+pub fn validate_compact_ws_bytes(bytes: [u8]) -> CanonicalCheck {
+    let start = ws_slice_bom_start(bytes)
+    if start == u64.MAX {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    let v = CanonValidator.new_whitespace()
+    if !v.feed(bytes[start..]) {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    let check = v.finish(true)
+    if check.status != CANON_OK {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    CanonicalCheck { status: CANON_OK, needs_final_newline: false }
+}
+
+/// Validates a whole file as whitespace-tolerant compact-canonical JSON.
+pub fn validate_compact_ws_file(path: str) -> CanonicalCheck needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return CanonicalCheck { status: CANON_IO, needs_final_newline: false },
+    }
+    let v = CanonValidator.new_whitespace()
+    let buf = std.bytes.Bytes.with_capacity(READ_BUF_SIZE)
+    let bom: u8 = 0
+    let ok = true
+    let eof = false
+    while ok && !eof {
+        buf.clear()
+        match (try std.sys.Fs.read_some_max(fd, mut buf, READ_BUF_SIZE)) {
+            .Ok(n) => {
+                if n == 0 {
+                    eof = true
+                } else {
+                    let data = buf.view_of()
+                    let start: u64 = 0
+                    while start < n && bom < 3 {
+                        let b = data[start]
+                        if bom == 0 {
+                            if b == 0xEFu8 {
+                                bom = 1
+                                start += 1
+                            } else {
+                                bom = 3
+                            }
+                        } else if bom == 1 {
+                            if b == 0xBBu8 {
+                                bom = 2
+                                start += 1
+                            } else {
+                                std.sys.Fs.close_quiet(move fd)
+                                return CanonicalCheck {
+                                    status: CANON_REJECT,
+                                    needs_final_newline: false,
+                                }
+                            }
+                        } else {
+                            if b == 0xBFu8 {
+                                bom = 3
+                                start += 1
+                            } else {
+                                std.sys.Fs.close_quiet(move fd)
+                                return CanonicalCheck {
+                                    status: CANON_REJECT,
+                                    needs_final_newline: false,
+                                }
+                            }
+                        }
+                    }
+                    if bom == 3 && start < n && !v.feed(data[start..n]) {
+                        ok = false
+                    }
+                }
+            }
+            .Err(_) => {
+                std.sys.Fs.close_quiet(move fd)
+                return CanonicalCheck { status: CANON_IO, needs_final_newline: false }
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok || bom == 1 || bom == 2 {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    let check = v.finish(true)
+    if check.status != CANON_OK {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    CanonicalCheck { status: CANON_OK, needs_final_newline: false }
+}
+
+priv fn ws_push_byte(
+    mut chunk: std.bytes.Bytes,
+    b: u8,
+    mut out: bj.cli.app.OutputBuffer,
+) -> bool needs { std.sys.Stdio } {
+    chunk.push_byte(b)
+    if chunk.len() >= 131072u64 {
+        out.write_direct(chunk.view_of())
+        chunk.clear()
+        if out.failed {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ws_transcode_feed(
+    mut st: WsOutState,
+    data: [u8],
+    mut chunk: std.bytes.Bytes,
+    mut out: bj.cli.app.OutputBuffer,
+) -> bool needs { std.sys.Stdio } {
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        let b = data[i]
+        if st.in_string {
+            if !ws_push_byte(mut chunk, b, mut out) {
+                return false
+            }
+            i += 1
+            if b == '"' {
+                st.in_string = false
+                if st.depth == 0 && !ws_push_byte(mut chunk, '\n', mut out) {
+                    return false
+                }
+            }
+            continue
+        }
+        if ws_is_space(b) {
+            if st.prim {
+                if !ws_push_byte(mut chunk, '\n', mut out) {
+                    return false
+                }
+                st.prim = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            st.prim = false
+            if !ws_push_byte(mut chunk, b, mut out) {
+                return false
+            }
+            st.in_string = true
+            i += 1
+            continue
+        }
+        if b == '{' || b == '[' {
+            st.prim = false
+            if !ws_push_byte(mut chunk, b, mut out) {
+                return false
+            }
+            st.depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' || b == ']' {
+            st.prim = false
+            if !ws_push_byte(mut chunk, b, mut out) {
+                return false
+            }
+            if st.depth > 0 {
+                st.depth -= 1
+            }
+            if st.depth == 0 && !ws_push_byte(mut chunk, '\n', mut out) {
+                return false
+            }
+            i += 1
+            continue
+        }
+        if b == ',' || b == ':' {
+            st.prim = false
+            if !ws_push_byte(mut chunk, b, mut out) {
+                return false
+            }
+            i += 1
+            continue
+        }
+        if !ws_push_byte(mut chunk, b, mut out) {
+            return false
+        }
+        if st.depth == 0 {
+            st.prim = true
+        }
+        i += 1
+    }
+    true
+}
+
+/// Rewrites a validated compact-canonical-with-whitespace file to jq -c .
+/// output. Returns false on open/read/write failure.
+priv fn transcode_compact_ws_file(
+    path: str,
+    mut out: bj.cli.app.OutputBuffer,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    let buf = std.bytes.Bytes.with_capacity(READ_BUF_SIZE)
+    let chunk = std.bytes.Bytes.with_capacity(131072u64)
+    let st = WsOutState { in_string: false, depth: 0u64, prim: false }
+    let bom: u8 = 0
+    let ok = true
+    let eof = false
+    while ok && !eof {
+        buf.clear()
+        match (try std.sys.Fs.read_some_max(fd, mut buf, READ_BUF_SIZE)) {
+            .Ok(n) => {
+                if n == 0 {
+                    eof = true
+                } else {
+                    let data = buf.view_of()
+                    let start: u64 = 0
+                    while start < n && bom < 3 {
+                        let b = data[start]
+                        if bom == 0 {
+                            if b == 0xEFu8 {
+                                bom = 1
+                                start += 1
+                            } else {
+                                bom = 3
+                            }
+                        } else if bom == 1 {
+                            if b == 0xBBu8 {
+                                bom = 2
+                                start += 1
+                            } else {
+                                std.sys.Fs.close_quiet(move fd)
+                                return false
+                            }
+                        } else {
+                            if b == 0xBFu8 {
+                                bom = 3
+                                start += 1
+                            } else {
+                                std.sys.Fs.close_quiet(move fd)
+                                return false
+                            }
+                        }
+                    }
+                    if ok && bom == 3 && start < n {
+                        if !ws_transcode_feed(mut st, data[start..n], mut chunk, mut out) {
+                            ok = false
+                        }
+                    }
+                }
+            }
+            .Err(_) => ok = false,
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if ok && st.prim {
+        if !ws_push_byte(mut chunk, '\n', mut out) {
+            ok = false
+        }
+    }
+    if ok && chunk.len() > 0 {
+        out.write_direct(chunk.view_of())
+        chunk.clear()
+        if out.failed {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn ws_write_stderr_text(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    match (try std.sys.Stdio.write_err_bytes(b.view_of())) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Runs the whitespace-tolerant compact identity fast path for one regular
+/// file. Never writes stdout unless the entire file validates first.
+pub fn run_compact_ws_identity_file(path: str) -> CompactWsRun needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let check = validate_compact_ws_file(path)
+    if check.status != CANON_OK {
+        return .Fallback
+    }
+    let out = bj.cli.app.OutputBuffer.new()
+    if !transcode_compact_ws_file(path, mut out) {
+        out.flush()
+        if out.failed {
+            ws_write_stderr_text("jq: error: writing output failed: ")
+            ws_write_stderr_text(out.error)
+            ws_write_stderr_text("\n")
+            return .Done(2)
+        }
+        return .Fallback
+    }
+    out.flush()
+    if out.failed {
+        ws_write_stderr_text("jq: error: writing output failed: ")
+        ws_write_stderr_text(out.error)
+        ws_write_stderr_text("\n")
+        return .Done(2)
+    }
+    .Done(0)
+}

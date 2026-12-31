@@ -1,0 +1,227 @@
+/// Whitespace-tolerant compact identity validator/transcoder tests.
+namespace bj.cli.input
+
+priv fn sr_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn sr_run(args: [str]) -> (u8, Vec<u8>, Vec<u8>) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = bj.cli.app.run(args)
+    (rc, std.sys.Stdio.Capture.stdout_bytes(), std.sys.Stdio.Capture.stderr_bytes())
+}
+
+priv fn sr_check(args: [str], rc: u8, out: str, err: str) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    let got = sr_run(args)
+    assert got.0 == rc
+    assert got.1 == std.bytes.of_str(out)
+    assert got.2 == std.bytes.of_str(err)
+}
+
+priv fn sr_ws_chunked(data: [u8], chunk: u64) -> CanonicalCheck {
+    let v = CanonValidator.new_whitespace()
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        let rem = n - pos
+        let take = if rem < chunk { rem } else { chunk }
+        if !v.feed(data[pos..pos + take]) {
+            return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+        }
+        pos += take
+    }
+    v.finish(true)
+}
+
+test "stream reformat whitespace validator accepts and chunks variants" {
+    provide { std.sys.MemFs } {
+        let good: [str; 11] = [
+            "",
+            " \t\r\n ",
+            " { \"a\" : 1 , \"b\" : [ 1 , 2 ] } \n",
+            "{\r\n\t\"x\":\t\"hello world \"\r\n}\r\n",
+            "[ 1 ,\n 2 ]\n{ \"a\" : true }\n",
+            "1 2  -0.5 \"x y\" true\n",
+            "\"a b c\"",
+            "{ \"a\" : 1 }\n\n{ \"a\" : 2 }",
+            "{\"nested\":{\"a\":[{\"b\":1},{\"b\":2}]}}",
+            "{\"é\":\"héllo☃😀\"}\n",
+            "{\"a\":{\"b\":[1,{\"c\":2}]},\"d\":{}}\n",
+        ]
+        let i: u64 = 0
+        while i < good.len() {
+            let b = std.bytes.of_str(good[i])
+            let c = validate_compact_ws_bytes(b.view_of())
+            assert c.status == CANON_OK
+            let sizes: [u64; 5] = [1, 2, 7, 31, 64]
+            let si: u64 = 0
+            while si < 5 {
+                assert sr_ws_chunked(b.view_of(), sizes[si]).status == CANON_OK
+                si += 1
+            }
+            i += 1
+        }
+        let bom = std.bytes.Bytes.with_capacity(32)
+        bom.push_bytes(b"\xef\xbb\xbf  { \"a\" : 1 }\n")
+        assert validate_compact_ws_bytes(bom.view_of()).status == CANON_OK
+
+        let bad: [str; 19] = [
+            "{ \"a\" : 1 , }",
+            "[ 1 , ]",
+            "{ \"a\" : }",
+            "{ \"a\" 1 }",
+            "{ \"a\" : 1 \"b\" : 2 }",
+            "{ \"a\" : 1 , \"a\" : 2 }",
+            "\"a\\u0041\"",
+            "\"a\\nb\"",
+            "1e2",
+            "01",
+            "- 1",
+            "tru e",
+            "truex",
+            "1 . 2",
+            "{ \"a\" : 1 } trailing",
+            "[ 1 2 ]",
+            "\"unterminated",
+            "{\"a\":1}\r\x01",
+            "{\"a\":1}",
+        ]
+        let bi: u64 = 0
+        while bi < bad.len() {
+            let b = std.bytes.of_str(bad[bi])
+            let c = validate_compact_ws_bytes(b.view_of())
+            if bi == bad.len() - 1 {
+                // last entry is valid without trailing whitespace
+                assert c.status == CANON_OK
+            } else {
+                assert c.status == CANON_REJECT
+            }
+            bi += 1
+        }
+        // BOM errors and invalid UTF-8 reject (fall back to exact parser).
+        let badbom = std.bytes.Bytes.with_capacity(8)
+        badbom.push_bytes(b"\xef\xbbx1")
+        assert validate_compact_ws_bytes(badbom.view_of()).status == CANON_REJECT
+        let partbom = std.bytes.Bytes.with_capacity(2)
+        partbom.push_bytes(b"\xef\xbb")
+        assert validate_compact_ws_bytes(partbom.view_of()).status == CANON_REJECT
+        let badutf = std.bytes.Bytes.with_capacity(10)
+        badutf.push_bytes(b"{ \"a\" : \"\xff\" }")
+        assert validate_compact_ws_bytes(badutf.view_of()).status == CANON_REJECT
+    }
+}
+
+test "stream reformat CLI compact identity parity" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sr_write("/sr_str", std.bytes.of_str("{ \"a\" : \"hello world \" , \"b\" : [ 1 , 2 ] }\n"))?
+        sr_write("/sr_multi", std.bytes.of_str("{ \"a\" : 1 }\n\n { \"a\" : 2 }   2  true\n"))?
+        let bom = std.bytes.Bytes.with_capacity(32)
+        bom.push_bytes(b"\xef\xbb\xbf  { \"a\" : 1 , \"b\" : \"x y\" }  \n")
+        sr_write("/sr_bom", bom.view_of())?
+        sr_write("/sr_empty", b"")?
+        sr_write("/sr_ws", std.bytes.of_str(" \n\t\r\n"))?
+        sr_write("/sr_dup", std.bytes.of_str("{ \"a\" : 1 , \"a\" : 2 }\n"))?
+        sr_write("/sr_esc", std.bytes.of_str("{ \"a\" : \"a\\u0041\\n\" }\n"))?
+        sr_write("/sr_exo", std.bytes.of_str("[ 1e2 , -0 ]\n"))?
+        sr_write("/sr_late", std.bytes.of_str("{\n \"a\": [\n  1,\n  2,\n  ]\n}\n"))?
+        sr_write("/sr_multi_bad", std.bytes.of_str("{\"a\":1}\n {\n \"a\": }\n"))?
+        sr_write("/sr_partbom", b"\xef\xbb")?
+        sr_write("/sr_badbom", b"\xef\xbbx { \"a\": 1 }\n")?
+
+        sr_check(["-c", ".", "/sr_str"], 0, "{\"a\":\"hello world \",\"b\":[1,2]}\n", "")
+        sr_check(["-c", ".", "/sr_multi"], 0, "{\"a\":1}\n{\"a\":2}\n2\ntrue\n", "")
+        sr_check(["-c", ".", "/sr_bom"], 0, "{\"a\":1,\"b\":\"x y\"}\n", "")
+        sr_check(["-c", ".", "/sr_empty"], 0, "", "")
+        sr_check(["-c", ".", "/sr_ws"], 0, "", "")
+        sr_check(["-c", ".", "/sr_dup"], 0, "{\"a\":2}\n", "")
+        sr_check(["-c", ".", "/sr_esc"], 0, "{\"a\":\"aA\\n\"}\n", "")
+        sr_check(["-c", ".", "/sr_exo"], 0, "[1E+2,-0]\n", "")
+        sr_check(["-c", ".", "/sr_late"], 5, "",
+            "jq: parse error: Expected another array element at line 5, column 3\n")
+        sr_check(["-c", ".", "/sr_multi_bad"], 5, "{\"a\":1}\n",
+            "jq: parse error: Unmatched '}' at line 3, column 7\n")
+        sr_check(["-c", ".", "/sr_partbom"], 0, "", "")
+        sr_check(["-c", ".", "/sr_badbom"], 5, "",
+            "jq: parse error: Malformed BOM\n")
+
+        // Parallel canonical dispatch uses the same streaming identity path.
+        sr_check(["--parallel=4", "-c", ".", "/sr_str"], 0, "{\"a\":\"hello world \",\"b\":[1,2]}\n", "")
+        sr_check(["--parallel=4", "-c", ".", "/sr_multi"], 0, "{\"a\":1}\n{\"a\":2}\n2\ntrue\n", "")
+        sr_check(["--parallel=4", "-c", ".", "/sr_bom"], 0, "{\"a\":1,\"b\":\"x y\"}\n", "")
+        sr_check(["--parallel=4", "-c", ".", "/sr_dup"], 0, "{\"a\":2}\n", "")
+        sr_check(["--parallel=4", "-c", ".", "/sr_late"], 5, "",
+            "jq: parse error: Expected another array element at line 5, column 3\n")
+        sr_check(["--parallel=4", "-c", ".", "/sr_multi_bad"], 5, "{\"a\":1}\n",
+            "jq: parse error: Unmatched '}' at line 3, column 7\n")
+    }
+}
+
+test "stream reformat deep whitespace document stays streaming and exact" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let depth: u64 = 9000
+        let pretty = std.bytes.Bytes.with_capacity(depth * 6u64 + 64u64)
+        let compact = std.bytes.Bytes.with_capacity(depth * 2u64 + 32u64)
+        pretty.push_str("{\n  \"deep\" : ")
+        compact.push_str("{\"deep\":")
+        let i: u64 = 0
+        while i < depth {
+            pretty.push_str("[\n ")
+            compact.push_byte('[')
+            i += 1
+        }
+        pretty.push_str(" 0 ")
+        compact.push_byte('0')
+        i = 0
+        while i < depth {
+            pretty.push_str("\n ]")
+            compact.push_byte(']')
+            i += 1
+        }
+        pretty.push_str("\n}\n")
+        compact.push_str("}\n")
+        sr_write("/sr_deep", pretty.view_of())?
+        sr_check(["-c", ".", "/sr_deep"], 0, std.text.from_utf8_lossy(compact.view_of()), "")
+        sr_check(["--parallel=4", "-c", ".", "/sr_deep"], 0, std.text.from_utf8_lossy(compact.view_of()), "")
+    }
+}
