@@ -1606,3 +1606,30 @@ priv fn run_canonical_core(
                 .Ok(msg) => {
                     if msg.kind == 1 {
                         done_workers += 1
+                        if done_workers == workers {
+                            writer_running = false
+                        }
+                    } else {
+                        pending.insert(msg.seq, msg)
+                    }
+                    let draining = true
+                    while draining && writer_running && !failed && !write_failed {
+                        match pending.remove(next_seq) {
+                            .Some(r) => {
+                                let (wf, rf, wd) = canon_write_result(mut out, r, written_docs)
+                                write_failed = wf
+                                failed = rf
+                                written_docs = wd
+                                if !failed && !write_failed {
+                                    next_seq += 1
+                                    match credit_sink.try_send(0) {
+                                        .Ok(_) => {}
+                                        .Err(_) => {}
+                                    }
+                                } else {
+                                    writer_running = false
+                                    draining = false
+                                }
+                            }
+                            .None => draining = false,
+                        }
