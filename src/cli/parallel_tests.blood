@@ -514,3 +514,36 @@ test "parallel fallback modes, stdin, multi-file and disallowed builtins" {
         std.sys.Env.Test,
         std.sys.MemFs,
         std.tasks.PoolTasks,
+    } {
+        pt_write("/f1.json", "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n")?
+        pt_write("/f2.json", "{\"a\":4}\n{\"a\":5}\n")?
+        std.sys.Env.Test.set("BJ_TEST", "hello")
+
+        let mode_rows: [[str; 2]; 7] = [
+            ["-R", "-c"],
+            ["-s", "-c"],
+            ["-n", "-c"],
+            ["--seq", "-c"],
+            ["--stream", "-c"],
+            ["--stream-errors", "-c"],
+            ["--unbuffered", "-c"],
+        ]
+        let i: u64 = 0
+        while i < 7 {
+            let m = mode_rows[i]
+            let args = Vec.with_capacity<str>(4)
+            args.push(m[0].clone())
+            args.push(m[1].clone())
+            args.push(".")
+            args.push("/f1.json")
+            let r = pt_compare(args.view_of(), 4)
+            let _ = r
+            i += 1
+        }
+
+        // Multi-file and explicit --parallel=1 are sequential-equivalent.
+        let rmf = pt_compare(["-c", ".", "/f1.json", "/f2.json"], 4)
+        assert rmf.rc == 0
+        let rs1 = pt_run(["-c", ".a", "/f1.json"])
+        let rp1 = pt_run(["--parallel=1", "-c", ".a", "/f1.json"])
+        pt_assert_same(rs1, rp1)
