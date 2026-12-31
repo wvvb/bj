@@ -3882,3 +3882,32 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                 let new_b: u64 = 0
                 if node.backing < pin.array_backings {
                     new_b = node.backing
+                } else if node.backing < old_arr_backings_len {
+                    let brel = node.backing - pin.array_backings
+                    let mapped_b = maps.backing_map[brel]
+                    if mapped_b == COMPACT_NONE {
+                        let nb = dst.array_backings.len()
+                        dst.array_backings.push(ArrayBacking {
+                            off: 0, len: 0, cap: 0, layout: ArrayLayout.Flat,
+                        })
+                        maps.backing_map[brel] = nb
+                        reach_backings.push(node.backing)
+                        new_b = nb
+                    } else {
+                        new_b = mapped_b
+                    }
+                    let old_b = backing_at(h, node.backing)
+                    let abs_end = std.u64.saturating_add(node.start, node.len)
+                    compact_cover_range(
+                        h, old_b, pin.array_backings, node.backing,
+                        node.start, abs_end, mut cov, mut work,
+                    )
+                } else {
+                    new_b = 0
+                }
+                let new_idx = dst.array_nodes.len()
+                dst.array_nodes.push(ArrayNode {
+                    backing: new_b, start: node.start, len: node.len,
+                })
+                maps.arr_map[rel] = new_idx
+            }
