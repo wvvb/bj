@@ -3319,74 +3319,43 @@ priv fn match_add_call_root(
         return .None
     }
     let f = match call.callee {
-    if pc + total > clen {
-        return .None
+        .Func(x) => x,
+        .Param { .. } => return .None,
     }
-    let callee = resolve_target(p, fid, code_at(p, fid, pc + 2), code_at(p, fid, pc + 3))
-    let callee_t = match callee {
+    let init_slot = match validate_add_wrapper(p, f) {
         .Some(x) => x,
         .None => return .None,
     }
-    let arg0: Option<CTarget> = .None
-    let arg0_raw: u16 = 0
-    if nargs >= 1 {
-        let araw = code_at(p, fid, pc + 5)
-        let at = resolve_target(p, fid, code_at(p, fid, pc + 4), araw)
-        match at {
-            .Some(x) => {
-                arg0 = .Some(x)
-                arg0_raw = araw
-            }
-            .None => return .None,
-        }
-    }
-    .Some(CallDecoded {
-        nargs,
-        callee: callee_t,
-        arg0,
-        arg0_raw,
-        next: pc + total,
+    .Some(PlanKind.ReduceEach {
+        opt: false,
+        init_slot,
+        op: FastBinOp.Plus,
+        elem_expr: 0,
+        defer_binop_err: false,
     })
 }
 
-priv fn parse_reduce_update(
+priv fn match_root_call_special(
     p: bj.jq.bytecode.Program,
     fid: u64,
-    mut b: Build,
     start: u64,
-    end: u64,
-    xvar: u64,
-) -> Option<(FastBinOp, u32)> {
-    if end <= start {
+    ret: u64,
+    mut b: Build,
+) -> Option<PlanKind> {
+    if code_at(p, fid, start) != OP_CALL_JQ {
         return .None
     }
-    let first = code_at(p, fid, start)
-    if first == OP_PUSHK_UNDER {
-        if start + 6 != end {
-            return .None
-        }
-        let slot = match const_slot_at(p, fid, code_at(p, fid, start + 1).to_u64()) {
-            .Some(x) => x,
-            .None => return .None,
-        }
-        if code_at(p, fid, start + 2) != OP_DUP || code_at(p, fid, start + 3) != OP_CALL_BUILTIN {
-            return .None
-        }
-        let info = match call_builtin_info(p, fid, start + 3) {
-            .Some(x) => x,
-            .None => return .None,
-        };
-        if info.0 != 3 {
-            return .None
-        }
-        let op = match binop_from_native(info.1) {
-            .Some(x) => x,
-            .None => return .None,
-        }
-        let eid = b_add(mut b, .Const { slot }, false)
-        return .Some((op, eid))
+    let c1 = match decode_call_at(p, fid, start) {
+        .Some(x) => x,
+        .None => return .None,
     }
-    if first == OP_SUBEXP_BEGIN {
+    // Sequence: map(f) | add
+    if c1.next < ret && code_at(p, fid, c1.next) == OP_CALL_JQ {
+        let c2 = match decode_call_at(p, fid, c1.next) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if c2.next == ret && c1.nargs == 1 && c2.nargs == 0 {
         let cur = start + 1
         let mut_depth: u64 = 1
         let e_pc: u64 = 0
