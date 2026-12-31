@@ -1,0 +1,227 @@
+namespace bj.json
+
+// ---------------------------------------------------------------------------
+// Tight single-value fast parser (clean top-level plain state, depth <= 64)
+// ---------------------------------------------------------------------------
+
+priv const FAST_STACK_MAX: u64 = 64
+
+@derive(Copy)
+priv struct FastFrame {
+    kind: u8, // 0 array, 1 object
+    wide: bool,
+    base: u64, // arr_stage base (array) or obj_stage base/builder index (object)
+    key_idx: u64, // Str handle index of pending object key
+    bloom: u64, // 64-bit key-tag Bloom filter for staged duplicate skipping
+}
+
+@derive(Copy)
+priv struct FastWs {
+    pos: u64,
+    line: u64,
+    line_start: u64,
+}
+
+@derive(Copy)
+priv struct FastResult {
+    kind: u8, // 0 anomaly, 1 value, 2 ws-only, 3 rewind token, 4 pause at pos
+    val: bj.value.Val,
+    end: u64,
+    line: u64,
+    line_start: u64,
+    depth: u64,
+    need_key: bool,
+    pending: bool,
+}
+
+@overflow(wrap)
+@inline
+priv fn fast_skip_ws(data: [u8], cur: FastWs, len: u64, abs_delta: u64) -> FastWs {
+    let i = cur.pos
+    let line = cur.line
+    let line_start = cur.line_start
+    while i < len {
+        let b = data[i]
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+        } else if b == '\n' {
+            i += 1
+            line += 1
+            line_start = i + abs_delta
+        } else {
+            break
+        }
+    }
+    FastWs { pos: i, line, line_start }
+}
+
+priv const FAST_INCOMPLETE_NEXT: u64 = 0xFFFFFFFFFFFFFFFF
+
+@derive(Copy)
+priv struct FastStr {
+    val: bj.value.Val,
+    next: u64, // 0 = anomaly, FAST_INCOMPLETE_NEXT = needs more, else next index
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn fast_parse_string(mut h: bj.value.Heap, data: [u8], start: u64, end: u64) -> FastStr {
+    let content = start + 1
+    if content > end {
+        return FastStr { val: bj.value.Val.Null, next: FAST_INCOMPLETE_NEXT }
+    }
+    let scan = scan_str_stop(data, content, end)
+    let hit = scan.stop
+    if hit >= end {
+        return FastStr { val: bj.value.Val.Null, next: FAST_INCOMPLETE_NEXT }
+    }
+    if data[hit] != '"' {
+        return FastStr { val: bj.value.Val.Null, next: 0 }
+    }
+    let v = if !scan.non_ascii {
+        bj.value.string_from_valid_utf8(mut h, data[content..hit])
+    } else {
+        bj.value.string_from_bytes(mut h, data[content..hit])
+    }
+    FastStr { val: v, next: hit + 1 }
+}
+
+// Promotes a full 16-entry staged object to a fresh wide builder. Kept out of
+// the fast attach hot path; returns false on an impossible key failure.
+@inline(never)
+priv fn fast_promote_object(
+    mut p: Parser,
+    h: bj.value.Heap,
+    fi: u64,
+    key: bj.value.Val,
+    val: bj.value.Val,
+) -> bool {
+    let start = p.fast_stack[fi].base
+    let end = p.obj_stage.len()
+    let b = bj.value.ObjectBuilder.new()
+    let j = start
+    while j < end {
+        let pk = p.obj_stage[j].key
+        let pv = p.obj_stage[j].value
+        match (try bj.value.object_builder_set(mut b, h, pk, pv)) {
+            .Ok(_) => {}
+            .Err(_) => return false,
+        }
+        j += 1
+    }
+    match (try bj.value.object_builder_set(mut b, h, key, val)) {
+        .Ok(_) => {}
+        .Err(_) => return false,
+    }
+    p.obj_stage.truncate(start)
+    p.obj_stage_lens.truncate(start)
+    p.obj_builders.push(b)
+    p.fast_stack[fi].base = p.obj_builders.len() - 1
+    p.fast_stack[fi].wide = true
+    true
+}
+
+@inline(always)
+priv fn fast_finish_object(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    frame: FastFrame,
+) -> (bj.value.Val, bool) {
+    if frame.wide {
+        let b = p.obj_builders.try_pop() ?? bj.value.ObjectBuilder.new()
+        let v = bj.value.object_finish_reuse(mut h, mut b)
+        if bj.value.ObjectBuilder.poolable(b) && p.obj_pool.len() < OBJ_POOL_MAX {
+            p.obj_pool.push(b)
+        }
+        return (v, true)
+    }
+    let start = frame.base
+    let res = match (try bj.value.object_from_small_pairs(mut h, p.obj_stage.view_of()[start..])) {
+        .Ok(v) => (v, true),
+        .Err(_) => (bj.value.Val.Null, false),
+    }
+    if res.1 {
+        p.obj_stage.truncate(start)
+        p.obj_stage_lens.truncate(start)
+    }
+    res
+}
+
+priv fn fast_cleanup_scratch(mut p: Parser) {
+    p.arr_stage.clear()
+    p.obj_stage.clear()
+    p.obj_stage_lens.clear()
+    p.obj_builders.clear()
+}
+
+@inline
+priv fn fast_value(val: bj.value.Val, pos: u64, line: u64, line_start: u64) -> FastResult {
+    FastResult {
+        kind: 1, val, end: pos, line, line_start,
+        depth: 0, need_key: false, pending: false,
+    }
+}
+
+@inline
+priv fn fast_ws_only(pos: u64, line: u64, line_start: u64) -> FastResult {
+    FastResult {
+        kind: 2, val: bj.value.Val.Null, end: pos, line, line_start,
+        depth: 0, need_key: false, pending: false,
+    }
+}
+
+@inline
+priv fn fast_rewind(
+    pos: u64, line: u64, line_start: u64, depth: u64, need_key: bool,
+) -> FastResult {
+    FastResult {
+        kind: 3, val: bj.value.Val.Null, end: pos, line, line_start,
+        depth, need_key, pending: false,
+    }
+}
+
+@inline
+priv fn fast_pause(
+    pos: u64, line: u64, line_start: u64, depth: u64,
+    need_key: bool, pending: bool, val: bj.value.Val,
+) -> FastResult {
+    FastResult {
+        kind: 4, val, end: pos, line, line_start,
+        depth, need_key, pending,
+    }
+}
+
+@inline
+priv fn fast_anomaly(
+    pos: u64, line: u64, line_start: u64, depth: u64,
+    need_key: bool, pending: bool, val: bj.value.Val,
+) -> FastResult {
+    FastResult {
+        kind: 0, val, end: pos, line, line_start,
+        depth, need_key, pending,
+    }
+}
+
+/// Checks a reserved-word literal at `pos`: 0 = mismatch/anomaly, 1 = complete
+/// with a following token terminator, 2 = slice ends before completion/delimiter.
+@inline
+priv fn fast_word_state(data: [u8], pos: u64, len: u64, w: [u8]) -> u8 {
+    let n = w.len()
+    let i: u64 = 0
+    while i < n {
+        if pos + i >= len {
+            return 2
+        }
+        if data[pos + i] != w[i] {
+            return 0
+        }
+        i += 1
+    }
+    if pos + n >= len {
+        return 2
+    }
+    if is_json_token_term(data[pos + n]) {
+        return 1
+    }
+    0
+}
