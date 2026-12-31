@@ -478,6 +478,45 @@ priv fn skip_ws_slow(data: [u8], pos: u64) -> WsOut {
         let c = d[i]
         if !is_json_ws(c) {
             return WsOut { pos: i, nl, last }
+        }
+        if c == '\n' {
+            nl += 1
+            last = i
+        }
+        i += 1
+    }
+    WsOut { pos: i, nl, last }
+}
+
+/// Compact-JSON whitespace guard: one `<= 0x20` compare in the common no-space
+/// case instead of a four-way JSON whitespace test per call.
+// In-place whitespace skips: the compact-JSON fast path is one compare and
+// never materializes a WsOut; slow whitespace skips update position and counts.
+@inline(always)
+@overflow(wrap)
+priv fn skip_ws_acc(data: [u8], mut pos: u64, mut nl: u64, mut last: u64) {
+    let end = data.len()
+    if pos < end && data[pos] <= 0x20u8 {
+        let w = skip_ws_slow(data, pos)
+        pos = w.pos
+        if w.nl > 0u64 {
+            nl += w.nl
+            last = w.last
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn skip_ws_count(data: [u8], mut pos: u64, mut nl: u64) {
+    let end = data.len()
+    if pos < end && data[pos] <= 0x20u8 {
+        let w = skip_ws_slow(data, pos)
+        pos = w.pos
+        nl += w.nl
+    }
+}
+
 }
 
 priv fn hex_val(c: u8) -> i32 {
