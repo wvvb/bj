@@ -911,3 +911,23 @@ test "parallel multi-file errors, positions, context and fallback builtins" {
         std.tasks.PoolTasks,
     } {
         std.sys.Env.Test.set("BJ_MF", "42")
+        pt_write("/p1.json", "{\n \"a\": 1\n}\n{\n \"a\": 2\n}\n")?
+        pt_write("/p2.json", "{\n \"a\": 3\n}\n{\n \"a\": 4\n}\n")?
+        pt_write("/empty.json", "")?
+        pt_write("/bad.json", "{\"a\":1}\n{\"a\":\n")?
+        pt_write("/sp1.json", "{\"a\":1}\n{\"a\"")?
+        pt_write("/sp2.json", ":2}\n")?
+
+        // Multi-line parse-error global line/column and runtime positions.
+        let rerr = pt_compare(["-c", ".a | .x", "/p1.json", "/empty.json", "/p2.json"], 4)
+        assert rerr.rc == 5
+        assert rerr.err.len() > 0
+        let rbad = pt_compare(["-c", ".", "/p1.json", "/bad.json"], 4)
+        assert rbad.rc == 5
+        assert rbad.err.len() > 0
+
+        // Long physical lines exercise the 4091-byte logical chunk rule.
+        let longline = std.bytes.Bytes.with_capacity(9000)
+        longline.push_str("{\"a\":1}")
+        let li: u64 = 0
+        while li < 5000 {
