@@ -6180,6 +6180,41 @@ priv fn run_canonical_stripe(
     stripe_cfg: StripeConfig,
 ) -> CanonicalParallelRun needs {
     std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    if size == 0u64 {
+        return CanonicalParallelRun.Done(0)
+    }
+    let plan = plan_stripes(path, size, stripe_cfg, workers)
+    if plan.status != STRIPE_PLAN_OK {
+        return CanonicalParallelRun.Fallback
+    }
+    let stripe_count = plan.stripe_count
+    if stripe_count == 0u64 {
+        return CanonicalParallelRun.Fallback
+    }
+    let planned_fallback = plan.planned_fallback
+    let active = if workers < stripe_count { workers } else { stripe_count }
+    let window = active * 2u64 + 4u64
+    let stop = std.sync.Atomic.new(false)
+    let result_ch = std.sync.Channel.new<CanonStripeResult>(window)
+    let credit_ch = std.sync.Channel.new<std.bytes.Bytes>(window)
+    let job_ch = std.sync.Channel.new<CanonStripeJob>(window)
+    let bounds_sh = std.sync.Shared.new(plan.bounds)
+    let outcome = credit_ch.with_receiver { credit_rx =>
+        job_ch.with_receiver { job_rx =>
+            run_canonical_stripe_core(
+                path,
+                bounds_sh,
+                stripe_count,
+                planned_fallback,
+                workers,
+                stripe_cfg,
+                stop,
+                result_ch,
+                credit_ch,
+                job_ch,
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
