@@ -57,3 +57,63 @@ priv fn fpo_run_mode(
                 out.push("D|")
                 running = false
             }
+            .Error(e) => {
+                out.push("E:")
+                out.push(fpo_payload(heap, e.payload))
+                out.push(":")
+                std.text.push_u64(mut out, e.wrap.to_u64())
+                out.push("|")
+                running = false
+            }
+            .Halted => {
+                out.push("H|")
+                running = false
+            }
+        }
+    }
+    if running {
+        out.push("CAP|")
+    }
+    out
+}
+
+priv fn fpo_same(src: str, inputs: [str]) -> bool needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let c = fpo_compile(src)
+    if !c.is_ok() {
+        return true
+    }
+    let vm = bj.jq.vm.Vm.new(move c.program)
+    if !vm.has_fast_plan() {
+        return true
+    }
+    for inp in inputs {
+        let slow = fpo_run_mode(mut vm, inp, false)
+        let fast = fpo_run_mode(mut vm, inp, true)
+        if slow != fast {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fpo_plan(src: str) -> FastPlan needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let c = fpo_compile(src)
+    if !c.is_ok() {
+        return FastPlan.none()
+    }
+    recognize(c.program)
+}
+
+priv fn fpo_has_regex_node(plan: FastPlan) -> bool {
+    let i: u64 = 0
+    while i < plan.exprs.len() {
+        match plan.exprs.get_cloned(i) {
+            .Some(.RegexReplace { .. }) => return true,
+            _ => {}
