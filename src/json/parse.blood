@@ -346,6 +346,70 @@ pub fn Parser.set_retain_input(mut p: Parser, retained: bool) {
 pub fn Parser.reset_with_owned_input(
     mut p: Parser,
     flags: u64,
+    move buf: std.bytes.Bytes,
+) {
+    let f = flags
+    if (f & PARSE_STREAMING) == 0 {
+        f = f & (~PARSE_STREAM_ERRORS)
+    }
+    reset_runtime(mut p)
+    p.flags = f
+    p.input = move buf
+    p.retain_input = false
+    p.head = 0
+    p.finished = false
+    p.bom = 0
+    p.in_string = false
+    p.escaped = false
+    p.key_entries = 0
+    p.have_next = false
+    p.next_val = bj.value.Val.Null
+    p.line = 1
+    p.column = 0
+    p.offset = 0
+    p.dead = false
+    p.eof_done = false
+    p.waiting_rs = (f & PARSE_SEQ) != 0
+    p.last_ch_was_ws = false
+    p.last_seen = LastSeen.None
+    p.path.clear()
+    p.out_kind = 0
+    p.out_path.clear()
+    p.out_val = bj.value.Val.Null
+    p.fast_active = false
+    p.fast_depth = 0
+    p.fast_need_key = false
+    p.fast_pending = false
+    p.fast_pending_val = bj.value.Val.Null
+}
+
+/// Moves the parser's input buffer out (for buffer recycling). Callers must
+/// only do this when the buffered stream is no longer needed; the parser is
+/// left with an empty input buffer and `head` reset to zero.
+pub fn Parser.take_input_buf(mut p: Parser) -> std.bytes.Bytes {
+    let out = std.mem.replace(mut p.input, std.bytes.Bytes.new())
+    p.head = 0
+    out
+}
+
+/// One borrowed-slice parse step starting at `input[0]` with externally
+/// tracked stream coordinates (global parser line/column/offset). Used by the
+/// sequential bulk reader to parse a single document from its reusable buffer
+/// without copying: the tight fast path borrows `input` directly; only
+/// anomalies/errors fall back to the canonical parser (which buffers the
+/// slice). `consumed` is the byte count through the parsed value (leading
+/// whitespace included if present, trailing whitespace excluded).
+pub enum SliceParse {
+    Value { value: bj.value.Val, consumed: u64 },
+    NeedMore,
+    Eof,
+    Error(ParseError),
+}
+
+/// Parses one top-level JSON value from `input` on a clean default-mode
+/// parser state seeded at `(line, column, offset)`. Heap is reset to its
+/// pre-call mark on NeedMore/anomaly before the canonical retry.
+pub fn Parser.parse_slice_step(
 @overflow(wrap)
 priv fn stack_pos(p: Parser) -> u64 {
     p.frames.len() + p.key_entries
