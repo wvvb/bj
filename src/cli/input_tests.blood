@@ -2189,3 +2189,43 @@ test "input resume_file continues JSON at line-aligned offset exactly" {
         // Parse error line/column parity: prefix then malformed at line 5.
         let bad = "1\n2\n3\n4\n{\n \"x\": }\n"
         it_write_text("/resume_bad.json", bad)?
+        let sb = InputState.new(it_json_config(), ["/resume_bad.json"])
+        let seq_msg = ""
+        let seen: u64 = 0
+        let sb_running = true
+        while sb_running {
+            match sb.next(mut h) {
+                .Value(_) => {
+                    seen += 1
+                }
+                .ParseError(m) => {
+                    seq_msg = m
+                    sb_running = false
+                }
+                .IgnoredParseError(_) => {}
+                .Eof => sb_running = false,
+            }
+        }
+        sb.close()
+        assert seen == 4
+        let sb2 = InputState.new(it_json_config(), ["/resume_bad.json"])
+        sb2.resume_file(8, 5, 0, 4)
+        let res_msg = ""
+        match sb2.next(mut h) {
+            .ParseError(m) => res_msg = m,
+            _ => assert false,
+        }
+        assert res_msg == seq_msg
+        sb2.close()
+
+        // Resume at EOF offset yields immediate Eof.
+        let send = InputState.new(it_json_config(), ["/resume_bad.json"])
+        send.resume_file(bad.len(), 7, 0, 6)
+        match send.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+        send.close()
+    }
+}
+
