@@ -686,3 +686,22 @@ test "gc vm fast plan active does not collect and fallback replays correctly" {
         vm.clear_regex_cache()
     }
 }
+
+test "gc vm backedge safepoints bound generator, recursion and while loops" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        // RANGE/OP_BACKTRACK reduce loop.
+        let range_src = r#"reduce range(20000) as $i (0; {v: .} | .v)"#
+        let range_off = gcv_run_doc(range_src, "null", false, 4096, true, false)
+        let range_gc = gcv_run_doc(range_src, "null", true, 4096, true, false)
+        assert range_off.out == "0"
+        assert range_gc.out == range_off.out
+        assert range_gc.collections > 5u64
+        assert range_gc.max_ep < 131072u64
+
