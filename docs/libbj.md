@@ -244,3 +244,34 @@ CLI input semantics:
 
 Output bytes match the jq CLI for the selected flags: compact/pretty/indent/tab
 formatting, sorted keys, ASCII-only escaping, raw/join/raw-output0 framing,
+`--seq` (0x1E prefix before JSON result values), and colors. `debug`,
+`stderr`, and `halt_error` write their bytes to the captured stderr stream,
+not to process stderr.
+
+Error and status behavior follows jq:
+
+- Runtime errors use `jq: error (at <stdin>:LINE): ...` (the position is
+  `<unknown>` when no input was read, including `-n`); `LINE` follows jq's
+  input chunk/line tracking. Runtime errors on a document do not stop later
+  documents, matching the CLI.
+- Parse errors use `jq: parse error: ...` and stop the input stream.
+- `--seq` recovery emits `jq: ignoring parse error: ...`.
+- `BJ_EVAL_EXIT_STATUS` applies jq's `-e` exit-status rules; `info.exit_code`
+  is always the jq CLI-style code (`0..255`), and `info.halted` reports
+  `halt`/`halt_error`. `had_output_error` is set for output failures such as
+  NUL under `--raw-output0`.
+
+## Streaming sessions
+
+Sessions evaluate incrementally with bounded internal buffers instead of
+requiring all input and all output in memory at once. Each complete result is
+buffered internally, so the largest single result may be buffered.
+
+```c
+int32_t bj_session_new(uint64_t program,
+                       const bj_eval_options *opts,
+                       uint64_t *out_session);
+int32_t bj_session_feed(uint64_t session,
+                        const uint8_t *data_ptr, size_t data_len,
+                        uint8_t eof);
+int64_t bj_session_pull_out(uint64_t session,
