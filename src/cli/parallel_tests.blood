@@ -1802,3 +1802,43 @@ test "parallel projected fallback mixed docs and exact positions" {
 
         // Materialize-plan (ArrayElemSparse) projected emits mixed with
         // multi-line fallback arrays and runtime error positions.
+        let mat = std.bytes.Bytes.with_capacity(300000)
+        let mi: u64 = 0
+        while mi < 2500 {
+            mat.push_str("[{\"id\":1},{\"id\":2},{\"id\":3}]\n")
+            mat.push_str("[\n {\"id\":4},\n 5,\n {\"id\":6}\n]\n")
+            mi += 1
+        }
+        pt_write_bytes("/proj_fb_mat", std.bytes.Bytes.into_vec(move mat))?
+        let rm1 = pt_compare(["-c", "map(.id)", "/proj_fb_mat"], 4)
+        let _ = rm1
+        let rm2 = pt_compare(["-c", "map(.id) | .[0] | .x", "/proj_fb_mat"], 4)
+        assert rm2.rc == 5
+    }
+}
+
+priv fn pt_stripe_cfg() -> StripeConfig {
+    StripeConfig { stripe_bytes: 64, max_search: 16, min_bytes: 1 }
+}
+
+priv fn pt_run_with_cfg(
+    args: [str],
+    cfg: StripeConfig,
+) -> PtRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = bj.cli.app.run_with_stripe_config(args, cfg)
+    let out = std.sys.Stdio.Capture.stdout_bytes()
+    let err = std.sys.Stdio.Capture.stderr_bytes()
+    PtRun { rc: rc, out: out, err: err }
+}
