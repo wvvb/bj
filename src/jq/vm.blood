@@ -2703,6 +2703,78 @@ priv fn stack_peek(st: VmState) -> Option<bj.value.Val> {
     }
     .Some(st.data_stack[st.data_top.to_u64()].val)
 }
+
+@inline(always)
+@overflow(wrap)
+priv fn stack_replace_top(mut st: VmState, val: bj.value.Val) {
+    if stack_top_physical(st) {
+        let li = st.data_stack.len() - 1
+        st.data_stack[li].val = val
+    } else {
+        let _ = stack_pop(mut st)
+        stack_push(mut st, val)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stack_push_under(mut st: VmState, val: bj.value.Val) {
+    if stack_top_physical(st) {
+        let li = st.data_stack.len() - 1
+        let old = st.data_stack[li].val
+        st.data_stack[li].val = val
+        stack_push(mut st, old)
+    } else {
+        let old = stack_pop(mut st)
+        stack_push(mut st, val)
+        stack_push(mut st, old)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stack_phys_n(st: VmState, n: u64) -> bool {
+    if n == 0 {
+        return true
+    }
+    let dlen = st.data_stack.len()
+    if n > dlen || st.data_top == NONE32 || st.data_top.to_u64() + 1 != dlen {
+        return false
+    }
+    let base = dlen - n
+    let i: u64 = 0
+    while i < n {
+        if st.data_stack[base + i].seq.to_u64() + (n - i) != st.phys_count.to_u64() {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@inline(always)
+priv fn fast_const_bytes(cp: CompiledProgram, slot: u64) -> Option<[u8]> {
+    let raw = match cp.cache.const_vals.get_cloned(slot) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match raw {
+        .Str(_) => bj.value.string_bytes(cp.program.consts.heap, raw),
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn fast_const_num(cp: CompiledProgram, slot: u64) -> Option<f64> {
+    match cp.cache.const_vals.get_cloned(slot) {
+        .Some(.Num(x)) => .Some(x),
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn fast_field_get(
+    heap: bj.value.Heap,
 // ---------------------------------------------------------------------------
 // Lazy compacting GC (M4-GC-B)
 // ---------------------------------------------------------------------------
