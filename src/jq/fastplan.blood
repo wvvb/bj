@@ -1902,45 +1902,48 @@ priv fn if_layout(
 ) -> Option<IfLayout> {
     let clen = code_len(p, fid)
     if pc + 3 >= clen {
-            }
-            let no = old_opt || repl_opt
-            .Some(b_add(mut b, .FieldIdx { base: nb, idx: ni, opt }, no))
+        return .None
+    }
+    if code_at(p, fid, pc) != OP_DUP {
+        return .None
+    }
+    let q = pc + 1
+    let cond_kind: u8 = 0
+    let cond_imm: u64 = 0
+    let cond_start: u64 = 0
+    let cond_end: u64 = 0
+    let jf: u64 = 0
+    let first = code_at(p, fid, q)
+    if first == OP_DUP {
+        if q + 3 > clen {
+            return .None
         }
-        .Unary { op, arg } => {
-            let na = match subst_expr(p, mut b, arg, repl) {
-                .Some(x) => x,
-                .None => return .None,
-            }
-            if na == arg {
-                return .Some(id)
-            }
-            let no = old_opt || repl_opt
-            .Some(b_add(mut b, .Unary { op, arg: na }, no))
+        if code_at(p, fid, q + 1) != OP_POP || code_at(p, fid, q + 2) != OP_JUMP_F {
+            return .None
         }
-        .Binary { op, lhs, rhs } => {
-            let nl = match subst_expr(p, mut b, lhs, repl) {
-                .Some(x) => x,
-                .None => return .None,
-            }
-            let nr = match subst_expr(p, mut b, rhs, repl) {
-                .Some(x) => x,
-                .None => return .None,
-            }
-            if nl == lhs && nr == rhs {
-                return .Some(id)
-            }
-            let no = old_opt || repl_opt
-            .Some(b_add(mut b, .Binary { op, lhs: nl, rhs: nr }, no))
+        cond_kind = 0
+        cond_imm = 0
+        cond_start = q
+        cond_end = q
+        jf = q + 2
+    } else if first == OP_PUSHK_UNDER || first == OP_LOADK {
+        if q + 4 > clen {
+            return .None
         }
-        .ArrayLit { start, len } => {
-            let n = len.to_u64()
-            let vals = Vec.with_capacity<u32>(n)
-            let changed = false
-            let i: u64 = 0
-            while i < n {
-                let eid = match b.args.get_cloned(start.to_u64() + i) {
-                    .Some(x) => x,
-                    .None => return .None,
+        if code_at(p, fid, q + 2) != OP_POP || code_at(p, fid, q + 3) != OP_JUMP_F {
+            return .None
+        }
+        cond_kind = 1
+        cond_imm = code_at(p, fid, q + 1).to_u64()
+        cond_start = q
+        cond_end = q
+        jf = q + 3
+    } else if first == OP_SUBEXP_BEGIN {
+        // Find the matching SUBEXP_END for the condition wrapper.
+        let mut_depth: u64 = 1
+        let cur = q + 1
+        let e_pc: u64 = 0
+        let found = false
                 }
                 let ne = match subst_expr(p, mut b, eid, repl) {
                     .Some(x) => x,
