@@ -1511,3 +1511,23 @@ test "parallel projection plans, fallback categories and parser reuse" {
         pt_write("/proj_m2", "{\"a\":{\"b\":4}}\n")?
         pt_write_bytes("/proj_bom", b"\xef\xbb\xbf{\"a\":1}\n{\"a\":{\"b\":2}}\n")?
         pt_write("/proj_arr_fb", "[{\"id\":1},2,false]")?
+
+        let r1 = pt_compare(["-c", ".a", "/proj_mix"], 4)
+        assert r1.rc == 0
+        assert r1.err.len() > 0
+        pt_compare(["-c", ".a", "/proj_span1", "/proj_span2"], 4)
+        pt_compare(["-c", ".a | .b", "/proj_m1", "/proj_m2"], 4)
+        pt_compare(["-c", ".a", "/proj_bom"], 4)
+        pt_compare(["-c", "map(.id)", "/proj_arr_fb"], 4)
+        pt_compare(["-c", "-a", ".a", "/proj_m1"], 4)
+        pt_compare(["-c", "-r", ".a", "/proj_m1"], 4)
+        pt_compare(["-c", "-j", ".a", "/proj_m1"], 4)
+        pt_compare(["--raw-output0", ".a", "/proj_mix"], 4)
+
+        // Long-line runtime error positions across projected fallback docs.
+        let geo = std.bytes.Bytes.with_capacity(6000)
+        geo.push_bytes(b"{\"a\":1}\n")
+        let gi: u64 = 0
+        while gi < 5000u64 {
+            geo.push_byte(' ')
+            gi += 1
