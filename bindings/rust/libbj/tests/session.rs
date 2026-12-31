@@ -90,3 +90,26 @@ fn session_streams_ndjson_and_matches_eval() {
 #[test]
 fn session_read_out_chunk_splits_output() {
     let program = Program::compile("map(.id)").unwrap();
+    let opts = EvalOptions::default().compact();
+    let mut session = program.session(&opts).unwrap();
+    session.feed_eof(br#"[{"id":1},{"id":2}]"#).unwrap();
+
+    let mut out = Vec::new();
+    let mut guard = 0usize;
+    while !session.done() {
+        let chunk = session.read_out_chunk(2).unwrap();
+        assert!(chunk.len() <= 2);
+        out.extend_from_slice(&chunk);
+        guard += 1;
+        assert!(guard < 10_000, "session did not finish");
+    }
+    loop {
+        let chunk = session.read_out_chunk(2).unwrap();
+        if chunk.is_empty() {
+            break;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    assert_eq!(out, b"[1,2]\n");
+    assert_eq!(session.info().unwrap().out_len, 6);
+    assert_eq!(session.read_out_chunk(0).unwrap(), Vec::<u8>::new());
