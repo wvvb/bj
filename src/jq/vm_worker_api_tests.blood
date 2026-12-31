@@ -1,0 +1,342 @@
+namespace bj.jq.vm
+
+test "vm worker API runs on shared compiled program across PoolTasks" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.tasks.PoolTasks,
+    } {
+        let prog = "[ (map(. * 2) | sort | reduce .[] as $$x (0; . + $$x)), (if (\"abc123\" | test(\"[0-9]+\")) then 1 else 0 end), (0 | gmtime | .[0]) ]"
+        let c = vwt_compile(prog)
+        assert c.is_ok()
+        let cp = CompiledProgram.new(move c.program)
+        assert CompiledProgram.worker_eligible(cp)
+        let sh = std.sync.Shared.new(move cp)
+        let items = Vec.with_capacity<u64>(24)
+        let i: u64 = 0
+        while i < 24 {
+            items.push(i)
+            i += 1
+        }
+        let outs = std.tasks.par_map(items.view_of(), { idx => vwt_worker_pipeline(sh, idx) })
+        assert outs.len() == 24
+        let expected: [str; 4] = ["[12,1,1970]", "[0,1,1970]", "[18,1,1970]", "[0,1,1970]"]
+        let j: u64 = 0
+        while j < 24 {
+            let got = outs.get_cloned(j) ?? ""
+            assert got == expected[j % 4]
+            j += 1
+        }
+        // Forked workers share the same compiled program too.
+        let forked = scope {
+            let t1 = fork { vwt_worker_pipeline(sh, 0) }
+            let t2 = fork { vwt_worker_pipeline(sh, 2) }
+            let a = t1.join_ok()
+            let b = t2.join_ok()
+            "[\"${a}\",\"${b}\"]"
+        }
+        assert forked == "[\"[12,1,1970]\",\"[18,1,1970]\"]"
+
+        // Reused state/heap across docs inside workers, exercising pinned
+        // string constants and Heap.reset_to marks.
+        let docs_out = std.tasks.par_map([0u64, 1u64], { idx => vwt_worker_docs(sh, idx) })
+        assert (docs_out.get_cloned(0) ?? "") == "[12,1,1970]|;[0,1,1970]|;[18,1,1970]|"
+        std.sync.Shared.release(move sh)
+
+        // Concurrent runtime errors stay isolated per worker state.
+        let cx = vwt_compile("if . < 0 then error(\"neg\") else . * 2 end")
+        assert cx.is_ok()
+        let cpx = CompiledProgram.new(move cx.program)
+        assert CompiledProgram.worker_eligible(cpx)
+        let shx = std.sync.Shared.new(move cpx)
+        let err_out = std.tasks.par_map([0u64, 1u64, 2u64], { idx => vwt_worker_errors(shx, idx) })
+        assert (err_out.get_cloned(0) ?? "") == "ERR:neg:1"
+        assert (err_out.get_cloned(1) ?? "") == "8"
+        assert (err_out.get_cloned(2) ?? "") == "ERR:neg:1"
+        std.sync.Shared.release(move shx)
+
+        // FastPlan path also works through workers with per-worker states.
+        let cf = vwt_compile("map(.a + 1)")
+        assert cf.is_ok()
+        let cpf = CompiledProgram.new(move cf.program)
+        assert CompiledProgram.worker_eligible(cpf)
+        let shf = std.sync.Shared.new(move cpf)
+        let items2 = Vec.with_capacity<u64>(18)
+        let k: u64 = 0
+        while k < 18 {
+            items2.push(k)
+            k += 1
+        }
+        let outs2 = std.tasks.par_map(items2.view_of(), { idx => vwt_worker_fast(shf, idx) })
+        let expf: [str; 3] = ["[2,3]", "[11]", "[]"]
+        let m: u64 = 0
+        while m < 18 {
+            let got = outs2.get_cloned(m) ?? ""
+            assert got == expf[m % 3]
+            m += 1
+        }
+        std.sync.Shared.release(move shf)
+
+        // Env snapshot context path inside a worker (no Env service needed by
+        // the worker call graph).
+        let ce = vwt_compile("env.A")
+        assert ce.is_ok()
+        let cpe = CompiledProgram.new(move ce.program)
+        assert CompiledProgram.worker_eligible_with_context(cpe)
+        assert !CompiledProgram.worker_eligible(cpe)
+        let she = std.sync.Shared.new(move cpe)
+        let env_out = std.tasks.par_map([0u64], { _idx => vwt_worker_env(she) })
+        assert (env_out.get_cloned(0) ?? "") == "\"hello\""
+        std.sync.Shared.release(move she)
+    }
+}
+
+priv fn vwt_drain_current(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    mut io: bj.jq.native.IoState,
+) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let out = ""
+    let running = true
+    while running {
+        match exec_next(cp, mut st, mut heap, mut io) {
+            .Value(v) => {
+                if out.len() > 0 {
+                    out.push(";")
+                }
+                out.push(bj.jq.ops.dump_compact(heap, v))
+            }
+            .Done => running = false,
+            .Error(e) => {
+                out.push("ERR:")
+                out.push(vwt_err_text(heap, e))
+                running = false
+            }
+            .Halted => {
+                out.push("HALT")
+                running = false
+            }
+        }
+    }
+    out
+}
+
+priv fn vwt_doc_with_id(i: u64) -> str {
+    let doc = "{\"id\":"
+    std.text.push_u64(mut doc, i)
+    doc.push("}")
+    doc
+}
+
+test "vm faststart pinned reuse toggles fallbacks and side effects" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        // Pinned FastState constants reused across fast/canonical alternation.
+        let c = vwt_compile(".id")
+        assert c.is_ok()
+        let cp = CompiledProgram.new(move c.program)
+        assert CompiledProgram.has_fast_plan(cp)
+        let st = VmState.new_for_worker()
+        let heap = bj.value.Heap.new()
+        let mark = VmState.pin_constants(mut st, cp, mut heap)
+        let pinned_len = bj.value.Heap.byte_len(heap)
+        let io = bj.jq.native.IoState.none()
+        let i: u64 = 0
+        while i < 4 {
+            let doc = vwt_doc_with_id(i)
+            let want = ""
+            std.text.push_u64(mut want, i)
+            if i % 2 == 0 {
+                VmState.set_fast_plan_enabled(mut st, cp, true)
+                let input = vwt_parse(mut heap, doc)
+                VmState.start(mut st, cp, input)
+                assert VmState.fast_plan_active(st)
+                assert vwt_drain_current(cp, mut st, mut heap, mut io) == want
+                assert !VmState.fast_plan_active(st)
+                // One extra step past Done stays Done on the clean state.
+                match exec_next(cp, mut st, mut heap, mut io) {
+                    .Done => {}
+                    _ => assert false,
+                }
+            } else {
+                VmState.set_fast_plan_enabled(mut st, cp, false)
+                let input = vwt_parse(mut heap, doc)
+                VmState.start(mut st, cp, input)
+                assert !VmState.fast_plan_active(st)
+                assert vwt_drain_current(cp, mut st, mut heap, mut io) == want
+            }
+            bj.value.Heap.reset_to(mut heap, mark)
+            assert bj.value.Heap.mark(heap) == mark
+            assert bj.value.Heap.byte_len(heap) == pinned_len
+            i += 1
+        }
+        VmState.set_fast_plan_enabled(mut st, cp, true)
+        VmState.clear_regex_cache(mut st)
+
+        // KeyedArrayOp: pinned constants survive fast docs, a non-array error,
+        // and post-error reuse.
+        let ck = vwt_compile("sort_by(.a)")
+        assert ck.is_ok()
+        let cpk = CompiledProgram.new(move ck.program)
+        assert CompiledProgram.has_fast_plan(cpk)
+        let stk = VmState.new_for_worker()
+        let hk = bj.value.Heap.new()
+        let mk = VmState.pin_constants(mut stk, cpk, mut hk)
+        let pin_k = bj.value.Heap.byte_len(hk)
+        let iok = bj.jq.native.IoState.none()
+        let in1 = vwt_parse(mut hk, "[{\"a\":2},{\"a\":1}]")
+        VmState.start(mut stk, cpk, in1)
+        assert VmState.fast_plan_active(stk)
+        assert vwt_drain_current(cpk, mut stk, mut hk, mut iok) == "[{\"a\":1},{\"a\":2}]"
+        bj.value.Heap.reset_to(mut hk, mk)
+        assert bj.value.Heap.byte_len(hk) == pin_k
+        let in2 = vwt_parse(mut hk, "1")
+        VmState.start(mut stk, cpk, in2)
+        assert VmState.fast_plan_active(stk)
+        assert vwt_drain_current(cpk, mut stk, mut hk, mut iok) == "ERR:Cannot iterate over number (1)"
+        assert !VmState.fast_plan_active(stk)
+        match exec_next(cpk, mut stk, mut hk, mut iok) {
+            .Done => {}
+            _ => assert false,
+        }
+        bj.value.Heap.reset_to(mut hk, mk)
+        assert bj.value.Heap.byte_len(hk) == pin_k
+        let in3 = vwt_parse(mut hk, "[{\"a\":5},{\"a\":4}]")
+        VmState.start(mut stk, cpk, in3)
+        assert VmState.fast_plan_active(stk)
+        assert vwt_drain_current(cpk, mut stk, mut hk, mut iok) == "[{\"a\":4},{\"a\":5}]"
+        VmState.clear_regex_cache(mut stk)
+
+        // Stale constant slot forces a pre-output fallback to canonical replay.
+        let cs = vwt_compile(".")
+        assert cs.is_ok()
+        let cps = CompiledProgram.new(move cs.program)
+        let exprs = Vec.new<bj.jq.fastplan.FastExpr>()
+        exprs.push(bj.jq.fastplan.FastExpr.Identity)
+        exprs.push(bj.jq.fastplan.FastExpr.Const { slot: 999 })
+        cps.fast_plan = bj.jq.fastplan.FastPlan {
+            kind: bj.jq.fastplan.PlanKind.Single { expr: 1 },
+            exprs,
+            arg_exprs: Vec.new<u32>(),
+        }
+        let sts = VmState.new_for_worker()
+        let hs = bj.value.Heap.new()
+        let ms = VmState.pin_constants(mut sts, cps, mut hs)
+        let ios = bj.jq.native.IoState.none()
+        let docs: [str; 3] = ["42", "[1,2]", "\"x\""]
+        let di: u64 = 0
+        while di < 3 {
+            let input = vwt_parse(mut hs, docs[di])
+            VmState.start(mut sts, cps, input)
+            assert VmState.fast_plan_active(sts)
+            assert vwt_drain_current(cps, mut sts, mut hs, mut ios) == docs[di]
+            assert !VmState.fast_plan_active(sts)
+            bj.value.Heap.reset_to(mut hs, ms)
+            di += 1
+        }
+        VmState.clear_regex_cache(mut sts)
+
+        // Trace toggles use canonical state lazily and resume fast afterwards.
+        let ct = vwt_compile(".a + 1")
+        assert ct.is_ok()
+        let cpt = CompiledProgram.new(move ct.program)
+        let stt = VmState.new_for_worker()
+        let ht = bj.value.Heap.new()
+        let mt = VmState.pin_constants(mut stt, cpt, mut ht)
+        let iot = bj.jq.native.IoState.none()
+        VmState.set_debug_trace(mut stt, cpt, true)
+        let it1 = vwt_parse(mut ht, "{\"a\":2}")
+        VmState.start(mut stt, cpt, it1)
+        assert !VmState.fast_plan_active(stt)
+        assert vwt_drain_current(cpt, mut stt, mut ht, mut iot) == "3"
+        assert VmState.take_trace(mut stt).len() > 0
+        bj.value.Heap.reset_to(mut ht, mt)
+        VmState.set_debug_trace(mut stt, cpt, false)
+        let it2 = vwt_parse(mut ht, "{\"a\":4}")
+        VmState.start(mut stt, cpt, it2)
+        assert VmState.fast_plan_active(stt)
+        assert vwt_drain_current(cpt, mut stt, mut ht, mut iot) == "5"
+        bj.value.Heap.reset_to(mut ht, mt)
+        let it3 = vwt_parse(mut ht, "{\"a\":6}")
+        VmState.start(mut stt, cpt, it3)
+        assert VmState.fast_plan_active(stt)
+        VmState.set_debug_trace(mut stt, cpt, true)
+        assert !VmState.fast_plan_active(stt)
+        assert vwt_drain_current(cpt, mut stt, mut ht, mut iot) == "7"
+        assert VmState.take_trace(mut stt).len() > 0
+        VmState.clear_regex_cache(mut stt)
+
+        // Canonical halt/status fields never leak into a following fast doc.
+        let ch = vwt_compile("if . == 0 then halt else . end")
+        assert ch.is_ok()
+        let cph = CompiledProgram.new(move ch.program)
+        let cf = vwt_compile(".")
+        assert cf.is_ok()
+        let cpf = CompiledProgram.new(move cf.program)
+        let sth = VmState.new_for_worker()
+        let hh = bj.value.Heap.new()
+        let ioh = bj.jq.native.IoState.none()
+        let ih = vwt_parse(mut hh, "0")
+        VmState.start(mut sth, cph, ih)
+        assert vwt_drain_current(cph, mut sth, mut hh, mut ioh) == "HALT"
+        assert VmState.is_halted(sth)
+        bj.value.Heap.reset(mut hh)
+        let ih2 = vwt_parse(mut hh, "5")
+        VmState.start(mut sth, cpf, ih2)
+        assert VmState.fast_plan_active(sth)
+        assert !VmState.is_halted(sth)
+        assert VmState.exit_code(sth) is .None
+        assert VmState.error_message(sth) is .None
+        assert vwt_drain_current(cpf, mut sth, mut hh, mut ioh) == "5"
+        VmState.clear_regex_cache(mut sth)
+
+        // Canonical debug/stderr doc after a fast doc queues side effects
+        // without stale FastPlan/canonical state.
+        let cds = vwt_compile("debug | stderr | .")
+        assert cds.is_ok()
+        let cpds = CompiledProgram.new(move cds.program)
+        let sf = VmState.new_for_worker()
+        let hf = bj.value.Heap.new()
+        let iof = bj.jq.native.IoState.none()
+        iof.has_debug = true
+        iof.has_stderr = true
+        let if1 = vwt_parse(mut hf, "{\"id\":9}")
+        VmState.start(mut sf, cp, if1)
+        assert VmState.fast_plan_active(sf)
+        assert vwt_drain_current(cp, mut sf, mut hf, mut iof) == "9"
+        bj.value.Heap.reset(mut hf)
+        let if2 = vwt_parse(mut hf, "7")
+        VmState.start(mut sf, cpds, if2)
+        assert !VmState.fast_plan_active(sf)
+        assert vwt_drain_current(cpds, mut sf, mut hf, mut iof) == "7"
+        match VmState.take_side_effect(mut sf) {
+            .Some(se) => {
+                assert se.kind == 0
+                assert bj.jq.ops.dump_compact(hf, se.value) == "7"
+            }
+            .None => assert false,
+        }
+        match VmState.take_side_effect(mut sf) {
+            .Some(se) => {
+                assert se.kind == 1
+                assert bj.jq.ops.dump_compact(hf, se.value) == "7"
+            }
+            .None => assert false,
+        }
+        assert VmState.take_side_effect(mut sf) is .None
+        VmState.clear_regex_cache(mut sf)
+    }
+}
