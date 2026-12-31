@@ -4709,11 +4709,78 @@ pub fn FastPlan.eval_single(
 // Projection schema extraction (P0 selective-skip / sparse projection)
 // ---------------------------------------------------------------------------
 
-priv fn eval_count_where(
-    plan: FastPlan,
-    mut s: FastState,
-    mut heap: bj.value.Heap,
+@derive(Copy)
+priv enum ProjCtx {
+    Node(u32),
+    Full,
+}
+
+@derive(Copy)
+priv enum ProjStatus {
+    Val,
+    Obj(u32),
+    Ref(u32, u32),
+}
+
+priv struct ProjState {
+    plan: bj.json.project.ProjectionPlan,
+    reason: bj.json.project.ProjReject,
+}
+
+priv fn proj_fail(mut st: ProjState, reason: bj.json.project.ProjReject) {
+    if st.reason == .None {
+        st.reason = reason
+    }
+}
+
+priv fn proj_key_name(
     consts: bj.jq.ops.ConstPool,
+    slot: u64,
+) -> Option<str> {
+    let v = match consts.const_val(slot) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if bj.value.kind(v) != .String {
+        return .None
+    }
+    let name = match (try bj.value.string_to_str(consts.heap, v)) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if !bj.json.project.key_is_eligible_str(name) {
+        return .None
+    }
+    .Some(name)
+}
+
+/// Adds a schema node with a reserved contiguous 16-key slot block so parent
+/// and child keys can be interleaved safely while remaining flat.
+priv fn proj_add_node(mut st: ProjState, depth: u32) -> Option<u32> {
+    if st.plan.nodes.len() >= bj.json.project.PROJ_MAX_NODES {
+        proj_fail(mut st, .TooManyNodes)
+        return .None
+    }
+    if depth.to_u64() > bj.json.project.PROJ_MAX_SCHEMA_DEPTH {
+        proj_fail(mut st, .TooDeep)
+        return .None
+    }
+    let first = st.plan.key_names.len().to_u32()
+    let k: u64 = 0
+    while k < bj.json.project.PROJ_MAX_KEYS_PER_NODE {
+        st.plan.key_names.push("")
+        st.plan.key_slots.push(bj.json.project.PROJ_NO_SLOT)
+        st.plan.key_children.push(bj.json.project.PROJ_KEY_UNRESOLVED)
+        k += 1
+    }
+    st.plan.nodes.push(bj.json.project.ProjNode {
+        key_first: first,
+        key_len: 0,
+        depth,
+    })
+    if depth > st.plan.max_schema_depth {
+        st.plan.max_schema_depth = depth
+    }
     opt: bool,
     pred: u32,
 ) -> Out needs { bj.ffi.decnumber.DecNumber } {
