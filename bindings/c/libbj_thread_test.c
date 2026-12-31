@@ -66,3 +66,37 @@ static int compile_roundtrip(int tid, int iter, int value) {
     uint8_t err[512];
     uint64_t elen = 0;
     bj_program_t p = 0;
+    int rc = bj_program_compile((const uint8_t *)filter, strlen(filter),
+                                (const uint8_t *)fname, strlen(fname), NULL, 0,
+                                &p, err, sizeof err, &elen);
+    if (rc != BJ_OK || p == 0 || elen != 0) {
+        thread_fail(tid, iter,
+                    "independent compile rc=%d prog=%d elen=%llu err=%.*s",
+                    rc, p != 0, (unsigned long long)elen,
+                    (int)(elen < sizeof err ? elen : sizeof err), err);
+        return 0;
+    }
+    bj_eval_options opts;
+    bj_eval_options_init(&opts);
+    opts.flags = BJ_EVAL_COMPACT;
+    char in[32], want[32];
+    snprintf(in, sizeof in, "%d\n", value);
+    snprintf(want, sizeof want, "%d\n", value * 2);
+    uint8_t out[64], err2[64];
+    bj_eval_info info;
+    memset(&info, 0xA5, sizeof info);
+    rc = bj_program_eval(p, (const uint8_t *)in, strlen(in), &opts, out,
+                         sizeof out, err2, sizeof err2, &info);
+    int ok = rc == BJ_OK && info.out_len == strlen(want) &&
+             memcmp(out, want, strlen(want)) == 0 && info.err_len == 0 &&
+             info.exit_code == 0;
+    if (!ok) {
+        thread_fail(tid, iter,
+                    "independent eval rc=%d out_len=%llu err_len=%llu exit=%d",
+                    rc, (unsigned long long)info.out_len,
+                    (unsigned long long)info.err_len, info.exit_code);
+    }
+    if (bj_program_free(p) != BJ_OK) {
+        thread_fail(tid, iter, "independent free failed");
+        ok = 0;
+    }
