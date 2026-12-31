@@ -1271,3 +1271,43 @@ test "tier1b cold leaves exotic parity and slice cuts" {
         assert pjt_check_materialize_scratch(pid, cid, idoc.view_of(), mut scratch, true)
 
         // Every-byte cut of an exotic array doc never materializes early and
+        // leaves the heap clean on NeedMore/Fallback.
+        let proj_id = pid.projection(cid)
+        let k: u64 = 0
+        while k < idoc.len() {
+            let h = bj.value.Heap.new()
+            let mark = bj.value.Heap.mark(h)
+            match materialize_with_parser(proj_id, idoc.view_of()[0..k], 0, mut h, mut scratch) {
+                .Value { .. } => assert false,
+                _ => {}
+            }
+            let now = bj.value.Heap.mark(h)
+            if now != mark {
+                bj.value.Heap.reset_to(mut h, mark)
+            }
+            assert h.byte_len() == 0
+            k += 1
+        }
+        let hf = bj.value.Heap.new()
+        match materialize_with_parser(proj_id, idoc.view_of(), 0, mut hf, mut scratch) {
+            .Value { consumed, .. } => assert consumed == idoc.len(),
+            _ => assert false,
+        }
+    }
+}
+
+test "projection differential exotic boundaries" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let (pa, ca) = pjt_plan_for(".a")
+        let (pab, cab) = pjt_plan_for(".a.b")
+        let (pobj, cobj) = pjt_plan_for("[.id,.name]")
+        let (pmap, cmap) = pjt_plan_for("map(.id)")
+        let c = EmitOptions.new()
+
+        // Duplicate/escaped/non-ASCII/DEL keys and invalid UTF-8 keys.
+        let key_docs: [str; 8] = [
+            "{\"a\":1,\"a\":2}",
+            "{\"a\":1,\"\\u0061\":2}",
+            "{\"a\":1,\"\u{e9}\":2}",
+            "{\"\\u0061\":1}",
+            "{\"a\":1,\"\\n\":2}",
