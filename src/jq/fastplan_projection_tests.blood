@@ -1,0 +1,53 @@
+namespace bj.jq.fastplan
+
+priv fn fptp_compile(src: str) -> bj.jq.compile.CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let parsed = bj.jq.parse.parse_str(src, "<top-level>")
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(move parsed, args)
+}
+
+priv fn fptp_proj(src: str) -> bj.json.project.ProjectionPlan needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let c = fptp_compile(src)
+    if !c.is_ok() {
+        return bj.json.project.ProjectionPlan.rejected(.UnsupportedExpr)
+    }
+    let plan = recognize(c.program)
+    plan.projection(c.program.consts)
+}
+
+priv fn fptp_has_key(plan: bj.json.project.ProjectionPlan, node: u32, name: [u8]) -> bool {
+    plan.edge_for_key(node, name) is .Some(_)
+}
+
+test "projection analyzer field chain and object sparse shapes" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
+        let p_a = fptp_proj(".a")
+        assert p_a.is_eligible()
+        assert p_a.kind == .FieldChain
+        assert p_a.chain_len == 1
+        assert p_a.nodes.len() == 1
+        assert p_a.total_keys == 1
+        assert fptp_has_key(p_a, 0, b"a")
+        assert !p_a.optional_fields
+
+        let p_ab = fptp_proj(".a.b?")
+        assert p_ab.is_eligible()
+        assert p_ab.kind == .FieldChain
+        assert p_ab.chain_len == 2
+        assert p_ab.nodes.len() == 2
+        assert p_ab.optional_fields
+        assert fptp_has_key(p_ab, 0, b"a")
+        assert fptp_has_key(p_ab, 1, b"b")
+        assert p_ab.max_schema_depth == 1
+
+        let p_opt = fptp_proj(".a?")
+        assert p_opt.kind == .FieldChain
+        assert p_opt.optional_fields
+
+        let p_opt2 = fptp_proj(".a?.b")
+        assert p_opt2.is_eligible()
+        assert p_opt2.kind == .FieldChain
+        assert p_opt2.optional_fields
+        assert p_opt2.chain_len == 2
+
