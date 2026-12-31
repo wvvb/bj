@@ -1,9 +1,65 @@
 /// jq 1.8.2 sorting/grouping/uniqueness/min-max/bsearch (`jv_aux.c`).
 namespace bj.jq.sortlib
 
+/// Pre-normalized comparison key. The jq builtins wrap `_by` keys in
+/// one-element arrays (`map([f])` in `builtin.jq`); when both sides are
+/// one-element arrays holding a scalar, comparing the scalars gives the same
+/// ordering and equality as comparing the wrappers (the element sits at
+/// depth 1, far below jq's 10000 limit). Other shapes keep the raw value and
+/// fall back to `bj.value.cmp`/`equal`, preserving composite-key and deep
+/// error behavior exactly.
+@derive(Copy)
+priv enum KeySlot {
+    Scalar(bj.value.Val),
+    Wrapped(bj.value.Val, bj.value.Val),
+    Other(bj.value.Val),
+}
+
 struct Sorted {
-    objs: Vec<bj.value.Val>,
-    keys: Vec<bj.value.Val>,
+    order: Vec<u64>,
+    keys: Vec<KeySlot>,
+}
+
+priv const MAX_DEPTH: u64 = 10000
+
+@derive(Copy)
+priv struct ObjPair {
+    key: bj.value.Val,
+    value: bj.value.Val,
+}
+
+@derive(Copy)
+priv enum CmpFrame {
+    Arr {
+        a: bj.value.Val,
+        b: bj.value.Val,
+        i: u64,
+        depth: u64,
+    },
+    Keys {
+        ea: u64,
+        eb: u64,
+        len_a: u64,
+        len_b: u64,
+        i: u64,
+        depth: u64,
+    },
+    Vals {
+        ea: u64,
+        eb: u64,
+        len: u64,
+        i: u64,
+        depth: u64,
+    },
+}
+
+/// Reusable scratch for the iterative array/object comparator so hot sort
+/// loops do not allocate a frame/list Vec on every comparison.
+priv struct CmpScratch {
+    frames: Vec<CmpFrame>,
+    list_a: Vec<ObjPair>,
+    list_b: Vec<ObjPair>,
+    sort_buf: Vec<ObjPair>,
 }
 
 priv fn validate_pair(
