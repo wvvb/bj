@@ -1,0 +1,366 @@
+namespace bj.cli.input
+
+priv fn sft_wr(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn sft_stream_cfg() -> InputConfig {
+    let c = InputConfig.new()
+    c.stream = true
+    c
+}
+
+priv fn sft_dump_line(
+    mut out: str,
+    h: bj.value.Heap,
+    v: bj.value.Val,
+) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    let b = std.bytes.Bytes.new()
+    bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+    out.push(std.text.from_utf8_lossy(b.view_of()))
+    out.push("\n")
+}
+
+test "stream fast events edges escapes BOM" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        let data = b"\xef\xbb\xbf{\"a\":1,\"b\":[2,{\"c\":{}}],\"a\":2}\n[] {}\n\"x\" 1 true null\n\"\\u00e9\" \"\\ud83d\\ude00\" \"\\udc00\" \"a\x80b\"\n{\"k\":\"a\\nb\"}\n"
+        sft_wr("/sf_edges", data)?
+        let expected = "[[\"a\"],1]\n[[\"b\",0],2]\n[[\"b\",1,\"c\"],{}]\n[[\"b\",1,\"c\"]]\n[[\"b\",1]]\n[[\"a\"],2]\n[[\"a\"]]\n[[],[]]\n[[],{}]\n[[],\"x\"]\n[[],1]\n[[],true]\n[[],null]\n[[],\"é\"]\n[[],\"😀\"]\n[[],\"�\"]\n[[],\"a�b\"]\n[[\"k\"],\"a\\nb\"]\n[[\"k\"]]\n"
+        let h = bj.value.Heap.new()
+        let s = InputState.new(sft_stream_cfg(), ["/sf_edges"])
+        let out = ""
+        let looping = true
+        while looping {
+            match s.next(mut h) {
+                .Value(v) => sft_dump_line(mut out, h, v)?
+                .ParseError(_) => assert false
+                .IgnoredParseError(_) => assert false
+                .Eof => looping = false
+            }
+        }
+        assert out == expected
+        s.close()
+    }
+}
+
+test "stream fast line numbers and chunk boundaries" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(b"[1,")
+        let i: u64 = 0
+        while i < 5000 {
+            b.push_byte(' ')
+            i += 1
+        }
+        b.push_bytes(b"2]\n{\"k\":\"")
+        i = 0
+        while i < 5000 {
+            b.push_byte('a')
+            i += 1
+        }
+        b.push_bytes(b"\"}\n")
+        sft_wr("/sf_lines", b.view_of())?
+        let h = bj.value.Heap.new()
+        let s = InputState.new(sft_stream_cfg(), ["/sf_lines"])
+        let lines = ""
+        let events = 0u64
+        let looping = true
+        while looping {
+            match s.next(mut h) {
+                .Value(_) => {
+                    events += 1
+                    std.text.push_u64(mut lines, s.current_line() ?? 99)
+                    lines.push("\n")
+                }
+                .ParseError(_) => assert false
+                .IgnoredParseError(_) => assert false
+                .Eof => looping = false
+            }
+        }
+        assert events == 5
+        assert lines == "0\n1\n1\n2\n2\n"
+        s.close()
+    }
+}
+
+test "stream fast fallback exact errors recovery and pushback" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        sft_wr("/sf_bad", b"[1,]\n{\"a\":2}\n")?
+        let h = bj.value.Heap.new()
+        let s = InputState.new(sft_stream_cfg(), ["/sf_bad"])
+        let out = ""
+        match s.next(mut h) {
+            .Value(v) => sft_dump_line(mut out, h, v)?
+            _ => assert false
+        }
+        match s.next(mut h) {
+            .ParseError(msg) => {
+                assert msg == "Expected another array element at line 1, column 4"
+            }
+            _ => assert false
+        }
+        match s.next(mut h) {
+            .Value(v) => sft_dump_line(mut out, h, v)?
+            _ => assert false
+        }
+        match s.next(mut h) {
+            .Value(v) => sft_dump_line(mut out, h, v)?
+            _ => assert false
+        }
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false
+        }
+        assert out == "[[0],1]\n[[\"a\"],2]\n[[\"a\"]]\n"
+        s.close()
+
+        // Recovery must resume on the next logical jq chunk even when the
+        // malformed line spans multiple 4091-byte chunks in one big read.
+        let big = std.bytes.Bytes.new()
+        big.push_bytes(b"[")
+        let i: u64 = 0
+        while i < 300000 {
+            big.push_byte(' ')
+            i += 1
+        }
+        big.push_bytes(b"1,]\n{\"ok2\":2}\n")
+        sft_wr("/sf_bad_big", big.view_of())?
+        let s2 = InputState.new(sft_stream_cfg(), ["/sf_bad_big"])
+        let out2 = ""
+        match s2.next(mut h) {
+            .Value(v) => sft_dump_line(mut out2, h, v)?
+            _ => assert false
+        }
+        match s2.next(mut h) {
+            .ParseError(_) => {}
+            _ => assert false
+        }
+        match s2.next(mut h) {
+            .Value(v) => sft_dump_line(mut out2, h, v)?
+            _ => assert false
+        }
+        // Escaped string fallback still matches canonical byte-for-byte.
+        sft_wr("/sf_esc", b"{\"k\":\"a\\nb\"}\n")?
+        let s3 = InputState.new(sft_stream_cfg(), ["/sf_esc"])
+        let out3 = ""
+        match s3.next(mut h) {
+            .Value(v) => sft_dump_line(mut out3, h, v)?
+            _ => assert false
+        }
+        match s3.next(mut h) {
+            .Value(v) => sft_dump_line(mut out3, h, v)?
+            _ => assert false
+        }
+        assert out3 == "[[\"k\"],\"a\\nb\"]\n[[\"k\"]]\n"
+        assert out2 == "[[0],1]\n[[\"ok2\"],2]\n"
+        s2.close()
+        s3.close()
+    }
+}
+
+test "stream fast huge string and key bounded heap" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(b"{\"key\":\"")
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let i: u64 = 0
+        while i < 4096 {
+            chunk.push_byte('x')
+            i += 1
+        }
+        let reps: u64 = 0
+        while reps < 300 {
+            b.push_bytes(chunk.view_of())
+            reps += 1
+        }
+        b.push_bytes(b"\"}")
+        sft_wr("/sf_big_str", b.view_of())?
+        let h = bj.value.Heap.new()
+        let s = InputState.new(sft_stream_cfg(), ["/sf_big_str"])
+        match s.next(mut h) {
+            .Value(v) => {
+                let sv = bj.value.array_get(h, v, 1) ?? bj.value.Val.Null
+                assert (bj.value.string_len(h, sv) ?? 0) == 4096 * 300
+                assert bj.value.Heap.byte_cap(h) < 2500000
+            }
+            _ => assert false
+        }
+        let sink = ""
+        match s.next(mut h) {
+            .Value(v) => sft_dump_line(mut sink, h, v)?
+            _ => assert false
+        }
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false
+        }
+        s.close()
+
+        // A >1 MiB escaped key falls back through canonical and stays exact.
+        let kb = std.bytes.Bytes.new()
+        kb.push_bytes(b"{\"")
+        reps = 0
+        while reps < 260 {
+            kb.push_bytes(chunk.view_of())
+            reps += 1
+        }
+        kb.push_bytes(b"\\n\":1}")
+        sft_wr("/sf_big_key", kb.view_of())?
+        let s2 = InputState.new(sft_stream_cfg(), ["/sf_big_key"])
+        match s2.next(mut h) {
+            .Value(v) => {
+                let pv = bj.value.array_get(h, v, 0) ?? bj.value.Val.Null
+                assert (bj.value.array_len(h, pv) ?? 0) == 1
+                let kv = bj.value.array_get(h, pv, 0) ?? bj.value.Val.Null
+                assert (bj.value.string_len(h, kv) ?? 0) == 4096 * 260 + 1
+            }
+            _ => assert false
+        }
+        s2.close()
+    }
+}
+
+test "stream fast path cache survives heap resets and fresh heap" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        sft_wr("/sf_cache", b"{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":4}\n")?
+        let h = bj.value.Heap.new()
+        let mark = bj.value.Heap.mark(h)
+        let s = InputState.new(sft_stream_cfg(), ["/sf_cache"])
+        let out = ""
+        let looping = true
+        while looping {
+            match s.next(mut h) {
+                .Value(v) => {
+                    sft_dump_line(mut out, h, v)?
+                    bj.value.Heap.reset_to(mut h, mark)
+                }
+                .ParseError(_) => assert false
+                .IgnoredParseError(_) => assert false
+                .Eof => looping = false
+            }
+        }
+        assert out ==
+            "[[\"a\"],1]\n[[\"b\"],2]\n[[\"b\"]]\n[[\"a\"],3]\n[[\"b\"],4]\n[[\"b\"]]\n"
+        s.close()
+
+        // A fresh heap with the same InputState state must not misread pinned
+        // cache handles: sentinel validation resets and materializes anew.
+        let s2 = InputState.new(sft_stream_cfg(), ["/sf_cache"])
+        let h1 = bj.value.Heap.new()
+        sft_dump_line(mut out, h1, match s2.next(mut h1) {
+            .Value(v) => v
+            _ => assert false
+        })?
+        let h2 = bj.value.Heap.new()
+        let out2 = ""
+        sft_dump_line(mut out2, h2, match s2.next(mut h2) {
+            .Value(v) => v
+            _ => assert false
+        })?
+        assert out2 == "[[\"b\"],2]\n"
+        s2.close()
+    }
+}
+
+test "stream fast deep document has no 10000 depth limit" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        let depth: u64 = 10001
+        let b = std.bytes.Bytes.with_capacity(depth * 2 + 1)
+        let i: u64 = 0
+        while i < depth {
+            b.push_byte('[')
+            i += 1
+        }
+        b.push_byte('1')
+        i = 0
+        while i < depth {
+            b.push_byte(']')
+            i += 1
+        }
+        sft_wr("/sf_deep", b.view_of())?
+        let h = bj.value.Heap.new()
+        let s = InputState.new(sft_stream_cfg(), ["/sf_deep"])
+        match s.next(mut h) {
+            .Value(v) => {
+                let pv = bj.value.array_get(h, v, 0) ?? bj.value.Val.Null
+                assert (bj.value.array_len(h, pv) ?? 0) == depth
+                let first = bj.value.array_get(h, pv, 0) ?? bj.value.Val.Null
+                let last = bj.value.array_get(h, pv, depth - 1) ?? bj.value.Val.Null
+                assert bj.value.kind(first) == .Number
+                assert bj.value.kind(last) == .Number
+                let val = bj.value.array_get(h, v, 1) ?? bj.value.Val.Null
+                assert bj.value.kind(val) == .Number
+            }
+            _ => assert false
+        }
+        s.close()
+    }
+}
+
+test "stream-errors and raw keep canonical streaming path" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        sft_wr("/sf_se", b"{\"a\":}\n")?
+        let cfg = InputConfig.new()
+        cfg.stream_errors = true
+        let h = bj.value.Heap.new()
+        let s = InputState.new(cfg, ["/sf_se"])
+        let out = ""
+        match s.next(mut h) {
+            .Value(v) => sft_dump_line(mut out, h, v)?
+            _ => assert false
+        }
+        match s.next(mut h) {
+            .Eof => {}
+            _ => assert false
+        }
+        assert out == "[\"Missing value in key:value pair at line 1, column 6\",[\"a\"]]\n"
+        assert !s.fast_active
+        s.close()
+
+        sft_wr("/sf_raw", b"a\nb\n")?
+        let rcfg = InputConfig.new()
+        rcfg.raw_input = true
+        rcfg.stream = true
+        let s2 = InputState.new(rcfg, ["/sf_raw"])
+        let h2 = bj.value.Heap.new()
+        match s2.next(mut h2) {
+            .Value(v) => {
+                let b = std.bytes.Bytes.new()
+                bj.json.dump(h2, v, bj.json.PrintOptions.compact(), mut b)?
+                assert b.view_of() == b"\"a\""
+            }
+            _ => assert false
+        }
+        s2.close()
+    }
+}
