@@ -1,0 +1,403 @@
+/// Framer chunk invariance, block boundaries, whitespace and line stats tests.
+namespace bj.cli.framer
+
+test "framer max single document flag and thresholds" {
+    let cfg = ft_cfg(1000u64, 4u64)
+    // Document length includes quotes/braces for the threshold check.
+    let ok_str = scan_all(b"\"12\"", ft_cfg(1000u64, 4u64))
+    assert !ok_str.flags.single_doc_too_large
+    let big_str = scan_all(b"\"123\"", ft_cfg(1000u64, 4u64))
+    assert big_str.flags.single_doc_too_large
+
+    let ok_num = scan_all(b"1234 ", ft_cfg(1000u64, 4u64))
+    assert !ok_num.flags.single_doc_too_large
+    let big_num = scan_all(b"12345 ", ft_cfg(1000u64, 4u64))
+    assert big_num.flags.single_doc_too_large
+
+    let big_arr = scan_all(b"[1,2,3,4,5]", cfg)
+    assert big_arr.flags.single_doc_too_large
+    assert big_arr.spans.len() == 1
+
+    // Whitespace between docs does not count toward document size.
+    let many_small = scan_all(b"1 2 3 4 5 6 7 8", cfg)
+    assert !many_small.flags.single_doc_too_large
+
+    // Flag latches while a long document is still streaming, before finish.
+    let spans = Vec.new<FrameSpan>()
+    let f = Framer.new(ft_cfg(8u64, 10u64))
+    f.feed(b"{\"a\":1,", 0u64, mut spans)
+    assert !Framer.flags(f).single_doc_too_large
+    f.feed(b"\"b\":2,\"c\":3", 7u64, mut spans)
+    assert Framer.flags(f).single_doc_too_large
+    f.feed(b"}", 19u64, mut spans)
+    let fl = f.finish(mut spans)
+    assert fl.single_doc_too_large
+    assert spans.len() == 1
+    ft_assert_span(FramerResult { spans: spans, flags: fl }, 0, 0, 20, 1)
+
+    // Larger simulated doc (~2 KiB) over a much lower threshold, with target
+    // batching forced small; the document is never split inside.
+    let large = std.bytes.Bytes.with_capacity(2100)
+    large.push_byte('[')
+    let i: u64 = 0
+    while i < 200u64 {
+        if i > 0 {
+            large.push_byte(',')
+        }
+        large.push_bytes(b"123")
+        i += 1
+    }
+    large.push_byte(']')
+    let lr = scan_all(large.view_of(), ft_cfg(16u64, 100u64))
+    assert lr.flags.single_doc_too_large
+    assert lr.spans.len() == 1
+    ft_assert_span(lr, 0, 0, large.len(), 1)
+
+    let lr_ok = scan_all(large.view_of(), ft_cfg(16u64, 10000u64))
+    assert !lr_ok.flags.single_doc_too_large
+    assert lr_ok.spans.len() == 1
+}
+
+test "framer absolute base offsets and streaming feed" {
+    let def = FramerConfig.new()
+    let spans = Vec.new<FrameSpan>()
+    let f = Framer.new(def)
+    f.feed(b"{\"a\":1}", 100u64, mut spans)
+    assert spans.len() == 0
+    f.feed(b"\n[2]", 107u64, mut spans)
+    assert spans.len() == 0
+    let fl = f.finish(mut spans)
+    assert !fl.malformed
+    assert spans.len() == 1
+    // Final flush covers the pending batch through the stream end.
+    assert spans[0].start == 100u64
+    assert spans[0].end == 111u64
+    assert spans[0].docs == 2u64
+
+    // With a tiny target, each document emits after its trailing newline is
+    // absorbed; without a trailing byte the boundary waits for the next feed.
+    let spans2 = Vec.new<FrameSpan>()
+    let f2 = Framer.new(ft_cfg(2u64, def.max_single_doc_bytes))
+    f2.feed(b"{\"a\":1}", 100u64, mut spans2)
+    assert spans2.len() == 0
+    f2.feed(b"\n[2]", 107u64, mut spans2)
+    assert spans2.len() == 1
+    assert spans2[0].start == 100u64
+    assert spans2[0].end == 108u64
+    assert spans2[0].docs == 1u64
+    let fl2 = f2.finish(mut spans2)
+    assert !fl2.malformed
+    assert spans2.len() == 2
+    assert spans2[1].start == 108u64
+    assert spans2[1].end == 111u64
+    assert spans2[1].docs == 1u64
+}
+
+test "framer feed chunk invariance across curated streams" {
+    let def = FramerConfig.new()
+    let cases = ft_seed_cases()
+    for inp in cases {
+        ft_assert_chunk_invariant(inp.view_of(), def)
+        ft_assert_chunk_invariant(inp.view_of(), ft_cfg(7u64, 100000u64))
+        ft_assert_chunk_invariant(inp.view_of(), ft_cfg(0u64, 3u64))
+    }
+}
+
+test "framer feed chunk invariance on long strings and escapes" {
+    // Long string crossing SIMD blocks and feed boundaries with alternating
+    // backslash runs and escaped quotes at every block edge.
+    let b = std.bytes.Bytes.with_capacity(4200)
+    b.push_byte('"')
+    let i: u64 = 0
+    while i < 4000u64 {
+        if i % 11u64 == 0u64 {
+            b.push_byte('\\')
+            b.push_byte('"')
+        } else if i % 7u64 == 0u64 {
+            b.push_bytes(b"\\\\")
+        } else {
+            b.push_byte('a')
+        }
+        i += 1
+    }
+    // Odd backslash run at EOF inside the string => incomplete.
+    b.push_byte('\\')
+    let cfg = ft_cfg(64u64, 100000u64)
+    let full = scan_all(b.view_of(), cfg)
+    assert full.flags.incomplete_tail
+    ft_assert_chunk_invariant(b.view_of(), cfg)
+
+    // Valid long string with even trailing backslash before closing quote.
+    let b2 = std.bytes.Bytes.with_capacity(4200)
+    b2.push_byte('"')
+    i = 0
+    while i < 4001u64 {
+        if i % 13u64 == 0u64 {
+            b2.push_byte('\\')
+            b2.push_byte('\\')
+        } else {
+            b2.push_byte('b')
+        }
+        i += 1
+    }
+    b2.push_byte('"')
+    ft_assert_chunk_invariant(b2.view_of(), cfg)
+    let r = scan_all(b2.view_of(), cfg)
+    assert r.spans.len() == 1
+    assert !r.flags.incomplete_tail
+    assert !r.flags.malformed
+}
+
+test "framer block boundary escapes, outside backslashes and depth return" {
+    let def = FramerConfig.new()
+    let cfg16 = ft_cfg(17u64, 100000u64)
+    let cases = Vec.new<std.bytes.Bytes>()
+    // Top-level and in-container outside backslashes around 16/32-byte block
+    // boundaries: try_depth_block and process_masks must find the same first
+    // malformed byte regardless of feed chunking.
+    let pads: Vec<u64> = [14u64, 15u64, 16u64, 17u64, 30u64, 31u64, 32u64, 33u64]
+    for pad in pads {
+        let a = std.bytes.Bytes.with_capacity(128)
+        a.push_str("{\"a\":1}")
+        let k: u64 = 0
+        while k < pad {
+            a.push_byte(' ')
+            k += 1
+        }
+        a.push_byte('\\')
+        a.push_byte('\n')
+        cases.push(a)
+
+        let b = std.bytes.Bytes.with_capacity(128)
+        b.push_byte('[')
+        k = 0
+        while k < pad {
+            b.push_byte('1')
+            k += 1
+        }
+        b.push_byte('\\')
+        b.push_str("]\n")
+        cases.push(b)
+
+        let c = std.bytes.Bytes.with_capacity(128)
+        c.push_byte('"')
+        k = 0
+        while k < pad {
+            c.push_byte('x')
+            k += 1
+        }
+        c.push_str("\\\"")
+        k = 0
+        while k < 20 {
+            c.push_byte('y')
+            k += 1
+        }
+        c.push_byte('"')
+        c.push_byte('\n')
+        cases.push(c)
+    }
+    // Depth returns to zero mid-block with adjacent values and escaped braces
+    // or quotes inside strings.
+    cases.push(ft_make_case(b"[1,2,3,4,5,6,7,8,9,10][1,2,3,4,5,6,7,8,9,10]{}{}[]"))
+    cases.push(ft_make_case(b"{\"a\":{\"b\":[1,2,3,4,5,6,7]},\"c\":\"}]\\\"\"}\n{\"d\":true}\n"))
+    cases.push(ft_make_case(b"{\"a\":\"}\"}{\"b\":\"]\"}[1]\"x\"true false null"))
+    // Escapes and backslash parity across 16/32-byte boundaries.
+    let esc = std.bytes.Bytes.with_capacity(128)
+    esc.push_byte('"')
+    let q: u64 = 0
+    while q < 30 {
+        esc.push_byte('a')
+        q += 1
+    }
+    esc.push_bytes(b"\\\"")
+    q = 0
+    while q < 30 {
+        esc.push_byte('b')
+        q += 1
+    }
+    esc.push_bytes(b"\\\\")
+    q = 0
+    while q < 10 {
+        esc.push_byte('c')
+        q += 1
+    }
+    esc.push_byte('"')
+    esc.push_byte('\n')
+    cases.push(esc)
+    let esc2 = std.bytes.Bytes.with_capacity(128)
+    esc2.push_byte('"')
+    esc2.push_byte('a')
+    q = 0
+    while q < 29 {
+        esc2.push_byte('d')
+        q += 1
+    }
+    esc2.push_bytes(b"\\\\\\\"")
+    q = 0
+    while q < 25 {
+        esc2.push_byte('e')
+        q += 1
+    }
+    esc2.push_byte('"')
+    cases.push(esc2)
+    // Raw and escaped newlines inside strings/containers across blocks.
+    let nlstream = std.bytes.Bytes.with_capacity(1024)
+    let i: u64 = 0
+    while i < 12 {
+        nlstream.push_str("{\n \"a\": \"x\nyx\nyx\nyx\nyx\nyx\ny\",\n \"b\": [")
+        nlstream.push_u64(i)
+        nlstream.push_str(",\n2,\n3]\n}\n")
+        i += 1
+    }
+    nlstream.push_bytes(b"{\"s\":\"raw\nnewline\",\"n\":12345678901234567890123456789012}\n")
+    cases.push(nlstream)
+    // Long primitive runs with no delimiters and trailing adjacency.
+    cases.push(ft_make_case(b"1234567890123456789012345678901234567890\n[1]true false null"))
+    let prim = std.bytes.Bytes.with_capacity(64)
+    let k2: u64 = 0
+    while k2 < 31 {
+        prim.push_byte('1')
+        k2 += 1
+    }
+    prim.push_byte('\\')
+    prim.push_byte('\n')
+    cases.push(prim)
+    // CRLF and trailing whitespace absorption across blocks.
+    let crlf = std.bytes.Bytes.with_capacity(256)
+    let ci: u64 = 0
+    while ci < 10 {
+        crlf.push_str("{\"a\":")
+        crlf.push_u64(ci)
+        crlf.push_str("}\r\n[")
+        crlf.push_u64(ci)
+        crlf.push_str("] \r\n")
+        ci += 1
+    }
+    crlf.push_str("true  \n")
+    cases.push(crlf)
+
+    for data in cases {
+        ft_assert_chunk_invariant(data.view_of(), def)
+        ft_assert_chunk_invariant(data.view_of(), cfg16)
+        ft_assert_stats_chunked(data.view_of(), def)
+    }
+}
+
+test "framer trailing whitespace absorption and flush_ready" {
+    let cfg = ft_cfg(1u64, 100000u64)
+    let ws = ft_scan(b"1 \n2\t\r\n3", cfg)
+    assert ws.spans.len() == 3
+    ft_assert_span(ws, 0, 0, 3, 1)
+    ft_assert_span(ws, 1, 3, 7, 1)
+    ft_assert_span(ws, 2, 7, 8, 1)
+
+    // Without a newline, trailing whitespace is absorbed until the next value.
+    let sp = ft_scan(b"1 2", cfg)
+    assert sp.spans.len() == 2
+    ft_assert_span(sp, 0, 0, 2, 1)
+    ft_assert_span(sp, 1, 2, 3, 1)
+
+    // Only the first newline is part of the document boundary; a following
+    // blank line is leading whitespace of the next span.
+    let mul = ft_scan(b"1\n\n2\n", cfg)
+    assert mul.spans.len() == 2
+    ft_assert_span(mul, 0, 0, 2, 1)
+    ft_assert_span(mul, 1, 2, 5, 1)
+
+    // flush_ready becomes true once a completed document has absorbed its
+    // trailing newline and no next document is open; emitted spans clear it.
+    let f = Framer.new(ft_cfg(100u64, 100000u64))
+    let spans = Vec.new<FrameSpan>()
+    assert !Framer.flush_ready(f)
+    f.feed(b"{\"a\":1}", 0u64, mut spans)
+    assert !Framer.flush_ready(f)
+    assert spans.len() == 0
+    f.feed(b"\n", 7u64, mut spans)
+    assert Framer.flush_ready(f)
+    assert spans.len() == 0
+    f.feed(b"2", 8u64, mut spans)
+    assert !Framer.flush_ready(f)
+    f.feed(b"\n", 9u64, mut spans)
+    assert Framer.flush_ready(f)
+    f.feed(b"\n", 10u64, mut spans)
+    // No new document; idle whitespace keeps the completed batch ready.
+    assert Framer.flush_ready(f)
+    let fl = f.finish(mut spans)
+    assert !fl.malformed
+    assert spans.len() == 1
+    ft_assert_span(FramerResult { spans: spans, flags: fl }, 0, 0, 11, 2)
+
+    // Small threshold emits spans at absorbed newline boundaries and clears
+    // flush_ready because the batch already reached `out`.
+    let g = Framer.new(ft_cfg(2u64, 100000u64))
+    let gs = Vec.new<FrameSpan>()
+    g.feed(b"1\n", 0u64, mut gs)
+    assert gs.len() == 1
+    ft_assert_span(FramerResult { spans: gs, flags: Framer.flags(g) }, 0, 0, 2, 1)
+    assert !Framer.flush_ready(g)
+}
+
+test "framer inline newline stats and chunk invariance" {
+    let def = FramerConfig.new()
+    let cases: Vec<[u8]> = [
+        b"",
+        b"1",
+        b"1\n2\n3\n",
+        b"{\"a\":1}\r\n[2]\n\n",
+        b"\"line1\\nline2\"\nnull\n",
+        b"1 \n2\t\r\n3",
+    ]
+    for inp in cases {
+        let full = scan_all(inp, def)
+        let _ = full
+        let f = Framer.new(def)
+        let spans = Vec.new<FrameSpan>()
+        f.feed(inp, 0u64, mut spans)
+        let _ = f.finish(mut spans)
+        let base = Framer.line_stats(f)
+        // Whole buffer vs scalar chunks vs 16/32-byte boundary chunks.
+        let chunks: Vec<u64> = [1u64, 2u64, 5u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64]
+        for c in chunks {
+            let f2 = Framer.new(cfg_for_chunk_test(def))
+            let s2 = Vec.new<FrameSpan>()
+            let pos: u64 = 0
+            while pos < inp.len() {
+                let rem = inp.len() - pos
+                let take = if rem < c { rem } else { c }
+                f2.feed(inp[pos..pos + take], pos, mut s2)
+                pos += take
+            }
+            let _ = f2.finish(mut s2)
+            let st = Framer.line_stats(f2)
+            assert st.nl_count == base.nl_count
+            assert st.has_nl == base.has_nl
+            if base.has_nl {
+                assert st.last_nl_abs == base.last_nl_abs
+            }
+        }
+    }
+    let f = Framer.new(def)
+    let s = Vec.new<FrameSpan>()
+    f.feed(b"1\n2\n3\n", 10u64, mut s)
+    let st = Framer.line_stats(f)
+    assert st.nl_count == 3u64
+    assert st.has_nl
+    assert st.last_nl_abs == 15u64
+    let empty = Framer.new(def)
+    let es = Framer.line_stats(empty)
+    assert es.nl_count == 0u64
+    assert !es.has_nl
+    assert es.last_nl_abs == 0u64
+    // Newline stats also count bytes after a malformed stop chunk-invariantly.
+    let b = Framer.new(def)
+    let bs = Vec.new<FrameSpan>()
+    b.feed(b"1,2\n3\n", 0u64, mut bs)
+    let _ = b.finish(mut bs)
+    let bst = Framer.line_stats(b)
+    assert bst.nl_count == 2u64
+    assert bst.last_nl_abs == 5u64
+}
+
+priv fn cfg_for_chunk_test(def: FramerConfig) -> FramerConfig {
+    ft_cfg(3u64, def.max_single_doc_bytes)
+}
