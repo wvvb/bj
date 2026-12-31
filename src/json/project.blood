@@ -446,12 +446,38 @@ priv fn swar_ctrl_markers(w: u64) -> u64 {
 @inline(always)
 @overflow(wrap)
 priv fn swar_first_byte(markers: u64) -> u64 {
-        if !is_json_ws(data[i]) {
-            return i
+    markers.trailing_zeros() >> 3
+}
+
+/// Inline byte compare for short schema-key matching (avoids a generic slice
+/// equality call on the hot per-key path).
+@inline(always)
+@overflow(wrap)
+priv fn bytes_eq_at(a: [u8], a_at: u64, b: [u8]) -> bool {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        if a[a_at + i] != b[i] {
+            return false
         }
         i += 1
     }
-    end
+    true
+}
+
+// Slow whitespace skipper (also counts newlines for batch line accounting).
+@cold
+@overflow(wrap)
+priv fn skip_ws_slow(data: [u8], pos: u64) -> WsOut {
+    let d = data
+    let end = d.len()
+    let i = pos
+    let nl: u64 = 0
+    let last: u64 = u64.MAX
+    while i < end {
+        let c = d[i]
+        if !is_json_ws(c) {
+            return WsOut { pos: i, nl, last }
 }
 
 priv fn hex_val(c: u8) -> i32 {
