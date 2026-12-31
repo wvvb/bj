@@ -488,3 +488,38 @@ test "libbj smoke eval and free" {
         assert r.status == STATUS_OK
         assert ct_text(r.out) == "1\n"
         assert r.err.len() == 0
+        assert r.info.out_len == 2
+        assert r.info.err_len == 0
+        assert r.info.exit_code == 0
+        assert r.info.halted == 0
+        assert free_program(p) == STATUS_OK
+        assert free_program(p) == STATUS_INVALID_HANDLE
+    }
+}
+
+priv fn ct_push_raw_line(mut out: std.bytes.Bytes, a_count: u64, suffix: [u8]) {
+    let i: u64 = 0
+    while i < a_count {
+        out.push_byte('a')
+        i += 1
+    }
+    out.push_bytes(suffix)
+}
+
+test "libbj input modes: slurp, raw, null, line numbering" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let pdot = ct_compile_prog(".")
+        let in12 = std.bytes.of_str("1\n2\n")
+        let slurp = eval_program(pdot, in12.view_of(), ct_opts(FLAG_SLURP | FLAG_COMPACT))
+        assert slurp.status == STATUS_OK
+        assert ct_text(slurp.out) == "[1,2]\n"
+        let empty = std.bytes.Bytes.new()
+        let slurp_empty = eval_program(pdot, empty.view_of(), ct_opts(FLAG_SLURP | FLAG_COMPACT))
+        assert ct_text(slurp_empty.out) == "[]\n"
+        let json_empty = eval_program(pdot, empty.view_of(), ct_opts(FLAG_COMPACT))
+        assert json_empty.status == STATUS_OK && json_empty.out.len() == 0 && json_empty.err.len() == 0
