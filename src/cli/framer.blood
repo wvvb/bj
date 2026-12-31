@@ -769,6 +769,46 @@ priv fn process_clean32(
     let inside_after: u32 = if base_in { pfx ^ mask } else { pfx }
     let outside = (~inside_after) & mask
     let open_active = open_raw & outside
+    let close_active = close_raw & outside
+    let brackets = open_active | close_active
+    let after_doc = f.after_doc
+    let depth = f.depth
+    let in_string = base_in
+    let primitive = f.primitive
+    let any_content = f.any_content
+    let stopped = false
+    let cursor: u32 = 0u32
+    while cursor < 32u32 {
+        if after_doc {
+            // Common NDJSON boundary: the document ends immediately before a
+            // newline. Avoid materializing whitespace masks for that case.
+            let cbit = 1u32 << cursor
+            if (nl_bits & cbit) != 0u32 {
+                let off = cursor + 1u32
+                let (bnl, blast, bhas) = if nl_bits == cbit {
+                    (base_nl + 1u64, abs_base + cursor.to_u64(), true)
+                } else {
+                    block_boundary_stats(
+                        nl_bits, off, abs_base, base_nl, base_last, base_has,
+                    )
+                }
+                finalize_boundary_stats(
+                    mut f, abs_base + off.to_u64(), true, bnl, blast, bhas, mut out,
+                )
+                after_doc = false
+                cursor = off
+                if cursor < 32u32 {
+                    let nb = 1u32 << cursor
+                    if (open_active & nb) != 0u32 {
+                        any_content = true
+                        depth = 1u32
+                        f.doc_start_abs = abs_base + cursor.to_u64()
+                        cursor += 1u32
+                    }
+                }
+                continue
+            }
+            let ws_raw = ws_mask32(data, at)
     let ws_bits = ws_raw & width_mask
     let nl_bits = nl_raw & width_mask
     let non_ws = (~ws_bits) & width_mask
