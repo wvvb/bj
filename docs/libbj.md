@@ -337,3 +337,34 @@ Lifecycle and buffer rules:
 - All handles are caller-owned and released with `bj_program_free` /
   `bj_session_free`. Caller buffers remain caller-owned, borrowed for the
   duration of the call only, and never retained; no pointers into caller
+  buffers escape the call.
+- Invalid handles return errors instead of crashing. A handle must not be used
+  after it has been freed.
+- Byte slices are `(ptr, len)` pairs: `(NULL, 0)` is a valid empty slice, but a
+  non-NULL pointer is required whenever `len` is nonzero (NULL with a nonzero
+  length traps at entry). Struct-pointer arguments (`opts`, `info`) and
+  scalar out-parameters must be non-NULL; NULL traps at entry.
+- Writable scalar out-parameters (`out_program`, `out_session`, `err_len`)
+  are written before a normal return even when the return status is nonzero;
+  `bj_program_eval` also populates `info` before returning its status.
+  Error/output buffers are truncated to their capacities and never overrun.
+- Do not alias buffers passed to one call: overlapping slices where at least
+  one buffer is mutable can trap at entry across the Blood ABI. Output and
+  error buffers must not overlap each other or any readable input (read-only
+  pointers may overlap).
+- No stdio streams are used. Compilation and evaluation do not read stdin or
+  write stdout/stderr; all filter/input/output/error bytes are passed through
+  caller buffers. Module loading reads module files from `library_paths`.
+- `$ENV`/`env` and `JQ_COLORS` are read from the process environment when an
+  evaluation/session starts; there is no API to inject a custom environment.
+
+### Concurrency
+
+- Program handles are immutable. The handle is a process-local shared hot box
+  holding an atomic reference-counted Blood `Shared<ProgramState>`; each call
+  briefly claims the box, clones the shared reference, and runs under it.
+  Concurrent `bj_program_eval` and `bj_session_new` calls are safe with
+  private interpreter state per evaluation/session. A `bj_program_free`
+  racing with a call that has already acquired its program reference is safe;
+  do not use a handle ID after freeing it.
+- Sessions are single-call objects stored in process-local shared hot boxes.
