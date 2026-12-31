@@ -987,3 +987,79 @@ priv fn scan_chain_object(
     let first = true
     let found = false
     let res_kind = ChainKind.Missing
+    let res_start: u64 = 0
+    let res_end: u64 = 0
+    while true {
+        i = skip_ws(data, i, end)
+        if i >= end {
+            return .NeedMore
+        }
+        if data[i] == '}' {
+            if !first {
+                return .Fallback
+            }
+            i += 1
+            if !found {
+                return .Ok { next: i, kind: .Missing, start: 0, end: 0 }
+            }
+            return .Ok { next: i, kind: res_kind, start: res_start, end: res_end }
+        }
+        if data[i] != '"' {
+            return .Fallback
+        }
+        let kr = scan_json_string(data, i, end)
+        if kr.kind == .NeedMore {
+            return .NeedMore
+        }
+        if kr.kind == .Bad {
+            return .Fallback
+        }
+        let key_bytes = data[kr.content_start..kr.content_end]
+        if !key_bytes_eligible(key_bytes) {
+            // Escaped/non-ASCII/DEL key could decode or sanitize into a
+            // schema key; hand to canonical parser.
+            return .Fallback
+        }
+        let matched = key_matches_plan(plan, key_idx, key_bytes)
+        i = kr.next
+        i = skip_ws(data, i, end)
+        if i >= end {
+            return .NeedMore
+        }
+        if data[i] != ':' {
+            return .Fallback
+        }
+        i += 1
+        i = skip_ws(data, i, end)
+        if i >= end {
+            return .NeedMore
+        }
+        let vpos = i
+        if matched {
+            let c = data[vpos]
+            if child < 0 {
+                // Leaf: only scalars are directly emittable; containers bail.
+                if c == '"' {
+                    let sr = scan_json_string(data, vpos, end)
+                    if sr.kind == .NeedMore {
+                        return .NeedMore
+                    }
+                    if sr.kind == .Bad {
+                        return .Fallback
+                    }
+                    found = true
+                    res_kind = .String
+                    res_start = vpos
+                    res_end = sr.next
+                    i = sr.next
+                } else if c == 't' {
+                    let lr = scan_literal_token(data, vpos, end, b"true")
+                    if lr.kind == .NeedMore {
+                        return .NeedMore
+                    }
+                    if lr.kind == .Bad {
+                        return .Fallback
+                    }
+                    found = true
+                    res_kind = .True
+                    res_start = vpos
