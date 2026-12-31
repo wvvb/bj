@@ -121,3 +121,28 @@ impl<'a> Session<'a> {
     /// Pulls available stderr bytes into `buf`, returning the number copied.
     pub fn pull_err(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         // SAFETY: `self.handle` is a live session handle; `buf` is valid for
+        // writes for `buf.len()` bytes (or null when empty).
+        let raw = unsafe { ffi::bj_session_pull_err(self.handle, slice_mut_ptr(buf), buf.len()) };
+        pull_result(raw, "bj_session_pull_err")
+    }
+
+    /// Allocates a buffer of at most `max` bytes, pulls output into it, and
+    /// returns the filled prefix (possibly empty).
+    ///
+    /// Calling this with `max > 0` drives session processing via
+    /// [`pull_out`](Self::pull_out). `max == 0` returns an empty vector
+    /// without calling into the library.
+    pub fn read_out_chunk(&mut self, max: usize) -> Result<Vec<u8>, Error> {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0u8; max];
+        let n = self.pull_out(&mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// Returns cumulative evaluation info.
+    pub fn info(&self) -> Result<EvalInfo, Error> {
+        let mut raw = BjEvalInfo::default();
+        // SAFETY: `self.handle` is live and `raw` is a valid out pointer.
