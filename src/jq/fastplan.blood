@@ -5122,38 +5122,62 @@ priv fn proj_build_field_chain(
         }
     }
     if names.len() == 0 {
-            .Err(msg) => error_from_str(mut heap, msg),
-        },
-        .MinBy => match bj.jq.sortlib.min_by_impl(heap, container, keys) {
-            .Ok(v) => .One(v),
-            .Err(msg) => error_from_str(mut heap, msg),
-        },
-        .MaxBy => match bj.jq.sortlib.max_by_impl(heap, container, keys) {
-            .Ok(v) => .One(v),
-            .Err(msg) => error_from_str(mut heap, msg),
-        },
+        return bj.json.project.ProjectionPlan.rejected(.NoRootFields)
     }
-}
-
-priv fn out_to_next(mut s: FastState, mut heap: bj.value.Heap, out: Out) -> FastNext {
-    match out {
-        .One(v) => {
-            s.emitted = true
-            .Value(v)
+    let st = ProjState {
+        plan: bj.json.project.ProjectionPlan.empty(.FieldChain),
+        reason: .None,
+    }
+    let root = match proj_add_node(mut st, 0) {
+        .Some(x) => x,
+        .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+    }
+    let node = root
+    let depth: u32 = 0
+    let k = names.len()
+    let pos = k
+    while pos > 0 {
+        pos -= 1
+        let name = match names.get_cloned(pos) {
+            .Some(x) => x,
+            .None => return bj.json.project.ProjectionPlan.rejected(.UnsupportedExpr),
         }
-        .Zero => .Done,
-        .Err(e) => .Error(e),
-        .Fallback => {
-            if s.emitted {
-                .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
-            } else {
-                .Fallback
+        let slot = slots.get_cloned(pos) ?? bj.json.project.PROJ_NO_SLOT
+        let ki = match proj_add_edge(mut st, node, name, slot, false) {
+            .Some(x) => x,
+            .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+        }
+        if pos == 0 {
+            if !proj_mark_full(mut st, ki) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
             }
+        } else {
+            depth += 1
+            let child = match proj_add_node(mut st, depth) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            st.plan.key_children[ki.to_u64()] = child.to_i32()
+            node = child
         }
     }
+    st.plan.chain_len = k.to_u32()
+    st.plan.optional_fields = any_opt
+    st.plan.kind = .FieldChain
+    st.plan.eligible = true
+    st.plan.reject = .None
+    st.plan
 }
 
-pub fn FastState.next(
+/// Extracts a conservative selective-projection schema for a recognized
+/// `FastPlan`:
+/// * Tier 1A `FieldChain`: `Single` pure FieldStr chain (`.a`, `.a.b`, `?`);
+/// * Tier 1B `ObjectSparse`: `Single` expression whose root object fields are
+///   only consumed through field access / Select predicates / value shapers
+///   (Binary, Unary, IfElse, ArrayLit, Format), with no root identity leak,
+///   no FieldIdx/dynamic index, <=8 schema depth, <=16 keys/node, <=64 nodes;
+/// * Tier 1B `ArrayElemSparse`: `EachStream`/`MapCollect`/`CountWhere`/
+///   `ReduceEach` element expressions consuming object fields (no whole
     mut s: FastState,
     plan: FastPlan,
     mut heap: bj.value.Heap,
