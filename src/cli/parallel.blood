@@ -3935,6 +3935,38 @@ priv fn probe_stripe_chunk(
 /// and report I/O only if a sentinel is reached before completion.
 priv fn plan_stripes_parallel(
     path: str,
+    size: u64,
+    cfg: StripeConfig,
+    stripe_bytes: u64,
+    k_count: u64,
+    workers: u64,
+) -> StripePlan needs { std.sys.Fs, std.tasks.Tasks } {
+    let bounds = Vec.with_capacity<u64>(64)
+    bounds.push(0u64)
+    let nchunks = if workers < 8u64 { workers } else { 8u64 }
+    let base = k_count / nchunks
+    let rem = k_count % nchunks
+    let items = Vec.with_capacity<u64>(nchunks)
+    let ii: u64 = 0
+    while ii < nchunks {
+        items.push(ii)
+        ii += 1u64
+    }
+    let chunks = std.tasks.par_map(items.view_of(), { ci: u64 =>
+        let before = ci * base + (if ci < rem { ci } else { rem })
+        let count = base + (if ci < rem { 1u64 } else { 0u64 })
+        probe_stripe_chunk(
+            path,
+            size,
+            stripe_bytes,
+            cfg.max_search,
+            1u64 + before,
+            1u64 + before + count,
+        )
+    })
+    let prev: u64 = 0
+    let complete = false
+    let invalid = false
     }
 }
 
