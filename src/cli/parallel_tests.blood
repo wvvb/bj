@@ -643,3 +643,36 @@ test "parallel scheduling bounds, ordering and early stop" {
         std.sys.Fs.write("/slow.json", std.bytes.Bytes.into_vec(move data))?
         let rs = pt_compare(["-c", ".v | sort | length", "/slow.json"], 4)
         assert rs.rc == 0
+        let rs2 = pt_compare(["-c", ".v | add", "/slow.json"], 4)
+        assert rs2.rc == 0
+
+        // Early halt/error/parse-error stop with many batches.
+        let many = std.bytes.Bytes.with_capacity(300000)
+        let j: u64 = 0
+        while j < 12000 {
+            many.push_str("{\"a\":")
+            many.push_u64(j)
+            many.push_str("}\n")
+            j += 1
+        }
+        std.sys.Fs.write("/many.json", std.bytes.Bytes.into_vec(move many))?
+        let rh = pt_compare(["-c", "if .a == 2000 then halt else .a end", "/many.json"], 4)
+        assert rh.rc == 0
+        let rerr = pt_compare(["-c", "if .a == 2000 then error(\"stop\") else .a end", "/many.json"], 4)
+        assert rerr.rc == 0 // later docs succeed; runtime errors continue
+        let rerr2 = pt_compare(["-c", "if .a >= 2000 and .a <= 3000 then error(\"x\") else .a end", "/many.json"], 4)
+        assert rerr2.rc == 0
+        // Parse error after valid docs in earlier batches through a large
+        // valid prefix so at least one full batch is dispatched first.
+        let bad = std.bytes.Bytes.with_capacity(300000)
+        let b: u64 = 0
+        while b < 30000 {
+            bad.push_bytes(b"{\"a\":1}\n")
+            b += 1
+        }
+        bad.push_str("{\"broken\":\n")
+        std.sys.Fs.write("/late_bad.json", std.bytes.Bytes.into_vec(move bad))?
+        let rpb = pt_compare(["-c", ".", "/late_bad.json"], 4)
+        assert rpb.rc == 5
+
+        // Deterministic across repeated parallel runs with worker count > 1.
