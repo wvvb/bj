@@ -109,3 +109,41 @@ priv const SESSION_OUTPUT_BUDGET: u64 = 65536
 priv const FLAG_UNKNOWN_MASK: u32 = 0xFFFF0000
 
 priv fn final_exit_code(ret: i32, exit_status: bool, last_result: i32) -> u8 {
+    if exit_status {
+        if ret != JQ_OK_NO_OUTPUT {
+            let v: i64 = ret.to_i64()
+            let a = if v < 0 { -v } else { v }
+            return (a % 256).to_u64().to_u8()
+        }
+        if last_result == -1 {
+            return 4
+        }
+        if last_result == 0 {
+            return 1
+        }
+        return 0
+    }
+    if ret > 0 {
+        (ret.to_i64() % 256).to_u64().to_u8()
+    } else {
+        0
+    }
+}
+
+priv fn format_runtime_error(
+    h: bj.value.Heap,
+    pos: str,
+    payload: bj.value.Val,
+) -> std.bytes.Bytes needs { bj.ffi.decnumber.DecNumber } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("jq: error (at ")
+    out.push_str(pos)
+    out.push_str(")")
+    if bj.value.kind(payload) == .String {
+        out.push_str(": ")
+        match bj.value.string_bytes(h, payload) {
+            .Some(b) => {
+                let i: u64 = 0
+                let done = false
+                while i < b.len() && !done {
+                    let c = b[i]
