@@ -452,6 +452,8 @@ priv fn dump_string_value(h: bj.value.Heap, v: bj.value.Val, ascii_only: bool, m
             }
         }
         .None => {
+            out.push_byte('"')
+        }
     }
     out.push_byte('"')
 }
@@ -472,22 +474,38 @@ priv fn push_repeated(chunk: [u8], count: u64, mut out: std.bytes.Bytes) {
 @inline
 priv fn push_indent(opts: PrintOptions, n: u64, mut out: std.bytes.Bytes) {
     if opts.tab {
-        push_repeated(TABS, n, mut out)
+        if n <= 64 {
+            if n > 0 {
+                out.push_bytes(TABS[0..n])
+            }
+        } else {
+            push_repeated(TABS, n, mut out)
+        }
     } else if opts.indent > 0 {
-        push_repeated(SPACES, n * opts.indent.to_u64(), mut out)
+        let count = n * opts.indent.to_u64()
+        if count <= 64 {
+            if count > 0 {
+                out.push_bytes(SPACES[0..count])
+            }
+        } else {
+            push_repeated(SPACES, count, mut out)
+        }
     }
 }
 
+@inline
 priv fn push_sgr(code: str, mut out: std.bytes.Bytes) {
     out.push_bytes(b"\x1b[")
     out.push_str(code)
     out.push_byte('m')
 }
 
+@inline
 priv fn push_reset(mut out: std.bytes.Bytes) {
     out.push_bytes(b"\x1b[0m")
 }
 
+@inline
 priv fn push_value_color(v: bj.value.Val, palette: ColorPalette, mut out: std.bytes.Bytes) {
     match v {
         .Null => push_sgr(palette.null_code, mut out),
@@ -500,6 +518,7 @@ priv fn push_value_color(v: bj.value.Val, palette: ColorPalette, mut out: std.by
     }
 }
 
+@inline
 priv fn push_container_color(kind: DumpKind, palette: ColorPalette, mut out: std.bytes.Bytes) {
     match kind {
         .Array => push_sgr(palette.array_code, mut out),
@@ -546,9 +565,18 @@ priv fn sort_pairs(h: bj.value.Heap, mut seg: [SortPair]) {
     }
 }
 
-/// Emits one value (scalar text or container opening delimiter). Non-empty
-/// containers push a frame for the iterative driver loop; no recursion.
-/// Color placement follows `jv_dump_term` exactly: the value color precedes
+/// Fast integer formatting path matching `format_native`'s fixed-layout
+/// branch; other numbers delegate to the shared formatter.
+@inline
+priv fn emit_num_plain(x: f64, mut out: std.bytes.Bytes) {
+    if x == std.f64.trunc(x) && std.f64.abs(x) < 1000000000000000.0 &&
+        std.f64.to_bits(x) != 0x8000000000000000 {
+        out.push_i64(x.to_i64())
+    } else {
+        bj.value.format_native(x, mut out)
+    }
+}
+
 /// the depth check and the reset closes every scalar/container.
 @inline
 priv fn emit_value(
