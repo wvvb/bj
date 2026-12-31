@@ -1616,52 +1616,51 @@ priv fn constant_arg_slot(
     if code_at(p, lf, 0) != OP_LOADK || code_at(p, lf, 2) != OP_RET {
         return .None
     }
-    let sorted = Vec.with_capacity<u64>(k)
+    const_slot_at(p, lf, code_at(p, lf, 1).to_u64())
+}
+
+priv fn pattern_literal_safe(pat: [u8]) -> bool {
+    if pat.len() == 0 {
+        return false
+    }
     let i: u64 = 0
-    while i < k {
-        let t = targets.get_cloned(i) ?? return .None
-        if t <= q || t > body_end {
-            return .None
+    while i < pat.len() {
+        let c = pat[i]
+        if c == 0 || c == '\\' || c == '.' || c == '*' || c == '+' ||
+            c == '?' || c == '(' || c == ')' || c == '[' || c == ']' ||
+            c == '{' || c == '}' || c == '|' || c == '^' || c == '$' {
+            return false
         }
-        sorted.push(t)
         i += 1
     }
-    sorted.sort()
-    let s: u64 = 1
-    while s < k {
-        let a = sorted.get_cloned(s - 1) ?? return .None
-        let c = sorted.get_cloned(s) ?? return .None
-        if c <= a {
-            return .None
+    true
+}
+
+priv fn flags_only_global(flags: [u8]) -> bool {
+    let i: u64 = 0
+    while i < flags.len() {
+        if flags[i] != 'g' {
+            return false
         }
-        s += 1
+        i += 1
     }
-    // starts[0] = q, starts[1..] = sorted targets.
-    let starts = Vec.with_capacity<u64>(n)
-    starts.push(q)
-    let si: u64 = 0
-    while si < k {
-        starts.push(sorted.get_cloned(si) ?? return .None)
-        si += 1
-    }
-    // Leading FORK targets must be the starts in reverse (e_{n-1}..e_1).
-    let fi: u64 = 0
-    while fi < k {
-        let actual = targets.get_cloned(fi) ?? return .None
-        let want = starts.get_cloned(k - fi) ?? return .None
-        if actual != want {
-            return .None
+    true
+}
+
+priv fn flags_valid(flags: [u8]) -> bool {
+    let i: u64 = 0
+    while i < flags.len() {
+        let c = flags[i]
+        if c != 'g' && c != 'i' && c != 'x' && c != 'm' && c != 's' &&
+            c != 'p' && c != 'l' && c != 'n' {
+            return false
         }
-        fi += 1
+        i += 1
     }
-    let args_start = b.args.len().to_u32()
-    let ei: u64 = 0
-    while ei < n {
-        let st = starts.get_cloned(ei) ?? return .None
-        let en = if ei + 1 < n {
-            let nxt = starts.get_cloned(ei + 1) ?? return .None
-            if nxt < 2 {
-                return .None
+    true
+}
+
+priv fn flags_has_global(flags: [u8]) -> bool {
             }
             nxt - 2
         } else {
