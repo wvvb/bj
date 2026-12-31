@@ -1,0 +1,161 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+/// jq `jv_identical`: pointer/handle identity, not structural equality.
+/// Native numbers compare raw IEEE bits (so NaN bit patterns and -0/+0
+/// differ); literals/strings/objects compare handles; arrays compare
+/// (backing, offset, length) like jq's array handle fields, so repeated
+/// slices of the same backing are identical when those fields match.
+pub fn identical(h: Heap, a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.False, .False) => true,
+        (.True, .True) => true,
+        (.Num(x), .Num(y)) => f64_bits_identical(x, y),
+        (.Dec(x), .Dec(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Obj(x), .Obj(y)) => x == y,
+        (.Arr(x), .Arr(y)) => match (array_node_at(h, x), array_node_at(h, y)) {
+            (.Some(nx), .Some(ny)) => nx.backing == ny.backing && nx.start == ny.start && nx.len == ny.len,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Equality, total order, containment (iterative, jq depth limits)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum EqWork {
+    Pair(Val, Val, u64),
+    ArrayItems(Val, Val, u64, u64),
+    ObjectItems(Val, Val, u64, u64),
+}
+
+/// jq structural equality (`jv_equal`). Returns false for NaN comparisons.
+/// Fails with `EqualityTooDeep` past jq's 10000 depth limit.
+pub fn equal(h: Heap, a: Val, b: Val) -> bool needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    let ra = rank(a)
+    let rb = rank(b)
+    if ra != rb {
+        return false
+    }
+    if ra < 4 {
+        return true
+    }
+    if ra == 4 {
+        let same_handle = match (a, b) {
+            (.Dec(dx), .Dec(dy)) => dx == dy,
+            _ => false,
+        }
+        if same_handle {
+            return true
+        }
+        return num_cmp(h, a, b)? == .Equal
+    }
+    if ra == 5 {
+        let same_handle = match (a, b) {
+            (.Str(sx), .Str(sy)) => sx == sy,
+            _ => false,
+        }
+        if same_handle {
+            return true
+        }
+        return string_eq_bytes(h, a, str_bytes_or_empty(h, b))
+    }
+    let stack = Vec.new<EqWork>()
+    stack.push(EqWork.Pair(a, b, 0))
+    while stack.try_pop() is .Some(w) {
+        match w {
+            .Pair(x, y, depth) => {
+                if depth > MAX_DEPTH {
+                    fail ValueError.EqualityTooDeep
+                }
+                if rank(x) != rank(y) {
+                    return false
+                }
+                let r = rank(x)
+                if r == 4 {
+                    // Number: identical literal handle short-circuits jq's
+                    // allocated-pointer check; otherwise numeric equality.
+                    let same_handle = match (x, y) {
+                        (.Dec(dx), .Dec(dy)) => dx == dy,
+                        _ => false,
+                    }
+                    if !same_handle {
+                        let ord = num_cmp(h, x, y)?
+                        if ord != .Equal {
+                            return false
+                        }
+                    }
+                } else if r == 5 {
+                    let same_handle = match (x, y) {
+                        (.Str(sx), .Str(sy)) => sx == sy,
+                        _ => false,
+                    }
+                    if !same_handle {
+                        let eq = string_eq_bytes(h, x, str_bytes_or_empty(h, y))
+                        if !eq {
+                            return false
+                        }
+                    }
+                } else if r == 6 {
+                    // jq's allocated-pointer shortcut for arrays compares
+                    // kind, size (length) and backing pointer, ignoring offset.
+                    let nx = array_node_of(h, x)
+                    let ny = array_node_of(h, y)
+                    let same_shortcut = nx.backing == ny.backing && nx.len == ny.len
+                    if !same_shortcut {
+                        if nx.len != ny.len {
+                            return false
+                        }
+                        if nx.len > 0 {
+                            stack.push(EqWork.ArrayItems(x, y, 0, depth + 1))
+                        }
+                    }
+                } else if r == 7 {
+                    let same_handle = match (x, y) {
+                        (.Obj(ox), .Obj(oy)) => ox == oy,
+                        _ => false,
+                    }
+                    if !same_handle {
+                        stack.push(EqWork.ObjectItems(x, y, 0, depth + 1))
+                    }
+                }
+                // r < 4: null/false/true are single values once rank matches.
+            }
+            .ArrayItems(x, y, i, child_depth) => {
+                let nx = array_node_of(h, x)
+                if i >= nx.len {
+                    // all elements processed
+                } else {
+                    let ex = array_get(h, x, i) ?? Val.Null
+                    let ey = array_get(h, y, i) ?? Val.Null
+                    stack.push(EqWork.ArrayItems(x, y, i + 1, child_depth))
+                    stack.push(EqWork.Pair(ex, ey, child_depth))
+                }
+            }
+            .ObjectItems(x, y, i, child_depth) => {
+                let nx = object_node_of(h, x)
+                let ny = object_node_of(h, y)
+                if i >= nx.len {
+                    if nx.len != ny.len {
+                        return false
+                    }
+                } else {
+                    let e = object_entry_rel(h, nx, i)
+                    let yv = object_get(h, y, e.key) ?? return false
+                    stack.push(EqWork.ObjectItems(x, y, i + 1, child_depth))
+                    stack.push(EqWork.Pair(e.value, yv, child_depth))
+                }
+            }
+        }
+    }
+    true
+}
+
