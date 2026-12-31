@@ -1,0 +1,362 @@
+namespace bj.jq.parse
+
+priv fn gen_destructure_alt(mut arena: bj.jq.ir.IrArena, matcher: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    let cur = matcher.first
+    while cur != bj.jq.ir.NONE {
+        if bj.jq.ir.inst_op(arena, cur) == .Storev {
+            bj.jq.ir.set_inst_op(mut arena, cur, .Storevn)
+        }
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+    let id = bj.jq.ir.new_inst(mut arena, .DestructureAlt)
+    bj.jq.ir.set_inst_subfn(mut arena, id, matcher)
+    bj.jq.ir.inst_block(id)
+}
+
+priv fn gen_array_matcher(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    left: bj.jq.ir.Block,
+    curr: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let index: f64 = 0.0
+    if !bj.jq.ir.block_is_noop(left) {
+        let first = left.first
+        if first != bj.jq.ir.NONE {
+            let n1 = bj.jq.ir.inst_next(arena, first)
+            let iconst = bj.jq.ir.NONE
+            if n1 != bj.jq.ir.NONE && bj.jq.ir.inst_op(arena, n1) == .PushkUnder {
+                iconst = n1
+            } else if n1 != bj.jq.ir.NONE && bj.jq.ir.inst_op(arena, n1) == .SubexpBegin {
+                let n2 = bj.jq.ir.inst_next(arena, n1)
+                if n2 != bj.jq.ir.NONE && bj.jq.ir.inst_op(arena, n2) == .Loadk {
+                    iconst = n2
+                }
+            }
+            if iconst != bj.jq.ir.NONE {
+                let slot = bj.jq.ir.inst_constant(arena, iconst) ?? bj.jq.ir.NONE
+                let v = val_const(pool, slot)
+                match v {
+                    .Num(x) => {
+                        index = 1.0 + x
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let idx_slot = pool.add_number(index)
+    let idx_const = bj.jq.ir.gen_const(mut arena, idx_slot)
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let sub = bj.jq.ir.gen_subexp(mut arena, idx_const)
+    let idxop = bj.jq.ir.gen_op_simple(mut arena, .Index)
+    let r = bj.jq.ir.block_join(mut arena, dup, sub)
+    let r2 = bj.jq.ir.block_join(mut arena, r, idxop)
+    let r3 = bj.jq.ir.block_join(mut arena, r2, curr)
+    bj.jq.ir.block_join(mut arena, r3, left)
+}
+
+priv fn gen_object_matcher(
+    mut arena: bj.jq.ir.IrArena,
+    name: bj.jq.ir.Block,
+    curr: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let sub = bj.jq.ir.gen_subexp(mut arena, name)
+    let idxop = bj.jq.ir.gen_op_simple(mut arena, .Index)
+    let r = bj.jq.ir.block_join(mut arena, dup, sub)
+    let r2 = bj.jq.ir.block_join(mut arena, r, idxop)
+    bj.jq.ir.block_join(mut arena, r2, curr)
+}
+
+priv fn gen_var_binding(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    var: bj.jq.ir.Block,
+    name: str,
+    body: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let matcher = bj.jq.ir.gen_op_unbound(mut arena, .Storev, name)
+    gen_destructure(mut arena, mut pool, var, matcher, body)
+}
+
+priv fn block_get_unbound_vars(arena: bj.jq.ir.IrArena, b: bj.jq.ir.Block) -> Vec<str> {
+    let vars = Vec.new<str>()
+    let frames = Vec.new<u64>()
+    if b.first != bj.jq.ir.NONE {
+        frames.push(b.first)
+    }
+    while frames.len() > 0 {
+        let fi = frames.len() - 1
+        let cur = frames[fi]
+        if cur == bj.jq.ir.NONE {
+            frames.truncate(fi)
+            continue
+        }
+        frames[fi] = bj.jq.ir.inst_next(arena, cur)
+        let sub = bj.jq.ir.inst_subfn(arena, cur)
+        if sub.first != bj.jq.ir.NONE {
+            frames.push(sub.first)
+        } else {
+            let op = bj.jq.ir.inst_op(arena, cur)
+            if (op == .Storev || op == .Storevn) && bj.jq.ir.inst_bound_by(arena, cur) == bj.jq.ir.NONE {
+                let sym = bj.jq.ir.inst_symbol(arena, cur)
+                let found = false
+                let j: u64 = 0
+                while j < vars.len() {
+                    let existing = vars.get_cloned(j) ?? ""
+                    if existing == sym {
+                        found = true
+                    }
+                    j += 1
+                }
+                if !found {
+                    vars.push(sym)
+                }
+            }
+        }
+    }
+    vars
+}
+
+priv fn merge_var_names(mut dst: Vec<str>, src: Vec<str>) {
+    let i: u64 = 0
+    while i < src.len() {
+        let s = src.get_cloned(i) ?? ""
+        let found = false
+        let j: u64 = 0
+        while j < dst.len() {
+            let d = dst.get_cloned(j) ?? ""
+            if d == s {
+                found = true
+            }
+            j += 1
+        }
+        if !found {
+            dst.push(s)
+        }
+        i += 1
+    }
+}
+
+priv fn bind_matcher(
+    mut arena: bj.jq.ir.IrArena,
+    matcher: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let cur = matcher.first
+    while cur != bj.jq.ir.NONE {
+        let nx = bj.jq.ir.inst_next(arena, cur)
+        let op = bj.jq.ir.inst_op(arena, cur)
+        if (op == .Storev || op == .Storevn) && bj.jq.ir.inst_bound_by(arena, cur) == bj.jq.ir.NONE {
+            let _ = bj.jq.bind.block_bind_subblock(
+                mut arena,
+                bj.jq.ir.inst_block(cur),
+                body,
+                bj.jq.ir.OP_HAS_VARIABLE,
+                0,
+            )
+        }
+        cur = nx
+    }
+    bj.jq.ir.block_join(mut arena, matcher, body)
+}
+
+priv fn bind_alternation_matchers(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    matchers: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let final_matcher = matchers
+    let altmatchers = bj.jq.ir.gen_noop()
+    let running = true
+    while running {
+        let f = final_matcher.first
+        if f == bj.jq.ir.NONE || bj.jq.ir.inst_op(arena, f) != .DestructureAlt {
+            running = false
+        } else {
+            let taken = bj.jq.ir.block_take(mut arena, mut final_matcher)
+            bj.jq.ir.block_append(mut arena, mut altmatchers, bj.jq.ir.inst_block(taken))
+        }
+    }
+    if altmatchers.first == bj.jq.ir.NONE {
+        return bind_matcher(mut arena, final_matcher, body)
+    }
+    let vars = Vec.new<str>()
+    let av = block_get_unbound_vars(arena, altmatchers)
+    merge_var_names(mut vars, av)
+    let fv = block_get_unbound_vars(arena, final_matcher)
+    merge_var_names(mut vars, fv)
+    let preamble = bj.jq.ir.gen_noop()
+    let vi: u64 = 0
+    while vi < vars.len() {
+        let vname = vars.get_cloned(vi) ?? ""
+        let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+        let null_slot = pool.add_null()
+        let nullb = bj.jq.ir.gen_const(mut arena, null_slot)
+        let store = bj.jq.ir.gen_op_unbound(mut arena, .Storev, vname)
+        preamble = bj.jq.ir.block_join(mut arena, preamble, dup)
+        preamble = bj.jq.ir.block_join(mut arena, preamble, nullb)
+        preamble = bj.jq.ir.block_join(mut arena, preamble, store)
+        vi += 1
+    }
+    let mb = bj.jq.ir.gen_noop()
+    let cur = altmatchers.first
+    while cur != bj.jq.ir.NONE {
+        let nx = bj.jq.ir.inst_next(arena, cur)
+        let sub0 = bj.jq.ir.inst_subfn(arena, cur)
+        let jump = bj.jq.ir.gen_op_target(mut arena, .Jump, final_matcher)
+        let sub = bj.jq.ir.block_join(mut arena, sub0, jump)
+        let altop = bj.jq.ir.gen_op_target(mut arena, .DestructureAlt, sub)
+        mb = bj.jq.ir.block_join(mut arena, mb, altop)
+        mb = bj.jq.ir.block_join(mut arena, mb, sub)
+        bj.jq.ir.set_inst_subfn(mut arena, cur, bj.jq.ir.gen_noop())
+        cur = nx
+    }
+    let tail = bj.jq.ir.block_join(mut arena, mb, final_matcher)
+    tail = bj.jq.ir.block_join(mut arena, tail, body)
+    bind_matcher(mut arena, preamble, tail)
+}
+
+priv fn gen_destructure(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    var: bj.jq.ir.Block,
+    matchers: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let body2 = body
+    let top = bj.jq.ir.gen_noop()
+    if body2.first != bj.jq.ir.NONE && bj.jq.ir.inst_op(arena, body2.first) == .Top {
+        let t = bj.jq.ir.block_take(mut arena, mut body2)
+        top = bj.jq.ir.inst_block(t)
+    }
+    let var2 = var
+    if matchers.first != bj.jq.ir.NONE && bj.jq.ir.inst_op(arena, matchers.first) == .DestructureAlt {
+        let d = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+        bj.jq.ir.block_append(mut arena, mut var2, d)
+    } else {
+        let d = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+        top = bj.jq.ir.block_join(mut arena, top, d)
+    }
+    let sub = bj.jq.ir.gen_subexp(mut arena, var2)
+    let pop = bj.jq.ir.gen_op_simple(mut arena, .Pop)
+    let bound = bind_alternation_matchers(mut arena, mut pool, matchers, body2)
+    let r = bj.jq.ir.block_join(mut arena, top, sub)
+    r = bj.jq.ir.block_join(mut arena, r, pop)
+    bj.jq.ir.block_join(mut arena, r, bound)
+}
+
+priv fn gen_reduce(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    source: bj.jq.ir.Block,
+    matcher: bj.jq.ir.Block,
+    init: bj.jq.ir.Block,
+    body: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let res_var = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "reduce")
+    let dupn = bj.jq.ir.gen_op_simple(mut arena, .Dupn)
+    let load = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, res_var)
+    let inner = bj.jq.ir.block_join(mut arena, load, body)
+    let store = bj.jq.ir.gen_op_bound(mut arena, .Storev, res_var)
+    inner = bj.jq.ir.block_join(mut arena, inner, store)
+    let bound = bind_alternation_matchers(mut arena, mut pool, matcher, inner)
+    let backtrack = bj.jq.ir.gen_op_simple(mut arena, .Backtrack)
+    let loop_blk = bj.jq.ir.block_join(mut arena, dupn, source)
+    loop_blk = bj.jq.ir.block_join(mut arena, loop_blk, bound)
+    loop_blk = bj.jq.ir.block_join(mut arena, loop_blk, backtrack)
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let r = bj.jq.ir.block_join(mut arena, dup, init)
+    r = bj.jq.ir.block_join(mut arena, r, res_var)
+    r = bj.jq.ir.block_join(mut arena, r, bj.jq.ir.gen_op_target(mut arena, .Fork, loop_blk))
+    r = bj.jq.ir.block_join(mut arena, r, loop_blk)
+    let out = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, res_var)
+    bj.jq.ir.block_join(mut arena, r, out)
+}
+
+priv fn gen_foreach(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    source: bj.jq.ir.Block,
+    matcher: bj.jq.ir.Block,
+    init: bj.jq.ir.Block,
+    update: bj.jq.ir.Block,
+    extract: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let state_var = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "foreach")
+    let load = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, state_var)
+    let inner = bj.jq.ir.block_join(mut arena, load, update)
+    inner = bj.jq.ir.block_join(mut arena, inner, bj.jq.ir.gen_op_simple(mut arena, .Dup))
+    let store = bj.jq.ir.gen_op_bound(mut arena, .Storev, state_var)
+    inner = bj.jq.ir.block_join(mut arena, inner, store)
+    inner = bj.jq.ir.block_join(mut arena, inner, extract)
+    let bound = bind_alternation_matchers(mut arena, mut pool, matcher, inner)
+    let dup = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let r = bj.jq.ir.block_join(mut arena, dup, init)
+    r = bj.jq.ir.block_join(mut arena, r, state_var)
+    r = bj.jq.ir.block_join(mut arena, r, bj.jq.ir.gen_op_simple(mut arena, .Dup))
+    r = bj.jq.ir.block_join(mut arena, r, source)
+    bj.jq.ir.block_join(mut arena, r, bound)
+}
+
+priv fn gen_module(mut arena: bj.jq.ir.IrArena, metadata: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    let id = bj.jq.ir.new_inst(mut arena, .Modulemeta)
+    match bj.jq.ir.block_const_id(arena, metadata) {
+        .Some(slot) => {
+            if slot != bj.jq.ir.NONE {
+                bj.jq.ir.set_inst_constant(mut arena, id, slot)
+            }
+        }
+        .None => {}
+    }
+    bj.jq.ir.inst_block(id)
+}
+
+priv fn gen_import(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    name: str,
+    as_name: Option<str>,
+    is_data: bool,
+) -> bj.jq.ir.Block {
+    let rel_slot = add_str_const(mut pool, name)
+    let data_slot = pool.add_bool(is_data)
+    let keys = Vec.new<str>()
+    let vals = Vec.new<u64>()
+    match as_name {
+        .Some(a) => {
+            keys.push("as")
+            let as_slot = add_str_const(mut pool, a)
+            vals.push(as_slot)
+        }
+        .None => {}
+    }
+    keys.push("is_data")
+    vals.push(data_slot)
+    keys.push("relpath")
+    vals.push(rel_slot)
+    let meta_slot = object_const_vec(mut pool, keys, vals)
+    let id = bj.jq.ir.new_inst(mut arena, .Deps)
+    bj.jq.ir.set_inst_constant(mut arena, id, meta_slot)
+    bj.jq.ir.inst_block(id)
+}
+
+priv fn gen_import_meta(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    import: bj.jq.ir.Block,
+    metadata: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let imp_id = import.first
+    let meta_slot = bj.jq.ir.block_const_id(arena, metadata) ?? bj.jq.ir.NONE
+    if imp_id != bj.jq.ir.NONE && meta_slot != bj.jq.ir.NONE {
+        let imp_slot = bj.jq.ir.inst_constant(arena, imp_id) ?? bj.jq.ir.NONE
+        if imp_slot != bj.jq.ir.NONE {
+            let merged = merge_object_slots(mut pool, meta_slot, imp_slot)
+            bj.jq.ir.set_inst_constant(mut arena, imp_id, merged)
+        }
+    }
+    import
+}
