@@ -51,3 +51,56 @@ test "projection analyzer field chain and object sparse shapes" {
         assert p_opt2.optional_fields
         assert p_opt2.chain_len == 2
 
+        let p_arr = fptp_proj("[.id, .name]")
+        assert p_arr.is_eligible()
+        assert p_arr.kind == .ObjectSparse
+        assert p_arr.has_array_lit
+        assert p_arr.nodes.len() == 1
+        assert p_arr.total_keys == 2
+        assert fptp_has_key(p_arr, 0, b"id")
+        assert fptp_has_key(p_arr, 0, b"name")
+
+        let p_add = fptp_proj(".a + .b")
+        assert p_add.is_eligible()
+        assert p_add.kind == .ObjectSparse
+        assert p_add.has_binary
+        assert fptp_has_key(p_add, 0, b"a")
+        assert fptp_has_key(p_add, 0, b"b")
+
+        let p_nest = fptp_proj(".a.b + .c")
+        assert p_nest.is_eligible()
+        assert p_nest.kind == .ObjectSparse
+        assert p_nest.nodes.len() == 2
+        assert p_nest.total_keys == 3
+        assert p_nest.max_schema_depth == 1
+        assert fptp_has_key(p_nest, 0, b"a")
+        assert fptp_has_key(p_nest, 0, b"c")
+        let a_j = p_nest.edge_for_key(0, b"a") ?? 0
+        assert p_nest.key_children[a_j.to_u64()] >= 0
+        let a_node = p_nest.key_children[a_j.to_u64()].to_u32()
+        assert fptp_has_key(p_nest, a_node, b"b")
+
+        let p_sel = fptp_proj("select(.active) | .id")
+        assert p_sel.is_eligible()
+        assert p_sel.kind == .ObjectSparse
+        assert p_sel.has_select
+        assert fptp_has_key(p_sel, 0, b"active")
+        assert fptp_has_key(p_sel, 0, b"id")
+
+        let p_if = fptp_proj("if .active then .id else .name end")
+        assert p_if.is_eligible()
+        assert p_if.kind == .ObjectSparse
+        assert p_if.has_if
+        assert fptp_has_key(p_if, 0, b"active")
+        assert fptp_has_key(p_if, 0, b"id")
+        assert fptp_has_key(p_if, 0, b"name")
+
+        let p_fmt = fptp_proj("[.id, .name] | @csv")
+        assert p_fmt.is_eligible()
+        assert p_fmt.kind == .ObjectSparse
+        assert p_fmt.has_format
+        assert fptp_has_key(p_fmt, 0, b"id")
+        assert fptp_has_key(p_fmt, 0, b"name")
+
+        let p_len = fptp_proj(".name | length")
+        assert p_len.is_eligible()
