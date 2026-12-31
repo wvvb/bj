@@ -1093,3 +1093,40 @@ priv fn run_core(
         tasks.drain_with { move t => t.join_ok() }
         0
     }
+    std.sync.Sink.release(move work_sink)
+    std.sync.Sink.release(move result_sink)
+    std.sync.Sink.release(move credit_sink)
+    // scope_res is unused; keeping it forces scope join verification.
+    let _ = scope_res
+    outcome
+}
+
+/// Runs the parallel pipeline. Never writes output before the framer has
+/// committed to at least one batch; returns `.Fallback(cp)` only when nothing
+/// was written and the sequential path must run instead.
+pub fn run(
+    move cp: bj.jq.vm.CompiledProgram,
+    path: str,
+    workers: u64,
+    cfg: bj.cli.output.OutputConfig,
+    options: ParallelOptions,
+) -> ParallelRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let prefix = std.bytes.Bytes.new()
+    if options.debug_dump_disasm {
+        prefix.push_str(bj.jq.vm.CompiledProgram.program_disassembly(cp, 0))
+        prefix.push_byte('\n')
+    }
+    let sh = std.sync.Shared.new(move cp)
+    let stop = std.sync.Atomic.new(false)
+    let window = workers * 2 + 4
+    let work_ch = std.sync.Channel.new<WorkBatch>(window)
+    let result_ch = std.sync.Channel.new<WorkResult>(window)
+    let credit_ch = std.sync.Channel.new<u64>(window)
+    let outcome: WriterOutcome = credit_ch.with_receiver { credit_rx =>
