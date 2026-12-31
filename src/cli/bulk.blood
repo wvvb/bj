@@ -843,39 +843,22 @@ priv fn pull_fieldchain(
             ) {
                 .Emitted { count, consumed, newlines, last_nl, last_falsy } => {
                     checkpoint_from_batch(mut r, start, consumed, newlines, last_nl)
-                    if r.raw_output0 {
-                        out.push_byte(0)
-                    }
-                    let doc_ret: i32 = if falsy {
+                    r.pos = start + consumed
+                    let doc_ret: i32 = if last_falsy {
                         bj.cli.app.JQ_OK_NULL_KIND
                     } else {
                         bj.cli.app.JQ_OK
                     }
-                    agg_ret = doc_ret
-                    agg_last = if doc_ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
-                    agg_count += 1
-                    r.pos += consumed
-                    if out.len() >= BULK_FLUSH_CHARS {
-                        result = BulkItem.Emitted {
-                            ret: agg_ret,
-                            last_result: agg_last,
-                            count: agg_count,
-                        }
-                        running = false
+                    result = BulkItem.Emitted {
+                        ret: doc_ret,
+                        last_result: if doc_ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 },
+                        count,
                     }
+                    running = false
                 }
-                .Fallback | .Value { .. } => {
-                    if agg_count > 0 {
-                        result = BulkItem.Emitted {
-                            ret: agg_ret,
-                            last_result: agg_last,
-                            count: agg_count,
-                        }
-                        running = false
-                    } else {
-                        result = fallback_parse_doc(mut r, mut heap)
-                        running = false
-                    }
+                .Fallback => {
+                    result = fallback_parse_doc(mut r, mut heap)
+                    running = false
                 }
                 .NeedMore => {
                     if r.eof_stream {
