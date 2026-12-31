@@ -4791,6 +4791,46 @@ priv fn run_general_stripe_core(
                                                 draining = false
                                                 writer_running = false
                                             } else {
+                                                next_seq += 1u64
+                                                if !stripe_emit_general(
+                                                    mut ws, move r, credit_sink
+                                                ) {
+                                                    write_failed = true
+                                                    draining = false
+                                                    writer_running = false
+                                                }
+                                            }
+                                        }
+                                        .None => {
+                                            draining = false
+                                        }
+                                    }
+                                }
+                                if next_seq >= stripe_count {
+                                    writer_running = false
+                                }
+                            }
+                        }
+                    } else if msg.seq > next_seq && msg.seq < next_seq + window {
+                        let idx = msg.seq % window
+                        ring_store(mut slots, idx, move msg)
+                    } else {
+                        // Stale/out-of-window message; drop.
+                    }
+                }
+            }
+        }
+        if next_seq < stripe_count && !unclean && !write_failed {
+            unclean = true
+            unclean_seq = next_seq
+        }
+        if unclean || write_failed {
+            stop.store(true, std.sync.Ordering.Release)
+        }
+        std.sync.Channel.close(result_ch)
+        std.sync.Channel.close(credit_ch)
+        std.sync.Channel.close(job_ch)
+        std.sync.Sink.close(credit_sink)
     }
 }
 
