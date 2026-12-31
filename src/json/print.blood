@@ -353,33 +353,29 @@ priv fn find_escape_ascii(bytes: [u8], pos: u64) -> u64 {
         let i = pos
         while i < len {
             let c = bytes[i]
+            if c < 0x20 || c >= 0x7F || c == '"' || c == '\\' {
+                return i
+            }
+            i += 1
+        }
+        return len
+    }
+    match std.bytes.ByteSet.find_first(ASCII_ESCAPE_SET, bytes, pos) {
+        .Some(i) => i,
+        .None => len,
+    }
+}
+
 /// Appends the JSON string token for a `Val.Str` (or `""` defensively for a
-/// non-string). Mirrors `jvp_dump_string` in `jv_print.c`: bulk-copy clean
-/// spans and handle escapes/non-ASCII one sequence at a time.
+/// non-string). Mirrors `jvp_dump_string` in `jv_print.c`: clean spans are
+/// copied whole; escapes/non-ASCII are handled one sequence at a time.
 @inline
 priv fn dump_string_value(h: bj.value.Heap, v: bj.value.Val, ascii_only: bool, mut out: std.bytes.Bytes) {
-    out.push_byte('"')
     match bj.value.string_bytes(h, v) {
         .Some(bytes) => {
-            let len = bytes.len()
-            let pos: u64 = 0
             if ascii_only {
-                while pos < len {
-                    let b = bytes[pos]
-                    if b >= 0x80 {
-                        let (cp_i, next) = decode_nonascii(bytes, pos)
-                        if cp_i < 0 {
-                            push_hex4(0xFFFD, mut out)
-                        } else {
-                            let cp = cp_i.to_u32()
-                            if cp <= 0xFFFF {
-                                push_hex4(cp, mut out)
-                            } else {
-                                let v2 = cp - 0x10000
-                                let hi: u32 = 0xD800 + ((v2 >> 10) & 0x3FF)
-                                let lo: u32 = 0xDC00 + (v2 & 0x3FF)
-                                push_hex4(hi, mut out)
-                                push_hex4(lo, mut out)
+                if !std.bytes.ByteSet.contains_any(ASCII_ESCAPE_SET, bytes) {
+                    out.push_byte('"')
                             }
                         }
                         pos = next
