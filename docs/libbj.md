@@ -275,3 +275,34 @@ int32_t bj_session_feed(uint64_t session,
                         const uint8_t *data_ptr, size_t data_len,
                         uint8_t eof);
 int64_t bj_session_pull_out(uint64_t session,
+                            uint8_t *buf_ptr, size_t buf_len);
+int64_t bj_session_pull_err(uint64_t session,
+                            uint8_t *buf_ptr, size_t buf_len);
+int32_t bj_session_info(uint64_t session, bj_eval_info *info);
+int32_t bj_session_status(uint64_t session);
+int32_t bj_session_exit_code(uint64_t session);
+uint8_t bj_session_done(uint64_t session);
+int32_t bj_session_free(uint64_t session);
+```
+
+Lifecycle and buffer rules:
+
+- `bj_session_new` takes a program handle and initialized options and writes a
+  session handle (zero on failure). Null-input sessions
+  (`BJ_EVAL_NULL_INPUT`) evaluate once inside `bj_session_new` and are already
+  done; feeding them returns `BJ_ERR_INVALID_ARGUMENT`. Pull their
+  output/error bytes normally.
+- Keep the program handle alive while the session is used. If the program is
+  freed, every session operation except `bj_session_free` returns
+  `BJ_ERR_INVALID_HANDLE` (pulls and `bj_session_exit_code` return the
+  negative status, and `bj_session_done` returns `0`). `bj_session_free` still
+  frees the session handle and returns `BJ_OK`.
+- `bj_session_feed` appends input bytes (`eof` is `0` or `1`) and processes
+  complete jq logical chunks/documents until more input is needed, the session
+  is done, or a bounded output budget is reached. Chunking matches jq's line
+  input: up to the first newline or 4091 bytes. A short value without a
+  trailing newline is therefore completed by feeding a newline or by setting
+  non-zero `eof` (an empty feed with `eof = 1` is allowed). Feeding after an
+  EOF feed or after `done` returns `BJ_ERR_INVALID_ARGUMENT` and is a no-op.
+- `bj_session_pull_out` drains pending stdout first, then drives processing
+  while stdout is empty and the session is not done. It copies up to
