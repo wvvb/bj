@@ -201,3 +201,43 @@ priv fn ft_parse_spans_fresh(data: [u8], spans: Vec<FrameSpan>) -> ParseSummary 
     let i: u64 = 0
     let running = true
     while i < spans.len() && running {
+        let s = spans[i]
+        let guard: u64 = if s.start > 0u64 && data[s.start] == 0xEF { 1u64 } else { 0u64 }
+        let h = bj.value.Heap.new()
+        let p = bj.json.Parser.new()
+        if guard == 1u64 {
+            p.feed(b" ")
+        }
+        p.feed(data[s.start..s.end])
+        p.finish()
+        let inner = true
+        while inner && running {
+            match p.next(mut h) {
+                .Value(v) => {
+                    ft_dump_into(mut h, v, mut values)?
+                    values.push_byte('\n')
+                }
+                .Error(e) => {
+                    let fc = ft_prefix_line_col(data, s.start)
+                    let pl = fc.0
+                    let pc = fc.1
+                    let rel_line = e.line
+                    let rel_col = if e.line == 1u64 { e.column - guard } else { e.column }
+                    let adj_line = pl + rel_line - 1u64
+                    let adj_col = if rel_line == 1u64 { pc + rel_col } else { rel_col }
+                    let adj_off = s.start + (e.offset - guard)
+                    error = .Some(ft_error_key(e, adj_line, adj_col, adj_off))
+                    running = false
+                }
+                .NeedMore => {
+                    error = .Some("NEEDMORE_AFTER_FINISH")
+                    running = false
+                }
+                .Eof => inner = false,
+            }
+        }
+        i += 1
+    }
+    ParseSummary { values: values, error: error }
+}
+
