@@ -950,3 +950,45 @@ static void test_multidoc_and_parse_errors(void) {
 
 static void test_runtime_errors_and_exit_status(void) {
     bj_eval_options compact = opts_with_flags(BJ_EVAL_COMPACT);
+
+    /* Every document fails: both diagnostics are reported, exit 5. */
+    bj_program_t boom = COMPILE_OK("error(\"boom\")", NULL);
+    {
+        const char *in = "1\n2\n";
+        int rc = eval_once(boom, in, strlen(in), &compact);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_INT(eval_info.out_len, 0);
+        const char *want =
+            "jq: error (at <stdin>:1): boom\n"
+            "jq: error (at <stdin>:2): boom\n";
+        CHECK_ERR_STR(want);
+        CHECK_INT(eval_info.exit_code, 5);
+        CHECK_INT(eval_info.had_runtime_error, 1);
+        CHECK_INT(eval_info.had_parse_error, 0);
+        CHECK_INT(eval_info.had_output_error, 0);
+        CHECK_INT(eval_info.halted, 0);
+    }
+    CHECK_INT(bj_program_free(boom), BJ_OK);
+
+    /* Runtime error stops the document but continues with the next one. */
+    bj_program_t cond = COMPILE_OK("if . == 1 then error(\"boom\") else . end", NULL);
+    {
+        const char *in = "1\n2\n";
+        int rc = eval_once(cond, in, strlen(in), &compact);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_OUT_STR("2\n");
+        const char *want = "jq: error (at <stdin>:1): boom\n";
+        CHECK_ERR_STR(want);
+        CHECK_INT(eval_info.exit_code, 0);
+        CHECK_INT(eval_info.had_runtime_error, 1);
+        CHECK_INT(eval_info.out_len, 2);
+        CHECK_INT(eval_info.err_len, strlen(want));
+    }
+    CHECK_INT(bj_program_free(cond), BJ_OK);
+
+    /* halt and halt_error variants. */
+    {
+        bj_program_t p = COMPILE_OK("halt", NULL);
+        const char *in = "null\n";
+        int rc = eval_once(p, in, strlen(in), &compact);
+        CHECK_INT(rc, BJ_OK);
