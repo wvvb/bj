@@ -2411,6 +2411,36 @@ priv fn fast_binop3_inline(
             .Greater => {
                 if std.f64.is_nan(x) { return .Some(bj.value.Val.False) }
                 if std.f64.is_nan(y) { return .Some(bj.value.Val.True) }
+                .Some(fast_bool_val(x > y))
+            }
+            .Greatereq => {
+                if std.f64.is_nan(x) { return .Some(bj.value.Val.False) }
+                if std.f64.is_nan(y) { return .Some(bj.value.Val.True) }
+                .Some(fast_bool_val(x >= y))
+            }
+            _ => .None,
+        },
+        (.Str(_), .Str(_)) => match id {
+            .Equal | .Notequal | .Less | .Lesseq | .Greater | .Greatereq => {
+                let ab = bj.value.string_bytes(heap, a0) ?? b""
+                let bb = bj.value.string_bytes(heap, a1) ?? b""
+                let o = std.bytes.cmp(ab, bb)
+                match id {
+                    .Equal => .Some(fast_bool_val(o == .Equal)),
+                    .Notequal => .Some(fast_bool_val(o != .Equal)),
+                    .Less => .Some(fast_bool_val(o == .Less)),
+                    .Lesseq => .Some(fast_bool_val(o != .Greater)),
+                    .Greater => .Some(fast_bool_val(o == .Greater)),
+                    .Greatereq => .Some(fast_bool_val(o != .Less)),
+                    _ => .None,
+                }
+            }
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
 @inline(always)
 priv fn fast_bool_val(b: bool) -> bj.value.Val {
     if b {
@@ -2473,6 +2503,13 @@ priv fn fast_builtin_result(
                 .Num(x) => return .Some(bj.value.Val.Num(-x)),
                 _ => {}
             }
+            .Tostring => match input {
+                .Str(_) => return .Some(input),
+                _ => {
+                    let s = bj.jq.ops.dump_compact(heap, input)
+                    return .Some(bj.value.string_from_str(mut heap, s))
+                }
+            }
             _ => {}
         }
         return .None
@@ -2492,12 +2529,30 @@ priv fn fast_builtin_result(
                     return .Some(fast_bool_val(present))
                 }
             }
+            .Delpaths => match bj.jq.vops.jv_delpaths(mut heap, input, a0) {
+                .Ok(v) => return .Some(v),
+                .Err(_) => {}
+            },
+            .Format => match a0 {
+                .Str(_) => {
+                    let fbuf = bj.jq.native_util.copy_string_bytes(heap, a0)
+                    match bj.jq.formats.format_value(mut heap, input, fbuf.view_of()) {
+                        .Ok(v) => return .Some(v),
+                        .Err(_) => {}
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
         return .None
     }
     if nargs == 3 {
         match id {
+            .Setpath => match bj.jq.vops.jv_setpath(mut heap, input, a0, a1) {
+                .Ok(v) => return .Some(v),
+                .Err(_) => {}
+            },
             .Plus => {
                 if bj.value.kind(a0) == .Null {
                     return .Some(a1)
@@ -2602,7 +2657,15 @@ priv fn try_fast_builtin(
     a0: bj.value.Val,
     a1: bj.value.Val,
 ) -> Option<Flow> needs { bj.ffi.decnumber.DecNumber } {
-    match fast_builtin_result(mut heap, id, nargs, input, a0, a1) {
+    let fres: Option<bj.value.Val> = if nargs == 3 {
+        match fast_binop3_inline(heap, id, a0, a1) {
+            .Some(v) => Option.Some(v),
+            .None => fast_builtin_result(mut heap, id, nargs, input, a0, a1),
+        }
+    } else {
+        fast_builtin_result(mut heap, id, nargs, input, a0, a1)
+    }
+    match fres {
         .Some(v) => {
             stack_push(mut st, v)
             .Some(Flow.Continue)
@@ -2632,6 +2695,14 @@ priv fn stack_top2_physical(st: VmState) -> bool {
         st.data_stack[n - 2].seq + 2 == st.phys_count
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn stack_peek(st: VmState) -> Option<bj.value.Val> {
+    if st.data_top == NONE32 || st.data_top.to_u64() >= st.data_stack.len() {
+        return .None
+    }
+    .Some(st.data_stack[st.data_top.to_u64()].val)
+}
 // ---------------------------------------------------------------------------
 // Lazy compacting GC (M4-GC-B)
 // ---------------------------------------------------------------------------
