@@ -2117,39 +2117,65 @@ priv fn seed_pinned_consts(mut st: VmState) {
             let cs = st.const_cache[slot]
             if cs.ready {
                 st.fast_state.seed_const(slot, cs.val)
-/// FastPlan or the canonical VM. Compiled data is only read.
+            }
+        }
+        i += 1
+    }
+}
+
+/// Begins a document in `st`. FastPlan documents reset canonical state only
+/// once after a canonical document and (with pinned constants) reuse
+/// FastState's materialized constant cache; canonical execution always starts
+/// from clean canonical state.
 pub fn VmState.start(mut st: VmState, compiled: CompiledProgram, input: bj.value.Val) {
-    reset_execution_state(mut st)
     st.gc_check_ticks = 0
     st.gc_trigger_bytes = st.gc_threshold_bytes
     if !st.const_pinned {
         st.const_cache.clear()
     }
-    st.fast_active = false
     st.fast_emitted = false
+    st.fast_done = false
     st.fast_input = input
-    // FastState caches document-heap constant handles; every new document
-    // must drop them (Heap.reset/reset_to may have invalidated the old heap).
-    st.fast_state.reset(input)
     if st.fast_enabled && !st.debug_trace && !compiled.fast_plan.is_none() {
+        // One reset after a canonical document keeps later fallback/status
+        // reads clean while amortizing to zero across fast-only documents.
+        if st.canonical_dirty {
+            reset_execution_state(mut st)
+        }
         st.fast_active = true
-        if st.const_pinned {
-            let n = st.pinned_const_slots.len()
-            let i: u64 = 0
-            while i < n {
-                let slot = st.pinned_const_slots[i]
-                if slot < st.const_cache.len() {
-                    let cs = st.const_cache[slot]
-                    if cs.ready {
-                        st.fast_state.seed_const(slot, cs.val)
-                    }
+        let keep_consts = st.const_pinned && st.fast_const_cache_valid
+        let single = match compiled.fast_plan.kind {
+            .Single { .. } => true,
+            _ => false,
+        }
+        if single {
+            // eval_single takes the input explicitly and reads no stream
+            // cursor, so a valid pinned cache needs no FastState reset.
+            if !keep_consts {
+                st.fast_state.reset(input)
+                st.fast_const_cache_valid = false
+                if st.const_pinned {
+                    seed_pinned_consts(mut st)
+                    st.fast_const_cache_valid = true
                 }
-                i += 1
+            }
+        } else if keep_consts {
+            st.fast_state.reset_keep_consts(input)
+        } else {
+            st.fast_state.reset(input)
+            st.fast_const_cache_valid = false
+            if st.const_pinned {
+                seed_pinned_consts(mut st)
+                st.fast_const_cache_valid = true
             }
         }
         return
     }
-    canonical_begin(compiled, mut st, input)
+    st.fast_active = false
+    // Canonical documents reset FastState; GC also invalidates it lazily.
+    st.fast_state.reset(input)
+    st.fast_const_cache_valid = false
+    canonical_prepare(compiled, mut st, input)
 }
 
 pub fn Vm.start(mut vm: Vm, input: bj.value.Val) {
@@ -2169,7 +2195,7 @@ priv fn trace_line(
     if is_bt {
         line.push("\t<backtracking>")
     } else {
-        let raw = cache_code(cp.cache, func, op_index)
+        let raw = cache_code(cp.cache, func, op_index) & FAST_OP_MASK
         match bj.jq.bytecode.code_op(raw) {
             .Some(op) => {
                 let info = bj.jq.ir.op_info(op)
@@ -2226,6 +2252,10 @@ priv fn fast_num_pair(
     a: bj.value.Val,
     b: bj.value.Val,
 ) -> Option<(f64, f64)> {
+    match (a, b) {
+        (.Num(x), .Num(y)) => return .Some((x, y)),
+        _ => {}
+    }
     match (bj.value.fast_num_f64(heap, a), bj.value.fast_num_f64(heap, b)) {
         (.Some(x), .Some(y)) => .Some((x, y)),
         _ => .None,
@@ -2234,11 +2264,16 @@ priv fn fast_num_pair(
 
 /// Exact `jv_cmp` ordering for non-deep values (matches `bj.value.cmp`,
 /// including the NaN-left/NaN-right quirk); `None` falls back to native.
+@inline(always)
 priv fn fast_order_values(
     heap: bj.value.Heap,
     a: bj.value.Val,
     b: bj.value.Val,
 ) -> Option<Ordering> {
+    match (a, b) {
+        (.Num(x), .Num(y)) => {
+            if std.f64.is_nan(x) {
+                return .Some(.Less)
     let ra = fast_rank_val(a)
     let rb = fast_rank_val(b)
     if ra != rb {
