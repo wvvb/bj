@@ -56,3 +56,22 @@ fn halt_and_halt_error() {
     let out = program.eval(b"1", &compact()).unwrap();
     assert!(out.halted);
     assert_eq!(out.exit_code, 7);
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"1\n");
+
+    let program = Program::compile("halt_error").unwrap();
+    let out = program.eval(b"1", &compact()).unwrap();
+    assert!(out.halted);
+    assert_eq!(out.exit_code, 5);
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"1\n");
+}
+
+#[test]
+fn exit_status_option() {
+    let program = Program::compile(".").unwrap();
+    let opts = EvalOptions::default().compact().exit_status();
+
+    assert_eq!(program.eval(b"1", &opts).unwrap().exit_code, 0);
+    assert_eq!(program.eval(b"true", &opts).unwrap().exit_code, 0);
+    assert_eq!(program.eval(b"false", &opts).unwrap().exit_code, 1);
