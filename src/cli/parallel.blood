@@ -1254,6 +1254,71 @@ priv fn poll_wait_event(
                 .Err(_) => (.Some(p), 3u8),
                 .Ok(_) => {
                     if stop.load(std.sync.Ordering.Relaxed) {
+                        return (.Some(p), 0u8)
+                    }
+                    let ready = false
+                    let i: u64 = 0
+                    while i < evs.len() {
+                        let ev = evs[i]
+                        if ev.token.raw == FD_TOKEN_RAW
+                            && (ev.readable || ev.hangup || ev.error) {
+                            ready = true
+                        }
+                        i += 1
+                    }
+                    if ready {
+                        return (.Some(p), 1u8)
+                    }
+                    match timeout_ns {
+                        .Some(_) => (.Some(p), 2u8),
+                        .None => (.Some(p), 4u8),
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub const FD_TOKEN_RAW: u64 = 1u64
+
+priv fn poll_wait_ready(
+    move poll_opt: Option<std.sys.Poller>,
+    stop: std.sync.Atomic<bool>,
+    zero_timeout: bool,
+) -> (Option<std.sys.Poller>, u8) needs { std.sys.Poll } {
+    let p = poll_opt
+    let timeout: Option<u64> = if zero_timeout { .Some(0u64) } else { .None }
+    let running = true
+    let status: u8 = 3u8
+    while running {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            return (p, 0u8)
+        }
+        let step = poll_wait_event(move p, stop, timeout)
+        p = step.0
+        status = step.1
+        if status != 4u8 {
+            running = false
+        }
+    }
+    (p, status)
+}
+
+priv fn poll_close_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    match (try std.sys.Poll.close(mut p)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn close_framer_poll(move poll_opt: Option<std.sys.Poller>) needs { std.sys.Poll } {
+    match move poll_opt {
+        .None => {}
+        .Some(p) => {
+            poll_close_quiet(mut p)
+        }
+    }
+}
 priv fn framer_main(
     path: str,
     move work_sink: std.sync.Sink<WorkBatch>,
