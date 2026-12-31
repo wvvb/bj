@@ -550,3 +550,22 @@ test "vm faststart pinned reuse toggles fallbacks and side effects" {
         assert c.is_ok()
         let cp = CompiledProgram.new(move c.program)
         assert CompiledProgram.has_fast_plan(cp)
+        let st = VmState.new_for_worker()
+        let heap = bj.value.Heap.new()
+        let mark = VmState.pin_constants(mut st, cp, mut heap)
+        let pinned_len = bj.value.Heap.byte_len(heap)
+        let io = bj.jq.native.IoState.none()
+        let i: u64 = 0
+        while i < 4 {
+            let doc = vwt_doc_with_id(i)
+            let want = ""
+            std.text.push_u64(mut want, i)
+            if i % 2 == 0 {
+                VmState.set_fast_plan_enabled(mut st, cp, true)
+                let input = vwt_parse(mut heap, doc)
+                VmState.start(mut st, cp, input)
+                assert VmState.fast_plan_active(st)
+                assert vwt_drain_current(cp, mut st, mut heap, mut io) == want
+                assert !VmState.fast_plan_active(st)
+                // One extra step past Done stays Done on the clean state.
+                match exec_next(cp, mut st, mut heap, mut io) {
