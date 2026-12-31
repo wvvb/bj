@@ -159,3 +159,36 @@ test "parallel direct runner Done and giant single-doc fallback" {
         assert std.sys.Stdio.Capture.stdout_text()? == "1\n2\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
 
+        // Malformed BOM detected before any batch -> fallback with no output.
+        pt_write_bytes("/badbom.json", b"\xef\xbbx1\n")?
+        let cb = pt_compile(".")
+        assert cb.is_ok()
+        let cpb = bj.jq.vm.CompiledProgram.new(move cb.program)
+        std.sys.Stdio.Capture.clear_stdout()
+        let optsb = ParallelOptions { exit_status: false, debug_dump_disasm: false }
+        match run(move cpb, "/badbom.json", 4, cfg, optsb) {
+            .Done(_) => assert false,
+            .Fallback(cp_back) => assert bj.jq.vm.CompiledProgram.is_valid(cp_back),
+        }
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+
+        // >16 MiB single document -> framer single_doc_too_large -> fallback.
+        let big = std.bytes.Bytes.with_capacity(17000000)
+        big.push_byte('[')
+        let chunk = std.bytes.Bytes.with_capacity(2048)
+        let ci: u64 = 0
+        while ci < 1024 {
+            chunk.push_str("1,")
+            ci += 1
+        }
+        let bi: u64 = 0
+        while bi < 8200 {
+            big.push_bytes(chunk.view_of())
+            bi += 1
+        }
+        big.push_str("1]")
+        pt_write_bytes("/big.json", std.bytes.Bytes.into_vec(move big))?
+        let c2 = pt_compile(".")
+        assert c2.is_ok()
+        let cp2 = bj.jq.vm.CompiledProgram.new(move c2.program)
+        std.sys.Stdio.Capture.clear_stdout()
