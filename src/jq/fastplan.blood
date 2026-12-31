@@ -4781,43 +4781,54 @@ priv fn proj_add_node(mut st: ProjState, depth: u32) -> Option<u32> {
     if depth > st.plan.max_schema_depth {
         st.plan.max_schema_depth = depth
     }
-    opt: bool,
-    pred: u32,
-) -> Out needs { bj.ffi.decnumber.DecNumber } {
-    let container = s.input
-    let ck = bj.value.kind(container)
-    if ck != .Array && ck != .Object {
-        if opt {
-            return .One(bj.value.num(0.0))
-        }
-        return .Err(cannot_iterate_val(mut heap, container))
-    }
-    let count: u64 = 0
-    let idx: u64 = 0
-    let looping = true
-    while looping {
-        let len = container_len(heap, container, ck)
-        if idx >= len {
-            looping = false
-        } else {
-            let elem = container_value(heap, container, ck, idx)
-            idx += 1
-            let pout = eval_expr(plan, mut s, mut heap, consts, pred, elem)
-            match pout {
-                .Fallback => return .Fallback,
-                .Err(x) => return .Err(x),
-                .Zero => {}
-                .One(pv) => {
-                    if bj.value.is_truthy(pv) {
-                        count += 1
-                    }
-                }
-            }
-        }
-    }
-    .One(bj.value.num(count.to_f64()))
+    .Some((st.plan.nodes.len() - 1).to_u32())
 }
 
+priv fn proj_add_edge(
+    mut st: ProjState,
+    node_id: u32,
+    name: str,
+    slot: u64,
+    opt: bool,
+) -> Option<u32> {
+    if opt {
+        st.plan.optional_fields = true
+    }
+    if st.plan.edge_for_key(node_id, name) is .Some(ki) {
+        return .Some(ki)
+    }
+    let ni = node_id.to_u64()
+    if ni >= st.plan.nodes.len() {
+        proj_fail(mut st, .UnsupportedExpr)
+        return .None
+    }
+    let len = st.plan.nodes[ni].key_len.to_u64()
+    if len >= bj.json.project.PROJ_MAX_KEYS_PER_NODE {
+        proj_fail(mut st, .TooManyKeys)
+        return .None
+    }
+    let first = st.plan.nodes[ni].key_first.to_u64()
+    let gi = first + len
+    st.plan.key_names[gi] = name.clone()
+    st.plan.key_slots[gi] = slot
+    st.plan.key_children[gi] = bj.json.project.PROJ_KEY_UNRESOLVED
+    st.plan.nodes[ni].key_len = (len + 1).to_u32()
+    st.plan.total_keys += 1
+    .Some(gi.to_u32())
+}
+
+priv fn proj_mark_full(mut st: ProjState, key_idx: u32) -> bool {
+    let ki = key_idx.to_u64()
+    if ki >= st.plan.key_children.len() {
+        proj_fail(mut st, .UnsupportedExpr)
+        return false
+    }
+    st.plan.key_children[ki] = -1
+    true
+}
+
+priv fn proj_ref_obj(
+    mut st: ProjState,
 priv fn eval_reduce_each(
     plan: FastPlan,
     mut s: FastState,
