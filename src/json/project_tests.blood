@@ -216,3 +216,75 @@ priv fn pjt_check_emit(
 priv fn pjt_check_materialize(
     plan: bj.jq.fastplan.FastPlan,
     consts: bj.jq.ops.ConstPool,
+    doc: [u8],
+    require_value: bool,
+) -> bool needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let proj = plan.projection(consts)
+    assert proj.is_eligible()
+
+    let hc = bj.value.Heap.new()
+    let parsed = pjt_parse_ok(mut hc, doc)
+    if parsed is .Some(cv) {
+        let canon = pjt_eval_all(plan, consts, cv, mut hc)
+        // fresh heap for the projected scan + eval
+        let hs = bj.value.Heap.new()
+        let mark = bj.value.Heap.mark(hs)
+        let out = materialize(proj, doc, 0, mut hs)
+        match out {
+            .Value { consumed, value } => {
+                assert consumed <= doc.len()
+                let proj_out = pjt_eval_all(plan, consts, value, mut hs)
+                assert proj_out == canon
+                assert pjt_parse_tag(doc).len() > 0
+                return true
+            }
+            .NeedMore => {
+                assert !require_value
+                assert hs.byte_len() >= 0
+                return false
+            }
+            .Fallback => {
+                assert !require_value
+                let after = hs.byte_len()
+                bj.value.Heap.reset_to(mut hs, mark)
+                assert hs.byte_len() == 0
+                assert after >= 0
+                return false
+            }
+            .Emitted { .. } => {
+                assert false
+                return false
+            }
+        }
+    }
+    // Canonical parse failed: scanner may not materialize.
+    let hs = bj.value.Heap.new()
+    let res = materialize(proj, doc, 0, mut hs)
+    match res {
+        .Value { .. } => assert false,
+        _ => {}
+    }
+    assert !require_value
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1A tests
+// ---------------------------------------------------------------------------
+
+test "tier1a direct emit scalars and chains" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = EmitOptions.new()
+        pjt_check_emit(".a", b"{\"a\":1}", c, true)
+        pjt_check_emit(".a", b"{\"a\":\"x\"}", c, true)
+        pjt_check_emit(".a", b"{\"a\":true}", c, true)
+        pjt_check_emit(".a", b"{\"a\":false}", c, true)
+        pjt_check_emit(".a", b"{\"a\":null}", c, true)
+        pjt_check_emit(".a", b"{}", c, true)
+        pjt_check_emit(".a", b"{\"b\":1}", c, true)
+        pjt_check_emit(".a", b"  {\"b\":1}\n", c, false)
+        pjt_check_emit(".a", b"{\"a\":-0}", c, true)
+        pjt_check_emit(".a", b"{\"a\":0.000001}", c, true)
+        pjt_check_emit(".a", b"{\"a\":123.4500}", c, true)
+        pjt_check_emit(".a", b"{\"a\":1234567890123456789012345}", c, true)
+        pjt_check_emit(".a", b"{\"a\":1,\"a\":2}", c, true)
