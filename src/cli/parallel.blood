@@ -3823,6 +3823,46 @@ priv fn plan_stripes(
     if invalid {
         let sc = bounds.len() - 1u64
         return StripePlan {
+            bounds: bounds,
+            stripe_count: sc,
+            planned_fallback: true,
+            status: STRIPE_PLAN_OK,
+        }
+    }
+    if prev < size {
+        bounds.push(size)
+        prev = size
+    }
+    let sc = bounds.len() - 1u64
+    StripePlan {
+        bounds: bounds,
+        stripe_count: sc,
+        planned_fallback: false,
+        status: STRIPE_PLAN_OK,
+    }
+}
+
+/// Probes fixed candidate boundaries `k_lo..k_end` on one private read-only
+/// descriptor. Candidate values: 0 = search window exhausted without a
+/// newline before EOF, `u64.MAX` = open/read error, size = EOF without a
+/// newline (also a valid final boundary), otherwise the byte after the first
+/// newline in `[k*stripe_bytes, min(size, k*stripe_bytes+max_search))`.
+priv fn probe_stripe_chunk(
+    path: str,
+    size: u64,
+    stripe_bytes: u64,
+    max_search: u64,
+    k_lo: u64,
+    k_end: u64,
+) -> Vec<u64> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<u64>(k_end - k_lo)
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            let i = k_lo
+            while i < k_end {
+                out.push(u64.MAX)
+                i += 1u64
     }
 }
 
