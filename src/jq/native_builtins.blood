@@ -1,0 +1,232 @@
+/// jq native builtin dispatch: predicates, halt/input, format, strings,
+/// sorting and runtime/IO attributes (namespace `bj.jq.native`).
+namespace bj.jq.native
+
+/// Dispatches predicates, halt/input, format, string, sorting and
+/// runtime/IO attribute builtins for `call_core`.
+priv fn dispatch_builtins(
+    mut h: bj.value.Heap,
+    id: bj.jq.builtins.NativeBuiltin,
+    input: bj.value.Val,
+    a0: bj.value.Val,
+    ctx: NativeCtx,
+    io: IoState,
+) -> NativeOutcome needs { bj.ffi.decnumber.DecNumber } {
+    match id {
+        .Infinite => out_value(bj.value.Val.Num(std.f64.INFINITY)),
+        .Nan => out_value(bj.value.Val.Num(std.f64.NAN)),
+        .Isinfinite => {
+            if bj.value.kind(input) != .Number {
+                out_value(bj.value.Val.False)
+            } else {
+                let x = match input {
+                    .Num(v) => v,
+                    .Dec(_) => match (try bj.value.num_to_f64(h, input)) {
+                        .Ok(v) => v,
+                        .Err(_) => 0.0,
+                    },
+                    _ => 0.0,
+                }
+                out_value(bj.value.bool_val(std.f64.is_infinite(x)))
+            }
+        }
+        .Isnan => {
+            if bj.value.kind(input) != .Number {
+                out_value(bj.value.Val.False)
+            } else {
+                let x = match input {
+                    .Num(v) => v,
+                    .Dec(_) => match (try bj.value.num_to_f64(h, input)) {
+                        .Ok(v) => v,
+                        .Err(_) => 0.0,
+                    },
+                    _ => 0.0,
+                }
+                out_value(bj.value.bool_val(std.f64.is_nan(x)))
+            }
+        }
+        .Isnormal => {
+            if bj.value.kind(input) != .Number {
+                out_value(bj.value.Val.False)
+            } else {
+                let x = match input {
+                    .Num(v) => v,
+                    .Dec(_) => match (try bj.value.num_to_f64(h, input)) {
+                        .Ok(v) => v,
+                        .Err(_) => 0.0,
+                    },
+                    _ => 0.0,
+                }
+                let ax = if x < 0.0 { -x } else { x }
+                let normal = std.f64.is_finite(x) && x != 0.0 && ax >= 2.2250738585072014e-308
+                out_value(bj.value.bool_val(normal))
+            }
+        }
+        .HaveDecnum | .HaveLiteralNumbers => out_value(bj.value.Val.True),
+        .Halt => NativeOutcome {
+            result: .Halt {
+                code: bj.value.Val.Null,
+                has_code: false,
+                msg: bj.value.Val.Null,
+                has_msg: false,
+            },
+            path_update: .None,
+        },
+        .HaltError => {
+            if bj.value.kind(a0) != .Number {
+                type_error_out(mut h, input, "halt_error/1: number required")
+            } else {
+                NativeOutcome {
+                    result: .Halt {
+                        code: a0,
+                        has_code: true,
+                        msg: input,
+                        has_msg: true,
+                    },
+                    path_update: .None,
+                }
+            }
+        }
+        .Input => {
+            if ctx.input_available {
+                out_error_str(mut h, "input callback not implemented")
+            } else {
+                out_error_str(mut h, "break")
+            }
+        }
+        .Debug | .Stderr => out_value(input),
+        .Format => {
+            if bj.value.kind(a0) != .String {
+                type_error_out(mut h, a0, "is not a valid format")
+            } else {
+                let fbuf = bj.jq.native_util.copy_string_bytes(h, a0)
+                match bj.jq.formats.format_value(mut h, input, fbuf.view_of()) {
+                    .Ok(v) => out_value(v),
+                    .Err(e) => out_error_str(mut h, e),
+                }
+            }
+        }
+        .Startswith => match bj.jq.strings.startswith(mut h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Endswith => match bj.jq.strings.endswith(mut h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Split => match bj.jq.strings.split(mut h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Explode => match bj.jq.strings.explode(mut h, input) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Implode => match bj.jq.strings.implode(mut h, input) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Strindices => match bj.jq.strings.strindices(mut h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Trim => match bj.jq.strings.trim(mut h, input, 0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Ltrim => match bj.jq.strings.trim(mut h, input, 1) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Rtrim => match bj.jq.strings.trim(mut h, input, 2) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Sort => match bj.jq.sortlib.sort(mut h, input) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .SortByImpl => match bj.jq.sortlib.sort_by_impl(mut h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .GroupByImpl => match bj.jq.sortlib.group_by_impl(mut h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Unique => match bj.jq.sortlib.unique(mut h, input) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .UniqueByImpl => match bj.jq.sortlib.unique_by_impl(mut h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Bsearch => match bj.jq.sortlib.bsearch(h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Min => match bj.jq.sortlib.min_array(h, input) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Max => match bj.jq.sortlib.max_array(h, input) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .MinByImpl => match bj.jq.sortlib.min_by_impl(h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .MaxByImpl => match bj.jq.sortlib.max_by_impl(h, input, a0) {
+            .Ok(v) => out_value(v),
+            .Err(e) => out_error_str(mut h, e),
+        },
+        .Env => {
+            if io.has_env {
+                out_value(env_object_entries(mut h, io.env_entries.view_of()))
+            } else {
+                out_error_str(mut h, "env is not available in worker context")
+            }
+        }
+        .GetSearchList => {
+            let ob = bj.value.ArrayBuilder.new()
+            let i: u64 = 0
+            while i < io.search_list.len() {
+                let s = io.search_list.get_cloned(i) ?? ""
+                bj.value.ArrayBuilder.push(mut ob, bj.value.string_from_str(mut h, s))
+                i += 1
+            }
+            out_value(bj.value.array_finish(mut h, ob))
+        }
+        .GetProgOrigin => {
+            if io.has_prog_origin {
+                out_value(bj.value.string_from_str(mut h, io.prog_origin))
+            } else {
+                NativeOutcome { result: .Empty, path_update: .None }
+            }
+        }
+        .GetJqOrigin => {
+            if io.has_jq_origin {
+                out_value(bj.value.string_from_str(mut h, io.jq_origin))
+            } else {
+                NativeOutcome { result: .Empty, path_update: .None }
+            }
+        }
+        .InputFilename => {
+            if io.has_input_filename {
+                out_value(bj.value.string_from_str(mut h, io.input_filename))
+            } else {
+                out_value(bj.value.Val.Null)
+            }
+        }
+        .InputLineNumber => {
+            if io.has_input_line_number {
+                out_value(bj.value.num(io.input_line_number.to_f64()))
+            } else {
+                out_error_str(mut h, "Unknown input line number")
+            }
+        }
+        _ => out_error_str(mut h, "internal error: unexpected builtin dispatch"),
+    }
+}
