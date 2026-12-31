@@ -4451,17 +4451,72 @@ priv fn eval_keyed(
         let ko = eval_expr(plan, mut s, mut heap, consts, key_expr, elem)
         match ko {
             .Fallback => return .Fallback,
-                    match bj.jq.vops.jv_get(mut heap, bv, kv) {
-                        .Ok(v) => .One(v),
-                        .Err(msg) => {
-                            if opt {
-                                .Zero
-                            } else {
-                                error_from_str(mut heap, msg)
-                            }
-                        }
-                    }
+            .Err(x) => return .Err(x),
+            .Zero => return .Fallback,
+            .One(kv) => {
+                let kk = bj.value.kind(kv)
+                if kk == .Array || kk == .Object {
+                    all_scalar = false
                 }
+                raw_keys.push(kv)
+            }
+        }
+        i += 1
+    }
+    if ck == .Array && all_scalar {
+        // Scalar keys compare identically to jq's one-element `[f]` wrappers
+        // without allocating an array per element.
+        let ks = raw_keys.view_of()
+        match kind {
+            .SortBy => match bj.jq.sortlib.sort_by_scalar_keys(mut heap, container, ks) {
+                .Ok(v) => return .One(v),
+                .Err(msg) => return error_from_str(mut heap, msg),
+            },
+            .GroupBy => match bj.jq.sortlib.group_by_scalar_keys(mut heap, container, ks) {
+                .Ok(v) => return .One(v),
+                .Err(msg) => return error_from_str(mut heap, msg),
+            },
+            .UniqueBy => match bj.jq.sortlib.unique_by_scalar_keys(mut heap, container, ks) {
+                .Ok(v) => return .One(v),
+                .Err(msg) => return error_from_str(mut heap, msg),
+            },
+            .MinBy => match bj.jq.sortlib.min_by_scalar_keys(mut heap, container, ks) {
+                .Ok(v) => return .One(v),
+                .Err(msg) => return error_from_str(mut heap, msg),
+            },
+            .MaxBy => match bj.jq.sortlib.max_by_scalar_keys(mut heap, container, ks) {
+                .Ok(v) => return .One(v),
+                .Err(msg) => return error_from_str(mut heap, msg),
+            },
+        }
+    }
+    // Composite key: wrap every key as `[kv]` to preserve jq's nested
+    // comparison depth/error semantics.
+    let keys_ob = bj.value.ArrayBuilder.new()
+    let wi: u64 = 0
+    while wi < raw_keys.len() {
+        let kv = raw_keys.get_cloned(wi) ?? bj.value.Val.Null
+        let one = bj.value.ArrayBuilder.new()
+        bj.value.ArrayBuilder.push(mut one, kv)
+        let pair_val = bj.value.array_finish(mut heap, one)
+        bj.value.ArrayBuilder.push(mut keys_ob, pair_val)
+        wi += 1
+    }
+    let keys = bj.value.array_finish(mut heap, keys_ob)
+    match kind {
+        .SortBy => match bj.jq.sortlib.sort_by_impl(mut heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .GroupBy => match bj.jq.sortlib.group_by_impl(mut heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .UniqueBy => match bj.jq.sortlib.unique_by_impl(mut heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .MinBy => match bj.jq.sortlib.min_by_impl(heap, container, keys) {
             }
         }
         .FieldIdx { base, idx, opt } => {
