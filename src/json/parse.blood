@@ -1280,6 +1280,7 @@ priv fn reset_runtime(mut p: Parser) {
     p.arr_starts.clear()
     p.obj_stage.clear()
     p.obj_stage_lens.clear()
+    p.obj_starts.clear()
     let oi: u64 = 0
     while oi < p.obj_builders.len() {
         let b = p.obj_builders.get_cloned(oi) ?? bj.value.ObjectBuilder.new()
@@ -1299,6 +1300,11 @@ priv fn reset_runtime(mut p: Parser) {
     p.out_path.clear()
     p.out_val = bj.value.Val.Null
     p.waiting_rs = false
+    p.fast_active = false
+    p.fast_depth = 0
+    p.fast_need_key = false
+    p.fast_pending = false
+    p.fast_pending_val = bj.value.Val.Null
 }
 
 /// Mirrors `parse_check_done`/`stream_check_done`: removes one completed value
@@ -1728,6 +1734,9 @@ priv fn eof_step(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { bj
 
 @inline
 priv fn is_json_ws(ch: u8) -> bool {
+    if ch > 0x20 {
+        return false
+    }
     ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
 }
 
@@ -1736,6 +1745,62 @@ priv fn is_json_struct(ch: u8) -> bool {
     ch == '[' || ch == ']' || ch == '{' || ch == '}' || ch == ':' || ch == ','
 }
 
+@inline
+priv fn is_json_token_term(ch: u8) -> bool {
+    is_json_ws(ch) || ch == '"' || is_json_struct(ch)
+}
+
+@inline
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@derive(Copy)
+priv struct FastTok {
+    val: bj.value.Val,
+    end: u64, // 0 means not a fast token (successful tokens always advance)
+}
+
+/// Parses strict true/false/null and canonical plain fast integers/decimals
+/// directly from `data[start..end]`, returning the token end position (at the
+/// delimiter or slice end). Only the jq number subset that maps to
+/// `num_fast_int` / Clinger-exact `num_fast_dec` is accepted; anything else
+/// (exponents, leading zeros, >15/17 digits, NaN/Infinity, malformed tokens,
+/// NUL quirks) returns `ok = false` so the canonical literal path handles it.
+@overflow(wrap)
+@inline(always)
+priv fn fast_parse_number(mut h: bj.value.Heap, data: [u8], start: u64, end: u64) -> FastTok {
+    if start >= end {
+        return FastTok { val: bj.value.Val.Null, end: 0 }
+    }
+    let first = data[start]
+    if first != '-' && !is_digit_byte(first) {
+        return FastTok { val: bj.value.Val.Null, end: 0 }
+    }
+    let i = start
+    let neg = false
+    if data[i] == '-' {
+        neg = true
+        i += 1
+        if i >= end {
+            return FastTok { val: bj.value.Val.Null, end: 0 }
+        }
+    }
+    let int_zero = false
+    let int_digits: u64 = 0
+    let mag: u64 = 0
+    if data[i] == '0' {
+        int_zero = true
+        int_digits = 1
+        i += 1
+        if i < end && is_digit_byte(data[i]) {
+            return FastTok { val: bj.value.Val.Null, end: 0 }
+        }
+    } else if data[i] >= '1' && data[i] <= '9' {
+        while i < end && is_digit_byte(data[i]) {
+            if int_digits >= 17 {
+                return FastTok { val: bj.value.Val.Null, end: 0 }
+            }
 @derive(Copy)
 priv struct StrStop {
     stop: u64,
