@@ -546,3 +546,39 @@ priv fn LineCache.runtime_line(
     if has_nl {
         lines_before + 1
     } else {
+        lines_before
+    }
+}
+
+priv fn adjust_parse_error(
+    move e: bj.json.ParseError,
+    batch: WorkBatch,
+    guard: u64,
+) -> bj.json.ParseError {
+    let rel_line = e.line
+    let rel_col = e.column
+    if rel_line == 1 && guard > 0 {
+        rel_col = if rel_col >= guard { rel_col - guard } else { 0 }
+    }
+    let adj_line = batch.base_line + rel_line - 1
+    let adj_col = if rel_line == 1 {
+        batch.base_col + rel_col
+    } else {
+        rel_col
+    }
+    bj.json.ParseError {
+        message: e.message,
+        line: adj_line,
+        column: adj_col,
+        offset: batch.start_abs + e.offset,
+        at_eof: e.at_eof,
+        has_position: e.has_position,
+        resync: e.resync,
+    }
+}
+
+priv fn make_position(filename: str, line: u64) -> str {
+    let s = ""
+    s.push(filename)
+    s.push(":")
+    std.text.push_u64(mut s, line)
