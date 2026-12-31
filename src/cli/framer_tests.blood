@@ -1376,3 +1376,23 @@ priv fn sft_collect(cfg: SeqFramerConfig, data: [u8]) -> (Vec<SeqSpan>, SeqFrame
 test "seq framer RS batching, BOM and fallbacks" {
     let cfg = SeqFramerConfig { target_batch_bytes: 4u64, max_single_record_bytes: 64u64 }
     let (spans, fl) = sft_collect(cfg, b"\x1e1 \x1e2 ")
+    assert !fl.empty
+    assert !fl.fallback
+    assert spans.len() == 2
+    assert spans[0] == SeqSpan { start: 0, end: 3, seq_terminated_by_rs: true }
+    assert spans[1] == SeqSpan { start: 3, end: 6, seq_terminated_by_rs: false }
+    // Every non-final span ends immediately before a real RS kept at the
+    // start of the next span.
+    let data = b"\x1e1 \x1e2 "
+    assert data[spans[0].end] == 0x1E
+    assert spans[1].start == spans[0].end
+
+    let (es, efl) = sft_collect(cfg, b"")
+    assert es.len() == 0
+    assert efl.empty
+    assert !efl.fallback
+
+    let big_cfg = SeqFramerConfig { target_batch_bytes: 100u64, max_single_record_bytes: 64u64 }
+    let (bs, bfl) = sft_collect(big_cfg, b"\xef\xbb\xbf\x1e1 ")
+    assert !bfl.fallback
+    assert bs.len() == 1
