@@ -2436,18 +2436,68 @@ priv fn subst_expr(
             }
             let nt = match subst_expr(p, mut b, then, repl) {
                 .Some(x) => x,
-                match key {
-                    .Raw(slot) => {
-                        let kv = match p.consts.const_val(slot) { .Some(v) => v, .None => return .None }
-                        if bj.value.kind(kv) == .String {
-                            let id = b_add(mut b, .FieldStr { base: base_id, slot: slot, opt: false }, base_opt)
-                            stack.push(.E(id))
-                        } else {
-                            let cid = b_add(mut b, .Const { slot: slot }, false)
-                            let id = b_add(mut b, .FieldIdx { base: base_id, idx: cid, opt: false }, base_opt)
-                            stack.push(.E(id))
-                        }
-                    }
+                .None => return .None,
+            }
+            let na = match subst_expr(p, mut b, alt, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if nc == cond && nt == then && na == alt {
+                return .Some(id)
+            }
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .IfElse { cond: nc, then: nt, alt: na }, no))
+        }
+        .Select { pred, base } => {
+            // The predicate is evaluated against the base result, so only the
+            // base sees the outer input being substituted.
+            let nb = match subst_expr(p, mut b, base, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if nb == base {
+                return .Some(id)
+            }
+            .Some(b_add(mut b, .Select { pred, base: nb }, true))
+        }
+    }
+}
+
+/// Scans a straight-line expression region starting with one input token.
+/// When `allow_each` is true, a single EACH/EACH_OPT may appear, acting as a
+/// generator binding: the element becomes the canonical Identity token while
+/// constants/wrappers lifted before EACH remain on the symbolic stack.
+priv fn scan_range(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    mut b: Build,
+    start: u64,
+    end: u64,
+    opts: ScanOpts,
+) -> Option<ScanOut> {
+    let clen = code_len(p, fid)
+    if end > clen || start > end {
+        return .None
+    }
+    let stack = Vec.new<Tok>()
+    stack.push(.E(0))
+    let each_seen = false
+    let each_opt = false
+    let x_seen = false
+    let pc = start
+    while pc < end {
+        let raw = code_at(p, fid, pc)
+        let op = match bj.jq.bytecode.code_op(raw) {
+            .Some(o) => o,
+            .None => return .None,
+        }
+        match op {
+            .Top => {
+                pc += 1
+            }
+            .Dup => {
+                let cl = collector_layout(p, fid, pc)
+                match cl {
                     .E(kid) => {
                         if b_opt(b, kid) {
                             return .None
