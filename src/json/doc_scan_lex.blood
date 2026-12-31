@@ -1,0 +1,227 @@
+/// Byte-level lexical scanners for jq 1.8.2 JSON acceptance.
+namespace bj.json.docscan
+
+@inline
+pub fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline
+pub fn is_struct(b: u8) -> bool {
+    b == '[' || b == ']' || b == '{' || b == '}' || b == ':' || b == ','
+}
+
+@inline
+fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_i32()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a' + 10).to_i32()
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A' + 10).to_i32()
+    } else {
+        -1
+    }
+}
+
+/// Small capped decoded-key comparison buffer. Decoded linear bytes are
+/// sanitized with jq's UTF-8 rules only when the candidate length is not
+/// already larger than the expected key.
+pub struct KeyCmp {
+    has: bool,
+    exp: str,
+    raw: Vec<u8>,
+    san: Vec<u8>,
+    overflow: bool,
+    cap: u64,
+}
+
+pub fn KeyCmp.new() -> KeyCmp {
+    KeyCmp {
+        has: false,
+        exp: "",
+        raw: Vec.new<u8>(),
+        san: Vec.new<u8>(),
+        overflow: false,
+        cap: 0,
+    }
+}
+
+pub fn KeyCmp.reset(mut k: KeyCmp, expected: Option<str>) {
+    k.raw.clear()
+    k.san.clear()
+    k.overflow = false
+    k.cap = 0
+    match expected {
+        .Some(s) => {
+            k.has = true
+            k.exp = s.clone()
+            // Invalid UTF-8 sanitization can expand raw bytes or collapse a
+            // 4-byte invalid sequence to 3, so allow a modest raw overread.
+            k.cap = k.exp.len() + k.exp.len() / 3u64 + 8u64
+        }
+        .None => {
+            k.has = false
+            k.exp = ""
+        }
+    }
+}
+
+@inline
+pub fn KeyCmp.push_byte(mut k: KeyCmp, b: u8) {
+    if !k.has || k.overflow {
+        return
+    }
+    if k.raw.len() >= k.exp.len() {
+        k.overflow = true
+        return
+    }
+    k.raw.push(b)
+}
+
+pub fn KeyCmp.matched(mut k: KeyCmp) -> bool {
+    if !k.has || k.overflow {
+        return false
+    }
+    k.san.clear()
+    bj.value.utf8.sanitize_into(k.raw.view_of(), mut k.san)
+    let n = k.san.len()
+    if n != k.exp.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if k.san[i] != k.exp.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn push_cp(mut k: KeyCmp, cp: u32) {
+    if cp <= 0x7F {
+        k.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        k.push_byte((0xC0 | ((cp >> 6) & 0x1F)).to_u8())
+        k.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        k.push_byte((0xE0 | ((cp >> 12) & 0x0F)).to_u8())
+        k.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        k.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        k.push_byte((0xF0 | ((cp >> 18) & 0x07)).to_u8())
+        k.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        k.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        k.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+fn read_hex4(mut rm: bj.cli.readmap.ReadMap) -> i32 needs { std.sys.Fs } {
+    let v: i32 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let b = match rm.peek() {
+            .Some(x) => x,
+            .None => return -1,
+        }
+        rm.advance()
+        let h = hex_val(b)
+        if h < 0 {
+            return -1
+        }
+        v = (v << 4) | h
+        i += 1
+    }
+    v
+}
+
+/// Consumes one JSON string starting at `"` and records whether its decoded
+/// jq-sanitized bytes equal the expected key (when one was provided).
+pub fn scan_string(
+    mut rm: bj.cli.readmap.ReadMap,
+    mut key: KeyCmp,
+) -> bool needs { std.sys.Fs } {
+    let open = match rm.peek() {
+        .Some(b) => b,
+        .None => return false,
+    }
+    if open != '"' {
+        return false
+    }
+    rm.advance()
+    let running = true
+    while running {
+        let b = match rm.peek() {
+            .Some(x) => x,
+            .None => return false,
+        }
+        rm.advance()
+        if b == '"' {
+            return true
+        }
+        if b < 0x20u8 {
+            return false
+        }
+        if b != '\\' {
+            key.push_byte(b)
+            continue
+        }
+        let e = match rm.peek() {
+            .Some(x) => x,
+            .None => return false,
+        }
+        rm.advance()
+        if e == '\\' || e == '"' || e == '/' {
+            key.push_byte(e)
+        } else if e == 'b' {
+            key.push_byte(0x08)
+        } else if e == 'f' {
+            key.push_byte(0x0C)
+        } else if e == 't' {
+            key.push_byte(0x09)
+        } else if e == 'n' {
+            key.push_byte(0x0A)
+        } else if e == 'r' {
+            key.push_byte(0x0D)
+        } else if e == 'u' {
+            let hv = read_hex4(mut rm)
+            if hv < 0 {
+                return false
+            }
+            let cp: u32 = hv.to_u32()
+            if cp >= 0xD800 && cp <= 0xDBFF {
+                let b1 = match rm.peek() {
+                    .Some(x) => x,
+                    .None => return false,
+                }
+                if b1 != '\\' {
+                    return false
+                }
+                rm.advance()
+                let b2 = match rm.peek() {
+                    .Some(x) => x,
+                    .None => return false,
+                }
+                if b2 != 'u' {
+                    return false
+                }
+                rm.advance()
+                let lo = read_hex4(mut rm)
+                if lo < 0xDC00 || lo > 0xDFFF {
+                    return false
+                }
+                let hi_bits = cp - 0xD800
+                let lo_bits = lo.to_u32() - 0xDC00
+                let full = 0x10000 + ((hi_bits << 10) | lo_bits)
+                push_cp(mut key, full)
+            } else {
+                push_cp(mut key, cp)
+            }
+        } else {
+            return false
+        }
+    }
+    false
+}
+

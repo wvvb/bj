@@ -1,0 +1,190 @@
+/// Linear streaming byte reader over one regular file using positional reads
+/// and a reusable chunk buffer. No borrowed slices escape the reader.
+namespace bj.cli.readmap
+
+const CHUNK_BYTES: u64 = 262144
+
+pub struct ReadMap {
+    fd: i32,
+    size: u64,
+    pos: u64,
+    buf: std.bytes.Bytes,
+    buf_start: u64,
+    buf_len: u64,
+    io_err: bool,
+    nl_count: u64,
+    last_nl: u64,
+}
+
+pub fn ReadMap.open(path: str) -> Option<ReadMap> needs { std.sys.Fs } {
+    let size = match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => {
+            if st.kind != .File {
+                return .None
+            }
+            st.len
+        }
+        .Err(_) => return .None,
+    }
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let raw = std.os.into_raw(move fd)
+    .Some(ReadMap {
+        fd: raw,
+        size: size,
+        pos: 0,
+        buf: std.bytes.Bytes.with_capacity(CHUNK_BYTES),
+        buf_start: 0,
+        buf_len: 0,
+        io_err: false,
+        nl_count: 0,
+        last_nl: u64.MAX,
+    })
+}
+
+pub fn ReadMap.close(mut rm: ReadMap) needs { std.sys.Fs } {
+    if rm.fd >= 0 {
+        let fd = std.os.from_raw(rm.fd)
+        std.sys.Fs.close_quiet(move fd)
+        rm.fd = -1
+    }
+}
+
+pub fn ReadMap.file_size(rm: ReadMap) -> u64 {
+    rm.size
+}
+
+pub fn ReadMap.pos(rm: ReadMap) -> u64 {
+    rm.pos
+}
+
+pub fn ReadMap.io_error(rm: ReadMap) -> bool {
+    rm.io_err
+}
+
+pub fn ReadMap.newlines(rm: ReadMap) -> u64 {
+    rm.nl_count
+}
+
+pub fn ReadMap.last_newline(rm: ReadMap) -> u64 {
+    rm.last_nl
+}
+
+pub fn ReadMap.seek(mut rm: ReadMap, pos: u64) {
+    rm.pos = if pos > rm.size { rm.size } else { pos }
+    rm.buf_len = 0
+    rm.buf_start = rm.pos
+}
+
+priv fn in_buffer(rm: ReadMap) -> bool {
+    rm.pos >= rm.buf_start && rm.pos < rm.buf_start + rm.buf_len
+}
+
+priv fn fill(mut rm: ReadMap) -> bool needs { std.sys.Fs } {
+    if rm.pos >= rm.size {
+        return false
+    }
+    if in_buffer(rm) {
+        return true
+    }
+    let rem = rm.size - rm.pos
+    let want = if rem < CHUNK_BYTES { rem } else { CHUNK_BYTES }
+    rm.buf.clear()
+    rm.buf.reserve(want)
+    let fd = std.os.from_raw(rm.fd)
+    let res = try std.sys.Fs.read_at(fd, rm.pos, want, mut rm.buf)
+    rm.fd = std.os.into_raw(move fd)
+    match res {
+        .Ok(n) => {
+            if n == 0 {
+                rm.io_err = true
+                rm.buf_len = 0
+                rm.buf_start = rm.pos
+                false
+            } else {
+                rm.buf_start = rm.pos
+                rm.buf_len = rm.buf.len()
+                if rm.buf_len == 0 {
+                    rm.buf_len = n
+                }
+                true
+            }
+        }
+        .Err(_) => {
+            rm.io_err = true
+            rm.buf_len = 0
+            rm.buf_start = rm.pos
+            false
+        }
+    }
+}
+
+/// Next unread byte without advancing, or None at EOF/error.
+pub fn ReadMap.peek(mut rm: ReadMap) -> Option<u8> needs { std.sys.Fs } {
+    if rm.pos >= rm.size {
+        return .None
+    }
+    if !in_buffer(rm) {
+        if !fill(mut rm) {
+            return .None
+        }
+    }
+    let off = rm.pos - rm.buf_start
+    if off >= rm.buf_len {
+        return .None
+    }
+    .Some(rm.buf.view_of()[off])
+}
+
+/// Consumes the current byte (after a successful peek). Tracks newline stats.
+pub fn ReadMap.advance(mut rm: ReadMap) {
+    if rm.pos >= rm.size {
+        return
+    }
+    if in_buffer(rm) {
+        let off = rm.pos - rm.buf_start
+        if rm.buf.view_of()[off] == '\n' {
+            rm.nl_count += 1
+            rm.last_nl = rm.pos
+        }
+    }
+    rm.pos += 1
+}
+
+/// Reads `[start, end)` into an empty caller-owned buffer via positional reads.
+pub fn ReadMap.read_span(
+    mut rm: ReadMap,
+    start: u64,
+    end: u64,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    out.clear()
+    if end < start || end > rm.size {
+        return false
+    }
+    let pos = start
+    while pos < end {
+        let rem = end - pos
+        let want = if rem < CHUNK_BYTES { rem } else { CHUNK_BYTES }
+        out.reserve(want)
+        let fd = std.os.from_raw(rm.fd)
+        let res = try std.sys.Fs.read_at(fd, pos, want, mut out)
+        rm.fd = std.os.into_raw(move fd)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    rm.io_err = true
+                    return false
+                }
+                pos += n
+            }
+            .Err(_) => {
+                rm.io_err = true
+                return false
+            }
+        }
+    }
+    true
+}

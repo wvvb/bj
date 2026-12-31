@@ -1,0 +1,273 @@
+/// Streaming single-document JSON validator and navigation locator.
+///
+/// Mirrors jq 1.8.2 normal-mode acceptance (BOM, jq number quirks including
+/// NUL truncation, escapes/surrogates, invalid UTF-8 bytes accepted and
+/// sanitized, duplicate keys, 10000-entry container+pending-key depth limit).
+/// Any syntax/limit/anomaly/IO problem returns a non-Ok result so the caller
+/// falls back to the canonical parser with byte-exact diagnostics and zero
+/// stdout. For a valid target array it records the array byte span, exact
+/// element count, and stride-spaced element checkpoints in O(depth+checkpoints)
+/// memory.
+namespace bj.json.docscan
+
+const PH_ARR_START: u8 = 0
+const PH_ARR_AFTER_VALUE: u8 = 1
+const PH_ARR_AFTER_COMMA: u8 = 2
+const PH_OBJ_START: u8 = 3
+const PH_OBJ_AFTER_KEY: u8 = 4
+const PH_OBJ_AFTER_COLON: u8 = 5
+const PH_OBJ_AFTER_VALUE: u8 = 6
+const PH_OBJ_AFTER_COMMA: u8 = 7
+
+@derive(Copy)
+priv struct Frame {
+    kind: u8, // 1 array, 2 object
+    phase: u8,
+    nav_level: u64,
+    key_match: bool,
+    is_target: bool,
+    elem_start: u64,
+    elem_active: bool,
+}
+
+priv struct DocScanner {
+    path: Vec<str>,
+    cfg: ScanConfig,
+    frames: Vec<Frame>,
+    key_entries: u64,
+    key_cmp: KeyCmp,
+    target_found: bool,
+    target_is_array: bool,
+    target_start: u64,
+    target_end: u64,
+    element_count: u64,
+    checkpoints: Vec<ScanCheckpoint>,
+    root_started: bool,
+    root_done: bool,
+    root_captured: bool,
+    root_last: u64,
+    root_nl_before: u64,
+    root_last_nl: u64,
+    first_nl_after: u64,
+    bad: bool,
+}
+
+priv fn new_scanner(path_keys: [str], cfg: ScanConfig) -> DocScanner {
+    let p = Vec.with_capacity<str>(path_keys.len())
+    let i: u64 = 0
+    while i < path_keys.len() {
+        p.push(path_keys[i].clone())
+        i += 1
+    }
+    DocScanner {
+        path: p,
+        cfg: cfg,
+        frames: Vec.new<Frame>(),
+        key_entries: 0,
+        key_cmp: KeyCmp.new(),
+        target_found: false,
+        target_is_array: false,
+        target_start: 0,
+        target_end: 0,
+        element_count: 0,
+        checkpoints: Vec.new<ScanCheckpoint>(),
+        root_started: false,
+        root_done: false,
+        root_captured: false,
+        root_last: 0,
+        root_nl_before: 0,
+        root_last_nl: NONE64,
+        first_nl_after: NONE64,
+        bad: false,
+    }
+}
+
+priv fn reset_target(mut s: DocScanner) {
+    s.target_found = false
+    s.target_is_array = false
+    s.target_start = 0
+    s.target_end = 0
+    s.element_count = 0
+    s.checkpoints.clear()
+}
+
+priv fn record_element(mut s: DocScanner, start: u64, end: u64) {
+    let idx = s.element_count
+    let stride = s.cfg.checkpoint_stride
+    if stride > 0 && (idx % stride) == 0 {
+        s.checkpoints.push(ScanCheckpoint { index: idx, start: start, end: end })
+    }
+    s.element_count = idx + 1
+}
+
+priv fn skip_ws(mut rm: bj.cli.readmap.ReadMap) needs { std.sys.Fs } {
+    let running = true
+    while running {
+        match rm.peek() {
+            .Some(b) => if is_ws(b) {
+                rm.advance()
+            } else {
+                running = false
+            },
+            .None => running = false,
+        }
+    }
+}
+
+@inline
+priv fn bad_value_start(b: u8) -> bool {
+    b == ']' || b == '}' || b == ',' || b == ':'
+}
+
+priv fn complete_atomic(mut s: DocScanner, end: u64) {
+    if s.frames.len() == 0 {
+        s.root_done = true
+        return
+    }
+    let pi = s.frames.len() - 1
+    if s.frames[pi].kind == 1 {
+        if s.frames[pi].is_target && s.frames[pi].elem_active {
+            let st = s.frames[pi].elem_start
+            record_element(mut s, st, end)
+            s.frames[pi].elem_active = false
+        }
+        s.frames[pi].phase = PH_ARR_AFTER_VALUE
+    } else {
+        s.frames[pi].phase = PH_OBJ_AFTER_VALUE
+    }
+}
+
+priv fn close_container(mut s: DocScanner, end: u64) {
+    let fr = match s.frames.try_pop() {
+        .Some(x) => x,
+        .None => Frame {
+            kind: 0, phase: 0, nav_level: NONE64, key_match: false,
+            is_target: false, elem_start: 0, elem_active: false,
+        },
+    }
+    if fr.is_target {
+        s.target_found = true
+        s.target_is_array = fr.kind == 1
+        s.target_end = end
+    }
+    if s.frames.len() == 0 {
+        s.root_done = true
+        return
+    }
+    let pi2 = s.frames.len() - 1
+    if s.frames[pi2].kind == 1 {
+        if s.frames[pi2].is_target && s.frames[pi2].elem_active {
+            let st = s.frames[pi2].elem_start
+            record_element(mut s, st, end)
+            s.frames[pi2].elem_active = false
+        }
+        s.frames[pi2].phase = PH_ARR_AFTER_VALUE
+    } else {
+        s.frames[pi2].phase = PH_OBJ_AFTER_VALUE
+    }
+}
+
+priv fn begin_value(
+    mut s: DocScanner,
+    mut rm: bj.cli.readmap.ReadMap,
+    nav_level: u64,
+) -> bool needs { std.sys.Fs } {
+    let b = match rm.peek() {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if bad_value_start(b) {
+        return false
+    }
+    let val_start = rm.pos()
+    if s.frames.len() > 0 {
+        let pi = s.frames.len() - 1
+        if s.frames[pi].kind == 1 && s.frames[pi].is_target {
+            s.frames[pi].elem_start = val_start
+            s.frames[pi].elem_active = true
+        }
+    }
+    let is_final = nav_level != NONE64 && nav_level == s.path.len()
+    if b == '{' {
+        if s.frames.len() + s.key_entries >= MAX_DEPTH {
+            return false
+        }
+        rm.advance()
+        let nl = if nav_level != NONE64 && nav_level < s.path.len() {
+            nav_level
+        } else {
+            NONE64
+        }
+        if is_final {
+            s.target_found = true
+            s.target_is_array = false
+            s.target_start = val_start
+            s.target_end = 0
+        }
+        s.frames.push(Frame {
+            kind: 2, phase: PH_OBJ_START, nav_level: nl, key_match: false,
+            is_target: is_final, elem_start: 0, elem_active: false,
+        })
+        return true
+    }
+    if b == '[' {
+        if s.frames.len() + s.key_entries >= MAX_DEPTH {
+            return false
+        }
+        rm.advance()
+        if is_final {
+            s.target_found = true
+            s.target_is_array = true
+            s.target_start = val_start
+            s.target_end = 0
+        }
+        s.frames.push(Frame {
+            kind: 1, phase: PH_ARR_START, nav_level: NONE64, key_match: false,
+            is_target: is_final, elem_start: 0, elem_active: false,
+        })
+        return true
+    }
+    if b == '"' {
+        s.key_cmp.reset(.None)
+        if !scan_string(mut rm, mut s.key_cmp) {
+            return false
+        }
+    } else {
+        if !scan_scalar(mut rm) {
+            return false
+        }
+    }
+    let end = rm.pos()
+    if is_final {
+        s.target_found = true
+        s.target_is_array = false
+        s.target_start = val_start
+        s.target_end = end
+    }
+    complete_atomic(mut s, end)
+    true
+}
+
+priv fn begin_key(mut s: DocScanner, mut rm: bj.cli.readmap.ReadMap) -> bool needs { std.sys.Fs } {
+    let fi = s.frames.len() - 1
+    let fr = s.frames[fi]
+    let expected: Option<str> = .None
+    if fr.nav_level != NONE64 && fr.nav_level < s.path.len() {
+        expected = .Some(s.path[fr.nav_level].clone())
+    }
+    s.key_cmp.reset(expected)
+    if !scan_string(mut rm, mut s.key_cmp) {
+        return false
+    }
+    s.frames[fi].key_match = s.key_cmp.matched()
+    s.frames[fi].phase = PH_OBJ_AFTER_KEY
+    true
+}
+
+priv fn capture_root(mut s: DocScanner, rm: bj.cli.readmap.ReadMap) {
+    s.root_last = rm.pos() - 1
+    s.root_nl_before = rm.newlines()
+    s.root_last_nl = rm.last_newline()
+    s.root_captured = true
+}
+

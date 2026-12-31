@@ -1,0 +1,147 @@
+/// Sequential byte-span extractor for elements of a validated target array.
+namespace bj.json.docscan
+
+pub struct ElementCursor {
+    rm: bj.cli.readmap.ReadMap,
+    array_end: u64,
+    need_comma: bool,
+}
+
+pub fn ElementCursor.new(path: str, array_start: u64) -> Option<ElementCursor> needs { std.sys.Fs } {
+    let rm = match bj.cli.readmap.ReadMap.open(path) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    rm.seek(array_start + 1)
+    .Some(ElementCursor { rm: rm, array_end: rm.file_size(), need_comma: false })
+}
+
+pub fn ElementCursor.close(mut c: ElementCursor) needs { std.sys.Fs } {
+    c.rm.close()
+}
+
+pub fn ElementCursor.io_error(c: ElementCursor) -> bool {
+    c.rm.io_error()
+}
+
+priv fn skip_ws_elem(mut c: ElementCursor) needs { std.sys.Fs } {
+    let running = true
+    while running {
+        match c.rm.peek() {
+            .Some(b) => if is_ws(b) {
+                c.rm.advance()
+            } else {
+                running = false
+            },
+            .None => running = false,
+        }
+    }
+}
+
+fn take_byte(mut c: ElementCursor, mut out: std.bytes.Bytes) -> Option<u8> needs { std.sys.Fs } {
+    match c.rm.peek() {
+        .Some(b) => {
+            c.rm.advance()
+            out.push_byte(b)
+            .Some(b)
+        }
+        .None => .None,
+    }
+}
+
+/// Extracts the next element span into `out` (cleared first). Returns false at
+/// end of array / malformed input / read error.
+pub fn ElementCursor.next(mut c: ElementCursor, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    out.clear()
+    skip_ws_elem(mut c)
+    if c.need_comma {
+        match c.rm.peek() {
+            .Some(b) => if b == ',' {
+                c.rm.advance()
+            } else {
+                return false
+            },
+            .None => return false,
+        }
+        skip_ws_elem(mut c)
+    }
+    let first = match c.rm.peek() {
+        .Some(b) => b,
+        .None => return false,
+    }
+    if first == ']' {
+        return false
+    }
+    if first == '"' {
+        let _ = take_byte(mut c, mut out) ?? return false
+        let escaped = false
+        let running = true
+        while running {
+            let b = match take_byte(mut c, mut out) {
+                .Some(x) => x,
+                .None => return false,
+            }
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                running = false
+            }
+        }
+        c.need_comma = true
+        return true
+    }
+    if first == '{' || first == '[' {
+        let depth: u64 = 0
+        let in_string = false
+        let escaped = false
+        let running = true
+        while running {
+            let b = match take_byte(mut c, mut out) {
+                .Some(x) => x,
+                .None => return false,
+            }
+            if in_string {
+                if escaped {
+                    escaped = false
+                } else if b == '\\' {
+                    escaped = true
+                } else if b == '"' {
+                    in_string = false
+                }
+            } else if b == '"' {
+                in_string = true
+            } else if b == '{' || b == '[' {
+                depth += 1
+            } else if b == '}' || b == ']' {
+                if depth > 0 {
+                    depth -= 1
+                }
+                if depth == 0 {
+                    running = false
+                }
+            }
+        }
+        c.need_comma = true
+        return true
+    }
+    let running = true
+    while running {
+        match c.rm.peek() {
+            .Some(b) => {
+                if is_ws(b) || b == '"' || is_struct(b) {
+                    running = false
+                } else {
+                    let _ = take_byte(mut c, mut out) ?? return false
+                }
+            }
+            .None => running = false,
+        }
+    }
+    if out.len() == 0 {
+        return false
+    }
+    c.need_comma = true
+    true
+}

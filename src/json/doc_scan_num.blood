@@ -1,0 +1,356 @@
+/// Number/literal token validation for jq 1.8.2 JSON acceptance.
+namespace bj.json.docscan
+
+@inline
+fn is_token_term(b: u8) -> bool {
+    is_ws(b) || b == '"' || is_struct(b)
+}
+
+// Number DFA states matching bj.value.num_literal/decNumberFromString (with
+// jq's NUL truncation of the C-string token). Invalid states fail early.
+const NS_START: u8 = 0
+const NS_SIGN: u8 = 1
+const NS_INT: u8 = 2
+const NS_DOT_NO_DIGIT: u8 = 3
+const NS_DOT_AFTER_DIGIT: u8 = 4
+const NS_FRAC: u8 = 5
+const NS_EXP_SIGN: u8 = 6
+const NS_EXP_DIGIT: u8 = 7
+const NS_SPECIAL: u8 = 8
+const NS_SPECIAL_ZEROS: u8 = 9
+const NS_TRUNC: u8 = 10
+
+@derive(Copy)
+struct TokVal {
+    lit_kind: u8, // 0 number, 1 true, 2 false, 3 null, 4 pending n
+    lit_pos: u64,
+    num_state: u8,
+    spec_len: u64,
+    spec_buf: [u8; 10],
+}
+
+@inline
+fn up_ascii(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' {
+        (b - 32)
+    } else {
+        b
+    }
+}
+
+fn init_num(b: u8) -> TokVal {
+    let t = TokVal {
+        lit_kind: 0,
+        lit_pos: 0,
+        num_state: NS_START,
+        spec_len: 0,
+        spec_buf: [0u8; 10],
+    }
+    let ok = num_feed(mut t, b)
+    if !ok {
+        t.num_state = 255u8
+    }
+    t
+}
+
+fn spec_byte(t: TokVal, i: u64) -> u8 {
+    if i < t.spec_len && i < 10 {
+        t.spec_buf[i]
+    } else {
+        0u8
+    }
+}
+
+// Accepts case-insensitive inf/infinity, nan/snan, and nan/snan followed by
+// zeros (bj_dec_parse_literal rejects nonzero NaN payloads).
+fn spec_accept(t: TokVal) -> bool {
+    let n = t.spec_len
+    if n == 0 || n > 10 {
+        return false
+    }
+    if n == 3 && spec_byte(t, 0) == 'I' && spec_byte(t, 1) == 'N' && spec_byte(t, 2) == 'F' {
+        return true
+    }
+    if n == 8 {
+        let p = "INFINITY"
+        let i: u64 = 0
+        let ok = true
+        while i < 8 {
+            if spec_byte(t, i) != p.byte(i) {
+                ok = false
+            }
+            i += 1
+        }
+        if ok {
+            return true
+        }
+    }
+    let nan_off: u64 = if n >= 4 && spec_byte(t, 0) == 'S' && spec_byte(t, 1) == 'N'
+        && spec_byte(t, 2) == 'A' && spec_byte(t, 3) == 'N' {
+        4
+    } else if n >= 3 && spec_byte(t, 0) == 'N' && spec_byte(t, 1) == 'A'
+        && spec_byte(t, 2) == 'N' {
+        3
+    } else {
+        return false
+    }
+    let i: u64 = nan_off
+    while i < n {
+        if spec_byte(t, i) != '0' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn special_prefix_zeros(t: TokVal) -> bool {
+    if t.spec_len != 9 {
+        return false
+    }
+    let off: u64 = if spec_byte(t, 0) == 'S' && spec_byte(t, 1) == 'N'
+        && spec_byte(t, 2) == 'A' && spec_byte(t, 3) == 'N' {
+        4
+    } else if spec_byte(t, 0) == 'N' && spec_byte(t, 1) == 'A'
+        && spec_byte(t, 2) == 'N' {
+        3
+    } else {
+        return false
+    }
+    let i: u64 = off
+    while i < 9 {
+        if spec_byte(t, i) != '0' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn num_feed(mut t: TokVal, b: u8) -> bool {
+    if t.num_state == NS_TRUNC {
+        return true
+    }
+    if b == 0 {
+        let ok = match t.num_state {
+            NS_INT | NS_DOT_AFTER_DIGIT | NS_FRAC | NS_EXP_DIGIT => true,
+            NS_SPECIAL => spec_accept(t),
+            NS_SPECIAL_ZEROS => true,
+            _ => false,
+        }
+        if ok {
+            t.num_state = NS_TRUNC
+        }
+        return ok
+    }
+    match t.num_state {
+        NS_START => {
+            if b == '+' || b == '-' {
+                t.num_state = NS_SIGN
+                true
+            } else if b >= '0' && b <= '9' {
+                t.num_state = NS_INT
+                true
+            } else if b == '.' {
+                t.num_state = NS_DOT_NO_DIGIT
+                true
+            } else if b == 'i' || b == 'I' || b == 'n' || b == 'N' || b == 's' || b == 'S' {
+                t.num_state = NS_SPECIAL
+                t.spec_len = 1
+                t.spec_buf[0] = up_ascii(b)
+                true
+            } else {
+                false
+            }
+        }
+        NS_SIGN => {
+            if b >= '0' && b <= '9' {
+                t.num_state = NS_INT
+                true
+            } else if b == '.' {
+                t.num_state = NS_DOT_NO_DIGIT
+                true
+            } else if b == 'i' || b == 'I' || b == 'n' || b == 'N' || b == 's' || b == 'S' {
+                t.num_state = NS_SPECIAL
+                t.spec_len = 1
+                t.spec_buf[0] = up_ascii(b)
+                true
+            } else {
+                false
+            }
+        }
+        NS_INT => {
+            if b >= '0' && b <= '9' {
+                true
+            } else if b == '.' {
+                t.num_state = NS_DOT_AFTER_DIGIT
+                true
+            } else if b == 'e' || b == 'E' {
+                t.num_state = NS_EXP_SIGN
+                true
+            } else {
+                false
+            }
+        }
+        NS_DOT_NO_DIGIT => {
+            if b >= '0' && b <= '9' {
+                t.num_state = NS_FRAC
+                true
+            } else {
+                false
+            }
+        }
+        NS_DOT_AFTER_DIGIT => {
+            if b >= '0' && b <= '9' {
+                t.num_state = NS_FRAC
+                true
+            } else if b == 'e' || b == 'E' {
+                t.num_state = NS_EXP_SIGN
+                true
+            } else {
+                false
+            }
+        }
+        NS_FRAC => {
+            if b >= '0' && b <= '9' {
+                true
+            } else if b == 'e' || b == 'E' {
+                t.num_state = NS_EXP_SIGN
+                true
+            } else {
+                false
+            }
+        }
+        NS_EXP_SIGN => {
+            if b >= '0' && b <= '9' {
+                t.num_state = NS_EXP_DIGIT
+                true
+            } else {
+                false
+            }
+        }
+        NS_EXP_DIGIT => {
+            if b >= '0' && b <= '9' {
+                true
+            } else {
+                false
+            }
+        }
+        NS_SPECIAL => {
+            if t.spec_len < 9 {
+                t.spec_buf[t.spec_len] = up_ascii(b)
+                t.spec_len += 1
+                true
+            } else if t.spec_len == 9 && special_prefix_zeros(t) {
+                if b == '0' {
+                    t.num_state = NS_SPECIAL_ZEROS
+                    t.spec_len = 10
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        NS_SPECIAL_ZEROS => {
+            if b == '0' {
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn tok_accept(t: TokVal) -> bool {
+    if t.lit_kind == 4 {
+        return false
+    }
+    if t.lit_kind >= 1 && t.lit_kind <= 3 {
+        let want: u64 = if t.lit_kind == 1 {
+            4
+        } else if t.lit_kind == 2 {
+            5
+        } else {
+            4
+        }
+        return t.lit_pos == want
+    }
+    match t.num_state {
+        NS_INT | NS_DOT_AFTER_DIGIT | NS_FRAC | NS_EXP_DIGIT | NS_TRUNC | NS_SPECIAL_ZEROS => true,
+        NS_SPECIAL => spec_accept(t),
+        _ => false,
+    }
+}
+
+fn tok_feed(mut t: TokVal, b: u8) -> bool {
+    if t.lit_kind == 4 {
+        if b == 'u' {
+            t.lit_kind = 3
+            t.lit_pos = 2
+            return true
+        }
+        t.lit_kind = 0
+        t.num_state = NS_START
+        t.spec_len = 0
+        if !num_feed(mut t, 'n') {
+            return false
+        }
+        return num_feed(mut t, b)
+    }
+    if t.lit_kind >= 1 && t.lit_kind <= 3 {
+        let pat: str = if t.lit_kind == 1 {
+            "true"
+        } else if t.lit_kind == 2 {
+            "false"
+        } else {
+            "null"
+        }
+        if t.lit_pos >= pat.len() || b != pat.byte(t.lit_pos) {
+            return false
+        }
+        t.lit_pos += 1
+        return true
+    }
+    num_feed(mut t, b)
+}
+
+/// Consumes one literal/number token up to (not including) its delimiter and
+/// validates it exactly as jq's parser does (including NUL truncation).
+pub fn scan_scalar(mut rm: bj.cli.readmap.ReadMap) -> bool needs { std.sys.Fs } {
+    let first = match rm.peek() {
+        .Some(b) => b,
+        .None => return false,
+    }
+    rm.advance()
+    let t = if first == 't' {
+        TokVal { lit_kind: 1, lit_pos: 1, num_state: NS_START, spec_len: 0, spec_buf: [0u8; 10] }
+    } else if first == 'f' {
+        TokVal { lit_kind: 2, lit_pos: 1, num_state: NS_START, spec_len: 0, spec_buf: [0u8; 10] }
+    } else if first == 'n' {
+        TokVal { lit_kind: 4, lit_pos: 1, num_state: NS_START, spec_len: 0, spec_buf: [0u8; 10] }
+    } else {
+        let tv = init_num(first)
+        if tv.num_state == 255u8 {
+            return false
+        }
+        tv
+    }
+    let running = true
+    while running {
+        let b = match rm.peek() {
+            .Some(x) => x,
+            .None => break,
+        }
+        if is_token_term(b) {
+            break
+        }
+        rm.advance()
+        if !tok_feed(mut t, b) {
+            return false
+        }
+    }
+    tok_accept(t)
+}

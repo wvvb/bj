@@ -1,0 +1,176 @@
+namespace bj.json.docscan
+
+priv fn ds_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn ds_scan(path: str, keys: [str], stride: u64) -> ScanResult needs { std.sys.Fs } {
+    scan_file(path, keys, ScanConfig.new(stride))
+}
+
+test "doc scanner full validation, spans, checkpoints and duplicates" {
+    provide { std.sys.MemFs } {
+        ds_write("/ds_basic", std.bytes.of_str("{\"records\":[{\"id\":1}, {\"id\":2}]}"))?
+        let r = ds_scan("/ds_basic", ["records"], 1)
+        assert r.status == .Ok
+        assert r.target_found && r.target_is_array
+        assert r.array_start == 11u64 && r.array_end == 31u64
+        assert r.element_count == 2u64
+        assert r.checkpoints.len() == 2u64
+        assert r.checkpoints[0].index == 0 && r.checkpoints[0].start == 12 && r.checkpoints[0].end == 20
+        assert r.checkpoints[1].index == 1 && r.checkpoints[1].start == 22 && r.checkpoints[1].end == 30
+
+        let cur = match ElementCursor.new("/ds_basic", r.array_start) {
+            .Some(c) => c,
+            .None => return assert false,
+        }
+        let out = std.bytes.Bytes.with_capacity(64)
+        assert cur.next(mut out)
+        assert out.view_of() == b"{\"id\":1}"
+        assert cur.next(mut out)
+        assert out.view_of() == b"{\"id\":2}"
+        assert !cur.next(mut out)
+        cur.close()
+
+        // Checkpoint stride 2 records only indices 0,2.
+        ds_write("/ds_four", std.bytes.of_str("{\"records\":[1,2,3,4]}"))?
+        ds_write("/ds_stride_key", std.bytes.of_str("{\"records\":[1,2,3,4]}"))?
+        let r2 = ds_scan("/ds_four", ["records"], 2)
+        assert r2.element_count == 4u64
+        assert r2.checkpoints.len() == 2u64
+        assert r2.checkpoints[0].index == 0 && r2.checkpoints[1].index == 2
+
+        // Duplicate navigation keys: last wins, including invalidating deeper
+        // results when the final duplicate lacks the deeper field.
+        ds_write("/ds_dup1", std.bytes.of_str("{\"a\":{\"b\":[1]},\"a\":{\"b\":[2]}}"))?
+        let d1 = ds_scan("/ds_dup1", ["a", "b"], 1)
+        assert d1.status == .Ok && d1.target_found && d1.target_is_array
+        assert d1.element_count == 1u64
+        let cur1 = ElementCursor.new("/ds_dup1", d1.array_start) ?? return assert false
+        let o1 = std.bytes.Bytes.with_capacity(8)
+        assert cur1.next(mut o1) && o1.view_of() == b"2"
+        cur1.close()
+        ds_write("/ds_dup2", std.bytes.of_str("{\"a\":{\"b\":[1]},\"a\":{\"x\":1}}"))?
+        let d2 = ds_scan("/ds_dup2", ["a", "b"], 1)
+        assert d2.status == .Ok && !d2.target_found && d2.element_count == 0u64
+        ds_write("/ds_dup3", std.bytes.of_str("{\"records\":[1],\"records\":null}"))?
+        let d3 = ds_scan("/ds_dup3", ["records"], 1)
+        assert d3.status == .Ok && d3.target_found && !d3.target_is_array
+        assert d3.element_count == 0u64
+    }
+}
+
+test "doc scanner jq lexemes, BOM, whitespace, escaped keys and invalid fallbacks" {
+    provide { std.sys.MemFs } {
+        ds_write("/ds_esc", std.bytes.of_str("{\"rec\\u006frds\":[\"a\\n\\u263a\",\"\\uDC00\"]}"))?
+        let e = ds_scan("/ds_esc", ["records"], 1)
+        assert e.status == .Ok && e.target_is_array && e.element_count == 2u64
+
+        ds_write("/ds_bom", std.bytes.of_str("\u{feff} \n\t{\"records\":[1,2]} \r\n"))?
+        let b = ds_scan("/ds_bom", ["records"], 1)
+        assert b.status == .Ok && b.element_count == 2u64
+
+        // NUL-truncated number tokens and NaN/Infinity are accepted by jq.
+        let nul = std.bytes.Bytes.with_capacity(64)
+        nul.push_bytes(b"{\"records\":[1\x00x,NaN,Infinity,-0.5]}")
+        ds_write("/ds_nul", nul.view_of())?
+        let n = ds_scan("/ds_nul", ["records"], 1)
+        assert n.status == .Ok && n.element_count == 4u64
+
+        // Invalid raw UTF-8 bytes inside strings are sanitized, not rejected.
+        let badutf = std.bytes.Bytes.with_capacity(32)
+        badutf.push_bytes(b"{\"records\":[\"\xff\"]}")
+        ds_write("/ds_badutf", badutf.view_of())?
+        let u = ds_scan("/ds_badutf", ["records"], 1)
+        assert u.status == .Ok && u.element_count == 1u64
+
+        ds_write("/ds_latebad", std.bytes.of_str("{\"records\":[1,2,]}\n"))?
+        assert ds_scan("/ds_latebad", ["records"], 1).status == .Invalid
+        ds_write("/ds_multi", std.bytes.of_str("{\"records\":[1]} {\"records\":[2]}"))?
+        assert ds_scan("/ds_multi", ["records"], 1).status == .Invalid
+        ds_write("/ds_partbom", std.bytes.of_str("\u{feff}"))?
+        // Strip only valid BOM; a BOM-only file has no root value.
+        assert ds_scan("/ds_partbom", ["records"], 1).status == .Invalid
+        let partial = std.bytes.Bytes.with_capacity(2)
+        partial.push_bytes(b"\xef\xbb")
+        ds_write("/ds_partial", partial.view_of())?
+        assert ds_scan("/ds_partial", ["records"], 1).status == .Invalid
+        ds_write("/ds_none", std.bytes.of_str("   \n\t"))?
+        assert ds_scan("/ds_none", ["records"], 1).status == .Invalid
+        ds_write("/ds_badesc", std.bytes.of_str("{\"\\uD800\":1}"))?
+        assert ds_scan("/ds_badesc", ["records"], 1).status == .Invalid
+    }
+}
+
+test "doc scanner depth limit matches jq and runtime line chunks" {
+    provide { std.sys.MemFs } {
+        let ok = std.bytes.Bytes.with_capacity(22000)
+        let i: u64 = 0
+        while i < 10000 {
+            ok.push_byte('[')
+            i += 1
+        }
+        ok.push_byte('0')
+        i = 0
+        while i < 10000 {
+            ok.push_byte(']')
+            i += 1
+        }
+        ds_write("/ds_deep_ok", ok.view_of())?
+        let a = ds_scan("/ds_deep_ok", [], 1)
+        assert a.status == .Ok && a.target_found && a.target_is_array && a.element_count == 1u64
+
+        let over = std.bytes.Bytes.with_capacity(22000)
+        i = 0
+        while i < 10001 {
+            over.push_byte('[')
+            i += 1
+        }
+        over.push_byte('0')
+        i = 0
+        while i < 10001 {
+            over.push_byte(']')
+            i += 1
+        }
+        ds_write("/ds_deep_over", over.view_of())?
+        assert ds_scan("/ds_deep_over", [], 1).status == .Invalid
+
+        let oo = std.bytes.Bytes.with_capacity(40000)
+        i = 0
+        while i < 5000 {
+            oo.push_bytes(b"{\"a\":")
+            i += 1
+        }
+        oo.push_byte('0')
+        i = 0
+        while i < 5000 {
+            oo.push_byte('}')
+            i += 1
+        }
+        ds_write("/ds_obj_ok", oo.view_of())?
+        assert ds_scan("/ds_obj_ok", [], 1).status == .Ok
+
+        ds_write("/ds_lines", std.bytes.of_str("{\n \"records\": [\n  {\"id\":1},\n  {\"x\":2}\n ]\n}\n"))?
+        let l = ds_scan("/ds_lines", ["records"], 1)
+        assert l.status == .Ok && l.runtime_line == 6u64
+        ds_write("/ds_nolines", std.bytes.of_str("[1]"))?
+        assert ds_scan("/ds_nolines", [], 1).runtime_line == 0u64
+        ds_write("/ds_one_line", std.bytes.of_str("[1]\n"))?
+        assert ds_scan("/ds_one_line", [], 1).runtime_line == 1u64
+
+        // 5000-space physical line exercises the 4091-byte chunk rule.
+        let long = std.bytes.Bytes.with_capacity(6000)
+        long.push_bytes(b"[1,")
+        let si: u64 = 0
+        while si < 5000 {
+            long.push_byte(' ')
+            si += 1
+        }
+        long.push_bytes(b"2]\n")
+        ds_write("/ds_long", long.view_of())?
+        let lr = ds_scan("/ds_long", [], 1)
+        assert lr.status == .Ok && lr.runtime_line == 1u64
+    }
+}
