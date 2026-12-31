@@ -400,3 +400,39 @@ priv fn framer_main(
                     match (try std.sys.Fs.read_some_max(fd, mut chunk, READ_CHUNK_BYTES)) {
                         .Ok(n) => {
                             if n == 0 {
+                                eof = true
+                            } else {
+                                let base = st.total_read
+                                st.pending.push_bytes(chunk.view_of())
+                                st.total_read += n
+                                spans.clear()
+                                framer.feed(chunk.view_of(), base, mut spans)
+                                let scount = spans.len()
+                                let si: u64 = 0
+                                while si < scount {
+                                    st.add_span(spans[si], false)
+                                    si += 1
+                                }
+                                spans.clear()
+                                let fl = bj.cli.framer.Framer.flags(framer)
+                                if st.sent_batches == 0
+                                    && (fl.fallback || fl.malformed || fl.incomplete_tail
+                                        || fl.single_doc_too_large) {
+                                    framer_send_fallback(result_sink)
+                                    running = false
+                                } else if !st.flush(work_sink, credit_rx, stop, false) {
+                                    running = false
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            if st.sent_batches == 0 {
+                                framer_send_fallback(result_sink)
+                                running = false
+                            } else {
+                                // Mid-file read failure after batches were sent
+                                // cannot replay output; stop with the bytes read.
+                                eof = true
+                            }
+                        }
+                    }
