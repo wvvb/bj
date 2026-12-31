@@ -287,3 +287,45 @@ static void test_abi_and_options(void) {
     CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
     CHECK_INT(eval_info.out_len, 0);
     CHECK_INT(eval_info.err_len, strlen(invalid_options_err));
+    CHECK_INT(eval_info.exit_code, 0);
+    CHECK_INT(eval_info.halted, 0);
+    CHECK_INT(eval_info.had_runtime_error, 0);
+    CHECK_INT(eval_info.had_parse_error, 0);
+    CHECK_INT(eval_info.had_output_error, 0);
+    CHECK_INT(eval_info.reserved, 0);
+    bj_session_t s = 123;
+    rc = bj_session_new(prog, &bad, &s);
+    CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+    CHECK(s == 0);
+
+    /* Unknown flag bit (including the upper 16 reserved bits). */
+    bj_eval_options bad_flag = opts_with_flags(1u << 16);
+    rc = bj_program_eval(prog, (const uint8_t *)"1\n", 2, &bad_flag, NULL, 0,
+                         NULL, 0, &eval_info);
+    CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+    s = 77;
+    CHECK_INT(bj_session_new(prog, &bad_flag, &s), BJ_ERR_INVALID_ARGUMENT);
+    CHECK(s == 0);
+    bad_flag.flags = 1u << 31;
+    rc = bj_program_eval(prog, (const uint8_t *)"1\n", 2, &bad_flag, NULL, 0,
+                         NULL, 0, &eval_info);
+    CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+
+    /* Pretty indent 8 and negative indent are invalid. */
+    bj_eval_options bad_indent = opts_with_flags_indent(0, 8);
+    rc = bj_program_eval(prog, (const uint8_t *)"1\n", 2, &bad_indent, NULL, 0,
+                         NULL, 0, &eval_info);
+    CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+    s = 88;
+    CHECK_INT(bj_session_new(prog, &bad_indent, &s), BJ_ERR_INVALID_ARGUMENT);
+    CHECK(s == 0);
+    bad_indent = opts_with_flags_indent(0, -1);
+    CHECK_INT(bj_program_eval(prog, (const uint8_t *)"1\n", 2, &bad_indent,
+                              NULL, 0, NULL, 0, &eval_info),
+              BJ_ERR_INVALID_ARGUMENT);
+
+    /* Compact/tab options ignore indent range. */
+    bj_eval_options compact8 = opts_with_flags_indent(BJ_EVAL_COMPACT, 8);
+    EXPECT_OK(prog, "1\n", &compact8, "1\n");
+    bj_eval_options tabneg = opts_with_flags_indent(BJ_EVAL_TAB, -3);
+    EXPECT_OK(prog, "1\n", &tabneg, "1\n");
