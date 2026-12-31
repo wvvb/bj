@@ -1389,3 +1389,30 @@ priv fn canon_reader_main(
     let pending = std.bytes.Bytes.with_capacity(CANON_BATCH_TARGET)
     let seq: u64 = 0
     let eof = false
+    let aborted = false
+    while !eof && !aborted {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            aborted = true
+        } else if pending.len() >= CANON_BATCH_TARGET {
+            let view = pending.view_of()
+            match std.bytes.rfind_byte(view, '\n') {
+                .Some(idx) => {
+                    let cut = idx + 1
+                    let total = pending.len()
+                    match (try credit_rx.recv()) {
+                        .Ok(_) => {
+                            if stop.load(std.sync.Ordering.Relaxed) {
+                                aborted = true
+                            } else {
+                                let next = std.bytes.Bytes.with_capacity(CANON_BATCH_TARGET)
+                                if cut < total {
+                                    next.push_bytes(pending.view_of()[cut..total])
+                                }
+                                pending.truncate(cut)
+                                let payload = pending
+                                pending = next
+                                let batch = CanonBatch {
+                                    seq: seq,
+                                    kind: 0,
+                                    last: false,
+                                    payload: payload,
