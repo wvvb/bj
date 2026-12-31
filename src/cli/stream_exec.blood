@@ -9,22 +9,42 @@
 namespace bj.cli.stream_exec
 
 const DEFAULT_MIN_BYTES: u64 = 1048576
+// Root-array plans (`.[]`) extract each element individually, bypassing the
+// whole-array FastPlan path. Gate them behind a much higher size floor so
+// moderate root arrays keep the fast whole-document path while huge ones can
+// still stream with bounded memory.
+const DEFAULT_ROOT_MIN_BYTES: u64 = 67108864
 const DEFAULT_CHECKPOINT_STRIDE: u64 = 4096
-// Test/override configuration is read from BJ_STREAM_MIN_BYTES and
-// BJ_STREAM_CHECKPOINT_STRIDE (0 min_bytes enables all regular files).
+// Test/override configuration is read from BJ_STREAM_MIN_BYTES,
+// BJ_STREAM_ROOT_MIN_BYTES, and BJ_STREAM_CHECKPOINT_STRIDE (0 min_bytes
+// enables all regular files for non-root navigation paths; root-array plans
+// use root_min_bytes).
 
 @derive(Copy, Eq, Show)
 pub struct StreamConfig {
     pub min_bytes: u64,
+    pub root_min_bytes: u64,
     pub checkpoint_stride: u64,
 }
 
-pub fn StreamConfig.new(min_bytes: u64, checkpoint_stride: u64) -> StreamConfig {
-    StreamConfig { min_bytes: min_bytes, checkpoint_stride: checkpoint_stride }
+pub fn StreamConfig.new(
+    min_bytes: u64,
+    root_min_bytes: u64,
+    checkpoint_stride: u64,
+) -> StreamConfig {
+    StreamConfig {
+        min_bytes: min_bytes,
+        root_min_bytes: root_min_bytes,
+        checkpoint_stride: checkpoint_stride,
+    }
 }
 
 pub fn StreamConfig.default() -> StreamConfig {
-    StreamConfig { min_bytes: DEFAULT_MIN_BYTES, checkpoint_stride: DEFAULT_CHECKPOINT_STRIDE }
+    StreamConfig {
+        min_bytes: DEFAULT_MIN_BYTES,
+        root_min_bytes: DEFAULT_ROOT_MIN_BYTES,
+        checkpoint_stride: DEFAULT_CHECKPOINT_STRIDE,
+    }
 }
 
 priv fn parse_u64_str(s: str) -> Option<u64> {
@@ -53,6 +73,13 @@ pub fn StreamConfig.from_env() -> StreamConfig needs { std.sys.Env } {
     match std.sys.Env.var("BJ_STREAM_MIN_BYTES") {
         .Some(s) => match parse_u64_str(s) {
             .Some(v) => cfg.min_bytes = v,
+            .None => {}
+        },
+        .None => {}
+    }
+    match std.sys.Env.var("BJ_STREAM_ROOT_MIN_BYTES") {
+        .Some(s) => match parse_u64_str(s) {
+            .Some(v) => cfg.root_min_bytes = v,
             .None => {}
         },
         .None => {}
@@ -125,8 +152,7 @@ priv fn clone_io_for_stream(
 priv fn static_eligible(
     opts: bj.cli.options.CliOptions,
     in_cfg: bj.cli.input.InputConfig,
-    cfg: StreamConfig,
-) -> bool needs { std.sys.Fs } {
+) -> bool {
     if opts.files.len() != 1 {
         return false
     }
@@ -139,12 +165,12 @@ priv fn static_eligible(
         || in_cfg.stream_errors {
         return false
     }
-    let path = opts.files[0]
-    if path == "-" {
-        return false
-    }
+    opts.files[0] != "-"
+}
+
+priv fn file_eligible(path: str, min_bytes: u64) -> bool needs { std.sys.Fs } {
     match (try std.sys.Fs.stat(path)) {
-        .Ok(st) => st.kind == .File && st.len >= cfg.min_bytes,
+        .Ok(st) => st.kind == .File && st.len >= min_bytes,
         .Err(_) => false,
     }
 }
@@ -229,7 +255,7 @@ pub fn try_run_with_config(
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    if !static_eligible(opts, in_cfg, cfg) {
+    if !static_eligible(opts, in_cfg) {
         return .Fallback
     }
     let plan = cp.stream_plan()
@@ -237,6 +263,10 @@ pub fn try_run_with_config(
         return .Fallback
     }
     let path = opts.files[0]
+    let min_bytes = if plan.path.len() == 0 { cfg.root_min_bytes } else { cfg.min_bytes }
+    if !file_eligible(path, min_bytes) {
+        return .Fallback
+    }
     let scan = bj.json.docscan.scan_file(
         path,
         plan.path.view_of(),

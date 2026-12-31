@@ -48,6 +48,7 @@ priv fn se_env_on() needs { std.sys.Env.TestControl } {
 
 priv fn se_env_off() needs { std.sys.Env.TestControl } {
     std.sys.Env.Test.unset("BJ_STREAM_MIN_BYTES")
+    std.sys.Env.Test.unset("BJ_STREAM_ROOT_MIN_BYTES")
     std.sys.Env.Test.unset("BJ_STREAM_CHECKPOINT_STRIDE")
 }
 
@@ -150,6 +151,19 @@ test "stream exec CLI parity filters args errors and fallbacks" {
             "jq: error (at /se_nul2:0): Cannot dump a string containing NUL with --raw-output0 option\n")
         assert se_check(["-c", ".records[] | if .id == 2 then halt_error(3) else .id end", "/se_doc"], 3,
             "1\n", "{\"id\":2,\"active\":false,\"tags\":[],\"a\":null}\n")
+
+        // Root-array streaming requires its own opt-in threshold while forced.
+        let root_doc = "[{\"id\":1,\"active\":true,\"a\":{\"b\":3}},{\"id\":2,\"active\":false,\"a\":null},{\"x\":9}]"
+        se_write("/se_root", std.bytes.of_str(root_doc))?
+        std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "0")
+        assert se_check(["-c", ".[] | .id", "/se_root"], 0, "1\n2\nnull\n", "")
+        assert se_check(["-c", ".[] | select(.active) | .id", "/se_root"], 0, "1\n", "")
+        assert se_check(["-c", ".[] | .a.b", "/se_root"], 0, "3\nnull\nnull\n", "")
+        assert se_check(["-c", ".[].id", "/se_root"], 0, "1\n2\nnull\n", "")
+        assert se_check(["-c", ".[] | empty", "/se_root"], 0, "", "")
+        assert se_check(["-c", ".[] | if .id == 2 then halt_error(3) else .id end", "/se_root"], 3,
+            "1\n", "{\"id\":2,\"active\":false,\"a\":null}\n")
+        std.sys.Env.Test.unset("BJ_STREAM_ROOT_MIN_BYTES")
         se_env_off()
     }
 }
@@ -166,7 +180,12 @@ priv fn se_compile_cp(src: str) -> bj.jq.vm.CompiledProgram needs {
     bj.jq.vm.CompiledProgram.new(move res.program)
 }
 
-priv fn se_direct(path: str, filt: str, min_bytes: u64) -> (StreamOutcome, Vec<u8>) needs {
+priv fn se_direct(
+    path: str,
+    filt: str,
+    min_bytes: u64,
+    root_min_bytes: u64,
+) -> (StreamOutcome, Vec<u8>) needs {
     bj.ffi.decnumber.DecNumber,
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
@@ -184,7 +203,9 @@ priv fn se_direct(path: str, filt: str, min_bytes: u64) -> (StreamOutcome, Vec<u
     let in_cfg = bj.cli.input.InputConfig.new()
     let io = bj.jq.native.IoState.none()
     std.sys.Stdio.Capture.clear_stdout()
-    let res = try_run_with_config(cp, opts, out_cfg, in_cfg, io, StreamConfig.new(min_bytes, 1))
+    let res = try_run_with_config(
+        cp, opts, out_cfg, in_cfg, io, StreamConfig.new(min_bytes, root_min_bytes, 1),
+    )
     (res, std.sys.Stdio.Capture.stdout_bytes())
 }
 
@@ -198,13 +219,51 @@ test "stream exec direct driver path activates and falls back by filter" {
         std.sys.MemFs,
     } {
         se_write("/se_direct", std.bytes.of_str("{\"records\":[{\"id\":1},{\"id\":2}]}"))?
-        let (r1, o1) = se_direct("/se_direct", ".records[] | .id", 0)
+        let (r1, o1) = se_direct("/se_direct", ".records[] | .id", 0, DEFAULT_ROOT_MIN_BYTES)
         assert r1 == .Done(0) && o1 == std.bytes.of_str("1\n2\n")
-        let (r2, o2) = se_direct("/se_direct", ".records | length", 0)
+        let (r2, o2) = se_direct("/se_direct", ".records | length", 0, DEFAULT_ROOT_MIN_BYTES)
         assert r2 == .Done(0) && o2 == std.bytes.of_str("2\n")
-        let (r3, o3) = se_direct("/se_direct", ".records[] | input", 0)
+        let (r3, o3) = se_direct("/se_direct", ".records[] | input", 0, DEFAULT_ROOT_MIN_BYTES)
         assert r3 == .Fallback && o3.len() == 0u64
-        let (r4, o4) = se_direct("/se_direct", ".records[] | .id", 100000u64)
+        let (r4, o4) = se_direct("/se_direct", ".records[] | .id", 100000u64, DEFAULT_ROOT_MIN_BYTES)
         assert r4 == .Fallback && o4.len() == 0u64
+
+        let root_doc = "[{\"id\":1},{\"id\":2}]"
+        let root_len = std.bytes.of_str(root_doc).len()
+        se_write("/se_root_direct", std.bytes.of_str(root_doc))?
+        // BJ_STREAM_MIN_BYTES alone does not lower the root-array threshold.
+        let (r5, o5) = se_direct("/se_root_direct", ".[] | .id", 0, DEFAULT_ROOT_MIN_BYTES)
+        assert r5 == .Fallback && o5.len() == 0u64
+        // Root threshold boundary activates at file length and falls back above it.
+        let (r6, o6) = se_direct("/se_root_direct", ".[] | .id", 0, root_len)
+        assert r6 == .Done(0) && o6 == std.bytes.of_str("1\n2\n")
+        let (r7, o7) = se_direct("/se_root_direct", ".[] | .id", 0, root_len + 1u64)
+        assert r7 == .Fallback && o7.len() == 0u64
+        // Root threshold is independent of the non-root minimum.
+        let (r8, o8) = se_direct("/se_root_direct", ".[] | .id", 100000u64, 0)
+        assert r8 == .Done(0) && o8 == std.bytes.of_str("1\n2\n")
+    }
+}
+
+test "stream exec root threshold env config and defaults" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.Env.Test,
+    } {
+        se_env_off()
+        let d = StreamConfig.from_env()
+        assert d.min_bytes == 1048576u64
+        assert d.root_min_bytes == 67108864u64
+        assert d.checkpoint_stride == 4096u64
+        std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "0")
+        let c1 = StreamConfig.from_env()
+        assert c1.min_bytes == 0u64 && c1.root_min_bytes == 67108864u64
+        std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "1234")
+        let c2 = StreamConfig.from_env()
+        assert c2.min_bytes == 0u64 && c2.root_min_bytes == 1234u64
+        std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "bad")
+        let c3 = StreamConfig.from_env()
+        assert c3.root_min_bytes == 67108864u64
+        se_env_off()
     }
 }
