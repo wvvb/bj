@@ -3768,3 +3768,31 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
     compact_copy_prefix(h.obj_entries, mut dst.obj_entries, pin.obj_entries)
     compact_copy_prefix(h.obj_chunks, mut dst.obj_chunks, pin.obj_chunks)
     compact_copy_prefix(h.obj_dirs, mut dst.obj_dirs, pin.obj_dirs)
+    compact_copy_prefix(h.obj_index, mut dst.obj_index, pin.obj_index)
+    compact_copy_prefix(h.dec_meta, mut dst.dec_meta, pin.dec_meta)
+    compact_copy_prefix(h.dec_words, mut dst.dec_words, pin.dec_words)
+
+    let maps = CompactMaps {
+        str_map: Vec.filled<u64>(compact_delta(old_str_len, pin.str_meta), COMPACT_NONE),
+        dec_map: Vec.filled<u64>(compact_delta(old_dec_len, pin.dec_meta), COMPACT_NONE),
+        obj_map: Vec.filled<u64>(compact_delta(old_obj_nodes_len, pin.obj_nodes), COMPACT_NONE),
+        arr_map: Vec.filled<u64>(compact_delta(old_arr_nodes_len, pin.array_nodes), COMPACT_NONE),
+        backing_map: Vec.filled<u64>(compact_delta(old_arr_backings_len, pin.array_backings), COMPACT_NONE),
+    }
+    let cov = CompactCover {
+        heads: Vec.filled<u64>(compact_delta(old_arr_backings_len, pin.array_backings), COMPACT_NONE),
+        max_end: Vec.filled<u64>(compact_delta(old_arr_backings_len, pin.array_backings), 0),
+        nodes: Vec.new<CompactCoverNode>(),
+    }
+    let work = Vec.new<Val>()
+    let reach_objs = Vec.new<u64>()
+    let reach_backings = Vec.new<u64>()
+
+    // Seed the transient worklist from roots.
+    let ri: u64 = 0
+    while ri < roots.len() {
+        let v = roots[ri]
+        if compact_needs(h, v) {
+            work.push(v)
+        }
+        ri += 1
