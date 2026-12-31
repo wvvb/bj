@@ -606,3 +606,79 @@ priv fn scan_strict_number(data: [u8], start: u64, end: u64) -> TokScan {
     }
     TokScan { kind: .Ok, next: i }
 }
+
+priv fn scan_literal_token(data: [u8], start: u64, end: u64, lit: [u8]) -> TokScan {
+    let n = lit.len()
+    let k: u64 = 0
+    while k < n {
+        if start + k >= end {
+            return TokScan { kind: .NeedMore, next: end }
+        }
+        if data[start + k] != lit[k] {
+            return TokScan { kind: .Bad, next: start + k }
+        }
+        k += 1
+    }
+    let i = start + n
+    if i >= end {
+        return TokScan { kind: .NeedMore, next: i }
+    }
+    if !is_token_delim(data[i]) {
+        return TokScan { kind: .Bad, next: i }
+    }
+    TokScan { kind: .Ok, next: i }
+}
+
+// ---------------------------------------------------------------------------
+// Skip scanner: validates an arbitrary JSON value iteratively
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SkipScan {
+    kind: Ck,
+    next: u64,
+}
+
+// Fixed-stack container states for skip_value.
+priv const ST_ARR_EMPTY: u8 = 1
+priv const ST_ARR_AFTER: u8 = 2
+priv const ST_ARR_REQ: u8 = 3
+priv const ST_OBJ_EMPTY: u8 = 4
+priv const ST_OBJ_KEY: u8 = 5
+priv const ST_OBJ_COLON: u8 = 6
+priv const ST_OBJ_VALUE: u8 = 7
+priv const ST_OBJ_AFTER: u8 = 8
+
+/// Validates one JSON value starting at `start` (leading whitespace skipped).
+/// `base_depth` is the number of already-open containers enclosing this value;
+/// the total nesting must not exceed `SKIP_MAX_DEPTH`. Returns the offset just
+/// after the value token (before trailing whitespace/separator).
+priv fn skip_value(data: [u8], start: u64, end: u64, base_depth: u64) -> SkipScan {
+    let i = skip_ws(data, start, end)
+    if i >= end {
+        return SkipScan { kind: .NeedMore, next: end }
+    }
+    let stack: [u8; 64] = [0; 64]
+    let sp: u64 = 0
+    let want_value = true
+    while true {
+        if want_value {
+            i = skip_ws(data, i, end)
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end }
+            }
+            let c = data[i]
+            if c == '{' || c == '[' {
+                if base_depth + sp >= SKIP_MAX_DEPTH {
+                    return SkipScan { kind: .Bad, next: i }
+                }
+                if sp > 0 {
+                    let ps = stack[sp - 1]
+                    if ps == ST_OBJ_VALUE {
+                        stack[sp - 1] = ST_OBJ_AFTER
+                    } else if ps == ST_ARR_EMPTY || ps == ST_ARR_REQ {
+                        stack[sp - 1] = ST_ARR_AFTER
+                    } else {
+                        return SkipScan { kind: .Bad, next: i }
+                    }
+                }
