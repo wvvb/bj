@@ -321,6 +321,7 @@ test "app CLI pinned constants across repeated documents" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
         std.sys.Env.Test,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -348,6 +349,7 @@ test "app CLI pinned constants with input builtin and slurp modes" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
         std.sys.Env.Snapshot,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -377,6 +379,7 @@ test "app CLI clears regex cache across runs" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
         std.sys.Env.Snapshot,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -402,6 +405,7 @@ test "app CLI canonical compact identity fast path and exclusions" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
         std.sys.Env.Snapshot,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -440,6 +444,19 @@ test "app CLI canonical compact identity fast path and exclusions" {
         assert r4 == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "1\n"
 
+        // Multi-file canonical identity: canonical files concatenate exactly;
+        // non-final missing newline rejects the fast path to general parsing.
+        std.sys.Fs.write("/mcan1", std.bytes.of_str("{\"a\":1}\n"))?
+        std.sys.Fs.write("/mcan2", std.bytes.of_str("[1,2]\n"))?
+        std.sys.Fs.write("/mcan3", std.bytes.of_str("3"))?
+        std.sys.Fs.write("/mcan_empty", std.bytes.of_str(""))?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rm1 = bj.cli.app.run(["--parallel=4", "-c", ".", "/mcan1", "/mcan_empty", "/mcan2", "/mcan3"])
+        assert rm1 == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\n[1,2]\n3\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let rm2 = bj.cli.app.run(["-c", ".", "/mcan1", "/mcan2", "/mcan3"])
+        assert rm2 == 0
         // Non-canonical inputs fall back to the normal parser/formatter.
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
