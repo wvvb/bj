@@ -1938,6 +1938,18 @@ priv fn scan_str_stop(data: [u8], from: u64, end: u64) -> StrStop {
             let lane = stop_bits.trailing_zeros()
             if high.any() {
                 let high_bits = high.bitmask()
+                let below: u32 = (1u32 << lane) - 1u32
+                if (high_bits & below) != 0u32 {
+                    non_ascii = true
+                }
+            }
+            return StrStop { stop: i + lane.to_u64(), non_ascii }
+        }
+        if high.any() {
+            non_ascii = true
+        }
+        i += 16
+    }
     let q32: simd<u8, 32> = std.simd.u8x32.splat('"')
     let b32: simd<u8, 32> = std.simd.u8x32.splat('\\')
     while i + 32 <= end {
@@ -1945,16 +1957,18 @@ priv fn scan_str_stop(data: [u8], from: u64, end: u64) -> StrStop {
         let m: simd<bool, 32> = (v == q32) | (v == b32) | std.simd.u8x32.in_range(v, 0u8, 0x1fu8)
         let stop_bits = m.bitmask()
         let high: simd<bool, 32> = std.simd.u8x32.in_range(v, 0x80u8, 0xFFu8)
-        let high_bits = high.bitmask()
         if stop_bits != 0u32 {
             let lane = stop_bits.trailing_zeros()
-            let below: u32 = (1u32 << lane) - 1u32
-            if (high_bits & below) != 0u32 {
-                non_ascii = true
+            if high.any() {
+                let high_bits = high.bitmask()
+                let below: u32 = (1u32 << lane) - 1u32
+                if (high_bits & below) != 0u32 {
+                    non_ascii = true
+                }
             }
             return StrStop { stop: i + lane.to_u64(), non_ascii }
         }
-        if high_bits != 0u32 {
+        if high.any() {
             non_ascii = true
         }
         i += 32
@@ -1966,16 +1980,18 @@ priv fn scan_str_stop(data: [u8], from: u64, end: u64) -> StrStop {
         let m: simd<bool, 16> = (v == q16) | (v == b16) | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
         let stop_bits = m.bitmask()
         let high: simd<bool, 16> = std.simd.u8x16.in_range(v, 0x80u8, 0xFFu8)
-        let high_bits = high.bitmask()
         if stop_bits != 0u32 {
             let lane = stop_bits.trailing_zeros()
-            let below: u32 = (1u32 << lane) - 1u32
-            if (high_bits & below) != 0u32 {
-                non_ascii = true
+            if high.any() {
+                let high_bits = high.bitmask()
+                let below: u32 = (1u32 << lane) - 1u32
+                if (high_bits & below) != 0u32 {
+                    non_ascii = true
+                }
             }
             return StrStop { stop: i + lane.to_u64(), non_ascii }
         }
-        if high_bits != 0u32 {
+        if high.any() {
             non_ascii = true
         }
         i += 16
@@ -2002,6 +2018,35 @@ priv fn find_str_stop(data: [u8], from: u64, end: u64) -> u64 {
     scan_str_stop(data, from, end).stop
 }
 
+// ---------------------------------------------------------------------------
+// Tight single-value fast parser (clean top-level plain state, depth <= 64)
+// ---------------------------------------------------------------------------
+
+priv const FAST_STACK_MAX: u64 = 64
+
+@derive(Copy)
+priv struct FastFrame {
+    kind: u8, // 0 array, 1 object
+    wide: bool,
+    base: u64, // arr_stage base (array) or obj_stage base/builder index (object)
+    key_idx: u64, // Str handle index of pending object key
+    bloom: u64, // 64-bit key-tag Bloom filter for staged duplicate skipping
+}
+
+@derive(Copy)
+priv struct FastWs {
+    pos: u64,
+    line: u64,
+    line_start: u64,
+}
+
+@derive(Copy)
+priv struct FastResult {
+    kind: u8, // 0 anomaly, 1 value, 2 ws-only, 3 rewind token, 4 pause at pos
+    val: bj.value.Val,
+    end: u64,
+    line: u64,
+    line_start: u64,
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
