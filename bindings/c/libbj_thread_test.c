@@ -100,3 +100,37 @@ static int compile_roundtrip(int tid, int iter, int value) {
         thread_fail(tid, iter, "independent free failed");
         ok = 0;
     }
+    return ok;
+}
+
+static int session_roundtrip(int tid, int iter, int a, int b) {
+    bj_eval_options opts;
+    bj_eval_options_init(&opts);
+    opts.flags = BJ_EVAL_COMPACT;
+    bj_session_t s = 0;
+    if (bj_session_new(shared_prog, &opts, &s) != BJ_OK || s == 0) {
+        thread_fail(tid, iter, "session_new failed");
+        return 0;
+    }
+    char in[64];
+    int in_len = snprintf(in, sizeof in, "[%d,%d]\n", a, b);
+    if (bj_session_feed(s, (const uint8_t *)in, (size_t)in_len, 1) != BJ_OK) {
+        thread_fail(tid, iter, "session_feed failed");
+        bj_session_free(s);
+        return 0;
+    }
+    char want[64];
+    int want_len = snprintf(want, sizeof want, "[%d,%d]\n", 2 * a, 2 * b);
+    uint8_t out[128], err[64];
+    int64_t n = bj_session_pull_out(s, out, sizeof out);
+    if (n != want_len || memcmp(out, want, (size_t)want_len) != 0) {
+        thread_fail(tid, iter,
+                    "session pull n=%lld want=%d out=%.*s", (long long)n,
+                    want_len, (int)(n > 0 ? n : 0), out);
+        bj_session_free(s);
+        return 0;
+    }
+    if (bj_session_pull_out(s, out, sizeof out) != 0 ||
+        bj_session_pull_err(s, err, sizeof err) != 0 ||
+        bj_session_done(s) != 1 ||
+        bj_session_status(s) != BJ_OK) {
