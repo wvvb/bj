@@ -58,6 +58,36 @@ priv fn fptp_eval_all(
             }
             .Fallback => {
                 out.push("|FB")
+                running = false
+            }
+        }
+    }
+    out
+}
+
+priv fn fptp_check_materialize(
+    src: str,
+    doc: [u8],
+    require_value: bool,
+) -> bool needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, std.sys.Env } {
+    let c = fptp_compile(src)
+    if !c.is_ok() {
+        assert false
+        return false
+    }
+    let plan = recognize(c.program)
+    let proj = plan.projection(c.program.consts)
+    assert proj.is_eligible()
+    let hc = bj.value.Heap.new()
+    match fptp_parse_doc(mut hc, doc) {
+        .Some(cv) => {
+            let canon = fptp_eval_all(plan, c.program.consts, cv, mut hc)
+            let hs = bj.value.Heap.new()
+            let mark = bj.value.Heap.mark(hs)
+            match bj.json.project.materialize(proj, doc, 0, mut hs) {
+                .Value { consumed, value } => {
+                    assert consumed <= doc.len()
+                    let proj_out = fptp_eval_all(plan, c.program.consts, value, mut hs)
 }
 
 test "projection analyzer field chain and object sparse shapes" {
