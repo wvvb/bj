@@ -37,3 +37,43 @@ priv fn gc_lit(mut h: Heap, b: [u8]) -> Val needs { bj.ffi.decnumber.DecNumber }
 
 priv fn gc_build_obj(mut h: Heap, n: u64, prefix: str) -> (Val, Vec<Val>) fails { ValueError } {
     let ob = ObjectBuilder.new()
+    let keys = Vec.with_capacity<Val>(n)
+    let i: u64 = 0
+    while i < n {
+        let s = prefix.clone()
+        std.text.push_u64(mut s, i)
+        let k = string_from_str(mut h, s)
+        keys.push(k)
+        object_builder_set(mut ob, h, k, num(i.to_f64()))?
+        i += 1
+    }
+    let o = object_finish(mut h, ob)
+    (o, keys)
+}
+
+priv fn gc_arr_nums(mut h: Heap, n: u64) -> Val {
+    let ab = ArrayBuilder.new()
+    let i: u64 = 0
+    while i < n {
+        ArrayBuilder.push(mut ab, num(i.to_f64()))
+        i += 1
+    }
+    array_finish(mut h, ab)
+}
+
+priv fn gc_arr_get_num(h: Heap, a: Val, i: u64) -> f64 {
+    gc_num(array_get(h, a, i) ?? Val.Null)
+}
+
+test "compact_ephemeral keeps pinned prefix bit-exact and drops empty garbage" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x1111222233334444, 0x5555666677778888)
+        let ps = string_from_str(mut h, "pinned-string")
+        let pd = gc_lit(mut h, b"12345")?
+        let pb = gc_lit(mut h, b"1.5e1000")?
+        let pa = array_from_slice(mut h, [num(1.0), num(2.0), num(3.0)])
+        let pk = string_from_str(mut h, "pk")
+        let po = object_set(mut h, object_new(mut h), pk, num(7.0))?
+        let pin = Heap.pin(mut h)
+        let base_len = Heap.byte_len(h)
+        let base_mark = Heap.mark(h)
