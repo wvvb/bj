@@ -677,3 +677,71 @@ priv fn grow_doc_complete(mut r: BulkReader) needs { std.sys.Fs } {
     }
     let fr = bj.cli.framer.Framer.new(bj.cli.framer.FramerConfig {
         target_batch_bytes: 1u64,
+        max_single_doc_bytes: 4611686018427387904u64,
+    })
+    let spans = Vec.new<bj.cli.framer.FrameSpan>()
+    fr.feed(r.buf.view_of(), 0u64, mut spans)
+    let flags0 = bj.cli.framer.Framer.flags(fr)
+    let running = !(spans.len() > 0u64 || fr.complete_docs() > 0u64
+        || flags0.malformed || flags0.fallback)
+    while running {
+        match r.io_err {
+            .Some(_) => return,
+            .None => {}
+        }
+        if r.eof_stream {
+            return
+        }
+        let before = r.buf.len()
+        let _ = bulk_read_more(mut r)
+        let new_len = r.buf.len()
+        if new_len > before {
+            let view = r.buf.view_of()
+            fr.feed(view[before..new_len], before, mut spans)
+            let fl = bj.cli.framer.Framer.flags(fr)
+            if spans.len() > 0u64 || fr.complete_docs() > 0u64
+                || fl.malformed || fl.fallback {
+                return
+            }
+        } else {
+            match r.io_err {
+                .Some(_) => return,
+                .None => {}
+            }
+            if r.eof_stream {
+                return
+            }
+        }
+    }
+}
+
+priv fn fallback_parse_doc(
+    mut r: BulkReader,
+    mut heap: bj.value.Heap,
+) -> BulkItem needs { std.sys.Fs, bj.ffi.decnumber.DecNumber } {
+    let doc_mark = bj.value.Heap.mark(heap)
+    let running = true
+    let item: BulkItem = BulkItem.Eof
+    while running {
+        match r.io_err {
+            .Some(msg) => {
+                let m = msg.clone()
+                r.io_err = .None
+                item = BulkItem.IoError(m)
+                running = false
+            }
+            .None => {}
+        }
+        if running {
+            let eof = r.eof_stream
+            let doc_pos = r.pos
+            let seed = global_seed(mut r, doc_pos)
+            let input = r.buf.view_of()[doc_pos..r.buf.len()]
+            match bj.json.Parser.parse_slice_step(
+                mut r.parser, mut heap, input, eof,
+                seed.0, seed.1, seed.2,
+            ) {
+                .Value { value, consumed } => {
+                    let end_pos = doc_pos + consumed
+                    let fi = file_at(r, end_pos - 1u64)
+                    r.pos = end_pos
