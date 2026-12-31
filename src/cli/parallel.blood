@@ -2061,7 +2061,70 @@ priv fn adjust_parse_error(
         resync: e.resync,
     }
 }
-    bj.json.ParseError {
+
+priv fn make_position(filename: str, line: u64) -> str {
+    let s = ""
+    s.push(filename)
+    s.push(":")
+    std.text.push_u64(mut s, line)
+    s
+}
+
+@derive(Copy)
+priv struct ExecAcc {
+    set_ret: bool,
+    ret: i32,
+    set_last: bool,
+    last_result: i32,
+    fatal: bool,
+    stop_now: bool,
+}
+
+priv fn ExecAcc.new() -> ExecAcc {
+    ExecAcc {
+        set_ret: false,
+        ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+        set_last: false,
+        last_result: -1,
+        fatal: false,
+        stop_now: false,
+    }
+}
+
+priv fn exec_doc(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    mut io: bj.jq.native.IoState,
+    mut scratch: bj.json.DumpScratch,
+    cfg: bj.cli.output.OutputConfig,
+    v: bj.value.Val,
+    pos_file: str,
+    pos_line: u64,
+    mut out: std.bytes.Bytes,
+    mut err: std.bytes.Bytes,
+    needs_pos: bool,
+    stop: std.sync.Atomic<bool>,
+    mut acc: ExecAcc,
+) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    if needs_pos {
+        io.has_input_filename = true
+        io.input_filename = pos_file.clone()
+        io.has_input_line_number = true
+        io.input_line_number = pos_line
+    }
+    let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
+    bj.jq.vm.VmState.start(mut vmst, cp, v)
+    let doc_ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+    let ev_running = true
+    let doc_halted = false
+    let cancelled = false
+    let ev_checks: u64 = 0
+    while ev_running {
         message: e.message,
         line: adj_line,
         column: adj_col,
