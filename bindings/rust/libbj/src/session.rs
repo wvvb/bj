@@ -72,3 +72,27 @@ impl<'a> Session<'a> {
             return Err(Error::new(
                 ErrorKind::Abi,
                 "bj_session_new returned a null handle",
+            ));
+        }
+        Ok(Self {
+            handle,
+            _program: PhantomData,
+            _not_send_sync: PhantomData,
+        })
+    }
+
+    /// Feeds input bytes without signaling EOF.
+    pub fn feed(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.feed_raw(data, 0)
+    }
+
+    /// Feeds input bytes and signals EOF.
+    pub fn feed_eof(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.feed_raw(data, 1)
+    }
+
+    /// Signals EOF with no additional input.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        self.feed_raw(&[], 1)
+    }
+
