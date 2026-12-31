@@ -3001,6 +3001,81 @@ priv fn is_scalar_key_expr(
         .Some(.Select { .. }) => false,
         .Some(.IfElse { then, alt, .. }) => is_scalar_key_expr(p, b, then) && is_scalar_key_expr(p, b, alt),
         .None => false,
+    }
+}
+
+priv struct CallDecoded {
+    nargs: u64,
+    callee: CTarget,
+    arg0: Option<CTarget>,
+    arg0_raw: u16,
+    next: u64,
+}
+
+priv fn decode_call_at(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    pc: u64,
+) -> Option<CallDecoded> {
+    let clen = code_len(p, fid)
+    if pc + 4 > clen {
+        return .None
+    }
+    let nargs = code_at(p, fid, pc + 1).to_u64()
+    let total = 2 + 2 * (1 + nargs)
+    if pc + total > clen {
+        return .None
+    }
+    let callee = resolve_target(p, fid, code_at(p, fid, pc + 2), code_at(p, fid, pc + 3))
+    let callee_t = match callee {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let arg0: Option<CTarget> = .None
+    let arg0_raw: u16 = 0
+    if nargs >= 1 {
+        let araw = code_at(p, fid, pc + 5)
+        let at = resolve_target(p, fid, code_at(p, fid, pc + 4), araw)
+        match at {
+            .Some(x) => {
+                arg0 = .Some(x)
+                arg0_raw = araw
+            }
+            .None => return .None,
+        }
+    }
+    .Some(CallDecoded {
+        nargs,
+        callee: callee_t,
+        arg0,
+        arg0_raw,
+        next: pc + total,
+    })
+}
+
+priv fn parse_reduce_update(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    mut b: Build,
+    start: u64,
+    end: u64,
+    xvar: u64,
+) -> Option<(FastBinOp, u32)> {
+    if end <= start {
+        return .None
+    }
+    let first = code_at(p, fid, start)
+    if first == OP_PUSHK_UNDER {
+        if start + 6 != end {
+            return .None
+        }
+        let slot = match const_slot_at(p, fid, code_at(p, fid, start + 1).to_u64()) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if code_at(p, fid, start + 2) != OP_DUP || code_at(p, fid, start + 3) != OP_CALL_BUILTIN {
+            return .None
+        }
     if stack.len() != 1 {
         return .None
     }
