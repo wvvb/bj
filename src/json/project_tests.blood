@@ -1199,3 +1199,43 @@ test "tier1b interned keys scratch parser and gc" {
             doc.push_u64(i)
             doc.push_byte('}')
             i += 1
+        }
+        doc.push_byte(']')
+        let hs = bj.value.Heap.new()
+        let scratch = bj.json.Parser.new()
+        let m0 = bj.value.Heap.mark(hs)
+        let value = match materialize_with_parser(
+            proj, doc.view_of(), 0, mut hs, mut scratch,
+        ) {
+            .Value { consumed, value } => {
+                assert consumed == doc.len()
+                value
+            }
+            _ => {
+                assert false
+                bj.value.Val.Null
+            }
+        }
+        let m1 = bj.value.Heap.mark(hs)
+        // Root schema key "id" is interned once and shared by all elements.
+        assert m1.str_meta - m0.str_meta == 1u64
+        let roots = Vec.new<bj.value.Val>()
+        roots.push(value)
+        let compacted = bj.value.Heap.compact_ephemeral(mut hs, move roots)
+        assert compacted.len() == 1u64
+        let proj_out = pjt_eval_all(plan, consts, compacted[0], mut hs)
+        let hc = bj.value.Heap.new()
+        let pv = pjt_parse_ok(mut hc, doc.view_of()) ?? bj.value.Val.Null
+        let canon = pjt_eval_all(plan, consts, pv, mut hc)
+        assert proj_out == canon
+
+        // Pinned prefix survives materialization and compacting GC.
+        let (plan2, consts2) = pjt_plan_for("[.id]")
+        let proj2 = plan2.projection(consts2)
+        let hp = bj.value.Heap.new()
+        let pinned = bj.value.string_from_str(mut hp, "pinned")
+        let pin = bj.value.Heap.pin(mut hp)
+        let scratch2 = bj.json.Parser.new()
+        let value2 = match materialize_with_parser(
+            proj2, b"{\"id\":7}", 0, mut hp, mut scratch2,
+        ) {
