@@ -414,3 +414,63 @@ test "fastplan opt general regex cache reuse and fallbacks" {
         sti.clear_cache()
         let stn = FastState.start(fpo_json(mut heap, "1"))
         let inn = fpo_json(mut heap, "1")
+        match plan.eval_single(mut stn, mut heap, c.program.consts, inn) {
+            .Fallback => assert true,
+            _ => assert false,
+        }
+        stn.clear_cache()
+    }
+}
+
+test "fastplan opt to_entries and formats diff match canonical" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        for src in ["to_entries", "to_entries | length"] {
+            assert fpo_same(src, [
+                "{}", "{\"b\":2,\"a\":1,\"c\":[1,2]}", "[10,20,\"x\"]", "[]",
+                "null", "1", "\"x\"", "true",
+            ])
+        }
+        let fmt_inputs = [
+            "[]", "[1,\"a,b\",null,true]", "[1,\"a\\\"b\",\"x\\u0000y\",1.5]",
+            "\"abc\"", "1", "null", "[1,[2]]", "[{\"x\":1}]", "[[1,2],[3]]",
+            "{\"a\":1}", "[null,true,false,1.5,\"x\\ty\",\"z\\nw\"]",
+            "\"<&>'\\\"\\u0000x\"", "\"%c3%a4b\"", "\"abc%\"", "\"a b\"",
+            "[\"a b\",null,true,1.5,\"x\\u0000y\"]",
+        ]
+        for src in [
+            "@csv", "@tsv", "@json", "@text", "@html", "@uri", "@urid",
+            "@sh", "@base64", "@base64d", "[.a,.b] | @csv",
+            "[.a,.b,.c] | @tsv", "map([.a,.b] | @csv)", "[., .] | @csv",
+            "format(\"nope\")", "format(\"json\")",
+        ] {
+            assert fpo_same(src, fmt_inputs)
+        }
+    }
+}
+
+test "fastplan opt scalar keys and inline numerics diff match canonical" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let key_inputs = [
+            "[]", "[{\"a\":2},{\"a\":1},{\"a\":2}]",
+            "[{\"a\":[2]},{\"a\":[1,2]},{\"a\":[1]}]",
+            "[{\"a\":1},{\"a\":\"x\"},{\"a\":null},{\"a\":true},{\"a\":-0},{\"a\":0}]",
+            "{\"x\":{\"a\":2},\"y\":{\"a\":1}}", "1", "null",
+            "[{\"a\":1,\"b\":2},{\"a\":1,\"b\":1}]",
+        ]
+        for src in [
+            "sort_by(.a)", "group_by(.a)", "unique_by(.a)",
+            "min_by(.a)", "max_by(.a)", "sort_by(.a + .b)",
