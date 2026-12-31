@@ -601,3 +601,32 @@ pub fn Framer.feed(mut f: Framer, bytes: [u8], base_abs: u64, mut out: Vec<Frame
     let scan_from: u64 = 0u64
     if !f.bom_done {
         let scanning = true
+        while scan_from < len && scanning && !f.bom_done && !f.stopped {
+            let b = bytes[scan_from]
+            let want: u8 = if f.bom_pos == 0u8 {
+                0xEFu8
+            } else if f.bom_pos == 1u8 {
+                0xBBu8
+            } else {
+                0xBFu8
+            }
+            if b == want {
+                f.bom_pos += 1u8
+                scan_from += 1u64
+                if f.bom_pos == 3u8 {
+                    f.bom_done = true
+                }
+            } else if f.bom_pos == 0u8 {
+                f.bom_done = true
+            } else {
+                // Prefix matched but the next byte differs: malformed BOM.
+                f.fallback = true
+                f.malformed = true
+                f.stopped = true
+                f.any_content = true
+                return
+            }
+        }
+        if !f.bom_done || f.stopped {
+            return
+        }
