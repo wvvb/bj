@@ -1170,14 +1170,30 @@ pub fn run(args: [str]) -> u8 needs {
                     program_projection,
                 ) {
                     .Done(rc) => return rc,
-            },
-        ) {
-            .Done(rc) => return rc,
-            .Fallback(cp_back) => cp_back,
+                    .Fallback { cp: cp_back, replay: replay, replay_eof: reeof, replay_err: rerr } => {
+                        replay_bytes = replay
+                        replay_eof = reeof
+                        replay_err = rerr
+                        have_replay = true
+                        cp_back
+                    }
+                }
+            }
+            .None => cp,
         }
     } else {
         cp
     }
+    // Sequential bulk path: regular files only, default JSON mode, pure
+    // worker-eligible programs, no replay/color/unbuffered/seq flags and no
+    // malformed BOM. Any rejection leaves the unchanged InputState path.
+    let bulk_ok = skip_values == 0 && !have_replay && opts.files.len() >= 1
+        && !opts.null_input && !opts.raw_input && !opts.slurp && !opts.seq
+        && !opts.stream && !opts.stream_errors && !opts.debug_trace
+        && !opts.unbuffered && !out_cfg.color
+        && bj.jq.vm.CompiledProgram.worker_eligible(cp_seq)
+    let bulk_bom: u64 = 0
+    if bulk_ok {
     let vm = bj.jq.vm.Vm.new_compiled(move cp_seq)
     vm.set_debug_trace(opts.debug_trace)
 
