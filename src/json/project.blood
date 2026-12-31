@@ -911,3 +911,79 @@ priv fn number_direct_canonical(bytes: [u8]) -> bool {
                 first_nz = j
                 break
             }
+            j += 1
+        }
+        if first_nz == len {
+            return frac_len <= 6
+        }
+        let lead_zeros = first_nz - frac_start
+        return lead_zeros <= 5
+    }
+    // Nonzero integer part with a fraction: all <=17 and >17 coefficient
+    // digit forms retain raw text (kinds 2/3).
+    true
+}
+
+@derive(Copy, Eq)
+priv enum ChainKind {
+    Missing,
+    Null,
+    True,
+    False,
+    Number,
+    String,
+}
+
+@derive(Copy)
+priv enum ChainOut {
+    Ok { next: u64, kind: ChainKind, start: u64, end: u64 },
+    NeedMore,
+    Fallback,
+}
+
+@inline
+@overflow(wrap)
+priv fn key_matches_plan(plan: ProjectionPlan, key_idx: u32, bytes: [u8]) -> bool {
+    let name = match plan.key_names.get_view(key_idx.to_u64()) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    key_bytes_eq_str(bytes, name)
+}
+
+/// Scans an object value against one Tier 1A schema node (exactly one key).
+/// Nested duplicate keys overwrite the previous result because each matching
+/// occurrence is fully processed and replaces `found/kind/start/end`.
+priv fn scan_chain_object(
+    plan: ProjectionPlan,
+    node_id: u32,
+    data: [u8],
+    at: u64,
+    end: u64,
+    depth: u64,
+) -> ChainOut {
+    if depth > SKIP_MAX_DEPTH {
+        return .Fallback
+    }
+    if at >= end {
+        return .NeedMore
+    }
+    if data[at] != '{' {
+        return .Fallback
+    }
+    let node = match plan.nodes.get_cloned(node_id.to_u64()) {
+        .Some(x) => x,
+        .None => return .Fallback,
+    }
+    if node.key_len != 1 {
+        return .Fallback
+    }
+    let key_idx = node.key_first
+    let child = match plan.key_children.get_cloned(key_idx.to_u64()) {
+        .Some(x) => x,
+        .None => return .Fallback,
+    }
+    let i = at + 1
+    let first = true
+    let found = false
+    let res_kind = ChainKind.Missing
