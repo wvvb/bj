@@ -445,3 +445,37 @@ priv fn gcv_run_doc(
         let _m = vm.pin_constants(mut heap)
     }
     if use_gc {
+        vm.set_gc_threshold(threshold)
+        vm.set_gc_enabled(true)
+    }
+    let input = gcv_parse(mut heap, input_json)
+    vm.start(input)
+    let io = bj.jq.native.IoState.none()
+    let out = ""
+    let max_ep = bj.value.Heap.ephemeral_bytes(heap)
+    let running = true
+    while running {
+        let nxt = vm.next(mut heap, mut io)
+        let ep = bj.value.Heap.ephemeral_bytes(heap)
+        if ep > max_ep {
+            max_ep = ep
+        }
+        match nxt {
+            .Value(v) => {
+                if out.len() > 0 {
+                    out.push(";")
+                }
+                out.push(gcv_dump(heap, v))
+            }
+            .Done => {
+                running = false
+            }
+            .Error(e) => {
+                out.push("ERR:")
+                out.push(gcv_err_text(heap, e))
+                out.push(":")
+                std.text.push_u64(mut out, e.wrap.to_u64())
+                running = false
+            }
+            .Halted => {
+                out.push("HALT")
