@@ -515,3 +515,31 @@ priv fn process_masks(
             f.any_content = true
             mark_malformed(mut f)
             break
+        }
+        f.any_content = true
+        f.primitive = true
+        f.doc_start_abs = abs_base + p.to_u64()
+        cursor = p + 1u32
+    }
+    if !f.stopped {
+        let top: u32 = (inside_after >> (width - 1u32)) & 1u32
+        f.in_string = top != 0u32
+        f.escape_parity = if f.in_string { esc.carry } else { false }
+        check_active_size(mut f, abs_base + width.to_u64())
+    }
+}
+
+priv fn process_block32(mut f: Framer, data: [u8], at: u64, abs_base: u64, mut out: Vec<FrameSpan>) {
+    let v: simd<u8, 32> = std.simd.u8x32.load(data, at)
+    let quote_raw: u32 = (v == std.simd.u8x32.splat('"')).bitmask()
+    let bs_raw: u32 = (v == std.simd.u8x32.splat('\\')).bitmask()
+    let open_raw: u32 = ((v == std.simd.u8x32.splat('{')) | (v == std.simd.u8x32.splat('['))).bitmask()
+    let close_raw: u32 = ((v == std.simd.u8x32.splat('}')) | (v == std.simd.u8x32.splat(']'))).bitmask()
+    let colon_raw: u32 = (v == std.simd.u8x32.splat(':')).bitmask()
+    let comma_raw: u32 = (v == std.simd.u8x32.splat(',')).bitmask()
+    let ws_raw: u32 = ((v == std.simd.u8x32.splat(' ')) | (v == std.simd.u8x32.splat('\t')) | (v == std.simd.u8x32.splat('\r')) | (v == std.simd.u8x32.splat('\n'))).bitmask()
+    process_masks(
+        mut f,
+        quote_raw,
+        bs_raw,
+        open_raw,
