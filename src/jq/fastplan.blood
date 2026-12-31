@@ -2244,17 +2244,80 @@ priv fn parse_tuple_body(
             let want = if ei + 2 < n {
                 let n2 = starts.get_cloned(ei + 2) ?? return .None
                 if n2 < 2 {
-                if !st_pushk_under(mut stack, slot) {
                     return .None
                 }
-                pc += 2
+                n2 - 2
+            } else {
+                body_end
             }
-            .Pop => {
+            if jt != want {
                 return .None
             }
-            .Loadk => {
-                if pc + 2 > end {
-                    return .None
+        }
+        let out = match parse_expr_region(p, fid, mut b, st, en) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if out.optional {
+            return .None
+        }
+        b.args.push(out.expr)
+        ei += 1
+    }
+    let id = b_add(mut b, .ArrayLit { start: args_start, len: n.to_u32() }, false)
+    .Some(id)
+}
+
+priv fn parse_lambda_expr(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    mut b: Build,
+) -> Option<ScanOut> {
+    if func_params_len(p, fid) != 0 || func_nclosures(p, fid) != 0 {
+        return .None
+    }
+    let clen = code_len(p, fid)
+    if clen < 1 {
+        return .None
+    }
+    if code_at(p, fid, clen - 1) != OP_RET {
+        return .None
+    }
+    let opts = ScanOpts { allow_each: false, x_var: .None }
+    scan_range(p, fid, mut b, 0, clen - 1, opts)
+}
+
+/// Returns a new expression equivalent to `id` with every Identity leaf
+/// replaced by `repl` (a strict filter expression evaluated on the same outer
+/// input).  Used to lower `base | if ...` and `base | [...]` pipelines.
+priv fn subst_expr(
+    p: bj.jq.bytecode.Program,
+    mut b: Build,
+    id: u32,
+    repl: u32,
+) -> Option<u32> {
+    if repl == 0 || id == 0 {
+        if id == 0 {
+            return .Some(repl)
+        }
+        return .Some(id)
+    }
+    let e = match b.exprs.get_cloned(id.to_u64()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let old_opt = b_opt(b, id)
+    let repl_opt = b_opt(b, repl)
+    match e {
+        .Identity => .Some(repl),
+        .Const { .. } => .Some(id),
+        .FieldStr { base, slot, opt } => {
+            let nb = match subst_expr(p, mut b, base, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if nb == base {
+                return .Some(id)
                 }
                 let imm = code_at(p, fid, pc + 1).to_u64()
                 let slot = match const_slot_at(p, fid, imm) {
