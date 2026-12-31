@@ -333,3 +333,41 @@ priv struct ProgramState {
 priv enum ProgramCall<R> {
     Done(R)
     Invalid
+    Busy
+}
+
+/// Claims the program box briefly to clone its `Shared`, puts the original
+/// back, runs `f` under `Shared.with`, and releases the clone.
+priv fn with_program_shared<R: ?Discard>(
+    handle: u64,
+    f: |ProgramState| -> R from { f },
+) -> ProgramCall<R> {
+    if handle == 0 {
+        return .Invalid
+    }
+    let spins: u64 = 0
+    while spins < 1_000_000 {
+        match (std.hot.try_box_claim<std.sync.Shared<ProgramState>>(handle)) {
+            .Invalid => return .Invalid,
+            .Busy => {
+                spins += 1
+            }
+            .Claimed { value } => {
+                let base = value
+                let copy = base.share()
+                std.hot.box_put<std.sync.Shared<ProgramState>>(handle, move base)
+                let r = std.sync.Shared.with(copy) { ps => f(ps) }
+                std.sync.Shared.release(move copy)
+                return .Done(r)
+            }
+        }
+    }
+    .Busy
+}
+
+/// Acquires and immediately releases a Shared clone so a freed program handle
+/// is reported as invalid without needing any host services.
+priv fn program_live(program: u64) -> i32 {
+    match (with_program_shared(program, { _ps => STATUS_OK })) {
+        .Done(status) => status,
+        .Invalid => STATUS_INVALID_HANDLE,
