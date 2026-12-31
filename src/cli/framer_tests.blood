@@ -1114,6 +1114,26 @@ test "framer differential against Parser on generated and mutated streams" {
     }
 }
 
+test "framer trailing whitespace absorption and flush_ready" {
+    let cfg = ft_cfg(1u64, 100000u64)
+    let ws = ft_scan(b"1 \n2\t\r\n3", cfg)
+    assert ws.spans.len() == 3
+    ft_assert_span(ws, 0, 0, 3, 1)
+    ft_assert_span(ws, 1, 3, 7, 1)
+    ft_assert_span(ws, 2, 7, 8, 1)
+
+    // Without a newline, trailing whitespace is absorbed until the next value.
+    let sp = ft_scan(b"1 2", cfg)
+    assert sp.spans.len() == 2
+    ft_assert_span(sp, 0, 0, 2, 1)
+    ft_assert_span(sp, 1, 2, 3, 1)
+
+    // Only the first newline is part of the document boundary; a following
+    // blank line is leading whitespace of the next span.
+    let mul = ft_scan(b"1\n\n2\n", cfg)
+    assert mul.spans.len() == 2
+    ft_assert_span(mul, 0, 0, 2, 1)
+    ft_assert_span(mul, 1, 2, 5, 1)
 /// Micro-benchmark: scan ~30 MB of synthetic NDJSON (similar line shape to
 /// bench/data/ndjson.jsonl) through the SIMD framer.
 pub fn bench_framer_scan_ndjson(mut b: std.perf.Bencher) -> u64 {
