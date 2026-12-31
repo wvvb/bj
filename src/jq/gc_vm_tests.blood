@@ -705,3 +705,23 @@ test "gc vm backedge safepoints bound generator, recursion and while loops" {
         assert range_gc.collections > 5u64
         assert range_gc.max_ep < 131072u64
 
+        // Streaming generator resumed through stack_restore between next()
+        // calls (the entry backedge path).
+        let stream_src = r#"range(20000) | {v: .} | .v"#
+        let stream_off = gcv_run_doc(stream_src, "null", false, 4096, true, false)
+        let stream_gc = gcv_run_doc(stream_src, "null", true, 4096, true, false)
+        assert stream_gc.out == stream_off.out
+        assert stream_gc.collections > 5u64
+        assert stream_gc.max_ep < 131072u64
+
+        // foreach generator backtracks through the same root chain.
+        let foreach_src = r#"last(foreach range(20000) as $i (0; {v: .} | .v; .))"#
+        let foreach_off = gcv_run_doc(foreach_src, "null", false, 4096, true, false)
+        let foreach_gc = gcv_run_doc(foreach_src, "null", true, 4096, true, false)
+        assert foreach_off.out == "0"
+        assert foreach_gc.out == foreach_off.out
+        assert foreach_gc.collections > 5u64
+        assert foreach_gc.max_ep < 131072u64
+
+        // repeat generator loop.
+        let repeat_src = r#"last(limit(20000; repeat({v: .} | .v)))"#
