@@ -205,3 +205,44 @@ static void buf_init(Buf *b) {
     b->len = 0;
     b->cap = 0;
 }
+
+static void buf_free(Buf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void buf_push(Buf *b, const void *data, size_t n) {
+    if (n == 0)
+        return;
+    if (b->len + n > b->cap) {
+        size_t cap = b->cap ? b->cap : 256;
+        while (cap < b->len + n)
+            cap *= 2;
+        uint8_t *p = (uint8_t *)realloc(b->data, cap);
+        if (!p) {
+            fprintf(stderr, "libbj_test: out of memory\n");
+            exit(2);
+        }
+        b->data = p;
+        b->cap = cap;
+    }
+    memcpy(b->data + b->len, data, n);
+    b->len += n;
+}
+
+/* Drains stdout/stderr until pull returns 0 or an error. Returns the
+ * negative API error (or 0 on a clean drain). */
+static int64_t drain_out(bj_session_t s, Buf *out, uint8_t *tmp, size_t cap) {
+    for (;;) {
+        int64_t n = bj_session_pull_out(s, tmp, cap);
+        if (n < 0)
+            return n;
+        if (n == 0)
+            return 0;
+        buf_push(out, tmp, (size_t)n);
+    }
+}
+
+static int64_t drain_err(bj_session_t s, Buf *err, uint8_t *tmp, size_t cap) {
