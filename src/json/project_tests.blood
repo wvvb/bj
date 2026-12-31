@@ -983,3 +983,43 @@ priv fn pjt_check_materialize_scratch(
             .Emitted { .. } => {
                 assert false
                 return false
+            }
+        }
+    }
+    let hs = bj.value.Heap.new()
+    let res = materialize_with_parser(proj, doc, 0, mut hs, mut scratch)
+    match res {
+        .Value { .. } => assert false,
+        _ => {}
+    }
+    assert !require_value
+    false
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn pjt_budget_scan_single(
+    proj: ProjectionPlan,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    opts: EmitOptions,
+) {
+    match scan_field_chain(proj, data, 0, mut out, opts) {
+        .Emitted { .. } => {}
+        _ => assert false,
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn pjt_budget_scan_batch(
+    proj: ProjectionPlan,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    opts: EmitOptions,
+) -> BatchOutcome {
+    scan_field_chain_batch(proj, data, 0, mut out, opts, 64u64, 16u64, true)
+}
+
+test "tier1a batch scanner parity framing and limits" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let (plan, consts) = pjt_plan_for(".a")
+        let proj = plan.projection(consts)
