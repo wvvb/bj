@@ -1023,3 +1023,35 @@ test "tier1a batch scanner parity framing and limits" {
     provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
         let (plan, consts) = pjt_plan_for(".a")
         let proj = plan.projection(consts)
+        let c = EmitOptions.new()
+        let raw = std.bytes.of_str("  {\"a\":1}\n{\"a\":\"x\"}\r\n{\"b\":2}{\"a\":true} {\"a\":false}  ")
+        let data = raw.view_of()
+        let out = std.bytes.Bytes.with_capacity(128)
+        match scan_field_chain_batch(
+            proj, data, 0, mut out, c, 100000u64, u64.MAX, false,
+        ) {
+            .Emitted { count, consumed, newlines, last_nl, last_falsy } => {
+                assert count == 5u64
+                assert out.view_of() == b"1\"x\"nulltruefalse"
+                assert consumed == data.len() - 2u64
+                assert newlines == 2u64
+                assert last_falsy
+                match std.bytes.rfind_byte(data[0..consumed], '\n') {
+                    .Some(idx) => assert last_nl == idx,
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+
+        // Default bulk framing: LF after every emitted doc.
+        out.clear()
+        match scan_field_chain_batch(proj, data, 0, mut out, c, 100000u64, u64.MAX, true) {
+            .Emitted { count, .. } => assert count == 5u64,
+            _ => assert false,
+        }
+        assert out.view_of() == b"1\n\"x\"\nnull\ntrue\nfalse\n"
+
+        // -j framing implies raw strings and no LF.
+        let join = EmitOptions {
+            raw_output: false, ascii_only: false, join_output: true, raw_output0: false, color: false,
