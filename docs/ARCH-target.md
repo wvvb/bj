@@ -1,0 +1,389 @@
+## Repository layout (M0 → later)
+
+- `package.blood` — package `bj`, entry `bj.main`, FFI manifest.
+- `src/main.blood` — CLI entry point (M0 version flag stub; M3 full CLI).
+- `src/ffi/onig.blood` — Oniguruma extern service, `@repr(C)` structs, glue
+  calls, smoke tests in `src/ffi/onig_tests.blood`.
+- `src/ffi/decnumber.blood` — decNumber extern service/struct bindings, smoke
+  tests in `src/ffi/decnumber_tests.blood`.
+- `vendor/oniguruma/` — pinned submodule source + `src/config.h` +
+  `src/bj_ffi.c` wrapper glue.
+- `vendor/decNumber/` — pinned decimal arithmetic source.
+- `tests/upstream/` — verbatim jq 1.8.2 tests (read-only in spirit).
+- `scripts/run-upstream-tests.sh` — staged upstream suite runner.
+- `docs/PLAN.md`, `docs/ARCH.md` — plan and architecture.
+- Later modules (suggested): `src/value.blood`, `src/arena.blood`,
+  `src/json/parse.blood`, `src/json/print.blood`, `src/jq/lex.blood`,
+  `src/jq/parse.blood`, `src/jq/ast.blood`, `src/jq/compile.blood`,
+  `src/jq/vm.blood`, `src/builtins/*.blood`, `src/prelude.blood`,
+  `src/cli.blood`, `src/modules.blood`, `src/run_tests.blood`.
+
+## Values and memory
+
+### Value model
+
+- Values are **small `Copy` handles** into a **per-document arena**. A handle
+  is a tagged index/offset (e.g. 64-bit: tag + arena offset/index) rather than
+  a refcounted pointer. Copying a value is a register copy; no RC traffic.
+- The arena owns:
+  - **strings** in a contiguous byte arena (UTF-8 bytes; length + offset);
+  - **arrays** as slices of value handles in a value arena;
+  - **objects** as entries preserving **insertion order** (jq preserves key
+    order and updates in place); later add a hash index for large objects
+    while keeping insertion-order storage;
+  - **number literals** (raw decimal text backing literal-preserving number
+    semantics).
+- The arena is reset per top-level input value. Long-lived state (CLI
+  options, parsed program, module cache, prelude constants) lives outside the
+  document arena. Nested/streaming modes may keep bounded sub-arenas; reset
+  must be O(1) (`len = 0`) and buffers reused across documents.
+- jq semantics require careful value identity/equality: structural equality
+  for JSON values, numeric comparison via jq's number rules (literal vs
+  double + decNumber exact comparison), object key ordering rules where
+  applicable (`-S` only on output; equality is order-insensitive for objects).
+
+### Numbers
+
+jq 1.8.2 uses a dual representation:
+
+- `f64` native number for fast arithmetic and most values;
+- when a JSON literal cannot be represented exactly or literal preservation
+  matters, store the **raw literal** plus a **decNumber** value computed with
+  `decContext` (jq sets a large precision context; see upstream `src/jv.c`).
+- Number semantics to mirror: canonical literal retention on parse/serialize
+  (e.g. `1E123456789`), NaN/Infinity handling, `tostring`/`tojson` formatting,
+  comparisons (`decNumberCompare` fallback), `floor`/`abs`/`tonumber`,
+  integer/number distinction for indexing where jq checks values.
+
+FFI path: `decNumber` structs (`digits`, `exponent`, `bits`, trailing
+`lsu` units) must support arbitrary-length coefficients. The Blood binding
+declares a header with trailing capacity; later general values will allocate
+literal storage sized to the literal length (as upstream does with a trailing
+`decNumber` + flexible units) and pass pointers into arenas.
+
+### Error/result model
+
+- Use Blood `fails { ... }` typed errors for internal layers and convert to
+  jq's string/exit-code surface at the CLI boundary. Avoid panics/traps in
+  production; allocation limits and stack/depth limits must be explicit
+  (jq has limits tested by `shtest` and `--run-tests`).
+
+## JSON parser and serializer
+
+### Parser
+
+- **Iterative** (explicit stack, no recursion) strict JSON parser producing
+  arena values; supports jq 1.8.2 acceptance rules, error positions
+  (`line`, `column`, byte offset), and recovery modes:
+  - document stream parsing (multiple top-level values separated by
+    whitespace, not commas, with exact errors);
+  - `--seq` RS-delimited mode with parse-error ignoring/reporting;
+  - raw-input modes (`-R`, `--rawfile`) and slurp (`-s`);
+  - later `--stream` / `--stream-errors` event generation from the same parser
+    (M3) with jq's path/scalar event format and error events.
+- M1 parser is scalar-correct; M4 adds SIMD scanning (structural character
+  classification, string scanning, whitespace/ASCII fast paths) behind the
+  same event/API. Keep a single-pass incremental design that can be resumed
+  across chunk boundaries for streaming and large inputs.
+- Number token → fast `f64` parse; if the literal is not exactly round-trip
+  representable (or has huge magnitude/precision), retain raw literal and
+  create `decNumber` path. jq's exact literal selection rules are tested in
+  `jq.test`/`man.test`; differential-test against `.ref/jq-1.8.2`.
+
+### Serializer
+
+- Writes directly into a buffered output (`std.sys.Stdio.write_out` or
+  buffered writer) without building intermediate strings; supports:
+  compact, pretty with `--indent N`/`--tab`, `--sort-keys`, `--ascii-output`,
+  `--join-output`/`-j`, `--raw-output`/`-r`, `--raw-output0`,
+  `--color-output`/`-C`, `--monochrome-output`/`-M`, terminal/color detection,
+  `JQ_COLORS`/`NO_COLOR`.
+- Exact jq escaping/number formatting (including `jvp_dtoa` behavior for
+  doubles and literal preservation) is the compatibility target; M4 can add
+  specialized fast paths for escaped string scanning and number caching.
+
+## jq language front-end
+
+- **Lexer**: jq tokens, comments (including line continuation), string
+  interpolation `\(...)` (nested parsing), `@format` strings, numeric/ident
+  edge cases, CRLF handling, source locations for diagnostics.
+- **Parser**: jq 1.8.2 grammar and precedence, including:
+  - pipes/comma, `as` bindings, destructuring patterns, `//`, `?`, `try`/
+    `catch`, `reduce`/`foreach`, `if`/`then`/`elif`/`else`/`end`;
+  - definitions (`def`, nested defs, function parameters as filters),
+    recursion, operators with arities;
+  - object/array construction, slice/index/iterate suffixes, optional
+    suffixes, string interpolation;
+  - modules: `module`, `import`, `include`, metadata expressions, search path
+    semantics (`-L`, `~/.jq`, `JQ_LIBRARY_PATH`), circular-import detection,
+    NUL rejection, syntax error formatting (tested by `shtest`).
+- **AST**: typed arena/owned tree with source spans sufficient to reproduce
+  jq error message format and line/column carets.
+- **Compiler**: bytecode compiler modeled on jq's `compile.c` semantics:
+  - filter values/backtracking, generator instructions, closures/environments,
+    path expressions and `path()`/`paths` semantics;
+  - exact arity/parameter limits (max 4095 params/local defs tested in
+    `shtest`), variable/function binding order, shadowing;
+  - constant folding matching jq's behavior (tested via
+    `--debug-dump-disasm` line counts in `shtest`);
+  - module compilation/caching and error reporting.
+- **VM / execution model**: backtracking generator VM modeled on jq's
+  execution model (value stack + fork/backtrack stack + call frames) to
+  preserve exact semantics of `empty`, `error`, `try`, `?`, generators,
+  `reduce`/`foreach`, path tracking, halt/exit codes. Strictly typed Blood
+  structures; explicit operand/backtrack stacks; no recursion in hot loops.
+- **Builtins**:
+  - Blood-native: JSON/type/math/string/array/object operations, I/O/input
+    builtins (`input`, `inputs`, `debug`, `stderr`, `halt`, `halt_error`),
+    date/time (`strftime`, `strptime`, `mktime`, `gmtime`, `localtime`,
+    `now`, TZ/locale behavior), encoding (`base64`, `@base64d`, `@uri`,
+    `@csv`, `@tsv`, `@html`, `@sh`, `@json`, `@text`, `@base32`,
+    `@base32d`), Oniguruma regex builtins, decNumber numeric builtins,
+    streaming/fromstream/tostream helpers.
+  - jq-defined prelude: port jq 1.8.2 `src/builtin.jq` into Blood-embedded
+    jq source compiled through the same front-end, preserving exact error
+    text and behavior (avoid hand-diverging from upstream).
+  - Keep a clear registry mapping jq builtin names/arities to native IDs or
+    prelude definitions.
+- **Fast paths (M4)**: fused plans for common filter shapes (e.g.
+  `.[]`, `.["k"]`, `map(...)`, `select(...)`, `length`, arithmetic chains)
+  with guarded fallback to the generic VM; never change observable behavior.
+
+## CLI module
+
+M3 implements jq 1.8.2's CLI surface in Blood (`src/cli.blood` +
+`src/main.blood`):
+
+- Argument parsing with exact jq option semantics, combined short flags,
+  `--` handling, filter/file ordering, `--arg`/`--argjson`/`--slurpfile`/
+  `--rawfile`, `--args`/`--jsonargs` + `$ARGS`, `-f` program files (NUL
+  handling), stdin vs files, `-n`, `-R`, `-s`, `-e`, `-j`, `-r`,
+  `--raw-output0` (NUL error), `-c`, `-C`/`-M`, `-S`, `-a`, `--seq`,
+  `--stream`, `--stream-errors`, `--indent`, `--tab`, `--unbuffered`,
+  `--run-tests`, `-h`, `-V`, `--build-configuration`, debug flags.
+- Exit codes and error streams per jq:
+  - 0 success, 1 last output null/false with `-e` or runtime error? (follow
+    jq 1.8.2 exact table), 2 usage/system error, 3 compile error, 4 no valid
+    result with `-e`, 5 invalid input; `halt`/`halt_error(n)` exact behavior;
+  - exact prefixes/formats (`jq: error ...`, `jq: parse error ...`,
+    `jq: error (at <stdin>:N): ...`, compile errors with source carets).
+- Input state machine: file/stdin cursor, JSON value stream, raw-line mode
+  (including NUL bytes), `--seq` RS framing with error recovery, `--stream`
+  event emission, `input`/`inputs` builtins sharing the same cursor, `$__loc__`
+  if jq supports it, module paths, `HOME`/`~/.jq`, locale/TZ environment.
+- `--run-tests`: implement the upstream test file format and built-in
+  self-tests in Blood (no libjq): start-state, compile-args, recompile,
+  exhaust/reuse, pthread tests semantics, summary/exit codes, error-callback
+  message matching.
+
+## FFI boundary
+
+Only vendored **Oniguruma** and **decNumber** are compiled via Blood's FFI
+manifest (`package.blood`):
+
+- `ffi.symbols` lists only the extern functions Blood declares:
+  `bj_onig_compile`, `bj_onig_search`, `bj_onig_region_init`,
+  `bj_onig_region_free`, `bj_onig_error_message`, `onig_free`,
+  `onig_version`, and decNumber entry points (`decContextDefault`,
+  `decContextClearStatus`, `decNumberFromString`, `decNumberToString`,
+  `decNumberAdd`, `decNumberAbs`, `decNumberMinus`, `decNumberCompare`,
+  `decNumberReduce`, `decNumberTrim`, `decNumberZero`, `decNumberCopy`,
+  `decNumberVersion`).
+- `common.c_sources`:
+  - decNumber: `vendor/decNumber/decContext.c`, `decNumber.c`;
+  - Oniguruma: 48 upstream `src/*.c` files from the jq 1.8.2 pinned
+    submodule (core + all encodings listed in upstream `src/Makefile.am`)
+    plus `vendor/oniguruma/src/bj_ffi.c`.
+- `common.include_dirs`: `vendor/decNumber`, `vendor/oniguruma/src`.
+- `common.c_flags`: `-O2`, `-std=gnu11`, `-Wno-unused-parameter`.
+- Static linking: C objects compile into the binary; `otool -L` on
+  `./jq` shows only `libSystem.B.dylib` (no Oniguruma/decNumber shared libs).
+- Oniguruma `src/config.h` was generated once from the pinned checkout with
+  `autoreconf --install --force` + `./configure --disable-shared
+  --enable-static` on macOS arm64 and committed under `vendor/oniguruma/src/`
+  so builds do not need autotools. Default configure (no POSIX API) produces
+  the same `config.h`; it is checked in so builds are offline/reproducible.
+- `vendor/oniguruma/src/bj_ffi.c` is minimal FFI glue because Blood's
+  `extern service` cannot reference C global data symbols and passes `[u8]`
+  as `(ptr, len)`: it pins jq's `ONIG_ENCODING_UTF8` + `ONIG_SYNTAX_PERL_NG`,
+  adapts slice length to `pattern_end`/search bounds, exposes region
+  init/free on a Blood-owned `@repr(C)` struct, and wraps
+  `onig_error_code_to_str`.
+- Oniguruma `OnigSyntaxType`/`OnigEncoding` and decNumber structs are
+  mirrored as `@repr(C)` Blood structs in `src/ffi/*.blood`; `OnigErrorInfo`
+  and `OnigRegion` use raw `u64` pointer words so Blood permits `mut` out
+  parameters (handles cannot cross as mutable C memory). Raw pointer fields
+  are only dereferenced through small accessor/wrapper functions (or later
+  with explicitly justified `std.Unsafe` helpers).
+- No other C/Objective-C or system library dependencies. Blood `std` host
+  services (stdio, fs, env, process, clock) are the only platform interface.
+
+## Testing and verification strategy
+
+1. **Upstream suites unchanged**: `scripts/run-upstream-tests.sh` stages
+   `tests/upstream/` so `setup`/`shtest` see the expected root layout and
+   `jq` on PATH; runs all 9 runners; per-suite logs in `target/upstream-logs/`;
+   exit nonzero on any failure. The reference binary run validates harness
+   wiring (all 9 pass with `.ref/jq-1.8.2`).
+2. **Differential testing**: helper harness compares our `./jq` against
+   `.ref/jq-1.8.2` on stdout, stderr, exit code, and file outputs across
+   generated/curated cases (JSON parse/serialize fuzz corpus, filter corpus,
+   CLI flag combinations, error cases). Run before/alongside upstream
+   conversions; never "fix" tests to match us.
+3. **Blood unit/integration tests**: `blood test` covers FFI smoke tests and
+   module-level tests; `blood check` and `blood lint` are finish gates.
+4. **Benchmark harness (M4)**: compare `.ref/jq-1.8.2` vs `./jq` on startup,
+   parse+serialize throughput, representative filters (`.[]`, `map`,
+   `reduce`, `sort`, string/regex, big numbers), memory peak and arena reuse;
+   record baselines before optimization and gate on no semantic regressions.
+5. **Reference assets**: `.ref/jq-1.8.2` (official jq 1.8.2 macOS arm64
+   release binary, SHA-256
+   `2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e`);
+   `/tmp/jq-1.8.2` (read-only tag checkout, commit
+   `34f7186b86743a083a589741b6cea95293524108`).
+
+## Non-goals
+
+- `libjq` C ABI / embeddable library exports.
+- jq versions other than 1.8.2 behavior (extensions only opt-in after parity).
+- System-library regex/decimal/timezone implementations outside vendored
+  Oniguruma/decNumber or Blood.
+
+## Concrete value layer (M1a)
+
+Implemented under `src/value/`:
+
+- `arena.blood` (`bj.value`): `Val` is a Copy tagged handle
+  (`Null`, `False`, `True`, `Num(f64)`, `Dec(u64)`, `Str(u64)`, `Arr(u64)`,
+  `Obj(u64)`); `Heap` owns strings in a contiguous `Vec<u8>` byte arena plus
+  offset/length metadata, array nodes/backings/value slices, insertion-ordered
+  object entries/nodes, and literal decimal storage (`Vec<DecMeta>` over a
+  `Vec<u32>` of aligned decNumber blobs). `Heap.reset()` clears all arena
+  vectors retaining capacity. Object keys use insertion order; the builder
+  keeps tombstones for deletes (reinsert appends) and both builder and frozen
+  objects use a keyed SipHash-1-3 open-addressing index once they exceed 16
+  entries (`Heap.with_hash_keys` supplies per-heap keys; the CLI should seed
+  them from randomness for untrusted input). Arrays share backing slices for
+  slices; persistent push/set allocate a new backing; `ArrayBuilder` avoids
+  quadratic construction in parsers/VM loops. `equal`/`cmp`/`contains` are
+  iterative with jq's 10000 depth limit and `ValueError` depth variants.
+- `number.blood` (`bj.value`): literal-preserving numbers backed by vendored
+  decNumber via `src/ffi/decnumber.blood` and `vendor/decNumber/bj_dec.c`.
+  `num_literal` mirrors `jvp_literal_number_new` (decNumberFromString with
+  jq's wide context, NaN payload rejection, bare NaN/sNaN -> native NaN),
+  `num_to_f64` mirrors `decNumberReduce` (17 digits, decimal64 bounds) +
+  correctly-rounded `strtod`, `num_neg`/`num_abs` copy the literal blob and
+  adjust the decNumber sign flag, `num_cmp` mirrors `jvp_number_cmp`.
+  `format_number` emits decNumberToString for finite literals (infinities
+  clamp to +/-DBL_MAX, NaN -> `null`) and `format_native` reproduces
+  `jvp_dtoa_fmt`: shortest round-trip digits from
+  `std.text.push_f64_shortest_compact`, jq's `decpt <= -4 || decpt >
+  digits + 15` scientific/fixed split, lowercase `e` with sign and at least
+  two exponent digits, `-0` preserved, NaN -> `null`, infinities clamped.
+  Functions touching decNumber declare `needs { bj.ffi.decnumber.DecNumber }`.
+- `utf8.blood` (`bj.value.utf8`): exact `jvp_utf8_next` consumption/validation,
+  jq sanitization (one U+FFFD per invalid sequence), codepoint/byte offset
+  mapping, codepoint slicing with `jvp_clamp_slice_params`, encoding, and
+  jq's White_Space predicate.
+- `corpus_tests.blood` (generated by `scripts/gen-value-cases.sh` from
+  `.ref/jq-1.8.2`): 558 native f64 formatting cases, 67 literal parse/format
+  cases, 60 literal-to-f64 cases; plus unit tests for UTF-8, arena/object
+  semantics, identity, ordering/equality/containment, depth limits, and
+  reset. Tests never invoke the reference binary.
+
+## Concrete JSON layer (M1b)
+
+Implemented under `src/json/`:
+
+- `parse.blood` (`bj.json`): resumable strict JSON parser ported from
+  jq 1.8.2 `jv_parse.c` (default non-streaming/non-seq flags). `Parser.new()`,
+  `feed([u8])`, `finish()`, and `next(mut h) -> ParseOutcome`
+  (`.Value(Val)`, `.NeedMore`, `.Eof`, `.Error(ParseError)`). The state
+  machine keeps unread input bytes, partial token/string bytes, an explicit
+  frame stack plus `ArrayBuilder`/`ObjectBuilder` pools, and a pending
+  `Key` count for the 10000-entry parse stack limit; resuming across chunks
+  never reparses consumed bytes and no Blood recursion is used on JSON
+  depth. Semantics follow jq's byte-level scanner exactly: BOM stripping
+  across chunks (partial BOM at EOF = empty, mismatched prefix =
+  `Malformed BOM`), JSON whitespace set, jq 1.8.2 string escape/surrogate
+  validation with `jv_string_sized`-style UTF-8 sanitization, decNumber
+  numeric literal acceptance including NUL-truncated C-string tokens, and
+  exact error messages/line/column (`ParseError.message`, `line`, `column`,
+  `offset`, `at_eof`, `has_position`, `jq_message()`).
+- `print.blood` (`bj.json`): iterative serializer matching `jv_print.c`.
+  `PrintOptions` (`new` = pretty indent 2, `compact`, `tabbed`,
+  `from_indent` mirroring `JV_PRINT_INDENT_FLAGS`; fields `pretty`, `indent`,
+  `tab`, `sort_keys`, `ascii_only`). `dump(h, v, opts, mut out)` appends one
+  value to a caller `Bytes`; `dump_string(h, v, opts)` returns a `str`.
+  Output matches jq for compact/pretty, spaces 0..7, tabs/`--indent -1`,
+  sorted object keys (UTF-8 byte order), ASCII-only escaping (BMP `\uXXXX`
+  and surrogate pairs), string control/DEL escaping, number formatting via
+  `bj.value.format_number`, and the 10000-depth `<skipped: too deep>`
+  marker. Colors remain a CLI milestone.
+- `corpus_tests.blood` (generated by `scripts/gen-json-cases.sh` from
+  `.ref/jq-1.8.2`): 97 valid inputs x 19 print modes and 106 invalid inputs
+  with exact stdout/error/line/column expectations, exercised with whole
+  feed plus 1-byte and varied-size chunk strategies. Committed tests never
+  invoke the reference binary. `parse_tests.blood` and `print_tests.blood`
+  add targeted API, BOM, NUL, UTF-8/surrogate, offset, escaping, duplicate
+  key, and 10000-depth tests.
+
+## Language front-end foundation (M2a1)
+
+Implemented under `src/jq/` (no parser/compiler/VM yet):
+
+- `locfile.blood` (`bj.jq.locfile`): `Location` (`(start, end)` byte offsets,
+  `Location.unknown()` = `(-1, -1)`), `LocFile` (`new`, `from_str`,
+  `source_bytes`, `length`, `line_count`, `get_line`) porting jq's line-start
+  table, and `locate`/`locate_error` exactly matching `locfile_locate`
+  (unknown-location `jq: error: <msg>`, known location with 1-based line/byte
+  column, line clipping, 4-space source/caret lines, tabs and UTF-8 bytes
+  preserved, multi-line token clipping). `CompileErrors` collects formatted
+  messages (`push`, `push_located`, `report`, `report_unknown`, `count`,
+  `message`, `messages`, `summary`); the CLI prints the final summary line.
+- `lex.blood` (`bj.jq.lex`): hand-written byte lexer porting `lexer.l`.
+  `TokenKind` covers every grammar terminal; `token_display_name` matches
+  Bison's `yytname` spellings (`end of file`, `catch`, `'|'`,
+  `INVALID_CHARACTER`). `Token` carries kind, byte `loc`, payload `text`
+  (ident/field/binding/format names, raw numeric literal, decoded/sanitized
+  QQSTRING text) and optional raw lexer `error` message (the token is still
+  returned and lexing continues like jq's `yylex` wrapper). `Lexer` keeps
+  the inclusive/exclusive start-condition stack for paren/bracket/brace,
+  string interpolation, nested strings and comments, including comment
+  backslash-newline/CRLF continuations, mismatched-closer errors without
+  popping, `jv_string_sized` raw string sanitization, and escaped chunks /
+  numeric literals validated through `bj.json.Parser` (`jv_parse_sized`
+  semantics and exact `Invalid escape... (while parsing '...')` messages).
+  EOF location is the last matched rule's span (skipped whitespace/comment
+  matches included), matching flex/Bison.
+- `ir.blood` (`bj.jq.ir`): `Op` (all 43 opcodes in `opcode_list.h` order),
+  `OpInfo` metadata (`op_info`: disassembly name, `OP_HAS_*` flags, length,
+  stack in/out; `op_is_call_pseudo`, `op_is_binder`). `IrArena` stores
+  `Inst` records indexed by `u64` ids (`NONE` sentinel) with linked
+  prev/next ids, branch target, constant slot, symbol, location/locfile id,
+  binding fields, `nformals`/`nactuals`, `subfn`/`arglist` blocks and M2b
+  placeholders (`bytecode_pos`, `compiled`). `Block` is a Copy `(first,last)`
+  pair with `block_join`/`block_append`/`block_take`/`block_take_last`,
+  const detection/resolution through `ConstPool`, and primitives
+  `gen_noop`, `gen_op_simple`, `gen_const`, `gen_error`, `gen_const_global`,
+  `gen_op_pushk_under`, `gen_op_unbound`, `gen_op_var_fresh`,
+  `gen_op_bound`, `gen_op_target`, `gen_op_targetlater`, `set_target`,
+  `gen_subexp`, `gen_dictpair`, `gen_location`, `gen_both`.
+- `ops.blood` (`bj.jq.ops`): `ConstPool` owns a program `bj.value.Heap` plus
+  constant slots (`add`, `const_val`, `const_kind`, constructors from
+  numbers/literals/sanitized strings/`add_json`/array and object ids,
+  `dump_compact`). `dump_trunc` ports `jv_dump_string_trunc` exactly
+  (codepoint slice for long strings, UTF-8 backtrack, `...` + closing
+  delimiter, 30-byte type-error buffers); `dump_compact` matches jq's
+  compact JSON. `binop_*` and `apply_binop` port `builtin.c` arithmetic,
+  string repeat/split, array concat/subtract, object merge (iterative
+  recursive merge with jq's 10000-depth error), equality/ordering and exact
+  `type_error`/`type_error2` messages; `negate` ports `f_negate`.
+- `corpus_tests.blood` (generated by `scripts/gen-ops-cases.sh` from
+  `.ref/jq-1.8.2`): 40 JSON operand values and 3830 differential operator
+  cases (success compact JSON and exact error strings) run against
+  `ConstPool`/`binop_*`; committed tests never invoke the reference binary.
+  `locfile_tests`, `lex_tests`, `ops_tests`, `ir_tests` add targeted API,
+  location, token-stream, truncation and metadata coverage.
+
+[Back to the architecture index](ARCH.md)
