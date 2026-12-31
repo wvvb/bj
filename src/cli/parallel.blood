@@ -4687,6 +4687,38 @@ priv fn run_general_stripe_core(
     }
     let end = StripeCoreEnd.FallbackStart
     let decoupled = std.tasks.Tasks.width() > 1u64
+    let scope_res: u8 = scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if decoupled {
+            let rt = fork {
+                general_stripe_reader(
+                    path.clone(),
+                    move credit_rx.share(),
+                    move job_sink.share(),
+                    bounds_sh.share(),
+                    stop,
+                    stripe_cfg,
+                    stripe_count,
+                )
+            }
+            tasks.push_linear(rt)
+            let wi: u64 = 0
+            while wi < active {
+                let wt = fork {
+                    general_stripe_compute_worker(
+                        path.clone(),
+                        move job_rx.share(),
+                        move result_sink.share(),
+                        cp_sh.share(),
+                        cfg,
+                        io_sh.share(),
+                        proj_sh.share(),
+                        stop,
+                        size,
+                    )
+                }
+                tasks.push_linear(wt)
+                wi += 1
     }
 }
 
