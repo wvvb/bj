@@ -1319,20 +1319,66 @@ priv fn close_framer_poll(move poll_opt: Option<std.sys.Poller>) needs { std.sys
         }
     }
 }
+
+priv fn framer_send_waker(
+    mut p: std.sys.Poller,
+    move wake_sink: std.sync.Sink<std.sys.Waker>,
+) -> bool {
+    let ok = true
+    match (try p.waker(std.sys.WAKE_TOKEN)) {
+        .Ok(w) => {
+            match wake_sink.try_send(w) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => {
+                    std.sys.Waker.release(move item)
+                    ok = false
+                }
+                .Err(.Closed { item }) => {
+                    std.sys.Waker.release(move item)
+                    ok = false
+                }
+            }
+        }
+        .Err(_) => {
+            ok = false
+        }
+    }
+    std.sync.Sink.close(wake_sink)
+    std.sync.Sink.release(move wake_sink)
+    ok
+}
+
 priv fn framer_main(
-    path: str,
+    move files_sh: std.sync.Shared<ParallelFiles>,
     move work_sink: std.sync.Sink<WorkBatch>,
     move result_sink: std.sync.Sink<WorkResult>,
-    move credit_rx: std.sync.Receiver<u64>,
+    move credit_rx: std.sync.Receiver<BufferToken>,
+    move wake_sink: std.sync.Sink<std.sys.Waker>,
     stop: std.sync.Atomic<bool>,
-) needs { std.sys.Fs } {
-    let st = FramerState.new()
-    let framer = bj.cli.framer.Framer.new(bj.cli.framer.FramerConfig.new())
+    options: ParallelOptions,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll } {
+    let files = std.sync.Shared.with(files_sh) { f => clone_parallel_files(f) }
+    std.sync.Shared.release(move files_sh)
+    let names = clone_strs(files.names.view_of())
+    let target = files.batch_target
+    let read_chunk = read_chunk_for(target)
+    let st = FramerState.new(move files, options.mode, options.stdin_mode)
     let spans = Vec.new<bj.cli.framer.FrameSpan>()
-    let fd_res = try std.sys.Fs.open(path, .Read)
-    match fd_res {
-        .Err(_) => {
-            framer_send_fallback(result_sink)
+    let lspans = Vec.new<bj.cli.framer.LineSpan>()
+    let sspans = Vec.new<bj.cli.framer.SeqSpan>()
+    let aborted = false
+    // For polled stdin, create the poller and hand its Waker to the writer
+    // before reading anything, so cancellation can wake a blocked wait.
+    if st.stdin_mode == STDIN_POLL {
+        match (try std.sys.Poll.open()) {
+            .Ok(p) => {
+                let reg = try std.sys.Poll.register(
+                    mut p,
+                    0i32,
+                    std.sys.Token { raw: FD_TOKEN_RAW },
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                )
+                match reg {
             std.sync.Sink.close(work_sink)
             std.sync.Sink.release(move work_sink)
             std.sync.Sink.release(move result_sink)
