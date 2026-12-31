@@ -217,3 +217,40 @@ priv fn FramerState.add_span(mut st: FramerState, span: bj.cli.framer.FrameSpan,
     if !primitive {
         st.enqueue(span.end)
         return
+    }
+    let next_idx = span.end - st.pending_abs
+    if next_idx >= pv.len() {
+        // Non-final primitive spans always have their delimiter byte buffered.
+        return
+    }
+    let next_byte = pv[next_idx]
+    if is_ws_byte(next_byte) {
+        st.enqueue(span.end + 1)
+    } else if next_byte == '"' || next_byte == '{' || next_byte == '[' {
+        // Hold and merge with the span containing the next document.
+    } else {
+        // Malformed structural byte: the framer should have stopped before
+        // emitting this span; holding keeps bytes partitioned for the tail.
+    }
+}
+
+priv fn FramerState.send_batch(
+    mut st: FramerState,
+    work_sink: std.sync.Sink<WorkBatch>,
+    slot: BatchSlot,
+) -> bool {
+    let pview = st.pending.view_of()
+    if slot.start != st.pending_abs {
+        return false
+    }
+    let plen = slot.end - slot.start
+    if plen == 0 || plen > pview.len() {
+        return false
+    }
+    let start_abs = st.pending_abs
+    let segment = pview[0..plen]
+    let payload = std.bytes.Bytes.with_capacity(plen)
+    payload.push_bytes(segment)
+    let nls = std.bytes.count_byte(segment, '\n')
+    let has_nl = nls > 0
+    let last_nl_off: u64 = if has_nl {
