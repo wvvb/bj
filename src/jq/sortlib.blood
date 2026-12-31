@@ -208,6 +208,67 @@ priv fn scalar_cmp(
     }
     match (try bj.value.cmp(h, a, b)) {
         .Ok(o) => .Ok(o),
+        .Err(_) => .Err("Comparison too deep"),
+    }
+}
+
+priv fn scalar_equal(
+    h: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Result<bool, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ra = val_rank(a)
+    let rb = val_rank(b)
+    if ra != rb {
+        return .Ok(false)
+    }
+    if ra < 4 {
+        return .Ok(true)
+    }
+    if ra == 4 {
+        let same_dec = match (a, b) {
+            (.Dec(ia), .Dec(ib)) => ia == ib,
+            _ => false,
+        }
+        if same_dec {
+            return .Ok(true)
+        }
+        match (a, b) {
+            (.Num(x), .Num(y)) => return .Ok(x == y),
+            _ => {}
+        }
+        match bj.value.fast_num_cmp_inline(h, a, b) {
+            .Some(o) => return .Ok(o == .Equal),
+            .None => {}
+        }
+        match (try bj.value.num_cmp(h, a, b)) {
+            .Ok(o) => return .Ok(o == .Equal),
+            .Err(_) => return .Err("Equality check too deep"),
+        }
+    }
+    if ra == 5 {
+        match (a, b) {
+            (.Str(ia), .Str(ib)) => {
+                if ia == ib {
+                    return .Ok(true)
+                }
+                let ab = bj.value.string_bytes(h, a) ?? b""
+                let bb = bj.value.string_bytes(h, b) ?? b""
+                return .Ok(ab == bb)
+            }
+            _ => {}
+        }
+    }
+    match (try bj.value.equal(h, a, b)) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("Equality check too deep"),
+    }
+}
+
+priv fn pair_key_cmp(h: bj.value.Heap, a: ObjPair, b: ObjPair) -> Ordering {
+    let ab = bj.value.string_bytes(h, a.key) ?? b""
+    let bb = bj.value.string_bytes(h, b.key) ?? b""
+    std.bytes.cmp(ab, bb)
     input: bj.value.Val,
     keys: bj.value.Val,
 ) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
