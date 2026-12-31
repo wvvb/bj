@@ -1495,21 +1495,74 @@ priv fn validate_to_entries_func(
         func_nclosures(p, fid) != 0 ||
         func_sub_len(p, fid) != 0 {
         return false
-    end: u64,
-) -> Option<ScanOut> {
-    let opts = ScanOpts { allow_each: false, x_var: .None }
-    scan_range(p, fid, mut b, start, end, opts)
+    }
+    if !code_equals_masked(p, fid, TO_ENTRIES_CODE, [12u64]) ||
+        func_const_len(p, fid) != 4 {
+        return false
+    }
+    if !const_is_empty_array(p, fid, 0) ||
+        !const_is_empty_object(p, fid, 1) ||
+        !const_str_is(p, fid, 2, "key") ||
+        !const_str_is(p, fid, 3, "value") {
+        return false
+    }
+    match call_builtin_info(p, fid, 10) {
+        .Some((nargs, id)) => nargs == 1 && id == .KeysUnsorted,
+        .None => false,
+    }
 }
 
-priv fn parse_collector_array_at(
+priv fn validate_wrapper(
     p: bj.jq.bytecode.Program,
     fid: u64,
-    mut b: Build,
-    pc: u64,
-    cl: CollectorLayout,
-) -> Option<ExprAt> {
-    let expr_id = parse_tuple_body(p, fid, mut b, cl.body_start, cl.body_end) ?? return .None
-    .Some(ExprAt { expr: expr_id, next: cl.after_pc, optional: false })
+    nargs: u64,
+    mode: u8,
+) -> bool {
+    if mode == 0 || mode == 1 {
+        if nargs == 2 && mode == 1 {
+            if !func_name_is(p, fid, "gsub") { return false }
+        } else if nargs == 2 && mode == 0 {
+            if !func_name_is(p, fid, "sub") { return false }
+        } else {
+            return false
+        }
+    } else {
+        if nargs != 3 || !func_name_is(p, fid, "gsub") {
+            return false
+        }
+    }
+    if func_params_len(p, fid) != nargs ||
+        func_nclosures(p, fid) != nargs ||
+        func_sub_len(p, fid) != 3 ||
+        !code_equals_masked(p, fid, WRAPPER_CODE, [14u64]) ||
+        func_const_len(p, fid) != 0 {
+        return false
+    }
+    let c0 = match sub_fn_at(p, fid, 0) { .Some(x) => x, .None => return false }
+    let c1 = match sub_fn_at(p, fid, 1) { .Some(x) => x, .None => return false }
+    let c2 = match sub_fn_at(p, fid, 2) { .Some(x) => x, .None => return false }
+    if !lambda_shape_ok(p, fid, c0, GSUB_LAMBDA_0) || func_const_len(p, c0) != 0 {
+        return false
+    }
+    if !lambda_shape_ok(p, fid, c1, GSUB_LAMBDA_1) || func_const_len(p, c1) != 0 {
+        return false
+    }
+    if mode == 2 {
+        if !lambda_shape_ok(p, fid, c2, GSUB_LAMBDA_2) ||
+            func_const_len(p, c2) != 1 ||
+            !const_str_is(p, c2, 0, "g") {
+            return false
+        }
+    } else {
+        if !lambda_shape_ok(p, fid, c2, CONST_LOADER_CODE) ||
+            func_const_len(p, c2) != 1 {
+            return false
+        }
+        let expected_flag = if mode == 1 { "g" } else { "" }
+        if !const_str_is(p, c2, 0, expected_flag) {
+            return false
+        }
+    }
 }
 
 // Forward declaration handled by language; parse_tuple_body defined below.
