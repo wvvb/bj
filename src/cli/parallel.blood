@@ -1254,3 +1254,30 @@ pub fn validate_canonical_parallel(
         }
     }
     let starts = Vec.with_capacity<u64>(workers + 1)
+    starts.push(0)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let failed = false
+    let prev: u64 = 0
+    let k: u64 = 1
+    while k < workers && !failed {
+        let target = (size / workers) * k
+        if target <= prev || target >= size {
+            failed = true
+        } else {
+            let b = canon_find_boundary(fd, size, target, mut buf)
+            if b == 0 || b <= prev || b >= size {
+                failed = true
+            } else {
+                starts.push(b)
+                prev = b
+            }
+        }
+        k += 1
+    }
+    match (try std.sys.Fs.close(move fd)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    if failed {
+        return bj.cli.input.validate_canonical_file(path)
+    }
