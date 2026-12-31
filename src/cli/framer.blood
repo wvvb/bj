@@ -1,0 +1,29 @@
+/// SIMD top-level JSON document framer for future parallel parsing.
+///
+/// The framer performs a lexical scan only (no number/literal/grammar
+/// validation) and splits a JSON byte stream into contiguous batches that
+/// each end at a completed top-level document boundary. Every span is an
+/// absolute byte range `[start, end)` in the stream coordinate passed to
+/// `Framer.feed` (`base_abs` of each contiguous chunk). `start`/`end` are
+/// stream-relative when callers feed from offset 0, and absolute when callers
+/// feed a file described by `base_abs`.
+///
+/// Contract:
+/// * Spans are a partition of all non-empty stream bytes once `finish` is
+///   called: the first span starts at the stream origin, each next span starts
+///   at the previous span end, and the final span ends at the stream end.
+///   Empty streams produce no spans.
+/// * A span's `docs` counts lexically completed top-level documents whose
+///   final byte is at or before `end`. Batches are emitted as soon as the
+///   bytes since the previous emitted end reach `target_batch_bytes` at a
+///   document boundary (0 emits every document separately). The final span
+///   flushed by `finish` may also contain trailing whitespace and/or an
+///   incomplete/malformed tail.
+/// * Lexical document boundaries match `bj.json.Parser`'s top-level token
+///   scanner: objects/arrays complete when bracket depth returns to zero,
+///   strings complete at an unescaped closing quote, and primitive runs
+///   (numbers and `true`/`false`/`null`/jq-accepted literal tokens) complete
+///   at JSON whitespace, a quote, a structural byte, or EOF. Adjacent
+///   documents such as `1[2]`, `{}{}`, and `"a""b"` are split at the exact
+///   byte where jq starts the next value. Primitive runs are never split by
+///   keyword/number characters (`truefalse` stays one token).
