@@ -2707,30 +2707,57 @@ priv fn process_batch(
         }
         let pbom = batch.start_abs == 0 && pbv.len() >= 3
             && pbv[0] == 0xEFu8 && pbv[1] == 0xBBu8 && pbv[2] == 0xBFu8
-    let batch_err = std.bytes.Bytes.new()
+        let pfirst_ef = batch.start_abs == 0 && pbv.len() > 0 && pbv[0] == 0xEFu8
+        if plan.is_eligible() && !cfg.color && !cfg.seq && pguard == 0
+            && !pbom && !pfirst_ef && pbv.len() > 0 {
+            return process_json_projected_batch(
+                cp, mut vmst, mut heap, mark, mut scratch, mut io, mut batch,
+                cfg, names, needs_pos, stop, plan, mut parser,
+            )
+        }
+    }
+    let seq = batch.seq
+    let start_abs = batch.start_abs
+    let base_line = batch.base_line
+    let base_col = batch.base_col
+    let flush_out = batch.flush_out
+    let payload = std.mem.replace(mut batch.payload, std.bytes.Bytes.new())
+    let batch_out = std.mem.replace(mut batch.out_buf, std.bytes.Bytes.new())
+    let batch_err = std.mem.replace(mut batch.err_buf, std.bytes.Bytes.new())
+    let segments = std.mem.replace(mut batch.segments, Vec.new<FileSegment>())
+    batch_out.clear()
+    batch_err.clear()
+
     let set_ret = false
     let ret_val: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
     let set_last = false
     let last_val: i32 = -1
     let fatal = false
-    let payload = batch.payload.view_of()
-    let guard: u64 = if batch.start_abs > 0 && payload.len() > 0 && payload[0] == 0xEFu8 {
+    let pv0 = payload.view_of()
+    let payload_len = pv0.len()
+    let guard: u64 = if start_abs > 0 && payload_len > 0 && pv0[0] == 0xEFu8 {
         1
     } else {
         0
     }
-    let parser = bj.json.Parser.new()
     if guard == 1 {
-        parser.feed(b" ")
+        let combined = std.bytes.Bytes.with_capacity(payload_len + 1u64)
+        combined.push_byte(' ')
+        combined.push_bytes(pv0)
+        parser.reset_with_owned_input(0, move combined)
+    } else {
+        parser.reset_with_owned_input(0, move payload)
     }
-    parser.feed(payload)
+    bj.json.Parser.set_retain_input(mut parser, true)
     parser.finish()
-    let total_fed = payload.len() + guard
+    let total_fed = payload_len + guard
     let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
     let lc = LineCache.new()
     let running = true
+    let docs_checked: u64 = 0
     while running {
-        if stop.load(std.sync.Ordering.Relaxed) {
+        docs_checked += 1
+        if (docs_checked & 63u64) == 0u64 && stop.load(std.sync.Ordering.Relaxed) {
             running = false
         } else {
             bj.value.Heap.reset_to(mut heap, mark)
@@ -2739,11 +2766,10 @@ priv fn process_batch(
                     running = false
                 }
                 .NeedMore => {
-                    // Parser is finished; treat an unexpected NeedMore as end.
                     running = false
                 }
                 .Error(e) => {
-                    let adj = adjust_parse_error(move e, batch, guard)
+                    let adj = adjust_parse_error(move e, start_abs, base_line, base_col, guard)
                     batch_err.push_str("jq: parse error: ")
                     batch_err.push_str(adj.jq_message())
                     batch_err.push_byte('\n')
@@ -2753,6 +2779,24 @@ priv fn process_batch(
                     running = false
                 }
                 .Value(v) => {
+                    let need_val_pos = needs_pos || cfg.raw_output0
+                    let value_p_abs: u64 = if need_val_pos {
+                        let rem = bj.json.Parser.remaining(parser)
+                        let consumed_fed = if total_fed >= rem { total_fed - rem } else { 0 }
+                        let stream_scan = if consumed_fed > guard { consumed_fed - guard } else { 0 }
+                        if stream_scan > 0 {
+                            start_abs + stream_scan - 1
+                        } else {
+                            start_abs
+                        }
+                    } else {
+                        start_abs
+                    }
+                    if needs_pos {
+                        let (fi, lineval) = lc.position(
+                            start_abs,
+                            bj.json.Parser.buffered_bytes(parser)[guard..guard + payload_len],
+                            segments,
                     bj.jq.vm.VmState.start(mut vmst, cp, v)
                     let doc_ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
                     let ev_running = true
