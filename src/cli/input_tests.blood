@@ -1657,6 +1657,38 @@ test "input canonical validator lexical, UTF-8, control and literal edges" {
         assert it_canon_bytes("[1, 2]\n", false).status == CANON_REJECT
         assert it_canon_bytes("{\"a\":1}\r\n", false).status == CANON_REJECT
     }
+}
+
+test "input canonical validator keys, duplicates, limits and depth" {
+    provide { std.sys.MemFs } {
+        // Duplicates inside one object and across sibling objects.
+        assert it_canon_bytes("{\"\":1}\n", false).status == CANON_OK
+        assert it_canon_bytes("{\"\":1,\"\":2}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"a\":1}\n{\"a\":2}\n", false).status == CANON_OK
+        assert it_canon_bytes("[{\"a\":1},{\"a\":2}]\n", false).status == CANON_OK
+        assert it_canon_bytes("{\"x\":{\"a\":1},\"y\":{\"a\":2}}\n", false).status == CANON_OK
+        assert it_canon_bytes("{\"x\":[{\"a\":1},{\"a\":2}],\"a\":3}\n", false).status == CANON_OK
+        assert it_canon_bytes("{\"x\":[{\"a\":1},{\"a\":2}],\"a\":3,\"x\":4}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"a\":{\"b\":{\"c\":1,\"c\":2}}}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"x\":{\"a\":1,\"a\":2},\"y\":3}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"a\":{\"b\":1},\"b\":2,\"a\":3}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"é\":1,\"é\":2}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"é\":1,\"è\":2}\n", false).status == CANON_OK
+
+        // Same-length different keys accepted; identical long keys rejected.
+        let ka = std.bytes.Bytes.with_capacity(1000)
+        it_fill_repeat(mut ka, 'a', 1000)
+        let kb = std.bytes.Bytes.with_capacity(1000)
+        it_fill_repeat(mut kb, 'a', 999)
+        kb.push_byte('b')
+        let good = std.bytes.Bytes.with_capacity(2100)
+        good.push_bytes(b"{\"")
+        good.push_bytes(ka.view_of())
+        good.push_bytes(b"\":1,\"")
+        good.push_bytes(kb.view_of())
+        good.push_bytes(b"\":2}\n")
+        assert validate_canonical_bytes(good.view_of(), false).status == CANON_OK
+        let dup = std.bytes.Bytes.with_capacity(2100)
     }
 }
 
