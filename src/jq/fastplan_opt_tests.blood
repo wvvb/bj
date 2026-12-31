@@ -176,3 +176,63 @@ test "fastplan opt recognizes gsub/sub and to_entries shapes" {
             "sub(\"a\";\"A\";\"q\")",
             "gsub(\"a\";\"A\";1)",
             "sub(\"a\";\"A\";true)",
+            "gsub(\"a\"; .)",
+            "gsub(.; \"A\")",
+            "gsub(\"a\"; 1)",
+            "gsub(1; \"A\")",
+            "gsub(\"a\"; \"x\", \"y\")",
+            "gsub(\"(a)\"; \"\\(.x)\")",
+            "def gsub(re; s): \"X\"; gsub(\"a\";\"A\")",
+            "def sub(re; s; f): \"X\"; sub(\"a\";\"A\";\"\")",
+            "def gsub($$re; s): sub($$re; s; \"gi\"); gsub(\"a+\";\"A\")",
+            "def sub($$re; s; $$flags): sub($$re; s; $$flags + \"i\"); sub(\"a+\";\"A\";\"\")",
+            ".[] | gsub(\"a\";\"A\")",
+            ".[] | gsub(\"a+\";\"A\")",
+            "sort_by(.x | gsub(\"a\"; \"A\"))",
+            "sort_by(.x | gsub(\"a+\"; \"A\"))",
+        ] {
+            let p = fpo_plan(src)
+            assert p.is_none()
+        }
+
+        let pe = fpo_plan("to_entries")
+        match pe.kind {
+            .ToEntries => assert true,
+            _ => assert false,
+        }
+        let pe2 = fpo_plan("map(to_entries)")
+        assert pe2.is_none()
+        let pe3 = fpo_plan("def to_entries: 1; to_entries")
+        assert pe3.is_none()
+        let pe4 = fpo_plan("to_entries | length")
+        assert pe4.is_none()
+    }
+}
+
+test "fastplan opt gsub/sub literal diff matches canonical" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let inputs = [
+            "null", "1", "\"banana\"", "\"aaaa\"", "\"\"", "\"éaé\"",
+            "\"a\\u0000a\"", "[\"banana\",\"aaa\"]", "[1,2]",
+            "[{\"name\":\"banana\"},{\"name\":\"faa\"}]",
+        ]
+        for src in [
+            "gsub(\"a\";\"A\")",
+            "sub(\"a\";\"A\")",
+            "gsub(\"aa\";\"X\")",
+            "sub(\"aa\";\"X\")",
+            "gsub(\"a\";\"A\";\"\")",
+            "gsub(\"a\";\"A\";\"g\")",
+            "sub(\"a\";\"A\";\"g\")",
+            "sub(\"a\";\"A\";\"\")",
+            "gsub(\"é\";\"E\")",
+            "gsub(\"a\";\"é\")",
+            "gsub(\"a-b\";\"_\")",
+            "gsub(\"a\";\"\")",
