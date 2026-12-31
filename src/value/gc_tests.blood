@@ -314,3 +314,43 @@ test "compact_ephemeral preserves shared handles and distinct equal handles" {
                 assert !identical(h, array_get(h, v, 2) ?? Val.Null, out[0])
             }
             .None => assert false,
+        }
+    }
+}
+
+test "compact_ephemeral preserves flat grow and chunked array identities and offsets" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+
+        // Flat array with slices sharing one backing.
+        let flat = array_from_slice(mut h, [num(1.0), num(2.0), num(3.0), num(4.0), num(5.0)])
+        let flat_full = array_slice(mut h, flat, 0, 5)?
+        let flat_s1 = array_slice(mut h, flat, 1, 4)?
+        let flat_s1b = array_slice(mut h, flat_s1, 0, 3)?
+        let flat_s2 = array_slice(mut h, flat, 2, 5)?
+        let flat_other = array_from_slice(mut h, [num(2.0), num(3.0), num(4.0)])
+
+        // Grow backing (push path) with slices.
+        let grow = gc_arr_nums(mut h, 40)
+        let grow_push = array_push(mut h, grow, num(40.0))?
+        let grow_s1 = array_slice(mut h, grow_push, 10, 20)?
+        let grow_s1b = array_slice(mut h, grow_s1, 0, 10)?
+        let grow_s2 = array_slice(mut h, grow_push, 11, 21)?
+
+        // Chunked backing (>PROMOTE_LEN and array_set promotes).
+        let cbase = gc_arr_nums(mut h, 40)
+        let chunked = array_set(mut h, cbase, 5, num(500.0))?
+        let chunked2 = array_set(mut h, chunked, 39, num(3999.0))?
+        let chunk_s = array_slice(mut h, chunked2, 5, 30)?
+        let chunk_same = array_slice(mut h, chunk_s, 0, 25)?
+        let chunk_full = array_slice(mut h, chunked2, 0, 40)?
+
+        // Record pre-compaction identities and values.
+        assert identical(h, flat, flat_full)
+        assert !identical(h, flat, flat_s1)
+        assert identical(h, flat_s1, flat_s1b)
+        assert array_offset(h, flat_s1) == 1u64
+        let grow_full = array_slice(mut h, grow_push, 0, 41)?
+        assert identical(h, grow_push, grow_full)
+        assert array_offset(h, grow_s1) == 10u64
+        assert identical(h, grow_s1, grow_s1b)
