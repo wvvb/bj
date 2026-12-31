@@ -4779,9 +4779,6 @@ pub fn FastState.next(
                                     s.emitted = true
                                     return .Value(bv)
                                 }
-                            } else {
-                                s.emitted = true
-                                return .Value(bv)
                             }
                         }
                     }
@@ -5119,9 +5116,11 @@ priv fn proj_analyze_value(
             }
             .Some(.Val)
         }
-        .RegexReplace { .. } => {
-            proj_fail(mut st, .UnsupportedExpr)
-            .None
+        .RegexReplace { arg, .. } => {
+            if !proj_complete(plan, mut st, arg, ctx, consts) {
+                return .None
+            }
+            .Some(.Val)
         }
         .IfElse { cond, then, alt } => {
             st.plan.has_if = true
@@ -5332,7 +5331,7 @@ pub fn FastPlan.projection(
             st.plan.reject = .None
             st.plan
         }
-        .EachStream { opt: _, has_select, pred, body } => {
+        .EachStream { opt: _, has_select, pred, body, pre_select } => {
             let st = ProjState {
                 plan: bj.json.project.ProjectionPlan.empty(.ArrayElemSparse),
                 reason: .None,
@@ -5340,6 +5339,15 @@ pub fn FastPlan.projection(
             let root = match proj_add_node(mut st, 0) {
                 .Some(x) => x,
                 .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            match pre_select {
+                .Some(ps) => {
+                    st.plan.has_select = true
+                    if !proj_complete(plan, mut st, ps, .Node(root), consts) {
+                        return bj.json.project.ProjectionPlan.rejected(st.reason)
+                    }
+                }
+                .None => {}
             }
             if !proj_complete(plan, mut st, body, .Node(root), consts) {
                 return bj.json.project.ProjectionPlan.rejected(st.reason)
@@ -5355,7 +5363,7 @@ pub fn FastPlan.projection(
             }
             st.plan
         }
-        .MapCollect { opt: _, has_select, pred, body } => {
+        .MapCollect { opt: _, has_select, pred, body, pre_select } => {
             let st = ProjState {
                 plan: bj.json.project.ProjectionPlan.empty(.ArrayElemSparse),
                 reason: .None,
@@ -5363,6 +5371,15 @@ pub fn FastPlan.projection(
             let root = match proj_add_node(mut st, 0) {
                 .Some(x) => x,
                 .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            match pre_select {
+                .Some(ps) => {
+                    st.plan.has_select = true
+                    if !proj_complete(plan, mut st, ps, .Node(root), consts) {
+                        return bj.json.project.ProjectionPlan.rejected(st.reason)
+                    }
+                }
+                .None => {}
             }
             if !proj_complete(plan, mut st, body, .Node(root), consts) {
                 return bj.json.project.ProjectionPlan.rejected(st.reason)
