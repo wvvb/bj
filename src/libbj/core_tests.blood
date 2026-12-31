@@ -208,3 +208,38 @@ test "libbj output modes and colors" {
     }
 }
 
+test "libbj numeric literals and floats" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let p = ct_compile_prog(".")
+        let a = std.bytes.of_str("1E123\n")
+        let ra = eval_program(p, a.view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(ra.out) == "1E+123\n"
+        let b = std.bytes.of_str("0.1000000000000000000000000001\n")
+        let rb = eval_program(p, b.view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(rb.out) == "0.1000000000000000000000000001\n"
+        let c = std.bytes.of_str("123456789012345678901234567890\n")
+        let rc = eval_program(p, c.view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(rc.out) == "123456789012345678901234567890\n"
+        let p2 = ct_compile_prog(". + 1")
+        let rd = eval_program(p2, c.view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(rd.out) == "123456789012345680000000000000\n"
+        assert free_program(p) == STATUS_OK
+        assert free_program(p2) == STATUS_OK
+    }
+}
+
+test "libbj compile args and config validation" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let cfg = r#"{"args":{"x":"hello","n":42,"obj":{"a":[1,2]}},"positional":["p1",2,true]}"#
+        let filter = r#"[ $x, $n, $obj.a, $ARGS.named.x, $ARGS.named.n, $ARGS.positional, $JQ_BUILD_CONFIGURATION ]"#
+        let co = ct_compile(filter, cfg)
