@@ -409,3 +409,21 @@ test "regex cache hits, lru eviction, names, errors and cleanup" {
         cache2.clear()
     }
 }
+
+test "regex replace_regex constant replacement helper and cache" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let h = bj.value.Heap.new()
+        let cache = RegexCache.new()
+        assert cache.len() == 0
+        let input = rxt_parse(mut h, "\"banana\"")
+        let pat_word = std.bytes.of_str("[a-z]+")
+        let flags = std.bytes.of_str("")
+        let rep_x = std.bytes.of_str("X")
+        match replace_regex(mut h, mut cache, input, pat_word.view_of(), flags.view_of(), rep_x.view_of(), true) {
+            .Some(v) => assert bj.jq.ops.dump_compact(h, v) == "\"X\"",
+            .None => assert false,
+        }
+        assert cache.len() == 1
+        // Single replacement and cache reuse across calls.
+        let pat_a = std.bytes.of_str("a")
+        let rep_a = std.bytes.of_str("A")
