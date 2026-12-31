@@ -572,3 +572,22 @@ test "fast literal constructors and rawless fast ints" {
         assert !identical(h, a, neg_a)
         assert h.dec_raw.len() == 0u64
 
+        // Largest 17-digit fast int round-trips formatting and parses the same
+        // as the canonical literal path.
+        let maxv = num_fast_int(mut h, 99999999999999999u64, false)
+        assert fmt_number_value(h, maxv)? == "99999999999999999"
+        let max_lit = num_literal(mut h, b"99999999999999999")?
+        assert num_cmp(h, maxv, max_lit)? == .Equal
+        assert fmt_number_value(h, max_lit)? == "99999999999999999"
+
+        // Cloning and compaction preserve the rawless fast-int representation.
+        let dst = Heap.new()
+        let cl = clone_into(h, a, mut dst)
+        assert dst.dec_raw.len() == 0u64
+        assert fmt_number_value(dst, cl)? == "-123456"
+        let roots = Vec.new<Val>()
+        roots.push(maxv)
+        roots.push(neg_a)
+        roots.push(max_lit)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert fmt_number_value(h, out[0])? == "99999999999999999"
