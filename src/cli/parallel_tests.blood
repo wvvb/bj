@@ -1594,3 +1594,35 @@ test "parallel framer single-segment batches, BOM and mixed segments" {
         // newlines and a trailing document without a final newline.
         let data = std.bytes.Bytes.with_capacity(180000)
         let i: u64 = 0
+        while i < 3200 {
+            let m = i % 4
+            if m == 0 {
+                data.push_str("{\"a\":")
+                data.push_u64(i)
+                data.push_str(",\"s\":\"line1\\nline2\"}\n")
+            } else if m == 1 {
+                data.push_str("{\n  \"a\": ")
+                data.push_u64(i)
+                data.push_str(",\n  \"arr\": [1,2,3,4]\n}\n")
+            } else if m == 2 {
+                data.push_str("{\"a\":")
+                data.push_u64(i)
+                data.push_str(",\"nested\":{\"x\":\"}\"}}\r\n")
+            } else {
+                data.push_str("{\"a\":")
+                data.push_u64(i)
+                data.push_str("}\n")
+            }
+            i += 1
+        }
+        data.push_str("{\"a\":999}")
+        pt_write_bytes("/fb_single.json", std.bytes.Bytes.into_vec(move data))?
+
+        let r1 = pt_compare([
+            "-c", "[input_filename, input_line_number, .]", "/fb_single.json"
+        ], 4)
+        assert r1.rc == 0
+        let r2 = pt_compare(["-c", "[input_line_number, .a]", "/fb_single.json"], 4)
+        assert r2.rc == 0
+        let r3 = pt_compare(["-c", ".a | .x", "/fb_single.json"], 4)
+        assert r3.rc == 5
