@@ -1075,3 +1075,44 @@ static void test_runtime_errors_and_exit_status(void) {
             {"true\n", "true\n", 0},
             {"true\nfalse\n", "true\nfalse\n", 1},
             {"false\ntrue\n", "false\ntrue\n", 0},
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            int rc = eval_once(dot, cases[i].in, strlen(cases[i].in), &eso);
+            CHECK_INT(rc, BJ_OK);
+            CHECK_OUT_STR(cases[i].out);
+            CHECK_INT(eval_info.err_len, 0);
+            CHECK_INT(eval_info.exit_code, cases[i].exit_code);
+        }
+        int rc = eval_once(dot, NULL, 0, &eso);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_INT(eval_info.out_len, 0);
+        CHECK_INT(eval_info.err_len, 0);
+        CHECK_INT(eval_info.exit_code, 4);
+        CHECK_INT(bj_program_free(dot), BJ_OK);
+
+        bj_program_t empty = COMPILE_OK("empty", NULL);
+        const char *in = "1\n";
+        rc = eval_once(empty, in, strlen(in), &eso);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_INT(eval_info.out_len, 0);
+        CHECK_INT(eval_info.exit_code, 4);
+        rc = eval_once(empty, in, strlen(in), &compact);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_INT(eval_info.exit_code, 0);
+        CHECK_INT(bj_program_free(empty), BJ_OK);
+    }
+}
+
+/* ----------------------------------------------------------------------- */
+/* 7. Input modes: slurp, raw, null, long lines, combined flags, stream    */
+/* ----------------------------------------------------------------------- */
+
+static void test_input_modes(void) {
+    bj_program_t dot = COMPILE_OK(".", NULL);
+
+    /* Slurp JSON. */
+    bj_eval_options slurp = opts_with_flags(BJ_EVAL_SLURP | BJ_EVAL_COMPACT);
+    EXPECT_OK(dot, "1\n2\n", &slurp, "[1,2]\n");
+    bj_eval_options slurp_pretty = opts_with_flags(BJ_EVAL_SLURP);
+    EXPECT_OK(dot, "1\n2\n", &slurp_pretty, "[\n  1,\n  2\n]\n");
+    EXPECT_OK_RAW(dot, NULL, 0, &slurp, "[]\n", 3);
