@@ -313,3 +313,38 @@ test "libbj compile args and config validation" {
         assert free_program(co2.program) == STATUS_OK
         assert free_program(co3.program) == STATUS_OK
         assert free_program(bad10.program) == STATUS_OK
+    }
+}
+
+test "libbj multi-doc, runtime/parse/halt errors and exit status" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let p = ct_compile_prog(".id")
+        let inb = std.bytes.of_str("{\"id\":1}\n{\"id\":2}\n")
+        let r = eval_program(p, inb.view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(r.out) == "1\n2\n"
+
+        // Runtime error stops the document but continues with the next one.
+        let pe = ct_compile_prog("if . == 1 then error(\"boom\") else . end")
+        let ein = std.bytes.of_str("1\n2\n")
+        let re = eval_program(pe, ein.view_of(), ct_opts(FLAG_COMPACT))
+        assert re.status == STATUS_OK
+        assert ct_text(re.out) == "2\n"
+        assert ct_text(re.err) == "jq: error (at <stdin>:1): boom\n"
+        assert re.info.had_runtime_error == 1
+        assert re.info.exit_code == 0
+        assert re.info.out_len == 2
+        assert re.info.err_len == ct_text(re.err).len()
+        let re1 = eval_program(pe, std.bytes.of_str("1\n").view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(re1.out) == ""
+        assert ct_text(re1.err) == "jq: error (at <stdin>:1): boom\n"
+        assert re1.info.exit_code == 5
+        assert re1.info.had_runtime_error == 1
+
+        // Parse error stops input processing.
+        let pp = ct_compile_prog(".")
+        let pin = std.bytes.of_str("1\nbogus\n2\n")
