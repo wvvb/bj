@@ -2103,6 +2103,33 @@ priv fn gc_mark_frame(mut live: Vec<bool>, mut work: Vec<u32>, idx: u32) {
 priv fn gc_collect_state(mut st: VmState, mut heap: bj.value.Heap) {
     let roots = Vec.new<bj.value.Val>()
 
+    // Live data stack values: chains reachable from data_top and from every
+    // fork's saved_data (both are restored by stack_restore).
+    let slot_roots = Vec.filled<u64>(st.data_stack.len(), NONE)
+    gc_mark_data_chain(st, mut slot_roots, mut roots, st.data_top)
+    let fki0: u64 = 0
+    while fki0 < st.forks.len() {
+        gc_mark_data_chain(st, mut slot_roots, mut roots, st.forks[fki0].saved_data)
+        fki0 += 1
+    }
+
+    // Live frames: current/fork-saved frames plus prev, lexical env and
+    // closure env chains. Only locals owned by live frames are rooted.
+    let frame_live = Vec.filled<bool>(st.frames.len(), false)
+    let frame_work = Vec.new<u32>()
+    gc_mark_frame(mut frame_live, mut frame_work, st.curr_frame)
+    let fki1: u64 = 0
+    while fki1 < st.forks.len() {
+        gc_mark_frame(mut frame_live, mut frame_work, st.forks[fki1].saved_frame)
+        fki1 += 1
+    }
+    while frame_work.try_pop() is .Some(fw) {
+        let f = st.frames[fw.to_u64()]
+        gc_mark_frame(mut frame_live, mut frame_work, f.prev)
+        gc_mark_frame(mut frame_live, mut frame_work, f.env)
+        let clo = f.closures_off.to_u64()
+        let cn = f.nclosures.to_u64()
+        let j: u64 = 0
 /// Shared execution loop for sequential Vm.next and worker exec_next.
 /// `dispatch` performs the full native builtin call (host IO policy); the
 /// engine itself needs only decNumber and Oniguruma.
