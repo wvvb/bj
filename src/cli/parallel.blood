@@ -363,3 +363,40 @@ priv fn FramerState.flush(
 priv fn framer_send_fallback(result_sink: std.sync.Sink<WorkResult>) {
     let res = empty_result(RESULT_FALLBACK)
     match result_sink.send(res) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn framer_main(
+    path: str,
+    move work_sink: std.sync.Sink<WorkBatch>,
+    move result_sink: std.sync.Sink<WorkResult>,
+    move credit_rx: std.sync.Receiver<u64>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs } {
+    let st = FramerState.new()
+    let framer = bj.cli.framer.Framer.new(bj.cli.framer.FramerConfig.new())
+    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    let spans = Vec.new<bj.cli.framer.FrameSpan>()
+    let fd_res = try std.sys.Fs.open(path, .Read)
+    match fd_res {
+        .Err(_) => {
+            framer_send_fallback(result_sink)
+            std.sync.Sink.close(work_sink)
+            std.sync.Sink.release(move work_sink)
+            std.sync.Sink.release(move result_sink)
+            std.sync.Receiver.release(move credit_rx)
+            return
+        }
+        .Ok(fd) => {
+            let running = true
+            let eof = false
+            while running && !eof {
+                if stop.load(std.sync.Ordering.Relaxed) {
+                    running = false
+                } else {
+                    chunk.clear()
+                    match (try std.sys.Fs.read_some_max(fd, mut chunk, READ_CHUNK_BYTES)) {
+                        .Ok(n) => {
+                            if n == 0 {
