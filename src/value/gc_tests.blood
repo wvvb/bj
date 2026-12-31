@@ -156,3 +156,42 @@ test "compact_ephemeral keeps pinned prefix bit-exact and drops empty garbage" {
             ci0 += 1
         }
         assert pin.dec_words > 0u64
+        assert gc_str(h, ps) == "pinned-string"
+        assert (gc_token(h, pd)?) == "12345"
+        assert (gc_token(h, pb)?) == "1.5E+1000"
+        assert (array_len(h, pa) ?? 0u64) == 3u64
+        assert gc_arr_get_num(h, pa, 2) == 3.0
+        assert gc_str(h, pk) == "pk"
+        assert gc_num(object_get(h, po, pk) ?? Val.Null) == 7.0
+        // Pinned handles are unchanged.
+        assert identical(h, ps, ps)
+        assert identical(h, pd, pd)
+        assert identical(h, po, po)
+        assert (array_len(h, pa) ?? 0u64) == 3u64
+
+        // Roots that are pinned stay pinned without being copied.
+        let keep = Vec.new<Val>()
+        keep.push(ps)
+        keep.push(pd)
+        keep.push(pa)
+        keep.push(po)
+        keep.push(pb)
+        let keep2 = Heap.compact_ephemeral(mut h, move keep)
+        assert identical(h, keep2[0], ps)
+        assert identical(h, keep2[1], pd)
+        assert (array_len(h, keep2[2]) ?? 0u64) == 3u64
+        assert identical(h, keep2[3], po)
+        assert identical(h, keep2[4], pb)
+        assert (gc_token(h, keep2[4])?) == "1.5E+1000"
+        assert Heap.mark(h) == base_mark
+        assert Heap.byte_len(h) == base_len
+    }
+}
+
+test "compact_ephemeral reclaims large garbage and keeps live values" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0xABCDEF01, 0x12345678)
+        let ps = string_from_str(mut h, "prefix")
+        let pin = Heap.pin(mut h)
+        let base_len = Heap.byte_len(h)
+
