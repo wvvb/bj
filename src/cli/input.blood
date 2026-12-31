@@ -146,6 +146,13 @@ pub struct InputState {
     preload_eof: bool,
     preload_err: Option<str>,
     preload_active: bool,
+    // Optional positional continuation state for a single JSON file resumed
+    // after clean parallel stripe output (parser seeded via set_position).
+    resume_pending: bool,
+    resume_offset: u64,
+    resume_current_line: u64,
+    src_at_mode: bool,
+    src_at_pos: u64,
     // Position tracking (jq_util_input_get_*).
     has_current_filename: bool,
     current_filename_value: str,
@@ -186,6 +193,11 @@ pub fn InputState.new(config: InputConfig, files: [str]) -> InputState {
         preload_eof: false,
         preload_err: .None,
         preload_active: false,
+        resume_pending: false,
+        resume_offset: 0,
+        resume_current_line: 0,
+        src_at_mode: false,
+        src_at_pos: 0,
         has_current_filename: false,
         current_filename_value: "",
         current_line_value: 0,
@@ -225,6 +237,25 @@ priv fn bytes_len_present(n: u64, eof: bool, err: Option<str>) -> bool {
         .Some(_) => true,
         .None => false,
     }
+}
+
+/// Seeds a single-file JSON continuation at absolute byte `offset`: the
+/// parser starts at `(parser_line, parser_col, offset)` with BOM handling
+/// complete, `current_line` starts at `current_line`, and the first file is
+/// read positionally from `offset`. Output for bytes before `offset` must
+/// already have been written by the caller.
+pub fn InputState.resume_file(
+    mut s: InputState,
+    offset: u64,
+    parser_line: u64,
+    parser_col: u64,
+    current_line: u64,
+) {
+    bj.json.Parser.set_position(mut s.parser, parser_line, parser_col, offset)
+    s.resume_pending = true
+    s.resume_offset = offset
+    s.resume_current_line = current_line
+    s.current_line_value = current_line
 }
 
 /// Appends an input file name. If the state was created with no files (which
@@ -306,6 +337,8 @@ priv fn close_source(mut s: InputState) needs { std.sys.Fs } {
     s.src_err_msg = ""
     s.src_buf.clear()
     s.src_pos = 0
+    s.src_at_mode = false
+    s.src_at_pos = 0
 }
 
 priv fn reason_of_kind(k: std.sys.IoKind) -> str {
@@ -523,7 +556,11 @@ priv fn source_read_underlying(mut s: InputState) -> u64 needs { std.sys.Stdio, 
     } else if s.src_kind == SRC_FILE {
         s.src_buf.reserve(READ_BUF_SIZE)
         let fd = std.os.from_raw(s.src_fd)
-        let res = try std.sys.Fs.read_some_max(fd, mut s.src_buf, READ_BUF_SIZE)
+        let res = if s.src_at_mode {
+            try std.sys.Fs.read_at(fd, s.src_at_pos, READ_BUF_SIZE, mut s.src_buf)
+        } else {
+            try std.sys.Fs.read_some_max(fd, mut s.src_buf, READ_BUF_SIZE)
+        }
         s.src_fd = std.os.into_raw(move fd)
         match res {
             .Ok(n) => n,
