@@ -1,0 +1,310 @@
+/// jq VM control-flow, variable and path opcode handlers (namespace `bj.jq.vm`).
+namespace bj.jq.vm
+
+@inline(always)
+@overflow(wrap)
+priv fn op_jump(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+) -> Flow {
+    let off = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+    cur.pc += 1 + off
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_jump_f(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+) -> Flow {
+    if !cur.tracing && (cur.raw_t & FAST_TAG_BIT) != 0 {
+        let fi = cp.cache.fast_code[cur.base + cur.op_index]
+        if fi.tag == FOP_JUMPF_POP {
+            let t = stack_pop(mut st)
+            if !is_truthy_val(t) {
+                cur.pc = fi.ext.to_u64()
+            } else {
+                cur.pc = cur.op_index + fi.len.to_u64()
+            }
+            Flow.Continue
+        } else {
+            let off = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+            cur.pc += 1
+            if stack_top_physical(st) {
+                let t = st.data_stack[st.data_stack.len() - 1].val
+                if !is_truthy_val(t) {
+                    cur.pc += off
+                }
+            } else {
+                let t = stack_pop(mut st)
+                if !is_truthy_val(t) {
+                    cur.pc += off
+                }
+                stack_push(mut st, t)
+            }
+            Flow.Continue
+        }
+    } else {
+        let off = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+        cur.pc += 1
+        if stack_top_physical(st) {
+            let t = st.data_stack[st.data_stack.len() - 1].val
+            if !is_truthy_val(t) {
+                cur.pc += off
+            }
+        } else {
+            let t = stack_pop(mut st)
+            if !is_truthy_val(t) {
+                cur.pc += off
+            }
+            stack_push(mut st, t)
+        }
+        Flow.Continue
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_each(
+    cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow needs { bj.ffi.decnumber.DecNumber } {
+    let opt = cur.raw == OP_EACH_OPT
+    let container = stack_pop(mut st)
+    if !path_intact(st, heap, container) {
+        let d = bj.jq.ops.dump_trunc(heap, container, 30)
+        set_error_msg(
+            mut st,
+            mut heap,
+            "Invalid path expression near attempt to iterate through ${d}",
+        )
+        Flow.Backtrack
+    } else {
+        each_step(mut st, mut heap, container, -1, true, opt, false, cur.op_index)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_range(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow needs { bj.ffi.decnumber.DecNumber } {
+    let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+    let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+    cur.pc += 2
+    let var_v = get_local(st, lraw, vraw)
+    let max_v = stack_pop(mut st)
+    if !is_number_val(var_v) || !is_number_val(max_v) {
+        set_error_msg(mut st, mut heap, "Range bounds must be numeric")
+        Flow.Backtrack
+    } else {
+        let vf = num_to_f64(heap, var_v)
+        let mf = num_to_f64(heap, max_v)
+        if vf >= mf {
+            Flow.Backtrack
+        } else {
+            set_local(mut st, lraw, vraw, bj.value.Val.Num(vf + 1.0))
+            let sp_data = st.data_top
+            let sp_frame = st.curr_frame
+            stack_push(mut st, bj.value.Val.Num(mf))
+            stack_save(mut st, cur.op_index, sp_data, sp_frame)
+            stack_push(mut st, var_v)
+            Flow.Continue
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_loadv(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+) -> Flow {
+    let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+    let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+    cur.pc += 2
+    let val = get_local(st, lraw, vraw)
+    if stack_top_physical(st) {
+        let li = st.data_stack.len() - 1
+        st.data_stack[li].val = val
+    } else {
+        let _ = stack_pop(mut st)
+        stack_push(mut st, val)
+    }
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_loadvn(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+) -> Flow {
+    let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+    let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+    cur.pc += 2
+    let _ = stack_popn(mut st)
+    let val = get_local(st, lraw, vraw)
+    stack_push(mut st, val)
+    set_local(mut st, lraw, vraw, bj.value.Val.Null)
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_storev(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+) -> Flow {
+    let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+    let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+    cur.pc += 2
+    let val = stack_pop(mut st)
+    set_local(mut st, lraw, vraw, val)
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_storevn(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+) -> Flow {
+    let sp_data = st.data_top
+    let sp_frame = st.curr_frame
+    stack_save(mut st, cur.op_index, sp_data, sp_frame)
+    let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+    let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+    cur.pc += 2
+    let val = stack_pop(mut st)
+    set_local(mut st, lraw, vraw, val)
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_store_global(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow {
+    let imm = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+    let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+    let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 2).to_u32()
+    cur.pc += 3
+    let val = materialize(cp, mut st, mut heap, cur.op_func, imm) ?? bj.value.Val.Null
+    set_local(mut st, lraw, vraw, val)
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_path_begin(
+    cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow {
+    let v = stack_pop(mut st)
+    let old_path = path_as_val(mut heap, st)
+    stack_push(mut st, old_path)
+    let sp_data = st.data_top
+    let sp_frame = st.curr_frame
+    stack_save(mut st, cur.op_index, sp_data, sp_frame)
+    let nest_v = bj.value.Val.Num(st.subexp_nest.to_f64())
+    let old_value_at_path = st.value_at_path
+    stack_push(mut st, nest_v)
+    stack_push(mut st, old_value_at_path)
+    stack_push(mut st, v)
+    st.path_is_array = true
+    st.path.clear()
+    st.value_at_path = v
+    st.subexp_nest = 0
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_path_end(
+    cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow needs { bj.ffi.decnumber.DecNumber } {
+    let v = stack_pop(mut st)
+    if !path_intact(st, heap, v) {
+        let d = bj.jq.ops.dump_trunc(heap, v, 30)
+        set_error_msg(mut st, mut heap, "Invalid path expression with result ${d}")
+        Flow.Backtrack
+    } else {
+        let old_value = stack_pop(mut st)
+        let old_nest_v = stack_pop(mut st)
+        let old_nest_f = num_to_f64(heap, old_nest_v)
+        let old_nest: u32 = if old_nest_f < 0.0 {
+            0
+        } else if old_nest_f > 4294967295.0 {
+            4294967295
+        } else {
+            old_nest_f.to_u32()
+        }
+        let path_val = path_as_val(mut heap, st)
+        let old_path = stack_pop(mut st)
+        restore_path(mut st, heap, old_path)
+        let sp_data = st.data_top
+        let sp_frame = st.curr_frame
+        stack_push(mut st, path_val)
+        stack_save(mut st, cur.op_index, sp_data, sp_frame)
+        stack_push(mut st, path_val)
+        st.subexp_nest = old_nest
+        st.value_at_path = old_value
+        Flow.Continue
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_try_begin(
+    mut cur: OpCursor,
+    mut st: VmState,
+) -> Flow {
+    let sp_data = st.data_top
+    let sp_frame = st.curr_frame
+    stack_save(mut st, cur.op_index, sp_data, sp_frame)
+    cur.pc += 1
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_try_end(
+    cur: OpCursor,
+    mut st: VmState,
+) -> Flow {
+    let sp_data = st.data_top
+    let sp_frame = st.curr_frame
+    stack_save(mut st, cur.op_index, sp_data, sp_frame)
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_fork_forward(
+    mut cur: OpCursor,
+    mut st: VmState,
+) -> Flow {
+    let sp_data = st.data_top
+    let sp_frame = st.curr_frame
+    stack_save(mut st, cur.op_index, sp_data, sp_frame)
+    cur.pc += 1
+    Flow.Continue
+}
+
