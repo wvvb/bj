@@ -1281,3 +1281,30 @@ pub fn validate_canonical_parallel(
     if failed {
         return bj.cli.input.validate_canonical_file(path)
     }
+    starts.push(size)
+    let nseg = starts.len() - 1
+    let segs = Vec.with_capacity<CanonSegment>(nseg)
+    let i: u64 = 0
+    while i < nseg {
+        let s = starts.get_cloned(i) ?? 0
+        let e = starts.get_cloned(i + 1) ?? 0
+        segs.push(CanonSegment { path: path.clone(), start: s, end: e, last: i + 1 == nseg })
+        i += 1
+    }
+    let codes = std.tasks.par_map(segs.view_of(), { seg: CanonSegment =>
+        let chk = bj.cli.input.validate_canonical_range(seg.path, seg.start, seg.end, seg.last)
+        let code: u64 = if chk.status == bj.cli.input.CANON_OK {
+            1
+        } else if chk.status == bj.cli.input.CANON_IO {
+            2
+        } else {
+            0
+        }
+        let extra: u64 = if seg.last && chk.needs_final_newline { 0x10 } else { 0 }
+        code | extra
+    })
+    let any_io = false
+    let any_reject = false
+    let needs_nl = false
+    let ri: u64 = 0
+    while ri < codes.len() {
