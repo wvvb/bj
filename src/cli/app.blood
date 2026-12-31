@@ -1208,6 +1208,18 @@ pub fn run_with_stripe_config(
                         cp: cp_back,
                         offset,
                         parser_line,
+                        parser_col,
+                        current_line,
+                        ret: rret,
+                        last_result: rlast,
+                    } => {
+                        resume_active = true
+                        resume_offset = offset
+                        resume_parser_line = parser_line
+                        resume_parser_col = parser_col
+                        resume_current_line = current_line
+                        resume_ret = rret
+                        resume_last_result = rlast
                         cp_back
                     }
                 }
@@ -1220,7 +1232,7 @@ pub fn run_with_stripe_config(
     // Sequential bulk path: regular files only, default JSON mode, pure
     // worker-eligible programs, no replay/color/unbuffered/seq flags and no
     // malformed BOM. Any rejection leaves the unchanged InputState path.
-    let bulk_ok = skip_values == 0 && !have_replay && opts.files.len() >= 1
+    let bulk_ok = skip_values == 0 && !have_replay && !resume_active && opts.files.len() >= 1
         && !opts.null_input && !opts.raw_input && !opts.slurp && !opts.seq
         && !opts.stream && !opts.stream_errors && !opts.debug_trace
         && !opts.unbuffered && !out_cfg.color
@@ -1254,8 +1266,8 @@ pub fn run_with_stripe_config(
     if !(opts.null_input && in_cfg.slurp) {
         vm.set_gc_enabled(true)
     }
-    let ret: i32 = JQ_OK_NO_OUTPUT
-    let last_result: i32 = -1
+    let ret: i32 = resume_ret
+    let last_result: i32 = resume_last_result
     let raw_output = out_cfg.raw_output || out_cfg.join_output || out_cfg.raw_output0
     if bulk_ok {
         let br = bj.cli.bulk.BulkReader.new(
@@ -1334,6 +1346,14 @@ pub fn run_with_stripe_config(
     let input_state = bj.cli.input.InputState.new(in_cfg, opts.files.view_of())
     if have_replay {
         input_state.preload_stdin(move replay_bytes, replay_eof, move replay_err)
+    }
+    if resume_active {
+        input_state.resume_file(
+            resume_offset,
+            resume_parser_line,
+            resume_parser_col,
+            resume_current_line,
+        )
     }
     vm.set_input(move input_state)
 
