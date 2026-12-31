@@ -2111,6 +2111,71 @@ priv fn fast_promote_object(
     mut p: Parser,
     h: bj.value.Heap,
     fi: u64,
+    key: bj.value.Val,
+    val: bj.value.Val,
+) -> bool {
+    let start = p.fast_stack[fi].base
+    let end = p.obj_stage.len()
+    let b = bj.value.ObjectBuilder.new()
+    let j = start
+    while j < end {
+        let pk = p.obj_stage[j].key
+        let pv = p.obj_stage[j].value
+        match (try bj.value.object_builder_set(mut b, h, pk, pv)) {
+            .Ok(_) => {}
+            .Err(_) => return false,
+        }
+        j += 1
+    }
+    match (try bj.value.object_builder_set(mut b, h, key, val)) {
+        .Ok(_) => {}
+        .Err(_) => return false,
+    }
+    p.obj_stage.truncate(start)
+    p.obj_stage_lens.truncate(start)
+    p.obj_builders.push(b)
+    p.fast_stack[fi].base = p.obj_builders.len() - 1
+    p.fast_stack[fi].wide = true
+    true
+}
+
+@inline(always)
+priv fn fast_finish_object(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    frame: FastFrame,
+) -> (bj.value.Val, bool) {
+    if frame.wide {
+        let b = p.obj_builders.try_pop() ?? bj.value.ObjectBuilder.new()
+        let v = bj.value.object_finish_reuse(mut h, mut b)
+        if bj.value.ObjectBuilder.poolable(b) && p.obj_pool.len() < OBJ_POOL_MAX {
+            p.obj_pool.push(b)
+        }
+        return (v, true)
+    }
+    let start = frame.base
+    let res = match (try bj.value.object_from_small_pairs(mut h, p.obj_stage.view_of()[start..])) {
+        .Ok(v) => (v, true),
+        .Err(_) => (bj.value.Val.Null, false),
+    }
+    if res.1 {
+        p.obj_stage.truncate(start)
+        p.obj_stage_lens.truncate(start)
+    }
+    res
+}
+
+priv fn fast_cleanup_scratch(mut p: Parser) {
+    p.arr_stage.clear()
+    p.obj_stage.clear()
+    p.obj_stage_lens.clear()
+    p.obj_builders.clear()
+}
+
+@inline
+priv fn fast_value(val: bj.value.Val, pos: u64, line: u64, line_start: u64) -> FastResult {
+    FastResult {
+        kind: 1, val, end: pos, line, line_start,
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
