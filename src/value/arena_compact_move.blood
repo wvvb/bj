@@ -1,0 +1,353 @@
+namespace bj.value
+
+priv fn compact_remap(pin: HeapMark, maps: CompactMaps, v: Val) -> Val {
+    match v {
+        .Str(idx) => {
+            if idx < pin.str_meta {
+                return v
+            }
+            let rel = idx - pin.str_meta
+            if rel < maps.str_map.len() {
+                let m = maps.str_map.get_cloned(rel) ?? COMPACT_NONE
+                if m != COMPACT_NONE {
+                    return Val.Str(m)
+                }
+            }
+            v
+        }
+        .Dec(idx) => {
+            if idx < pin.dec_meta {
+                return v
+            }
+            let rel = idx - pin.dec_meta
+            if rel < maps.dec_map.len() {
+                let m = maps.dec_map.get_cloned(rel) ?? COMPACT_NONE
+                if m != COMPACT_NONE {
+                    return Val.Dec(m)
+                }
+            }
+            v
+        }
+        .Obj(idx) => {
+            if idx < pin.obj_nodes {
+                return v
+            }
+            let rel = idx - pin.obj_nodes
+            if rel < maps.obj_map.len() {
+                let m = maps.obj_map.get_cloned(rel) ?? COMPACT_NONE
+                if m != COMPACT_NONE {
+                    return Val.Obj(m)
+                }
+            }
+            v
+        }
+        .Arr(idx) => {
+            if idx < pin.array_nodes {
+                return v
+            }
+            let rel = idx - pin.array_nodes
+            if rel < maps.arr_map.len() {
+                let m = maps.arr_map.get_cloned(rel) ?? COMPACT_NONE
+                if m != COMPACT_NONE {
+                    return Val.Arr(m)
+                }
+            }
+            v
+        }
+        _ => v,
+    }
+}
+
+/// Copies every ephemeral value reachable from `roots` into a compact tail
+/// immediately after the pinned prefix and returns the remapped root list.
+/// Pinned handles (`index < pin.<kind>`) are never moved, traversed, or
+/// copied, so pinned values cannot reference ephemeral values (caller
+/// invariant). Unreachable ephemeral values and old ephemeral capacity are
+/// reclaimed. Sharing is preserved per old handle: equal-but-distinct
+/// strings/decimals/objects stay distinct; shared handles map to one new
+/// handle; array nodes keep exact `(backing, start, len)` with distinct old
+/// ephemeral backings mapped injectively to fresh compact flat backings
+/// (covered slots remapped, unreachable holes nulled, pinned backing indices
+/// kept as-is). Objects are canonicalized to flat insertion-ordered storage;
+/// objects with <= HASH_THRESHOLD entries stay hashless (hash 0, no index),
+/// larger objects get valid hashes and rebuilt open-addressing indexes.
+/// Iterative: safe on deep values and no Blood recursion.
+pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
+    let old_str_len = h.str_meta.len()
+    let old_dec_len = h.dec_meta.len()
+    let old_arr_nodes_len = h.array_nodes.len()
+    let old_arr_backings_len = h.array_backings.len()
+    let old_obj_nodes_len = h.obj_nodes.len()
+    let pin = h.pin
+
+    let dst = Heap.with_hash_keys(h.hash_k0, h.hash_k1)
+    dst.pin = pin
+    dst.small_streak = h.small_streak
+    // Pre-size destination buffers for the pinned prefix so copying it does
+    // not repeatedly grow/copy, then copy bit-exact prefixes (same
+    // offsets/indices, so pinned handles stay valid and unchanged).
+    dst.str_bytes.reserve(pin.str_bytes)
+    dst.str_meta.reserve(pin.str_meta)
+    dst.array_nodes.reserve(pin.array_nodes)
+    dst.array_backings.reserve(pin.array_backings)
+    dst.array_vals.reserve(pin.array_vals)
+    dst.array_grow.reserve(pin.array_grow)
+    dst.array_chunks.reserve(pin.array_chunks)
+    dst.array_dirs.reserve(pin.array_dirs)
+    dst.obj_nodes.reserve(pin.obj_nodes)
+    dst.obj_entries.reserve(pin.obj_entries)
+    dst.obj_chunks.reserve(pin.obj_chunks)
+    dst.obj_dirs.reserve(pin.obj_dirs)
+    dst.obj_index.reserve(pin.obj_index)
+    dst.dec_meta.reserve(pin.dec_meta)
+    dst.dec_words.reserve(pin.dec_words)
+    dst.dec_raw.reserve(pin.dec_raw)
+    let str_bytes_n = if pin.str_bytes <= h.str_bytes.len() { pin.str_bytes } else { h.str_bytes.len() }
+    dst.str_bytes.push_bytes(h.str_bytes.view_of()[0..str_bytes_n])
+    let dec_raw_n = if pin.dec_raw <= h.dec_raw.len() { pin.dec_raw } else { h.dec_raw.len() }
+    dst.dec_raw.push_bytes(h.dec_raw.view_of()[0..dec_raw_n])
+    compact_copy_prefix(h.str_meta, mut dst.str_meta, pin.str_meta)
+    compact_copy_prefix(h.array_nodes, mut dst.array_nodes, pin.array_nodes)
+    compact_copy_prefix(h.array_backings, mut dst.array_backings, pin.array_backings)
+    compact_copy_prefix(h.array_vals, mut dst.array_vals, pin.array_vals)
+    compact_copy_prefix(h.array_grow, mut dst.array_grow, pin.array_grow)
+    compact_copy_prefix(h.array_chunks, mut dst.array_chunks, pin.array_chunks)
+    compact_copy_prefix(h.array_dirs, mut dst.array_dirs, pin.array_dirs)
+    compact_copy_prefix(h.obj_nodes, mut dst.obj_nodes, pin.obj_nodes)
+    compact_copy_prefix(h.obj_entries, mut dst.obj_entries, pin.obj_entries)
+    compact_copy_prefix(h.obj_chunks, mut dst.obj_chunks, pin.obj_chunks)
+    compact_copy_prefix(h.obj_dirs, mut dst.obj_dirs, pin.obj_dirs)
+    compact_copy_prefix(h.obj_index, mut dst.obj_index, pin.obj_index)
+    compact_copy_prefix(h.dec_meta, mut dst.dec_meta, pin.dec_meta)
+    compact_copy_prefix(h.dec_words, mut dst.dec_words, pin.dec_words)
+
+    let maps = CompactMaps {
+        str_map: Vec.filled<u64>(compact_delta(old_str_len, pin.str_meta), COMPACT_NONE),
+        dec_map: Vec.filled<u64>(compact_delta(old_dec_len, pin.dec_meta), COMPACT_NONE),
+        obj_map: Vec.filled<u64>(compact_delta(old_obj_nodes_len, pin.obj_nodes), COMPACT_NONE),
+        arr_map: Vec.filled<u64>(compact_delta(old_arr_nodes_len, pin.array_nodes), COMPACT_NONE),
+        backing_map: Vec.filled<u64>(compact_delta(old_arr_backings_len, pin.array_backings), COMPACT_NONE),
+    }
+    let cov = CompactCover {
+        heads: Vec.filled<u64>(compact_delta(old_arr_backings_len, pin.array_backings), COMPACT_NONE),
+        max_end: Vec.filled<u64>(compact_delta(old_arr_backings_len, pin.array_backings), 0),
+        nodes: Vec.new<CompactCoverNode>(),
+    }
+    let work = Vec.new<Val>()
+    let reach_objs = Vec.new<u64>()
+    let reach_backings = Vec.new<u64>()
+
+    // Seed the transient worklist from roots.
+    let ri: u64 = 0
+    while ri < roots.len() {
+        let v = roots[ri]
+        if compact_needs(h, v) {
+            work.push(v)
+        }
+        ri += 1
+    }
+
+    while work.try_pop() is .Some(w) {
+        match w {
+            .Str(old_idx) => {
+                if old_idx < pin.str_meta || old_idx >= old_str_len {
+                    continue
+                }
+                let rel = old_idx - pin.str_meta
+                if maps.str_map[rel] != COMPACT_NONE {
+                    continue
+                }
+                let m = match h.str_meta.get_view(old_idx) {
+                    .Some(s) => StrMeta { off: s.off, len: s.len },
+                    .None => StrMeta { off: 0, len: 0 },
+                }
+                let src_off = if m.off <= h.str_bytes.len() { m.off } else { 0 }
+                let avail = h.str_bytes.len() - src_off
+                let copy_len = if m.len <= avail { m.len } else { avail }
+                let off = dst.str_bytes.len()
+                dst.str_bytes.push_bytes(h.str_bytes.view_of()[src_off..src_off + copy_len])
+                dst.str_meta.push(StrMeta { off, len: copy_len })
+                maps.str_map[rel] = dst.str_meta.len() - 1
+            }
+            .Dec(old_idx) => {
+                if old_idx < pin.dec_meta || old_idx >= old_dec_len {
+                    continue
+                }
+                let rel = old_idx - pin.dec_meta
+                if maps.dec_map[rel] != COMPACT_NONE {
+                    continue
+                }
+                match clone_dec_meta(h, old_idx, mut dst) {
+                    .Dec(new_idx) => maps.dec_map[rel] = new_idx,
+                    _ => {}
+                }
+            }
+            .Obj(old_idx) => {
+                if old_idx < pin.obj_nodes || old_idx >= old_obj_nodes_len {
+                    continue
+                }
+                let rel = old_idx - pin.obj_nodes
+                if maps.obj_map[rel] != COMPACT_NONE {
+                    continue
+                }
+                let old_node = match object_node_at(h, old_idx) {
+                    .Some(n) => n,
+                    .None => ObjectNode {
+                        entry_off: 0, len: 0, index_off: 0, index_len: 0,
+                        chunked: false, dir_off: 0,
+                    },
+                }
+                let new_idx = dst.obj_nodes.len()
+                dst.obj_nodes.push(ObjectNode {
+                    entry_off: 0, len: old_node.len, index_off: 0, index_len: 0,
+                    chunked: false, dir_off: 0,
+                })
+                maps.obj_map[rel] = new_idx
+                reach_objs.push(old_idx)
+                let j: u64 = 0
+                while j < old_node.len {
+                    let e = object_entry_rel(h, old_node, j)
+                    if compact_needs(h, e.key) {
+                        work.push(e.key)
+                    }
+                    if compact_needs(h, e.value) {
+                        work.push(e.value)
+                    }
+                    j += 1
+                }
+            }
+            .Arr(old_idx) => {
+                if old_idx < pin.array_nodes || old_idx >= old_arr_nodes_len {
+                    continue
+                }
+                let rel = old_idx - pin.array_nodes
+                if maps.arr_map[rel] != COMPACT_NONE {
+                    continue
+                }
+                let node = match array_node_at(h, old_idx) {
+                    .Some(n) => n,
+                    .None => ArrayNode { backing: 0, start: 0, len: 0 },
+                }
+                let new_b: u64 = 0
+                if node.backing < pin.array_backings {
+                    new_b = node.backing
+                } else if node.backing < old_arr_backings_len {
+                    let brel = node.backing - pin.array_backings
+                    let mapped_b = maps.backing_map[brel]
+                    if mapped_b == COMPACT_NONE {
+                        let nb = dst.array_backings.len()
+                        dst.array_backings.push(ArrayBacking {
+                            off: 0, len: 0, cap: 0, layout: ArrayLayout.Flat,
+                        })
+                        maps.backing_map[brel] = nb
+                        reach_backings.push(node.backing)
+                        new_b = nb
+                    } else {
+                        new_b = mapped_b
+                    }
+                    let old_b = backing_at(h, node.backing)
+                    let abs_end = std.u64.saturating_add(node.start, node.len)
+                    compact_cover_range(
+                        h, old_b, pin.array_backings, node.backing,
+                        node.start, abs_end, mut cov, mut work,
+                    )
+                } else {
+                    new_b = 0
+                }
+                let new_idx = dst.array_nodes.len()
+                dst.array_nodes.push(ArrayNode {
+                    backing: new_b, start: node.start, len: node.len,
+                })
+                maps.arr_map[rel] = new_idx
+            }
+            _ => {}
+        }
+    }
+
+    // Objects were mapped as placeholders in pass 1; fill canonical flat
+    // entries/indexes now that every reachable string/dec mapping exists.
+    let oi: u64 = 0
+    while oi < reach_objs.len() {
+        let old_idx = reach_objs[oi]
+        let rel = old_idx - pin.obj_nodes
+        let new_idx = maps.obj_map[rel]
+        let old_node = match object_node_at(h, old_idx) {
+            .Some(n) => n,
+            .None => ObjectNode {
+                entry_off: 0, len: 0, index_off: 0, index_len: 0,
+                chunked: false, dir_off: 0,
+            },
+        }
+        let entry_off = dst.obj_entries.len()
+        let need_hash = old_node.len > HASH_THRESHOLD
+        let j: u64 = 0
+        while j < old_node.len {
+            let e = object_entry_rel(h, old_node, j)
+            let nk = compact_remap(pin, maps, e.key)
+            let nv = compact_remap(pin, maps, e.value)
+            let hash: u64 = if need_hash {
+                hash_bytes(dst, str_bytes_or_empty(dst, nk))
+            } else {
+                0
+            }
+            dst.obj_entries.push(Entry { key: nk, value: nv, hash })
+            j += 1
+        }
+        let (index_off, index_len) = build_object_index(mut dst, entry_off, old_node.len)
+        dst.obj_nodes[new_idx] = ObjectNode {
+            entry_off,
+            len: old_node.len,
+            index_off,
+            index_len,
+            chunked: false,
+            dir_off: 0,
+        }
+        oi += 1
+    }
+
+    // Backings become compact flat arrays over exactly the covered slots.
+    let bi: u64 = 0
+    while bi < reach_backings.len() {
+        let old_b_idx = reach_backings[bi]
+        let brel = old_b_idx - pin.array_backings
+        let old_b = backing_at(h, old_b_idx)
+        let new_b_idx = maps.backing_map[brel]
+        let new_len = cov.max_end[brel]
+        let off = dst.array_vals.len()
+        dst.array_vals.reserve(new_len)
+        let z: u64 = 0
+        while z < new_len {
+            dst.array_vals.push(Val.Null)
+            z += 1
+        }
+        let cur = cov.heads[brel]
+        while cur != COMPACT_NONE {
+            match cov.nodes.get_cloned(cur) {
+                .Some(c) => {
+                    let pos = c.start
+                    while pos < c.end {
+                        let old_v = array_backing_get(h, old_b, pos) ?? Val.Null
+                        let new_v = compact_remap(pin, maps, old_v)
+                        dst.array_vals[off + pos] = new_v
+                        pos += 1
+                    }
+                    cur = c.next
+                }
+                .None => cur = COMPACT_NONE,
+            }
+        }
+        dst.array_backings[new_b_idx] = ArrayBacking {
+            off, len: new_len, cap: new_len, layout: ArrayLayout.Flat,
+        }
+        bi += 1
+    }
+
+    let rj: u64 = 0
+    while rj < roots.len() {
+        roots[rj] = compact_remap(pin, maps, roots[rj])
+        rj += 1
+    }
+
+    h = dst
+    roots
+}
