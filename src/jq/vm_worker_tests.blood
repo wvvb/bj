@@ -466,3 +466,30 @@ test "vm worker API runs on shared compiled program across PoolTasks" {
         let shf = std.sync.Shared.new(move cpf)
         let items2 = Vec.with_capacity<u64>(18)
         let k: u64 = 0
+        while k < 18 {
+            items2.push(k)
+            k += 1
+        }
+        let outs2 = std.tasks.par_map(items2.view_of(), { idx => vwt_worker_fast(shf, idx) })
+        let expf: [str; 3] = ["[2,3]", "[11]", "[]"]
+        let m: u64 = 0
+        while m < 18 {
+            let got = outs2.get_cloned(m) ?? ""
+            assert got == expf[m % 3]
+            m += 1
+        }
+        std.sync.Shared.release(move shf)
+
+        // Env snapshot context path inside a worker (no Env service needed by
+        // the worker call graph).
+        let ce = vwt_compile("env.A")
+        assert ce.is_ok()
+        let cpe = CompiledProgram.new(move ce.program)
+        assert CompiledProgram.worker_eligible_with_context(cpe)
+        assert !CompiledProgram.worker_eligible(cpe)
+        let she = std.sync.Shared.new(move cpe)
+        let env_out = std.tasks.par_map([0u64], { _idx => vwt_worker_env(she) })
+        assert (env_out.get_cloned(0) ?? "") == "\"hello\""
+        std.sync.Shared.release(move she)
+    }
+}
