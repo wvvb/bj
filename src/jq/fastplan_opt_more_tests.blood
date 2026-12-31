@@ -1,0 +1,214 @@
+namespace bj.jq.fastplan
+
+test "fastplan opt general regex cache reuse and fallbacks" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let c = fpo_compile("gsub(\"[a-z]+\"; \"X\")")
+        assert c.is_ok()
+        let plan = recognize(c.program)
+        assert !plan.is_none()
+        let heap = bj.value.Heap.new()
+        let st = FastState.start(bj.value.Val.Null)
+        let in1 = fpo_json(mut heap, "\"banana\"")
+        st.reset(in1)
+        match plan.eval_single(mut st, mut heap, c.program.consts, in1) {
+            .Value(v) => assert fpo_payload(heap, v) == "\"X\"",
+            _ => assert false,
+        }
+        bj.value.Heap.reset(mut heap)
+        let in2 = fpo_json(mut heap, "\"abc123def\"")
+        st.reset(in2)
+        match plan.eval_single(mut st, mut heap, c.program.consts, in2) {
+            .Value(v) => assert fpo_payload(heap, v) == "\"X123X\"",
+            _ => assert false,
+        }
+        st.clear_cache()
+        match plan.eval_single(mut st, mut heap, c.program.consts, in2) {
+            .Value(v) => assert fpo_payload(heap, v) == "\"X123X\"",
+            _ => assert false,
+        }
+        st.clear_cache()
+
+        // Expanding zero-width matches fall back to the canonical VM.
+        let cz = fpo_compile("gsub(\"a*\"; \"X\")")
+        assert cz.is_ok()
+        let pz = recognize(cz.program)
+        assert fpo_has_regex_node(pz)
+        let stz = FastState.start(in2)
+        match pz.eval_single(mut stz, mut heap, cz.program.consts, in2) {
+            .Fallback => assert true,
+            _ => assert false,
+        }
+        stz.clear_cache()
+
+        // Invalid regex, invalid flags and non-string input also fall back.
+        let ci = fpo_compile("gsub(\"(\"; \"X\")")
+        assert ci.is_ok()
+        let pi = recognize(ci.program)
+        assert fpo_has_regex_node(pi)
+        let sti = FastState.start(in2)
+        match pi.eval_single(mut sti, mut heap, ci.program.consts, in2) {
+            .Fallback => assert true,
+            _ => assert false,
+        }
+        sti.clear_cache()
+        let stn = FastState.start(fpo_json(mut heap, "1"))
+        let inn = fpo_json(mut heap, "1")
+        match plan.eval_single(mut stn, mut heap, c.program.consts, inn) {
+            .Fallback => assert true,
+            _ => assert false,
+        }
+        stn.clear_cache()
+    }
+}
+
+test "fastplan opt to_entries and formats diff match canonical" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        for src in ["to_entries", "to_entries | length"] {
+            assert fpo_same(src, [
+                "{}", "{\"b\":2,\"a\":1,\"c\":[1,2]}", "[10,20,\"x\"]", "[]",
+                "null", "1", "\"x\"", "true",
+            ])
+        }
+        let fmt_inputs = [
+            "[]", "[1,\"a,b\",null,true]", "[1,\"a\\\"b\",\"x\\u0000y\",1.5]",
+            "\"abc\"", "1", "null", "[1,[2]]", "[{\"x\":1}]", "[[1,2],[3]]",
+            "{\"a\":1}", "[null,true,false,1.5,\"x\\ty\",\"z\\nw\"]",
+            "\"<&>'\\\"\\u0000x\"", "\"%c3%a4b\"", "\"abc%\"", "\"a b\"",
+            "[\"a b\",null,true,1.5,\"x\\u0000y\"]",
+        ]
+        for src in [
+            "@csv", "@tsv", "@json", "@text", "@html", "@uri", "@urid",
+            "@sh", "@base64", "@base64d", "[.a,.b] | @csv",
+            "[.a,.b,.c] | @tsv", "map([.a,.b] | @csv)", "[., .] | @csv",
+            "format(\"nope\")", "format(\"json\")",
+        ] {
+            assert fpo_same(src, fmt_inputs)
+        }
+    }
+}
+
+test "fastplan opt scalar keys and inline numerics diff match canonical" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let key_inputs = [
+            "[]", "[{\"a\":2},{\"a\":1},{\"a\":2}]",
+            "[{\"a\":[2]},{\"a\":[1,2]},{\"a\":[1]}]",
+            "[{\"a\":1},{\"a\":\"x\"},{\"a\":null},{\"a\":true},{\"a\":-0},{\"a\":0}]",
+            "{\"x\":{\"a\":2},\"y\":{\"a\":1}}", "1", "null",
+            "[{\"a\":1,\"b\":2},{\"a\":1,\"b\":1}]",
+        ]
+        for src in [
+            "sort_by(.a)", "group_by(.a)", "unique_by(.a)",
+            "min_by(.a)", "max_by(.a)", "sort_by(.a + .b)",
+        ] {
+            assert fpo_same(src, key_inputs)
+        }
+        let num_inputs = [
+            "0", "-0", "1", "-1", "1.2300", "1.0000000000000000000000000001",
+            "9007199254740993", "1e400", "1e-400", "\"x\"", "null", "[]",
+        ]
+        for src in [
+            ". + 1", ". - 1", ". * 2", ". / 2", ". % 2", ". == 1",
+            ". != 1", ". < 2", ". <= 2", ". > -1", ". >= 1",
+            "if . > 0 then 1 else 2 end", "map(. + 1)",
+            "reduce .[] as $$x (0; . + $$x)",
+        ] {
+            assert fpo_same(src, num_inputs)
+        }
+        assert fpo_same(".a / .b", ["{\"a\":1,\"b\":0}", "{\"a\":1,\"b\":2}", "{\"a\":\"x\",\"b\":2}"])
+        assert fpo_same(".a % .b", ["{\"a\":5,\"b\":2}", "{\"a\":5,\"b\":0}", "{\"a\":\"x\",\"b\":2}"])
+    }
+}
+
+test "fastplan opt eval_single and reset_keep_consts" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+    } {
+        let c = fpo_compile(". + \"x\"")
+        assert c.is_ok()
+        let plan = recognize(c.program)
+        match plan.kind {
+            .Single { .. } => assert true,
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let in1 = fpo_json(mut heap, "\"a\"")
+        let st = FastState.start(in1)
+        match plan.eval_single(mut st, mut heap, c.program.consts, in1) {
+            .Value(v) => assert fpo_payload(heap, v) == "\"ax\"",
+            _ => assert false,
+        }
+        let in2 = fpo_json(mut heap, "\"b\"")
+        st.reset_keep_consts(in2)
+        match plan.eval_single(mut st, mut heap, c.program.consts, in2) {
+            .Value(v) => assert fpo_payload(heap, v) == "\"bx\"",
+            _ => assert false,
+        }
+        // Non-Single plans reject the direct driver.
+        let c2 = fpo_compile("map(. + 1)")
+        assert c2.is_ok()
+        let p2 = recognize(c2.program)
+        let in3 = fpo_json(mut heap, "[1,2]")
+        let st2 = FastState.start(in3)
+        match p2.eval_single(mut st2, mut heap, c2.program.consts, in3) {
+            .Fallback => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+
+
+test "fastplan opt regex replace projection eligible" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
+        let c = fpo_compile("map(.name | gsub(\"a\"; \"A\"))")
+        assert c.is_ok()
+        let plan = recognize(c.program)
+        assert !plan.is_none()
+        let proj = plan.projection(c.program.consts)
+        assert proj.is_eligible()
+        assert proj.kind == .ArrayElemSparse
+        assert proj.total_keys == 1
+        match proj.edge_for_key(0, b"name") {
+            .Some(_) => assert true,
+            .None => assert false,
+        }
+        let c2 = fpo_compile(".name | sub(\"[a-z]+\"; \"X\")")
+        assert c2.is_ok()
+        let plan2 = recognize(c2.program)
+        assert !plan2.is_none()
+        let proj2 = plan2.projection(c2.program.consts)
+        assert proj2.is_eligible()
+        assert proj2.kind == .ObjectSparse
+        assert proj2.total_keys == 1
+        let c3 = fpo_compile("map(.name[0] | gsub(\"a\"; \"A\"))")
+        assert c3.is_ok()
+        let plan3 = recognize(c3.program)
+        assert !plan3.is_none()
+        let proj3 = plan3.projection(c3.program.consts)
+        assert !proj3.is_eligible()
+    }
+}
