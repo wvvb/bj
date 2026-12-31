@@ -1864,33 +1864,35 @@ priv fn scan_chain_object_k(
             }
             i += 1
             if !found {
-                return .Ok { next: i, kind: .Missing, start: 0, end: 0 }
+                return .Ok { next: i, kind: .Missing, start: 0, end: 0, nl, last_nl }
             }
-            return .Ok { next: i, kind: res_kind, start: res_start, end: res_end }
+            return .Ok { next: i, kind: res_kind, start: res_start, end: res_end, nl, last_nl }
         }
-        if data[i] != '"' {
+        if c0 != '"' {
             return .Fallback
         }
-        let kr = scan_json_string(data, i, end)
-        if kr.kind == .NeedMore {
-            return .NeedMore
-        }
-        if kr.kind == .Bad {
+        let ks = i + 1
+        let kr = scan_key_string(d, i)
+        if kr >= SCAN_BAD {
+            if kr == SCAN_NEEDMORE {
+                return .NeedMore
+            }
             return .Fallback
         }
-        let key_bytes = data[kr.content_start..kr.content_end]
-        if !key_bytes_eligible(key_bytes) {
-            // Escaped/non-ASCII/DEL key could decode or sanitize into a
-            // schema key; hand to canonical parser.
-            return .Fallback
-        }
-        let matched = key_matches_plan(plan, key_idx, key_bytes)
-        i = kr.next
-        i = skip_ws(data, i, end)
+        let ke = kr - 1u64
+        let klen_in = ke - ks
+        let matched = klen_in == klen
+            && (klen == 0 || (d[ks] == kfirst && bytes_eq_at(d, ks, kb)))
+        i = kr
         if i >= end {
             return .NeedMore
         }
-        if data[i] != ':' {
+        if d[i] != ':' {
+            if d[i] > 0x20u8 {
+                return .Fallback
+            }
+            skip_ws_acc(d, mut i, mut nl, mut last_nl)
+            if i >= end {
             return .Fallback
         }
         i += 1
