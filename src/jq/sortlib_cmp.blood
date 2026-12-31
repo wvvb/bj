@@ -1,0 +1,396 @@
+namespace bj.jq.sortlib
+
+priv fn pair_key_cmp(h: bj.value.Heap, a: ObjPair, b: ObjPair) -> Ordering {
+    let ab = bj.value.string_bytes(h, a.key) ?? b""
+    let bb = bj.value.string_bytes(h, b.key) ?? b""
+    std.bytes.cmp(ab, bb)
+}
+
+/// Collects an object's entries into `scratch.sort_buf` sorted by key bytes,
+/// matching `arena.sorted_object_entries` without allocating per comparison.
+priv fn load_sorted_object(
+    h: bj.value.Heap,
+    obj: bj.value.Val,
+    mut scratch: CmpScratch,
+) {
+    scratch.sort_buf.clear()
+    let n = bj.value.object_len(h, obj) ?? 0
+    let i: u64 = 0
+    while i < n {
+        match bj.value.object_entry_at(h, obj, i) {
+            .Some(e) => scratch.sort_buf.push(ObjPair { key: e.0, value: e.1 }),
+            .None => scratch.sort_buf.push(ObjPair {
+                key: bj.value.Val.Null,
+                value: bj.value.Val.Null,
+            }),
+        }
+        i += 1
+    }
+    if n <= 1 {
+        return
+    }
+    if n <= 32 {
+        let k: u64 = 1
+        while k < n {
+            let cur = scratch.sort_buf.get_cloned(k) ?? ObjPair {
+                key: bj.value.Val.Null,
+                value: bj.value.Val.Null,
+            }
+            let j = k
+            let moving = true
+            while j > 0 && moving {
+                let prev = scratch.sort_buf.get_cloned(j - 1) ?? ObjPair {
+                    key: bj.value.Val.Null,
+                    value: bj.value.Val.Null,
+                }
+                let ord = pair_key_cmp(h, prev, cur)
+                match ord {
+                    .Greater => {
+                        scratch.sort_buf[j] = prev
+                        j -= 1
+                    }
+                    _ => moving = false,
+                }
+            }
+            scratch.sort_buf[j] = cur
+            k += 1
+        }
+        return
+    }
+    let width: u64 = 1
+    while width < n {
+        scratch.sort_tmp.clear()
+        let left: u64 = 0
+        while left < n {
+            let mid0 = left + width
+            let mid = if mid0 < n { mid0 } else { n }
+            let right0 = mid0 + width
+            let right = if right0 < n { right0 } else { n }
+            let li = left
+            let ri = mid
+            while li < mid && ri < right {
+                let x = scratch.sort_buf.get_cloned(li) ?? ObjPair {
+                    key: bj.value.Val.Null,
+                    value: bj.value.Val.Null,
+                }
+                let y = scratch.sort_buf.get_cloned(ri) ?? ObjPair {
+                    key: bj.value.Val.Null,
+                    value: bj.value.Val.Null,
+                }
+                let ord = pair_key_cmp(h, x, y)
+                let take_left = match ord {
+                    .Greater => false,
+                    _ => true,
+                }
+                if take_left {
+                    scratch.sort_tmp.push(x)
+                    li += 1
+                } else {
+                    scratch.sort_tmp.push(y)
+                    ri += 1
+                }
+            }
+            while li < mid {
+                scratch.sort_tmp.push(scratch.sort_buf.get_cloned(li) ?? ObjPair {
+                    key: bj.value.Val.Null,
+                    value: bj.value.Val.Null,
+                })
+                li += 1
+            }
+            while ri < right {
+                scratch.sort_tmp.push(scratch.sort_buf.get_cloned(ri) ?? ObjPair {
+                    key: bj.value.Val.Null,
+                    value: bj.value.Val.Null,
+                })
+                ri += 1
+            }
+            left += 2 * width
+        }
+        let q: u64 = 0
+        while q < n {
+            scratch.sort_buf[q] = scratch.sort_tmp.get_cloned(q) ?? ObjPair {
+                key: bj.value.Val.Null,
+                value: bj.value.Val.Null,
+            }
+            q += 1
+        }
+        width = width * 2
+    }
+}
+
+// Unconditional loop condition lets the body reassign locals and return early.
+priv fn cmp_running(_frames: u64, _have: bool) -> bool {
+    true
+}
+
+/// Iterative jq total-order comparator matching `bj.value.cmp` (including
+/// depth accounting for array elements and object keys/values) with reusable
+/// scratch buffers instead of per-comparison Vec allocations.
+priv fn generic_cmp(
+    h: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+    mut scratch: CmpScratch,
+) -> Result<Ordering, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ra = val_rank(a)
+    let rb = val_rank(b)
+    if ra != rb {
+        if ra < rb {
+            return .Ok(.Less)
+        }
+        return .Ok(.Greater)
+    }
+    if ra < 4 {
+        return .Ok(.Equal)
+    }
+    if ra == 4 {
+        return number_order(h, a, b)
+    }
+    if ra == 5 {
+        let ab = bj.value.string_bytes(h, a) ?? b""
+        let bb = bj.value.string_bytes(h, b) ?? b""
+        return .Ok(std.bytes.cmp(ab, bb))
+    }
+    scratch.frames.clear()
+    scratch.list_a.clear()
+    scratch.list_b.clear()
+    let cur_a = a
+    let cur_b = b
+    let cur_d: u64 = 0
+    let have_result = false
+    let result: Ordering = .Equal
+    while cmp_running(scratch.frames.len(), have_result) {
+        if !have_result {
+            if cur_d > MAX_DEPTH {
+                return .Err("Comparison too deep")
+            }
+            let cra = val_rank(cur_a)
+            let crb = val_rank(cur_b)
+            if cra != crb {
+                if cra < crb {
+                    result = .Less
+                } else {
+                    result = .Greater
+                }
+                have_result = true
+            } else if cra < 4 {
+                result = .Equal
+                have_result = true
+            } else if cra == 4 {
+                match number_order(h, cur_a, cur_b) {
+                    .Ok(o) => {
+                        result = o
+                        have_result = true
+                    }
+                    .Err(e) => return .Err(e),
+                }
+            } else if cra == 5 {
+                let ab = bj.value.string_bytes(h, cur_a) ?? b""
+                let bb = bj.value.string_bytes(h, cur_b) ?? b""
+                result = std.bytes.cmp(ab, bb)
+                have_result = true
+            } else if cra == 6 {
+                let na = bj.value.array_len(h, cur_a) ?? 0
+                let nb = bj.value.array_len(h, cur_b) ?? 0
+                if na == 0 || nb == 0 {
+                    if na == 0 && nb == 0 {
+                        result = .Equal
+                    } else if nb == 0 {
+                        result = .Greater
+                    } else {
+                        result = .Less
+                    }
+                    have_result = true
+                } else {
+                    let ea = bj.value.array_get(h, cur_a, 0) ?? bj.value.Val.Null
+                    let eb = bj.value.array_get(h, cur_b, 0) ?? bj.value.Val.Null
+                    scratch.frames.push(CmpFrame.Arr {
+                        a: cur_a,
+                        b: cur_b,
+                        i: 1,
+                        depth: cur_d,
+                    })
+                    cur_a = ea
+                    cur_b = eb
+                    cur_d = cur_d + 1
+                }
+            } else {
+                if cur_d + 1 > MAX_DEPTH {
+                    return .Err("Comparison too deep")
+                }
+                let ea_off = scratch.list_a.len()
+                load_sorted_object(h, cur_a, mut scratch)
+                let len_a = scratch.sort_buf.len()
+                let ai: u64 = 0
+                while ai < len_a {
+                    scratch.list_a.push(scratch.sort_buf[ai])
+                    ai += 1
+                }
+                let eb_off = scratch.list_b.len()
+                load_sorted_object(h, cur_b, mut scratch)
+                let len_b = scratch.sort_buf.len()
+                let bi: u64 = 0
+                while bi < len_b {
+                    scratch.list_b.push(scratch.sort_buf[bi])
+                    bi += 1
+                }
+                if len_a == 0 || len_b == 0 {
+                    if len_a == 0 && len_b == 0 {
+                        result = .Equal
+                    } else if len_b == 0 {
+                        result = .Greater
+                    } else {
+                        result = .Less
+                    }
+                    have_result = true
+                } else {
+                    let pa = scratch.list_a[ea_off]
+                    let pb = scratch.list_b[eb_off]
+                    scratch.frames.push(CmpFrame.Keys {
+                        ea: ea_off,
+                        eb: eb_off,
+                        len_a,
+                        len_b,
+                        i: 1,
+                        depth: cur_d,
+                    })
+                    cur_a = pa.key
+                    cur_b = pb.key
+                    cur_d = cur_d + 2
+                }
+            }
+        } else {
+            let nf = scratch.frames.len()
+            if nf == 0 {
+                return .Ok(result)
+            }
+            let fi = nf - 1
+            let frame = scratch.frames[fi]
+            scratch.frames.truncate(fi)
+            match frame {
+                .Arr { a: fa, b: fb, i: fi, depth } => {
+                    if result == .Equal {
+                        let na = bj.value.array_len(h, fa) ?? 0
+                        let nb = bj.value.array_len(h, fb) ?? 0
+                        if fi >= na || fi >= nb {
+                            if fi >= na && fi >= nb {
+                                result = .Equal
+                            } else if fi >= nb {
+                                result = .Greater
+                            } else {
+                                result = .Less
+                            }
+                        } else {
+                            let ea = bj.value.array_get(h, fa, fi) ?? bj.value.Val.Null
+                            let eb = bj.value.array_get(h, fb, fi) ?? bj.value.Val.Null
+                            scratch.frames.push(CmpFrame.Arr {
+                                a: fa,
+                                b: fb,
+                                i: fi + 1,
+                                depth,
+                            })
+                            cur_a = ea
+                            cur_b = eb
+                            cur_d = depth + 1
+                            have_result = false
+                        }
+                    }
+                }
+                .Keys { ea, eb, len_a, len_b, i: ki, depth } => {
+                    if result == .Equal {
+                        if ki >= len_a || ki >= len_b {
+                            if ki >= len_a && ki >= len_b {
+                                if len_a == 0 {
+                                    result = .Equal
+                                } else {
+                                    let pa = scratch.list_a[ea]
+                                    let pb = scratch.list_b[eb]
+                                    scratch.frames.push(CmpFrame.Vals {
+                                        ea,
+                                        eb,
+                                        len: len_a,
+                                        i: 1,
+                                        depth,
+                                    })
+                                    cur_a = pa.value
+                                    cur_b = pb.value
+                                    cur_d = depth + 1
+                                    have_result = false
+                                }
+                            } else if ki >= len_b {
+                                result = .Greater
+                            } else {
+                                result = .Less
+                            }
+                        } else {
+                            let pa = scratch.list_a[ea + ki]
+                            let pb = scratch.list_b[eb + ki]
+                            scratch.frames.push(CmpFrame.Keys {
+                                ea,
+                                eb,
+                                len_a,
+                                len_b,
+                                i: ki + 1,
+                                depth,
+                            })
+                            cur_a = pa.key
+                            cur_b = pb.key
+                            cur_d = depth + 2
+                            have_result = false
+                        }
+                    }
+                }
+                .Vals { ea, eb, len, i: vi, depth } => {
+                    if result == .Equal {
+                        if vi >= len {
+                            result = .Equal
+                        } else {
+                            let pa = scratch.list_a[ea + vi]
+                            let pb = scratch.list_b[eb + vi]
+                            scratch.frames.push(CmpFrame.Vals {
+                                ea,
+                                eb,
+                                len,
+                                i: vi + 1,
+                                depth,
+                            })
+                            cur_a = pa.value
+                            cur_b = pb.value
+                            cur_d = depth + 1
+                            have_result = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(result)
+}
+
+priv fn cmp_slots(
+    h: bj.value.Heap,
+    a: KeySlot,
+    b: KeySlot,
+    mut scratch: CmpScratch,
+) -> Result<Ordering, str> needs { bj.ffi.decnumber.DecNumber } {
+    match (a, b) {
+        (.Scalar(x), .Scalar(y)) => scalar_cmp(h, x, y),
+        (.Wrapped(_, x), .Wrapped(_, y)) => scalar_cmp(h, x, y),
+        _ => generic_cmp(h, slot_raw(a), slot_raw(b), mut scratch),
+    }
+}
+
+priv fn slots_equal(
+    h: bj.value.Heap,
+    a: KeySlot,
+    b: KeySlot,
+) -> Result<bool, str> needs { bj.ffi.decnumber.DecNumber } {
+    match (a, b) {
+        (.Scalar(x), .Scalar(y)) => scalar_equal(h, x, y),
+        (.Wrapped(_, x), .Wrapped(_, y)) => scalar_equal(h, x, y),
+        _ => match (try bj.value.equal(h, slot_raw(a), slot_raw(b))) {
+            .Ok(v) => .Ok(v),
+            .Err(_) => .Err("Equality check too deep"),
+        },
+    }
+}
