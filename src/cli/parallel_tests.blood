@@ -1770,3 +1770,35 @@ test "parallel projected fallback mixed docs and exact positions" {
         let rd = pt_compare(["-c", ".a", "/proj_fb_delim"], 4)
         assert rd.rc == 0
         assert rd.err.len() > 0
+
+        // Parse error inside a fallback document after many batches: exact
+        // adjusted line/column and message must match sequential.
+        let perr = std.bytes.Bytes.with_capacity(120000)
+        let pi: u64 = 0
+        while pi < 5000 {
+            perr.push_str("{\"a\":1}\n")
+            perr.push_str("{\"\\u0061\":2}\n")
+            pi += 1
+        }
+        perr.push_str("{\n \"\\u0061\": [1, 2, ]\n}\n")
+        pt_write_bytes("/proj_fb_err", std.bytes.Bytes.into_vec(move perr))?
+        let re = pt_compare(["-c", ".a", "/proj_fb_err"], 4)
+        assert re.rc == 5
+        let emsg = std.text.from_utf8_lossy(re.err.view_of())
+        assert emsg.contains("jq: parse error:")
+
+        // Multi-line runtime error positions across projected/fallback docs.
+        let pos = std.bytes.Bytes.with_capacity(160000)
+        let pi2: u64 = 0
+        while pi2 < 3000 {
+            pos.push_str("{\n  \"a\": 1,\n  \"pad\": [1,2,3]\n}\n")
+            pos.push_str("{\n  \"\\u0061\": \"str\",\n  \"pad\": [1,2,3]\n}\n")
+            pi2 += 1
+        }
+        pt_write_bytes("/proj_fb_pos", std.bytes.Bytes.into_vec(move pos))?
+        let rp = pt_compare(["-c", ".a | .b", "/proj_fb_pos"], 4)
+        assert rp.rc == 5
+        assert rp.err.len() > 0
+
+        // Materialize-plan (ArrayElemSparse) projected emits mixed with
+        // multi-line fallback arrays and runtime error positions.
