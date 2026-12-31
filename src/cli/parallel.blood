@@ -2648,32 +2648,26 @@ priv fn process_json_projected_batch(
                     match bj.json.Parser.parse_slice_step(
                         mut parser,
                         mut heap,
-                        .None => off,
-                    }
-                    let tail_len = n - off
-                    let tail_buf = std.bytes.Bytes.with_capacity(tail_len)
-                    tail_buf.push_bytes(pv[off..n])
-                    parser.reset_with_owned_input(0, move tail_buf)
-                    parser.set_position(line_rel, col_rel, off)
-                    parser.finish()
-                    match parser.next(mut heap) {
-                        .Value(v) => {
-                            let new_off = bj.json.Parser.position_offset(parser)
-                            if !bj.json.Parser.is_clean(parser) && new_off > off {
-                                // Top-level scalar fallback may have consumed
-                                // the opening delimiter byte of the next value
-                                // before returning; rewind so the next slice
-                                // starts clean at that delimiter.
-                                new_off = new_off - 1u64
-                            }
+                        pv[off..n],
+                        true,
+                        line_rel,
+                        col_rel,
+                        off,
+                    ) {
+                        .Value { value, consumed } => {
+                            let old_off = off
+                            let new_off = old_off + consumed
                             let p_abs = start_abs + new_off - 1
                             let (fi, lineval) = lc.position(start_abs, pv, segments, p_abs)
                             let fi_safe = if fi < names.len() { fi } else { names.len() - 1 }
                             exec_doc(
-                                cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+                                cp, mut vmst, mut heap, mut io, mut scratch, cfg, value,
                                 names[fi_safe], lineval,
                                 mut batch_out, mut batch_err, needs_pos, stop, mut acc,
                             )
+                            let cursor = advance_line_col(pv, old_off, new_off, line_rel, col_rel)
+                            line_rel = cursor.0
+                            col_rel = cursor.1
                             off = new_off
                             if acc.stop_now {
                                 running = false
@@ -2687,9 +2681,11 @@ priv fn process_json_projected_batch(
                             acc.set_ret = true
                             acc.ret = bj.cli.app.JQ_ERROR_UNKNOWN
                             acc.fatal = true
+                            clean_end = false
                             running = false
                         }
                         .NeedMore => {
+                            clean_end = false
                             running = false
                         }
                         .Eof => {
