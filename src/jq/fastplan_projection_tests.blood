@@ -104,3 +104,56 @@ test "projection analyzer field chain and object sparse shapes" {
 
         let p_len = fptp_proj(".name | length")
         assert p_len.is_eligible()
+        assert p_len.kind == .ObjectSparse
+        assert p_len.has_unary
+        assert fptp_has_key(p_len, 0, b"name")
+
+        let p_scalar_sel = fptp_proj(".a | select(. > 1)")
+        assert p_scalar_sel.is_eligible()
+        assert p_scalar_sel.kind == .ObjectSparse
+        assert p_scalar_sel.has_select
+        assert fptp_has_key(p_scalar_sel, 0, b"a")
+        let ssj = p_scalar_sel.edge_for_key(0, b"a") ?? 0
+        assert p_scalar_sel.key_children[ssj.to_u64()] == -1
+
+        let p_merge = fptp_proj("[.a, .a.b]")
+        assert p_merge.is_eligible()
+        assert p_merge.kind == .ObjectSparse
+        let mj = p_merge.edge_for_key(0, b"a") ?? 0
+        // Whole-value use marks the edge complete/full; nested schema unused.
+        assert p_merge.key_children[mj.to_u64()] == -1
+
+        let p_union = fptp_proj("[.a.b, .a.c]")
+        assert p_union.is_eligible()
+        assert p_union.nodes.len() == 2
+        assert p_union.total_keys == 3
+        let uj = p_union.edge_for_key(0, b"a") ?? 0
+        assert p_union.key_children[uj.to_u64()] >= 0
+        let un = p_union.key_children[uj.to_u64()].to_u32()
+        assert fptp_has_key(p_union, un, b"b")
+        assert fptp_has_key(p_union, un, b"c")
+    }
+}
+
+test "projection analyzer array element shapes" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
+        let p_map = fptp_proj("map(.id)")
+        assert p_map.is_eligible()
+        assert p_map.kind == .ArrayElemSparse
+        assert fptp_has_key(p_map, 0, b"id")
+
+        let p_each = fptp_proj(".[] | .name")
+        assert p_each.is_eligible()
+        assert p_each.kind == .ArrayElemSparse
+        assert fptp_has_key(p_each, 0, b"name")
+
+        let p_single_stream = fptp_proj(".[] | select(.active) | .id")
+        assert p_single_stream.is_eligible()
+        assert p_single_stream.kind == .ArrayElemSparse
+        assert fptp_has_key(p_single_stream, 0, b"active")
+        assert fptp_has_key(p_single_stream, 0, b"id")
+
+        let p_collect = fptp_proj("[.[] | select(.active) | .id]")
+        assert p_collect.is_eligible()
+        assert p_collect.kind == .ArrayElemSparse
+        assert p_collect.has_select || p_collect.has_binary || p_collect.total_keys >= 1
