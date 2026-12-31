@@ -1130,3 +1130,39 @@ pub fn run(
     let result_ch = std.sync.Channel.new<WorkResult>(window)
     let credit_ch = std.sync.Channel.new<u64>(window)
     let outcome: WriterOutcome = credit_ch.with_receiver { credit_rx =>
+        work_ch.with_receiver { work_rx =>
+            run_core(
+                sh,
+                workers,
+                cfg,
+                path,
+                options.exit_status,
+                prefix,
+                stop,
+                work_ch,
+                result_ch,
+                credit_ch,
+                work_rx,
+                credit_rx,
+            )
+        }
+    }
+    std.sync.Channel.release(move work_ch)
+    std.sync.Channel.release(move result_ch)
+    std.sync.Channel.release(move credit_ch)
+    if outcome.fallback {
+        match std.sync.Shared.try_unwrap(move sh) {
+            .Ok(cp_back) => {
+                .Fallback(cp_back)
+            }
+            .Err(sh_left) => {
+                std.sync.Shared.release(move sh_left)
+                write_stderr_text("jq: error: parallel fallback failed\n")
+                .Done(2)
+            }
+        }
+    } else {
+        std.sync.Shared.release(move sh)
+        .Done(outcome.exit_code)
+    }
+}
