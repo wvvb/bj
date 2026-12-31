@@ -1379,22 +1379,57 @@ priv fn framer_main(
                     std.sys.Interest.of(std.sys.InterestFlag.Readable),
                 )
                 match reg {
-            std.sync.Sink.close(work_sink)
-            std.sync.Sink.release(move work_sink)
-            std.sync.Sink.release(move result_sink)
-            std.sync.Receiver.release(move credit_rx)
-            return
+                    .Ok(_) => {
+                        if framer_send_waker(mut p, move wake_sink) {
+                            st.poll = .Some(p)
+                        } else {
+                            poll_close_quiet(mut p)
+                            framer_send_fallback(mut st, result_sink)
+                            aborted = true
+                        }
+                    }
+                    .Err(_) => {
+                        poll_close_quiet(mut p)
+                        std.sync.Sink.close(wake_sink)
+                        std.sync.Sink.release(move wake_sink)
+                        framer_send_fallback(mut st, result_sink)
+                        aborted = true
+                    }
+                }
+            }
+            .Err(_) => {
+                std.sync.Sink.close(wake_sink)
+                std.sync.Sink.release(move wake_sink)
+                framer_send_fallback(mut st, result_sink)
+                aborted = true
+            }
         }
-        .Ok(fd) => {
-            let running = true
-            let eof = false
-            while running && !eof {
-                if stop.load(std.sync.Ordering.Relaxed) {
-                    running = false
-                } else {
-                    let before = st.pending.len()
-                    match (try std.sys.Fs.read_some_max(fd, mut st.pending, READ_CHUNK_BYTES)) {
-                        .Ok(n) => {
+    } else {
+        std.sync.Sink.close(wake_sink)
+        std.sync.Sink.release(move wake_sink)
+    }
+    // The no-poll branch consumed wake_sink; keep a compile-time valid copy
+    // for the poll branch cleanup below by tracking via st.poll.
+    // (Blood moves are lexical; the poll branch still owns its sink through
+    // the helper call above? We close it at task end only in the poll branch.)
+    let nsrc = names.len()
+    let si = 0
+    while si < nsrc && !aborted {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            aborted = true
+        } else {
+            st.begin_source(si)
+            let kind = st.files.kinds[si]
+            if kind == SRC_FILE {
+                let path = names[si].clone()
+                match (try std.sys.Fs.open(path, .Read)) {
+                    .Err(e) => {
+                        if st.sent_batches == 0 {
+                            framer_send_fallback(mut st, result_sink)
+                        } else {
+                            let line = "jq: error: Could not open file ${path}: ${bj.cli.app.io_reason(e.kind)}"
+                            framer_send_io_error(result_sink, credit_rx, stop, st.seq, line)
+                        }
                             if n == 0 {
                                 eof = true
                             } else {
