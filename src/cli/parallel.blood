@@ -3442,27 +3442,44 @@ pub fn run_files_projected(
                 run_core(
                     sh,
                     files_sh,
-                workers,
-                cfg,
-                path,
-                options.exit_status,
-                prefix,
-                stop,
-                work_ch,
-                result_ch,
-                credit_ch,
-                work_rx,
-                credit_rx,
-            )
+                    names_sh,
+                    proj_sh,
+                    target,
+                    workers,
+                    cfg,
+                    options,
+                    prefix,
+                    stop,
+                    work_ch,
+                    result_ch,
+                    credit_ch,
+                    wake_ch,
+                    work_rx,
+                    credit_rx,
+                    wake_rx,
+                    io_sh,
+                    needs_pos,
+                )
+            }
         }
     }
+    std.sync.Channel.close_drain(move wake_ch, { move w => std.sys.Waker.release(move w) })
     std.sync.Channel.release(move work_ch)
     std.sync.Channel.release(move result_ch)
     std.sync.Channel.release(move credit_ch)
+    std.sync.Shared.release(move files_sh)
+    std.sync.Shared.release(move names_sh)
+    std.sync.Shared.release(move proj_sh)
+    std.sync.Shared.release(move io_sh)
     if outcome.fallback {
         match std.sync.Shared.try_unwrap(move sh) {
             .Ok(cp_back) => {
-                .Fallback(cp_back)
+                .Fallback {
+                    cp: cp_back,
+                    replay: outcome.replay,
+                    replay_eof: outcome.replay_eof,
+                    replay_err: outcome.replay_err,
+                }
             }
             .Err(sh_left) => {
                 std.sync.Shared.release(move sh_left)
@@ -3476,6 +3493,28 @@ pub fn run_files_projected(
     }
 }
 
+/// Backwards-compatible single-file runner (uses a default no-context
+/// `IoState`; the CLI calls `preflight_inputs` + `run_files` with a snapshot).
+pub fn run(
+    move cp: bj.jq.vm.CompiledProgram,
+    path: str,
+    workers: u64,
+    cfg: bj.cli.output.OutputConfig,
+    options: ParallelOptions,
+) -> ParallelRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    let names = Vec.with_capacity<str>(1)
+    names.push(path.clone())
+    match preflight_files(names.view_of()) {
+        .None => .Fallback {
+            cp: cp,
 // ---------------------------------------------------------------------------
 // Canonical identity prevalidation
 // ---------------------------------------------------------------------------
