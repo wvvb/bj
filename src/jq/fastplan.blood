@@ -1563,45 +1563,59 @@ priv fn validate_wrapper(
             return false
         }
     }
+    match resolve_target(p, fid, code_at(p, fid, 13), code_at(p, fid, 14)) {
+        .Some(.Func(t)) => validate_sub3(p, t),
+        _ => false,
+    }
 }
 
-// Forward declaration handled by language; parse_tuple_body defined below.
-priv fn parse_tuple_body(
+priv fn validate_regex_entry(
     p: bj.jq.bytecode.Program,
     fid: u64,
-    mut b: Build,
-    body_start: u64,
-    body_end: u64,
-) -> Option<u32> {
-    let clen = code_len(p, fid)
-    if body_end > clen || body_start > body_end {
+    nargs: u64,
+) -> Option<RegexEntry> {
+    if nargs == 2 {
+        if func_name_is(p, fid, "gsub") && validate_wrapper(p, fid, 2, 1) {
+            return .Some(.Gsub2)
+        }
+        if func_name_is(p, fid, "sub") && validate_wrapper(p, fid, 2, 0) {
+            return .Some(.Sub2)
+        }
         return .None
     }
-    // Collect leading comma FORKs.
-    let targets = Vec.new<u64>()
-    let q = body_start
-    let scanning_forks = true
-    while scanning_forks && q + 2 <= body_end && code_at(p, fid, q) == OP_FORK {
-        let t = q + 2 + code_at(p, fid, q + 1).to_u64()
-        targets.push(t)
-        q += 2
-    }
-    if targets.len() == 0 {
-        let out = match parse_expr_region(p, fid, mut b, body_start, body_end) {
-            .Some(x) => x,
-            .None => return .None,
+    if nargs == 3 {
+        if func_name_is(p, fid, "gsub") && validate_wrapper(p, fid, 3, 2) {
+            return .Some(.Gsub3)
         }
-        if out.optional {
-            return .None
+        if func_name_is(p, fid, "sub") && validate_sub3(p, fid) {
+            return .Some(.Sub3)
         }
-        let args_start = b.args.len().to_u32()
-        b.args.push(out.expr)
-        let id = b_add(mut b, .ArrayLit { start: args_start, len: 1 }, false)
-        return .Some(id)
     }
-    let k = targets.len()
-    let n = k + 1
-    // Validate leading FORK targets and sort copies ascending.
+    .None
+}
+
+priv fn constant_arg_slot(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    level: u16,
+    raw: u16,
+) -> Option<u64> {
+    if (raw & 0x1000) == 0 {
+        return .None
+    }
+    let lf = match resolve_target(p, fid, level, raw) {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    if func_params_len(p, lf) != 0 ||
+        func_nclosures(p, lf) != 0 ||
+        func_sub_len(p, lf) != 0 ||
+        code_len(p, lf) != 3 {
+        return .None
+    }
+    if code_at(p, lf, 0) != OP_LOADK || code_at(p, lf, 2) != OP_RET {
+        return .None
+    }
     let sorted = Vec.with_capacity<u64>(k)
     let i: u64 = 0
     while i < k {
