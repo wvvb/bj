@@ -1,0 +1,271 @@
+namespace bj.cli.parallel
+
+priv fn canon_worker_main(
+    move rx: std.sync.Receiver<CanonBatch>,
+    move result_sink: std.sync.Sink<CanonResult>,
+    stop: std.sync.Atomic<bool>,
+) {
+    let running = true
+    while running {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            running = false
+        } else {
+            match (try rx.recv()) {
+                .Ok(batch) => {
+                    let CanonBatch { seq, kind, last, payload } = move batch
+                    if kind == 0 {
+                        let bytes = payload.view_of()
+                        let check = bj.cli.input.validate_canonical_bytes(bytes, last)
+                        let newlines = std.bytes.count_byte(bytes, '\n')
+                        let docs = if last && payload.len() > 0
+                            && bytes[payload.len() - 1] != '\n' {
+                            newlines + 1
+                        } else {
+                            newlines
+                        }
+                        let res = CanonResult {
+                            seq: seq,
+                            kind: 0,
+                            status: if check.status == bj.cli.input.CANON_OK { 1 } else { 0 },
+                            needs_newline: check.needs_final_newline,
+                            docs: docs,
+                            payload: payload,
+                        }
+                        match result_sink.send(res) {
+                            .Ok(_) => {}
+                            .Err(_) => running = false,
+                        }
+                    }
+                }
+                .Err(_) => running = false,
+            }
+        }
+    }
+    let done = CanonResult {
+        seq: 0,
+        kind: 1,
+        status: 0,
+        needs_newline: false,
+        docs: 0,
+        payload: std.bytes.Bytes.new(),
+    }
+    match result_sink.send(done) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    std.sync.Receiver.release(move rx)
+    std.sync.Sink.release(move result_sink)
+}
+
+priv fn canon_emit(
+    mut out: bj.cli.app.OutputBuffer,
+    move r: CanonResult,
+    written_docs: u64,
+    credit_sink: std.sync.Sink<std.bytes.Bytes>,
+) -> (bool, bool, u64) needs { std.sys.Stdio } {
+    // returns (write_failed, result_failed, written_docs)
+    let CanonResult { seq, kind, status, needs_newline, docs, payload } = r
+    let _ = seq
+    let _ = kind
+    if status != 1 {
+        return (false, true, written_docs)
+    }
+    if payload.len() >= WRITE_BUF_BYTES {
+        out.write_direct(payload.view_of())
+    } else if payload.len() > 0 {
+        out.push_bytes(payload.view_of())
+        out.maybe_flush(false)
+    }
+    if out.failed {
+        return (true, false, written_docs)
+    }
+    if needs_newline {
+        out.push_byte('\n')
+        out.maybe_flush(false)
+        if out.failed {
+            return (true, false, written_docs)
+        }
+    }
+    let total = written_docs + docs
+    // Return the payload buffer to the reader/worker pool.
+    match credit_sink.try_send(payload) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    (false, false, total)
+}
+
+priv fn canon_ring_take(mut slots: Vec<Option<CanonResult>>, idx: u64) -> Option<CanonResult> {
+    std.mem.replace(mut slots[idx], .None)
+}
+
+priv fn canon_ring_store(mut slots: Vec<Option<CanonResult>>, idx: u64, move r: CanonResult) {
+    let old = std.mem.replace(mut slots[idx], .Some(r))
+    let _ = old
+}
+
+priv fn run_canonical_core(
+    path: str,
+    workers: u64,
+    stop: std.sync.Atomic<bool>,
+    reader_status: std.sync.Atomic<u8>,
+    work_ch: std.sync.Channel<CanonBatch>,
+    result_ch: std.sync.Channel<CanonResult>,
+    credit_ch: std.sync.Channel<std.bytes.Bytes>,
+    work_rx: std.sync.Receiver<CanonBatch>,
+    credit_rx: std.sync.Receiver<std.bytes.Bytes>,
+) -> CanonicalParallelRun needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let outcome = CanonicalParallelRun.Fallback
+    let work_sink = work_ch.sink()
+    let result_sink = result_ch.sink()
+    let credit_sink = credit_ch.sink()
+    let window = workers * 2 + 4
+    let ci: u64 = 0
+    while ci < window {
+        let tok = make_canon_token(CANON_BATCH_TARGET)
+        match credit_sink.try_send(tok) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        ci += 1
+    }
+    let scope_res: u8 = scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let rt = fork {
+            canon_reader_main(path.clone(), move work_sink.share(), move credit_rx.share(), stop, reader_status)
+        }
+        tasks.push_linear(rt)
+        let wi: u64 = 0
+        while wi < workers {
+            let wt = fork {
+                canon_worker_main(move work_rx.share(), move result_sink.share(), stop)
+            }
+            tasks.push_linear(wt)
+            wi += 1
+        }
+        let out = bj.cli.app.OutputBuffer.new()
+        let slots = Vec.with_capacity<Option<CanonResult>>(window)
+        let zi: u64 = 0
+        while zi < window {
+            slots.push(.None)
+            zi += 1
+        }
+        let next_seq: u64 = 0
+        let done_workers: u64 = 0
+        let written_docs: u64 = 0
+        let writer_running = true
+        let failed = false
+        let write_failed = false
+        while writer_running {
+            match (try result_ch.recv()) {
+                .Err(_) => writer_running = false,
+                .Ok(msg) => {
+                    if msg.kind == 1 {
+                        done_workers += 1
+                        if done_workers == workers {
+                            writer_running = false
+                        }
+                    } else if msg.seq == next_seq {
+                        let (wf, rf, wd) = canon_emit(mut out, move msg, written_docs, credit_sink)
+                        write_failed = wf
+                        failed = rf
+                        written_docs = wd
+                        if failed || write_failed {
+                            writer_running = false
+                        } else {
+                            next_seq += 1
+                            let draining = true
+                            while draining && !failed && !write_failed {
+                                let idx = next_seq % window
+                                match canon_ring_take(mut slots, idx) {
+                                    .Some(r) => {
+                                        let (wf2, rf2, wd2) = canon_emit(mut out, move r, written_docs, credit_sink)
+                                        write_failed = wf2
+                                        failed = rf2
+                                        written_docs = wd2
+                                        if failed || write_failed {
+                                            draining = false
+                                        } else {
+                                            next_seq += 1
+                                        }
+                                    }
+                                    .None => draining = false,
+                                }
+                            }
+                            if failed || write_failed {
+                                writer_running = false
+                            }
+                        }
+                    } else if msg.seq > next_seq && msg.seq < next_seq + window {
+                        canon_ring_store(mut slots, msg.seq % window, move msg)
+                    }
+                }
+            }
+        }
+        if !failed && !write_failed && done_workers == workers {
+            let draining = true
+            while draining && !failed && !write_failed {
+                let idx = next_seq % window
+                match canon_ring_take(mut slots, idx) {
+                    .Some(r) => {
+                        let (wf, rf, wd) = canon_emit(mut out, move r, written_docs, credit_sink)
+                        write_failed = wf
+                        failed = rf
+                        written_docs = wd
+                        if !failed && !write_failed {
+                            next_seq += 1
+                        }
+                    }
+                    .None => draining = false,
+                }
+            }
+        }
+        if write_failed || failed {
+            stop.store(true, std.sync.Ordering.Release)
+            std.sync.Channel.close(work_ch)
+            std.sync.Channel.close(result_ch)
+            std.sync.Sink.close(credit_sink)
+            if write_failed {
+                out.flush()
+                write_stderr_text("jq: error: writing output failed: ")
+                write_stderr_text(out.error)
+                write_stderr_text("\n")
+                outcome = CanonicalParallelRun.Done(2)
+            } else if written_docs == 0 {
+                outcome = CanonicalParallelRun.Fallback
+            } else {
+                outcome = CanonicalParallelRun.FallbackAfter(written_docs)
+            }
+        } else if reader_status.load(std.sync.Ordering.Relaxed) == 1u8 {
+            out.flush()
+            if out.failed {
+                write_stderr_text("jq: error: writing output failed: ")
+                write_stderr_text(out.error)
+                write_stderr_text("\n")
+                outcome = CanonicalParallelRun.Done(2)
+            } else {
+                outcome = CanonicalParallelRun.Done(0)
+            }
+        } else if written_docs == 0 {
+            outcome = CanonicalParallelRun.Fallback
+        } else {
+            outcome = CanonicalParallelRun.FallbackAfter(written_docs)
+        }
+        tasks.drain_with { move t => t.join_ok() }
+        0
+    }
+    std.sync.Sink.release(move work_sink)
+    std.sync.Sink.release(move result_sink)
+    std.sync.Sink.release(move credit_sink)
+    let _ = scope_res
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// Canonical identity stripe pipeline (`--parallel -c .` on large files)
+// ---------------------------------------------------------------------------
+
