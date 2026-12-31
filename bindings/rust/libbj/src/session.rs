@@ -47,3 +47,28 @@ impl EvalInfo {
 /// and inspect cumulative state with [`info`](Self::info) and
 /// [`done`](Self::done).
 ///
+/// A session created with [`EvalOptions::null_input`] is already done at
+/// creation; feeding it returns [`ErrorKind::InvalidArgument`]. Feeding after
+/// EOF or after the session is done also returns `InvalidArgument`.
+pub struct Session<'a> {
+    handle: u64,
+    _program: PhantomData<&'a Program>,
+    // Conservative marker: sessions are not safe to send or share across threads.
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+impl<'a> Session<'a> {
+    pub(crate) fn new(program: &'a Program, opts: &EvalOptions) -> Result<Self, Error> {
+        let sys_opts = opts.to_sys();
+        let mut handle = 0u64;
+        // SAFETY: `program.handle` is a live program handle for the lifetime of
+        // the borrow, `sys_opts` is a valid initialized options struct, and
+        // `handle` is a valid out pointer.
+        let status = unsafe { ffi::bj_session_new(program.handle, &sys_opts, &mut handle) };
+        if status != libbj_sys::BJ_OK {
+            return Err(Error::from_status(status, "bj_session_new"));
+        }
+        if handle == 0 {
+            return Err(Error::new(
+                ErrorKind::Abi,
+                "bj_session_new returned a null handle",
