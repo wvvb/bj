@@ -4759,6 +4759,38 @@ priv fn run_general_stripe_core(
         let next_seq: u64 = 0
         let unclean = false
         let unclean_seq: u64 = 0
+        let write_failed = false
+        let writer_running = true
+        while writer_running && next_seq < stripe_count {
+            match (try result_ch.recv()) {
+                .Err(_) => {
+                    writer_running = false
+                }
+                .Ok(msg) => {
+                    if msg.seq == next_seq {
+                        if !msg.clean_end {
+                            unclean = true
+                            unclean_seq = next_seq
+                            writer_running = false
+                        } else {
+                            // Advance before recycling the token so workers
+                            // cannot outrun the result window boundary.
+                            next_seq += 1u64
+                            if !stripe_emit_general(mut ws, move msg, credit_sink) {
+                                write_failed = true
+                                writer_running = false
+                            } else {
+                                let draining = true
+                                while draining && next_seq < stripe_count {
+                                    let idx = next_seq % window
+                                    match ring_take(mut slots, idx) {
+                                        .Some(r) => {
+                                            if !r.clean_end {
+                                                unclean = true
+                                                unclean_seq = next_seq
+                                                draining = false
+                                                writer_running = false
+                                            } else {
     }
 }
 
