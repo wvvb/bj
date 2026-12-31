@@ -1147,7 +1147,7 @@ priv fn FramerState.send_batch(
                 slot.last_nl_abs
             } else if nls > 0 {
                 match std.bytes.rfind_byte(seg_bytes, '\n') {
-                    .Some(x) => x,
+                    .Some(x) => start_abs + boff + x,
                     .None => 0u64,
                 }
             } else {
@@ -1186,7 +1186,6 @@ priv fn FramerState.send_batch(
                 next_nl_dist: next_nl,
             })
             if nls > 0 {
-                let last_abs = start_abs + boff + last_nl_local
                 st.src_nl[fi] = nl_before + nls
                 st.src_line_start[fi] = last_abs + 1u64
                 st.nl_sent += nls
@@ -1520,27 +1519,12 @@ priv fn framer_main(
                                         } else {
                                             let base = st.total_read
                                             st.record_file_read(n)
-                                            let chunk = std.bytes.Bytes.with_capacity(n)
-                                            {
-                                                let view = st.pending.view_of()
-                                                chunk.push_bytes(view[before..before + n])
-                                            }
-                                            let got = chunk.view_of()
-                                            if st.mode == MODE_JSON {
-                                                spans.clear()
-                                                st.json_framer.feed(got, base, mut spans)
-                                                let sc = spans.len()
-                                                let xi: u64 = 0
-                                                while xi < sc {
-                                                    st.add_json_span(spans[xi], false)
-                                                    xi += 1
-                                                }
-                                                spans.clear()
-                                                let fl = bj.cli.framer.Framer.flags(st.json_framer)
-                                                if st.sent_batches == 0
-                                                    && (fl.fallback || fl.malformed || fl.incomplete_tail
-                                                        || fl.single_doc_too_large) {
-                                                    framer_send_fallback(mut st, result_sink)
+                                            aborted = st.feed_pending_bytes(
+                                                before,
+                                                n,
+                                                base,
+                                                result_sink,
+                                                work_sink,
                                                     aborted = true
                                                 }
                                             } else if st.mode == MODE_RAW {
