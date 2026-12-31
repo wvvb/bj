@@ -1769,39 +1769,23 @@ priv enum ChainKind {
 
 @derive(Copy)
 priv enum ChainOut {
-    Ok { next: u64, kind: ChainKind, start: u64, end: u64 },
+    Ok { next: u64, kind: ChainKind, start: u64, end: u64, nl: u64, last_nl: u64 },
     NeedMore,
     Fallback,
 }
 
+/// Resolves one Tier 1A schema node's single key and delegates to the
+/// hoisted-key scanner; recursion uses this only for nested chain levels.
 @inline
 @overflow(wrap)
-priv fn key_matches_plan(plan: ProjectionPlan, key_idx: u32, bytes: [u8]) -> bool {
-    let name = match plan.key_names.get_view(key_idx.to_u64()) {
-        .Some(x) => x,
-        .None => return false,
-    }
-    key_bytes_eq_str(bytes, name)
-}
-
-/// Scans an object value against one Tier 1A schema node (exactly one key).
-/// Nested duplicate keys overwrite the previous result because each matching
-/// occurrence is fully processed and replaces `found/kind/start/end`.
 priv fn scan_chain_object(
     plan: ProjectionPlan,
     node_id: u32,
     data: [u8],
     at: u64,
-    end: u64,
     depth: u64,
 ) -> ChainOut {
     if depth > SKIP_MAX_DEPTH {
-        return .Fallback
-    }
-    if at >= end {
-        return .NeedMore
-    }
-    if data[at] != '{' {
         return .Fallback
     }
     let node = match plan.nodes.get_cloned(node_id.to_u64()) {
@@ -1816,6 +1800,22 @@ priv fn scan_chain_object(
         .Some(x) => x,
         .None => return .Fallback,
     }
+    let kname = match plan.key_names.get_view(key_idx.to_u64()) {
+        .Some(x) => x,
+        .None => return .Fallback,
+    }
+    let kb: [u8] = kname
+    let klen = kb.len()
+    let kfirst: u8 = if klen > 0 { kb[0] } else { 0u8 }
+    scan_chain_object_k(plan, data, at, depth, child, kb, klen, kfirst)
+}
+
+/// Scans an object value against one Tier 1A schema node (exactly one key),
+/// with the expected key bytes/length/first-byte already hoisted by the caller.
+/// Nested duplicate keys overwrite the previous result because each matching
+/// occurrence is fully processed and replaces `found/kind/start/end`. `nl`
+/// counts raw newlines in the consumed document bytes (all are JSON whitespace).
+@inline(always)
     let i = at + 1
     let first = true
     let found = false
