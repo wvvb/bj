@@ -1430,21 +1430,58 @@ priv fn framer_main(
                             let line = "jq: error: Could not open file ${path}: ${bj.cli.app.io_reason(e.kind)}"
                             framer_send_io_error(result_sink, credit_rx, stop, st.seq, line)
                         }
-                            if n == 0 {
-                                eof = true
+                        aborted = true
+                    }
+                    .Ok(fd) => {
+                        let eof = false
+                        while !eof && !aborted {
+                            if stop.load(std.sync.Ordering.Relaxed) {
+                                aborted = true
                             } else {
-                                let base = st.total_read
-                                st.total_read += n
-                                let view = st.pending.view_of()
-                                let got = view[before..before + n]
-                                spans.clear()
-                                framer.feed(got, base, mut spans)
-                                let scount = spans.len()
-                                let si: u64 = 0
-                                while si < scount {
-                                    st.add_span(spans[si], false)
-                                    si += 1
-                                }
+                                let before = st.pending.len()
+                                match (try std.sys.Fs.read_some_max(fd, mut st.pending, read_chunk)) {
+                                    .Ok(n) => {
+                                        if n == 0 {
+                                            eof = true
+                                        } else {
+                                            let base = st.total_read
+                                            st.record_file_read(n)
+                                            let chunk = std.bytes.Bytes.with_capacity(n)
+                                            {
+                                                let view = st.pending.view_of()
+                                                chunk.push_bytes(view[before..before + n])
+                                            }
+                                            let got = chunk.view_of()
+                                            if st.mode == MODE_JSON {
+                                                spans.clear()
+                                                st.json_framer.feed(got, base, mut spans)
+                                                let sc = spans.len()
+                                                let xi: u64 = 0
+                                                while xi < sc {
+                                                    st.add_json_span(spans[xi], false)
+                                                    xi += 1
+                                                }
+                                                spans.clear()
+                                                let fl = bj.cli.framer.Framer.flags(st.json_framer)
+                                                if st.sent_batches == 0
+                                                    && (fl.fallback || fl.malformed || fl.incomplete_tail
+                                                        || fl.single_doc_too_large) {
+                                                    framer_send_fallback(mut st, result_sink)
+                                                    aborted = true
+                                                }
+                                            } else if st.mode == MODE_RAW {
+                                                lspans.clear()
+                                                st.raw_framer.feed(got, base, mut lspans)
+                                                let sc = lspans.len()
+                                                let xi: u64 = 0
+                                                while xi < sc {
+                                                    st.add_simple_span(lspans[xi].start, lspans[xi].end)
+                                                    xi += 1
+                                                }
+                                                lspans.clear()
+                                                let fl = bj.cli.framer.LineFramer.flags(st.raw_framer)
+                                                if st.sent_batches == 0 && fl.single_line_too_large {
+                                                    framer_send_fallback(mut st, result_sink)
                                 spans.clear()
                                 let fl = bj.cli.framer.Framer.flags(framer)
                                 if st.sent_batches == 0
