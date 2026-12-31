@@ -1,0 +1,344 @@
+namespace bj.json
+
+/// One borrowed-slice parse step starting at `input[0]` with externally
+/// tracked stream coordinates (global parser line/column/offset). Used by the
+/// sequential bulk reader to parse a single document from its reusable buffer
+/// without copying: the tight fast path borrows `input` directly; only
+/// anomalies/errors fall back to the canonical parser (which buffers the
+/// slice). `consumed` is the byte count through the parsed value (leading
+/// whitespace included if present, trailing whitespace excluded).
+pub enum SliceParse {
+    Value { value: bj.value.Val, consumed: u64 },
+    NeedMore,
+    Eof,
+    Error(ParseError),
+}
+
+/// Parses one top-level JSON value from `input` on a clean default-mode
+/// parser state seeded at `(line, column, offset)`. Heap is reset to its
+/// pre-call mark on NeedMore/anomaly before the canonical retry.
+pub fn Parser.parse_slice_step(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    input: [u8],
+    eof: bool,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SliceParse needs { bj.ffi.decnumber.DecNumber } {
+    let len = input.len()
+    if len == 0 {
+        if eof {
+            return .Eof
+        }
+        return .NeedMore
+    }
+    reset_runtime(mut p)
+    p.flags = 0
+    p.retain_input = false
+    p.finished = eof
+    p.bom = 3
+    p.dead = false
+    p.eof_done = false
+    p.line = line
+    p.column = column
+    p.offset = offset
+    p.head = 0
+    p.waiting_rs = false
+    p.last_ch_was_ws = false
+    p.last_seen = LastSeen.None
+    p.fast_active = false
+    p.fast_depth = 0
+    p.fast_need_key = false
+    p.fast_pending = false
+    p.fast_pending_val = bj.value.Val.Null
+    p.input.clear()
+    let mark = bj.value.Heap.mark(h)
+    let line_start_abs = if offset >= column { offset - column } else { 0 }
+    let fr = fast_parse_plain(mut p, mut h, input, 0, line, line_start_abs, offset, eof, false)
+    if fr.kind == 1 {
+        fast_cleanup_scratch(mut p)
+        return .Value { value: fr.val, consumed: fr.end }
+    }
+    if !eof && (fr.kind == 2 || fr.kind == 3 || fr.kind == 4) {
+        fast_cleanup_scratch(mut p)
+        let now = bj.value.Heap.mark(h)
+        if now != mark {
+            bj.value.Heap.reset_to(mut h, mark)
+        }
+        return .NeedMore
+    }
+    fast_cleanup_scratch(mut p)
+    let now = bj.value.Heap.mark(h)
+    if now != mark {
+        bj.value.Heap.reset_to(mut h, mark)
+    }
+    let in_len = input.len()
+    let prefix: u64 = if in_len > 4096u64 {
+        let hit = std.bytes.find_byte(input, 0, 4096u64, '\n')
+        if hit < 4096u64 {
+            hit + 1u64
+        } else {
+            4096u64
+        }
+    } else {
+        in_len
+    }
+    let plen = if prefix > in_len { in_len } else { prefix }
+    let p_len = plen
+    let running = true
+    let result: SliceParse = .Eof
+    while running {
+        let now = bj.value.Heap.mark(h)
+        if now != mark {
+            bj.value.Heap.reset_to(mut h, mark)
+        }
+        reset_runtime(mut p)
+        p.flags = 0
+        p.retain_input = false
+        p.finished = eof && p_len >= in_len
+        p.bom = 3
+        p.dead = false
+        p.eof_done = false
+        p.line = line
+        p.column = column
+        p.offset = offset
+        p.head = 0
+        p.waiting_rs = false
+        p.last_ch_was_ws = false
+        p.last_seen = LastSeen.None
+        p.fast_active = false
+        p.fast_depth = 0
+        p.fast_need_key = false
+        p.fast_pending = false
+        p.fast_pending_val = bj.value.Val.Null
+        p.input.clear()
+        p.input.push_bytes(input[0..p_len])
+        match p.next(mut h) {
+            .Value(v) => {
+                // The slow parser may speculatively consume one byte of the
+                // next value (opening quote/bracket) while returning a
+                // top-level scalar (`1"y"` / `1[2]`), leaving continuation
+                // state that only makes sense if the same parser keeps
+                // running. This slice API resumes clean, so report the value
+                // boundary before that delimiter byte.
+                let raw_consumed = p.offset - offset
+                let consumed = if !fast_state_clean(p) && raw_consumed > 0 {
+                    raw_consumed - 1u64
+                } else {
+                    raw_consumed
+                }
+                result = .Value { value: v, consumed: consumed }
+                running = false
+            }
+            .Error(e) => {
+                result = .Error(e)
+                running = false
+            }
+            .Eof => {
+                if p_len < in_len {
+                    let next_len = if p_len == 0 { 1u64 } else { p_len * 2u64 }
+                    p_len = if next_len > in_len { in_len } else { next_len }
+                } else {
+                    result = .Eof
+                    running = false
+                }
+            }
+            .NeedMore => {
+                if p_len < in_len {
+                    let next_len = if p_len == 0 { 1u64 } else { p_len * 2u64 }
+                    p_len = if next_len > in_len { in_len } else { next_len }
+                } else {
+                    result = .NeedMore
+                    running = false
+                }
+            }
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Slice entry points (additive fast APIs)
+// ---------------------------------------------------------------------------
+
+priv fn parse_one_canonical(
+    mut h: bj.value.Heap,
+    input: [u8],
+    eof: bool,
+) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    p.feed(input)
+    if eof {
+        p.finish()
+    }
+    p.next(mut h)
+}
+
+/// Parses the first plain top-level JSON value from a borrowed slice using
+/// the tight fast path (no buffering/copy on success). BOM stripping and
+/// plain parser semantics match `Parser.new()` fed with `input` and finished
+/// when `eof` is true; trailing bytes after the first value are ignored just
+/// like a single `Parser.next` call. Any incomplete (`NeedMore`/`Eof`),
+/// unsupported fast-syntax, or error case rolls back the heap and returns the
+/// canonical parser's exact `ParseOutcome` (including error line/column/offset
+/// and `NeedMore` consumption rules).
+pub fn parse_one_fast(
+    mut h: bj.value.Heap,
+    input: [u8],
+    eof: bool,
+) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    let len = input.len()
+    let bom: u8 = 0
+    let pos: u64 = 0
+    while bom < 3 && pos < len {
+        let want: u8 = if bom == 0 {
+            0xEF
+        } else if bom == 1 {
+            0xBB
+        } else {
+            0xBF
+        }
+        if input[pos] == want {
+            pos += 1
+            bom += 1
+        } else if bom == 0 {
+            bom = 3
+        } else {
+            return parse_one_canonical(mut h, input, eof)
+        }
+    }
+    if bom < 3 {
+        return parse_one_canonical(mut h, input, eof)
+    }
+    let mark = bj.value.Heap.mark(h)
+    let fr = fast_parse_plain(mut p, mut h, input, pos, 1, pos, 0, eof, false)
+    if fr.kind == 1 {
+        fast_cleanup_scratch(mut p)
+        return .Value(fr.val)
+    }
+    if fr.kind == 2 {
+        fast_cleanup_scratch(mut p)
+        return .NeedMore
+    }
+    fast_cleanup_scratch(mut p)
+    let now = bj.value.Heap.mark(h)
+    if now != mark {
+        bj.value.Heap.reset_to(mut h, mark)
+    }
+    parse_one_canonical(mut h, input, eof)
+}
+
+/// Parses one value from a borrowed slice on a clean top-level plain parser,
+/// avoiding a buffer copy when the fast path succeeds. The parser's stream
+/// position (offset/line/column/BOM/EOF/error state) advances exactly as if
+/// the bytes were fed and `Parser.next` returned the same outcome. On any
+/// non-fast path the bytes are fed into the parser and the canonical
+/// `Parser.next` runs (buffered incremental state is preserved). Callers must
+/// pass a clean parser with no buffered unread bytes; otherwise this falls
+/// back to `feed` + `Parser.next`.
+pub fn Parser.next_from_slice(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    input: [u8],
+    eof: bool,
+) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    if !p.dead && !p.eof_done && !p.fast_active &&
+        (p.flags & (PARSE_SEQ | PARSE_STREAMING)) == 0 &&
+        p.bom != BOM_STATE_MALFORMED && p.input.len() == 0 && p.head == 0 &&
+        fast_state_clean(p) {
+        let len = input.len()
+        let bom = p.bom
+        let pos: u64 = 0
+        let bom_ok = true
+        while bom < 3 && pos < len && bom_ok {
+            let want: u8 = if bom == 0 {
+                0xEF
+            } else if bom == 1 {
+                0xBB
+            } else {
+                0xBF
+            }
+            if input[pos] == want {
+                pos += 1
+                bom += 1
+            } else if bom == 0 {
+                bom = 3
+            } else {
+                bom_ok = false
+            }
+        }
+        if bom_ok && bom == 3 {
+            let mark = bj.value.Heap.mark(h)
+            let abs_delta = p.offset
+            let line_start_abs = (p.offset + pos) - p.column
+            let fr = fast_parse_plain(
+                mut p, mut h, input, pos, p.line, line_start_abs, abs_delta, eof, false,
+            )
+            if fr.kind == 1 {
+                // For a slice API, consume trailing whitespace in this slice
+                // so the parser position matches the next slice start. If
+                // non-whitespace remains, fall back to buffering the slice in
+                // the canonical parser so trailing values/bytes are retained.
+                let all_ws = true
+                let i = fr.end
+                while i < len {
+                    if !is_json_ws(input[i]) {
+                        all_ws = false
+                        break
+                    }
+                    i += 1
+                }
+                if all_ws {
+                    fast_cleanup_scratch(mut p)
+                    let old_offset = p.offset
+                    let tail = fr.end
+                    let j = fr.end
+                    let end_line = fr.line
+                    let end_line_start = fr.line_start
+                    while j < len {
+                        if input[j] == '\n' {
+                            end_line += 1
+                            end_line_start = old_offset + j + 1
+                        }
+                        j += 1
+                    }
+                    p.bom = 3
+                    p.offset = old_offset + len
+                    p.line = end_line
+                    p.column = p.offset - end_line_start
+                    p.last_ch_was_ws = len > tail
+                    if eof {
+                        p.finished = true
+                    }
+                    return .Value(fr.val)
+                }
+                fast_cleanup_scratch(mut p)
+                let now0 = bj.value.Heap.mark(h)
+                if now0 != mark {
+                    bj.value.Heap.reset_to(mut h, mark)
+                }
+            } else if fr.kind == 2 {
+                fast_cleanup_scratch(mut p)
+                p.bom = 3
+                p.offset = p.offset + fr.end
+                p.line = fr.line
+                p.column = p.offset - fr.line_start
+                p.last_ch_was_ws = true
+                return .NeedMore
+            } else {
+                fast_cleanup_scratch(mut p)
+                let now = bj.value.Heap.mark(h)
+                if now != mark {
+                    bj.value.Heap.reset_to(mut h, mark)
+                }
+            }
+        }
+    }
+    p.feed(input)
+    if eof {
+        p.finish()
+    }
+    p.next(mut h)
+}
