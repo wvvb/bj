@@ -643,3 +643,21 @@ test "app CLI sequential bulk projection, fallbacks and flags" {
         assert std.sys.Stdio.Capture.stdout_text()? == "1\n2\n"
         std.sys.Fs.write("/bulk_m1", std.bytes.of_str("{\"a\":1}\n{\"a\":")) ?
         std.sys.Fs.write("/bulk_m2", std.bytes.of_str("2}\n")) ?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bj.cli.app.run(["-c", ".a", "/bulk_m1", "/bulk_m2"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n2\n"
+
+        // Missing file and context builtin programs route to InputState.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert bj.cli.app.run(["-c", ".a", "/bulk_missing"]) == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "jq: error: Could not open file /bulk_missing: No such file or directory\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert bj.cli.app.run(["-c", "[., input_filename]", "/bulk_m1", "/bulk_m2"]) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Stdio.Capture.stdout_text()? == "[{\"a\":1},\"/bulk_m1\"]\n[{\"a\":2},\"/bulk_m2\"]\n"
+    }
+}
