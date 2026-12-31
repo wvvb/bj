@@ -1816,18 +1816,49 @@ priv fn scan_chain_object(
 /// occurrence is fully processed and replaces `found/kind/start/end`. `nl`
 /// counts raw newlines in the consumed document bytes (all are JSON whitespace).
 @inline(always)
+@overflow(wrap)
+priv fn scan_chain_object_k(
+    plan: ProjectionPlan,
+    data: [u8],
+    at: u64,
+    depth: u64,
+    child: i32,
+    kb: [u8],
+    klen: u64,
+    kfirst: u8,
+) -> ChainOut {
+    if depth > SKIP_MAX_DEPTH {
+        return .Fallback
+    }
+    let d = data
+    let end = d.len()
+    if at >= end {
+        return .NeedMore
+    }
+    if d[at] != '{' {
+        return .Fallback
+    }
     let i = at + 1
     let first = true
     let found = false
     let res_kind = ChainKind.Missing
     let res_start: u64 = 0
     let res_end: u64 = 0
+    let nl: u64 = 0
+    let last_nl: u64 = u64.MAX
     while true {
-        i = skip_ws(data, i, end)
         if i >= end {
             return .NeedMore
         }
-        if data[i] == '}' {
+        let c0 = d[i]
+        if c0 <= 0x20u8 {
+            skip_ws_acc(d, mut i, mut nl, mut last_nl)
+            if i >= end {
+                return .NeedMore
+            }
+            c0 = d[i]
+        }
+        if c0 == '}' {
             if !first {
                 return .Fallback
             }
