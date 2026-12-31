@@ -842,3 +842,22 @@ test "gc vm faststart pinned consts survive compaction and canonical gc" {
             _ => assert false,
         }
         match exec_next(cp, mut st, mut heap, mut io) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        let gi: u64 = 0
+        while gi < 1500 {
+            let _g = bj.value.string_from_str(mut heap, "gc-faststart-garbage-0123456789")
+            gi += 1
+        }
+        let before_ep = bj.value.Heap.ephemeral_bytes(heap)
+        assert before_ep > 15000u64
+        gc_collect_state(mut st, mut heap)
+        assert VmState.gc_collection_count(st) == 1u64
+        assert bj.value.Heap.ephemeral_bytes(heap) < before_ep / 4u64
+        assert bj.value.Heap.pin_mark(heap) == mark
+        bj.value.Heap.reset_to(mut heap, mark)
+        assert bj.value.Heap.mark(heap) == mark
+        assert bj.value.Heap.byte_len(heap) == pinned_len
+        // Fast cache was reset by GC; next doc must re-seed from const_cache.
+        let input2 = gcv_parse(mut heap, "\"b\"")
