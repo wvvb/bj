@@ -3076,6 +3076,81 @@ priv fn parse_reduce_update(
         if code_at(p, fid, start + 2) != OP_DUP || code_at(p, fid, start + 3) != OP_CALL_BUILTIN {
             return .None
         }
+        let info = match call_builtin_info(p, fid, start + 3) {
+            .Some(x) => x,
+            .None => return .None,
+        };
+        if info.0 != 3 {
+            return .None
+        }
+        let op = match binop_from_native(info.1) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let eid = b_add(mut b, .Const { slot }, false)
+        return .Some((op, eid))
+    }
+    if first == OP_SUBEXP_BEGIN {
+        let cur = start + 1
+        let mut_depth: u64 = 1
+        let e_pc: u64 = 0
+        let found = false
+        let clen = code_len(p, fid)
+        while cur < end && cur < clen {
+            let raw = code_at(p, fid, cur)
+            if raw == OP_SUBEXP_BEGIN {
+                mut_depth += 1
+            } else if raw == OP_SUBEXP_END {
+                mut_depth -= 1
+                if mut_depth == 0 {
+                    e_pc = cur
+                    found = true
+                    break
+                }
+            }
+            let step = match p.funcs.get_view(fid) {
+                .Some(f) => bj.jq.bytecode.bytecode_operation_length(f.code.view_of(), cur),
+                .None => return .None,
+            }
+            if step == 0 {
+                return .None
+            }
+            cur += step
+        }
+        if !found || e_pc + 5 != end {
+            return .None
+        }
+        if code_at(p, fid, e_pc) != OP_SUBEXP_END || code_at(p, fid, e_pc + 1) != OP_DUP || code_at(p, fid, e_pc + 2) != OP_CALL_BUILTIN {
+            return .None
+        }
+        let info = match call_builtin_info(p, fid, e_pc + 2) {
+            .Some(x) => x,
+            .None => return .None,
+        };
+        if info.0 != 3 {
+            return .None
+        }
+        let op = match binop_from_native(info.1) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let opts = ScanOpts { allow_each: false, x_var: .Some(xvar) }
+        let out = match scan_range(p, fid, mut b, start + 1, e_pc, opts) {
+            .Some(x) => x,
+            .None => return .None,
+        };
+        if !out.x_seen || out.optional || out.each_seen {
+            return .None
+        }
+        return .Some((op, out.expr))
+    }
+    .None
+}
+
+priv fn match_explicit_reduce_root(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    start: u64,
     if stack.len() != 1 {
         return .None
     }
