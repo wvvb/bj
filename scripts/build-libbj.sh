@@ -175,3 +175,7 @@ done
 if [ "$missing" -ne 0 ]; then
     exit 1
 fi
+
+echo "[libbj] $LIB"
+echo "[libbj] $OUT/libbj.a"
+echo "[libbj] include/libbj.h (copied to $OUT/libbj.h)"
