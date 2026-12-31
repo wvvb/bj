@@ -5607,6 +5607,38 @@ priv fn canon_stripe_reader(
                                 .Err(_) => {}
                             }
                         }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        .Ok(fd) => {
+            let seq: u64 = 0
+            let running = true
+            while running && seq < stripe_count {
+                if stop.load(std.sync.Ordering.Relaxed) {
+                    running = false
+                } else {
+                    match (try credit_rx.recv()) {
+                        .Err(_) => {
+                            running = false
+                        }
+                        .Ok(tok) => {
+                            if stop.load(std.sync.Ordering.Relaxed) {
+                                let _ = tok
+                                running = false
+                            } else {
+                                let payload = tok
+                                if payload.cap() > limit {
+                                    payload = std.bytes.Bytes.with_capacity(pre)
+                                } else {
+                                    payload.clear()
+                                }
+                                let (start, end) = std.sync.Shared.with(bounds_sh) { b =>
+                                    (b[seq], b[seq + 1u64])
+                                }
+                                let last = seq + 1u64 == stripe_count
+                                let slen = end - start
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
