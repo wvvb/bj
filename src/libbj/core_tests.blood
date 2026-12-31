@@ -103,3 +103,38 @@ test "libbj options_init defaults and validation" {
         std.sys.Host,
     } {
         assert std.mem.size_of<bj_eval_options>() == 16
+        assert std.mem.size_of<bj_eval_info>() == 32
+        let o = bj_eval_options { struct_size: 9, flags: 9, indent: 9, reserved: 9 }
+        options_init(mut o)
+        assert o.struct_size == EVAL_OPTIONS_SIZE
+        assert o.struct_size == 16
+        assert o.flags == 0
+        assert o.indent == 2
+        assert o.reserved == 0
+
+        let p = ct_compile_prog(".")
+        let inb = std.bytes.of_str("1\n")
+        let bad_size = bj_eval_options { struct_size: 15, flags: 0, indent: 2, reserved: 0 }
+        let r0 = eval_program(p, inb.view_of(), bad_size)
+        assert r0.status == STATUS_INVALID_ARGUMENT
+        assert r0.out.len() == 0 && r0.info.out_len == 0 && r0.info.exit_code == 0
+        let bad_flag = ct_opts(65536)
+        let r1 = eval_program(p, inb.view_of(), bad_flag)
+        assert r1.status == STATUS_INVALID_ARGUMENT
+        let bad_indent = ct_opts_indent(0, 8)
+        let r2 = eval_program(p, inb.view_of(), bad_indent)
+        assert r2.status == STATUS_INVALID_ARGUMENT
+        let neg_indent = ct_opts_indent(0, -1)
+        let r3 = eval_program(p, inb.view_of(), neg_indent)
+        assert r3.status == STATUS_INVALID_ARGUMENT
+        // Compact and tab ignore the indent range.
+        let r4 = eval_program(p, inb.view_of(), ct_opts_indent(FLAG_COMPACT, 8))
+        assert r4.status == STATUS_OK && ct_text(r4.out) == "1\n"
+        let r5 = eval_program(p, inb.view_of(), ct_opts_indent(FLAG_TAB, -3))
+        assert r5.status == STATUS_OK && ct_text(r5.out) == "1\n"
+        assert free_program(p) == STATUS_OK
+    }
+}
+
+test "libbj output modes and colors" {
+    provide {
