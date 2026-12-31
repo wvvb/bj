@@ -65,3 +65,26 @@ impl EvalOptions {
         self
     }
 
+    /// Escapes non-ASCII output as `\uXXXX` (`-a`).
+    pub fn ascii(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_ASCII;
+        self
+    }
+
+    /// Outputs strings without JSON quotes/escapes (`-r`).
+    pub fn raw(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_RAW;
+        self
+    }
+
+    /// Outputs without newline separators; implies raw output (`-j`).
+    pub fn join(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_JOIN;
+        self
+    }
+
+    /// Raw output separated by NUL bytes (`--raw-output0`).
+    pub fn raw_output0(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_RAW0;
+        self
+    }
