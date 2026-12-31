@@ -273,3 +273,30 @@ test "vm compiled/state split isolates two states sharing one program" {
         let hr1 = bj.value.Heap.new()
         let hr2 = bj.value.Heap.new()
         let ir1 = vwt_parse(mut hr1, "null")
+        let ir2 = vwt_parse(mut hr2, "null")
+        VmState.start(mut sr1, cpr, ir1)
+        VmState.start(mut sr2, cpr, ir2)
+        match exec_next(cpr, mut sr1, mut hr1, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(hr1, v) == "true",
+            _ => assert false,
+        }
+        VmState.clear_regex_cache(mut sr1)
+        match exec_next(cpr, mut sr2, mut hr2, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(hr2, v) == "true",
+            _ => assert false,
+        }
+        VmState.clear_regex_cache(mut sr2)
+
+        // FastPlan enable/disable is per state and re-seeds the compiled plan.
+        let stf = VmState.new()
+        VmState.set_fast_plan_enabled(mut stf, cp, false)
+        let hf = bj.value.Heap.new()
+        let inf = vwt_parse(mut hf, "[{\"a\":1}]")
+        VmState.start(mut stf, cp, inf)
+        assert !VmState.fast_plan_active(stf)
+        match exec_next(cp, mut stf, mut hf, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(hf, v) == "[2]",
+            _ => assert false,
+        }
+        VmState.set_fast_plan_enabled(mut stf, cp, true)
+        let inf2 = vwt_parse(mut hf, "[{\"a\":2}]")
