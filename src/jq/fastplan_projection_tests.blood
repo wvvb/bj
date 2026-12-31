@@ -370,3 +370,35 @@ test "projection analyzer pre-body select and regex replace" {
         assert p_csv.is_eligible()
         assert p_csv.kind == .ArrayElemSparse
         assert p_csv.has_select
+        assert p_csv.has_array_lit
+        assert p_csv.has_format
+        assert !p_csv.optional_fields
+        assert p_csv.total_keys == 4
+        assert fptp_has_key(p_csv, 0, b"active")
+        assert fptp_has_key(p_csv, 0, b"id")
+        assert fptp_has_key(p_csv, 0, b"name")
+        assert fptp_has_key(p_csv, 0, b"score")
+
+        let p_map = fptp_proj("map(select(.active) | [.id, .name])")
+        assert p_map.is_eligible()
+        assert p_map.kind == .ArrayElemSparse
+        assert p_map.has_select
+        assert p_map.total_keys == 3
+        assert fptp_has_key(p_map, 0, b"active")
+        assert fptp_has_key(p_map, 0, b"id")
+        assert fptp_has_key(p_map, 0, b"name")
+
+        let p_nested = fptp_proj(".[] | select(.meta.flag) | [.id, .meta.name]")
+        assert p_nested.is_eligible()
+        assert p_nested.kind == .ArrayElemSparse
+        assert fptp_has_key(p_nested, 0, b"meta")
+        assert fptp_has_key(p_nested, 0, b"id")
+        let mj = p_nested.edge_for_key(0, b"meta") ?? 0
+        assert p_nested.key_children[mj.to_u64()] >= 0
+        let mn = p_nested.key_children[mj.to_u64()].to_u32()
+        assert fptp_has_key(p_nested, mn, b"flag")
+        assert fptp_has_key(p_nested, mn, b"name")
+
+        // Pre-select predicates leak the element root when they consume it
+        // whole, so projection stays rejected.
+        let p_leak = fptp_proj(".[] | select(.active) | [.]")
