@@ -1,0 +1,273 @@
+namespace bj.cli.options
+
+// jq's `isoptish`: a leading '-', then either '-' or an ASCII alpha.
+priv fn isoptish(s: str) -> bool {
+    if s.len() < 2 {
+        return false
+    }
+    if s.byte(0) != '-' {
+        return false
+    }
+    let c = s.byte(1)
+    c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn die_error(move body: str) -> CliError {
+    body.push(DIE_HINT)
+    CliError { message: body, exit_code: 2 }
+}
+
+priv fn unknown_short_error(c: u8) -> CliError {
+    let s = "jq: Unknown option -"
+    std.text.push_scalar(mut s, c.to_u32())
+    s.push("\n")
+    die_error(s)
+}
+
+priv fn unknown_long_error(rest: str) -> CliError {
+    let s = "jq: Unknown option --"
+    s.push(rest)
+    s.push("\n")
+    die_error(s)
+}
+
+priv fn lib_missing_error() -> CliError {
+    die_error("-L takes a parameter: (e.g. -L /search/path or -L/search/path)\n")
+}
+
+priv fn indent_missing_error() -> CliError {
+    die_error("jq: --indent takes one parameter\n")
+}
+
+priv fn indent_value_error() -> CliError {
+    die_error("jq: --indent takes a number between -1 and 7\n")
+}
+
+priv fn parallel_value_error() -> CliError {
+    die_error("jq: --parallel takes a worker count between 1 and 64\n")
+}
+
+// Strict unsigned decimal digits with value 1..=64 (leading zeros allowed).
+priv fn parse_parallel_value(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        if acc > 6 {
+            return .None
+        }
+        acc = acc * 10 + (c - '0').to_u64()
+        if acc > 64 {
+            return .None
+        }
+        i += 1
+    }
+    if acc == 0 {
+        return .None
+    }
+    .Some(acc)
+}
+
+priv fn named_arity_error(which: str) -> CliError {
+    let s = "jq: --"
+    s.push(which)
+    s.push(" takes two parameters (e.g. --")
+    s.push(which)
+    s.push(" varname filename)\n")
+    die_error(s)
+}
+
+priv struct BadFileContext {
+    which: str,
+    name: str,
+    path: str,
+}
+
+priv fn bad_file_error(ctx: BadFileContext, inner: str) -> CliError {
+    let s = "jq: Bad JSON in --"
+    s.push(ctx.which)
+    s.push(" ")
+    s.push(ctx.name)
+    s.push(" ")
+    s.push(ctx.path)
+    s.push(": ")
+    s.push(inner)
+    s.push("\n")
+    CliError { message: s, exit_code: 2 }
+}
+
+// strtol(..., 10) acceptance with main.c's leading-isspace rejection and
+// -1..7 range. Every rejection uses the same jq diagnostic.
+priv fn parse_indent_value(s: str) -> Option<i64> {
+    let n = s.len()
+    if n == 0 {
+        return .None
+    }
+    let first = s.byte(0)
+    if first == ' ' || first == '\t' || first == '\n' || first == '\r' ||
+        first == '\x0b' || first == '\x0c' {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    if first == '+' || first == '-' {
+        neg = first == '-'
+        i = 1
+    }
+    if i >= n {
+        return .None
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        digits += 1
+        if acc <= 8 {
+            acc = acc * 10 + (c - '0').to_u64()
+            if acc > 8 {
+                acc = 9
+            }
+        } else {
+            acc = 9
+        }
+        i += 1
+    }
+    if digits == 0 {
+        return .None
+    }
+    if neg {
+        if acc == 0 {
+            return .Some(0)
+        }
+        if acc == 1 {
+            return .Some(-1)
+        }
+        return .None
+    }
+    if acc <= 7 {
+        return .Some(acc.to_i64())
+    }
+    .None
+}
+
+priv fn apply_compact(mut o: CliOptions) {
+    o.pretty = false
+    o.tab = false
+    o.indent = 0
+}
+
+priv fn apply_tab(mut o: CliOptions) {
+    o.pretty = true
+    o.tab = true
+    o.indent = 0
+}
+
+priv fn apply_indent(mut o: CliOptions, n: i64) {
+    if n < 0 {
+        o.pretty = true
+        o.tab = true
+        o.indent = 0
+    } else {
+        o.pretty = true
+        o.tab = false
+        o.indent = n.to_i32()
+    }
+}
+
+priv fn has_named(named: Vec<NamedArg>, name: str) -> bool {
+    let i: u64 = 0
+    while i < named.len() {
+        if named[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// jq's `jv_parse` one-value semantics: exactly one value, trailing whitespace
+// allowed, a second value or trailing junk rejected.
+priv fn json_is_valid(s: str) -> bool needs { bj.ffi.decnumber.DecNumber } {
+    let bytes = std.bytes.of_str(s)
+    let h = bj.value.Heap.new()
+    let p = bj.json.Parser.new()
+    p.feed(bytes.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(_) => {}
+        .NeedMore => return false,
+        .Eof => return false,
+        .Error(_) => return false,
+    }
+    match p.next(mut h) {
+        .Eof => true,
+        .NeedMore => false,
+        .Value(_) => false,
+        .Error(_) => false,
+    }
+}
+
+// Reads a file with jv_load_file's "Could not open PATH: REASON" convention.
+priv fn read_file_bytes(path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read_regular_bounded(path, 1073741824)) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => {
+            let reason = match e.kind {
+                .IsDir => "It's a directory",
+                .NotFound => "No such file or directory",
+                .NotDir => "Not a directory",
+                .Denied => "Permission denied",
+                .NotPermitted => "Operation not permitted",
+                other => other.message(),
+            }
+            .Err("Could not open ${path}: ${reason}")
+        }
+    }
+}
+
+// jv_load_file(path, 1): raw bytes sanitized as a jq string.
+priv fn load_rawfile(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    match read_file_bytes(path) {
+        .Err(msg) => .Err(msg),
+        .Ok(bytes) => {
+            let sane = bj.value.utf8.sanitize_bytes(bytes.view_of())
+            .Ok(std.text.from_utf8_lossy(sane.view_of()))
+        }
+    }
+}
+
+// jv_load_file(path, 0): parse every JSON value, then keep that array as
+// compact JSON text for the integrator to parse into a jq value.
+priv fn load_slurpfile(path: str) -> Result<str, str> needs { bj.ffi.decnumber.DecNumber, std.sys.Fs } {
+    match read_file_bytes(path) {
+        .Err(msg) => .Err(msg),
+        .Ok(bytes) => {
+            let h = bj.value.Heap.new()
+            let p = bj.json.Parser.new()
+            p.feed(bytes.view_of())
+            p.finish()
+            let builder = bj.value.ArrayBuilder.new()
+            let running = true
+            while running {
+                match p.next(mut h) {
+                    .Value(v) => bj.value.ArrayBuilder.push(mut builder, v),
+                    .Eof => running = false,
+                    .NeedMore => return .Err("Unfinished JSON term at EOF"),
+                    .Error(e) => return .Err(e.jq_message()),
+                }
+            }
+            let arr = bj.value.array_finish(mut h, builder)
+            .Ok(bj.jq.ops.dump_compact(h, arr))
+        }
+    }
+}
