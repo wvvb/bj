@@ -23,3 +23,28 @@ impl CompileOptions {
         Self::default()
     }
 
+    /// Adds a named string argument (`--arg name value`), available as `$name`
+    /// and `$ARGS.named[name]`. Re-adding the same name replaces the value.
+    pub fn arg(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let value = encode_json_string(&value.into());
+        self.set_arg(name.into(), value);
+        self
+    }
+
+    /// Adds a named JSON argument (`--argjson name json`). The text is embedded
+    /// verbatim; it must be valid JSON. Re-adding the same name replaces the value.
+    pub fn arg_json(mut self, name: impl Into<String>, json: impl Into<String>) -> Self {
+        self.set_arg(name.into(), json.into());
+        self
+    }
+
+    /// Adds a positional string argument, available in `$ARGS.positional`.
+    pub fn positional(mut self, value: impl Into<String>) -> Self {
+        self.positional.push(encode_json_string(&value.into()));
+        self
+    }
+
+    /// Adds a positional JSON argument. The text is embedded verbatim; it must
+    /// be valid JSON.
+    pub fn positional_json(mut self, json: impl Into<String>) -> Self {
+        self.positional.push(json.into());
