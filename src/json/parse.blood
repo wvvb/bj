@@ -2626,6 +2626,40 @@ priv fn fast_parse_plain(
                     } else {
                         p.obj_stage.push(bj.value.SmallPair { key, value: val })
                         p.obj_stage_lens.push(ktag)
+                    }
+                }
+            }
+            if d == ',' {
+                pos += 1
+                need_key = true
+                pending = false
+                break
+            }
+            pos += 1
+            let fin = fast_finish_object(mut p, mut h, p.fast_stack[fi])
+            if !fin.1 {
+                return fast_anomaly(pos, line, line_start, depth, false, true, val)
+            }
+            depth -= 1
+            val = fin.0
+            if depth == 0 {
+                return fast_value(val, pos, line, line_start)
+            }
+            continue
+        }
+    }
+    fast_anomaly(pos, line, line_start, depth, need_key, pending, val)
+}
+
+@inline
+priv fn fast_state_clean(p: Parser) -> bool {
+    p.frames.len() == 0 && p.key_entries == 0 && !p.in_string && p.token.len() == 0 &&
+        !p.have_next && p.arr_stage.len() == 0 && p.arr_starts.len() == 0 &&
+        p.obj_stage.len() == 0 && p.obj_stage_lens.len() == 0 &&
+        p.obj_starts.len() == 0 && p.obj_builders.len() == 0 &&
+        p.path.len() == 0 && p.out_kind == 0 && !p.waiting_rs
+}
+
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
@@ -2663,6 +2697,7 @@ priv fn check_done_plain(mut p: Parser) -> Option<bj.value.Val> {
 /// Batches raw strings, literal runs, and whitespace while preserving the
 /// byte-exact state machine of the reference parser.
 @overflow(wrap)
+@inline(never)
 priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
     let len = p.input.len()
     let data = p.input.view_of()
@@ -2926,16 +2961,28 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
         }
         if i < len && p.token.len() == 0 {
             // Literal ends at a delimiter in this slice and there is no
-            // chunk-spanning token: parse directly from input. Errors fall
-            // back to the token path so diagnostics keep exact positions.
-            match literal_parse(mut h, data[start..i]) {
-                .Value(v) => {
+            // chunk-spanning token: short tokens try the inline fast parser;
+            // long/exotic/error tokens go straight to the canonical path so
+            // diagnostics and FFI literal handling keep exact positions.
+            let fast_done = false
+            if i - start <= 18u64 {
+                let ft = fast_parse_literal(mut h, data, start, i)
+                if ft.end != 0 {
                     lit_pending = true
-                    lit_val = v
+                    lit_val = ft.val
+                    fast_done = true
                 }
-                .Empty => {}
-                .Err(_) => {
-                    p.token.push_bytes(data[start..i])
+            }
+            if !fast_done {
+                match literal_parse(mut h, data[start..i]) {
+                    .Value(v) => {
+                        lit_pending = true
+                        lit_val = v
+                    }
+                    .Empty => {}
+                    .Err(_) => {
+                        p.token.push_bytes(data[start..i])
+                    }
                 }
             }
         } else {
@@ -2950,6 +2997,8 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
     .Eof
 }
 
+// Converts a resumable fast-path snapshot into canonical slow-parser frames
+// and pending-value state at the current position, preserving the heap values
 /// Parses one complete top-level JSON value (or streaming event) from the
 /// buffered byte stream.
 pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
