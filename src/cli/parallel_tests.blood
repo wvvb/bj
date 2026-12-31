@@ -95,3 +95,35 @@ priv fn pt_write_with_tail(
 
 priv fn pt_compile(src: str) -> bj.jq.compile.CompileResult needs {
     bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+test "parallel effective workers, options and file preflight" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        assert effective_workers(0) == 0
+        assert effective_workers(1) == 1
+        assert effective_workers(2) == 2
+        assert effective_workers(64) == 64
+        assert effective_workers(65) == 64
+        assert effective_workers(1000) == 64
+        let width = std.tasks.Tasks.width()
+        let expected = if width < 1 {
+            1
+        } else if width > MAX_WORKERS {
+            MAX_WORKERS
+        } else {
+            width
+        }
+        assert effective_workers(bj.cli.options.AUTO_PARALLEL) == expected
+
+        pt_write("/regular.json", "1\n")?
+        assert file_preflight("/regular.json")
+        assert !file_preflight("/missing.json")
