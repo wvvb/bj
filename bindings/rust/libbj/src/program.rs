@@ -45,3 +45,27 @@ impl EvalOutput {
 
 /// A compiled, immutable jq program.
 ///
+/// Program handles are safe to share and evaluate concurrently from multiple
+/// threads (`Send + Sync`). Each evaluation or session is independent.
+pub struct Program {
+    pub(crate) handle: u64,
+}
+
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Program")
+            .field("handle", &self.handle)
+            .finish()
+    }
+}
+
+impl Program {
+    /// Compiles `filter` with default [`CompileOptions`].
+    pub fn compile(filter: &str) -> Result<Self, Error> {
+        Self::compile_with(filter, &CompileOptions::default())
+    }
+
+    /// Compiles `filter` with the given [`CompileOptions`].
+    ///
+    /// Compile errors carry the full jq error text in [`Error::message`]. If
+    /// the error text exceeds the initial 8 KiB buffer, the filter is compiled
