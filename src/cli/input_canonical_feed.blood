@@ -1,0 +1,395 @@
+namespace bj.cli.input
+
+priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
+    let end = data.len()
+    let i: u64 = 0
+    let state = cs.state
+    let in_key = cs.in_key
+    let key_start = cs.key_start
+    let key_limit = cs.key_limit
+    let lit_kind = cs.lit_kind
+    let lit_pos = cs.lit_pos
+    let utf8_rem = cs.utf8_rem
+    let utf8_lo = cs.utf8_lo
+    let utf8_hi = cs.utf8_hi
+    while i < end {
+        if state == CS_STR {
+            while i < end && state == CS_STR {
+                if utf8_rem > 0 {
+                    let b = data[i]
+                    if b < utf8_lo || b > utf8_hi {
+                        return false
+                    }
+                    utf8_rem -= 1
+                    utf8_lo = 0x80
+                    utf8_hi = 0xBF
+                    if in_key {
+                        if cs.keys_buf.len() + 1 > key_limit
+                            || cs.keys_buf.len() + 1 > CANON_TOTAL_KEYS_MAX {
+                            return false
+                        }
+                        cs.keys_buf.push_byte(b)
+                    }
+                    i += 1
+                    continue
+                }
+                let scan = canon_scan_str(data, i, end)
+                let stop = scan.stop
+                if stop > i {
+                    if in_key {
+                        let add = stop - i
+                        if cs.keys_buf.len() + add > key_limit
+                            || cs.keys_buf.len() + add > CANON_TOTAL_KEYS_MAX {
+                            return false
+                        }
+                        cs.keys_buf.push_bytes(data[i..stop])
+                    }
+                    if scan.has_high {
+                        let u = canon_validate_utf8_span(data, i, stop, stop == end)
+                        if !u.ok {
+                            return false
+                        }
+                        utf8_rem = u.rem
+                        utf8_lo = u.lo
+                        utf8_hi = u.hi
+                    }
+                    i = stop
+                }
+                if i >= end {
+                    break
+                }
+                let b = data[i]
+                if b == '"' {
+                    i += 1
+                    if in_key {
+                        if !canon_key_complete(mut cs, key_start) {
+                            return false
+                        }
+                        in_key = false
+                        state = CS_OBJ_COLON
+                    } else {
+                        state = canon_after_state(cs)
+                    }
+                    continue
+                }
+                return false
+            }
+            if state != CS_STR {
+                continue
+            }
+            break
+        }
+        if state == CS_LIT {
+            let total = canon_lit_len(lit_kind)
+            let off = canon_lit_offset(lit_kind)
+            let rem = total - lit_pos
+            let avail = end - i
+            if avail >= rem {
+                if data[i..i + rem] != CANON_LITERAL_BYTES[off + lit_pos..off + lit_pos + rem] {
+                    return false
+                }
+                i += rem
+                lit_pos = total
+                state = CS_LIT_END
+                continue
+            }
+            if data[i..i + avail] != CANON_LITERAL_BYTES[off + lit_pos..off + lit_pos + avail] {
+                return false
+            }
+            i += avail
+            lit_pos += avail
+            continue
+        }
+        if state == CS_LIT_END {
+            let b = data[i]
+            if !canon_is_delim(b) {
+                return false
+            }
+            state = canon_after_state(cs)
+            continue
+        }
+        if state == CS_NUM_ZERO {
+            let b = data[i]
+            if b == '.' {
+                state = CS_NUM_DOT
+                i += 1
+                continue
+            }
+            if canon_is_delim(b) {
+                state = canon_after_state(cs)
+                continue
+            }
+            return false
+        }
+        if state == CS_NUM_INT {
+            while i < end && canon_is_digit(data[i]) {
+                i += 1
+            }
+            if i >= end {
+                break
+            }
+            let b = data[i]
+            if b == '.' {
+                state = CS_NUM_DOT
+                i += 1
+                continue
+            }
+            if canon_is_delim(b) {
+                state = canon_after_state(cs)
+                continue
+            }
+            return false
+        }
+        if state == CS_NUM_DOT {
+            if !canon_is_digit(data[i]) {
+                return false
+            }
+            state = CS_NUM_FRAC
+            continue
+        }
+        if state == CS_NUM_FRAC {
+            while i < end && canon_is_digit(data[i]) {
+                i += 1
+            }
+            if i >= end {
+                break
+            }
+            let b = data[i]
+            if canon_is_delim(b) {
+                state = canon_after_state(cs)
+                continue
+            }
+            return false
+        }
+        if state == CS_NUM_SIGN {
+            let b = data[i]
+            if b == '0' {
+                state = CS_NUM_ZERO
+                i += 1
+                continue
+            }
+            if b >= '1' && b <= '9' {
+                state = CS_NUM_INT
+                continue
+            }
+            return false
+        }
+        let b = data[i]
+        if state == CS_START {
+            state = CS_VALUE
+            continue
+        }
+        if state == CS_VALUE {
+            if b == '{' {
+                if cs.stack.len() >= CANON_DEPTH_MAX {
+                    return false
+                }
+                cs.stack.push(2)
+                cs.key_bases.push(cs.keys_buf.len())
+                cs.key_ends_bases.push(cs.key_ends.len())
+                state = CS_OBJ_FIRST
+                i += 1
+                continue
+            }
+            if b == '[' {
+                if cs.stack.len() >= CANON_DEPTH_MAX {
+                    return false
+                }
+                cs.stack.push(1)
+                cs.key_bases.push(0)
+                cs.key_ends_bases.push(0)
+                state = CS_ARR_FIRST
+                i += 1
+                continue
+            }
+            if b == '"' {
+                state = CS_STR
+                in_key = false
+                i += 1
+                continue
+            }
+            if b == '-' {
+                state = CS_NUM_SIGN
+                i += 1
+                continue
+            }
+            if b == '0' {
+                state = CS_NUM_ZERO
+                i += 1
+                continue
+            }
+            if b >= '1' && b <= '9' {
+                state = CS_NUM_INT
+                continue
+            }
+            if b == 't' {
+                lit_kind = 0
+                lit_pos = 1
+                state = CS_LIT
+                i += 1
+                continue
+            }
+            if b == 'f' {
+                lit_kind = 1
+                lit_pos = 1
+                state = CS_LIT
+                i += 1
+                continue
+            }
+            if b == 'n' {
+                lit_kind = 2
+                lit_pos = 1
+                state = CS_LIT
+                i += 1
+                continue
+            }
+            return false
+        }
+        if state == CS_ARR_FIRST {
+            if b == ']' {
+                canon_pop(mut cs)
+                state = canon_after_state(cs)
+                i += 1
+                continue
+            }
+            state = CS_VALUE
+            continue
+        }
+        if state == CS_ARR_AFTER {
+            if b == ',' {
+                state = CS_VALUE
+                i += 1
+                continue
+            }
+            if b == ']' {
+                canon_pop(mut cs)
+                state = canon_after_state(cs)
+                i += 1
+                continue
+            }
+            return false
+        }
+        if state == CS_OBJ_FIRST {
+            if b == '}' {
+                canon_pop(mut cs)
+                state = canon_after_state(cs)
+                i += 1
+                continue
+            }
+            if b == '"' {
+                state = CS_STR
+                in_key = true
+                key_start = cs.keys_buf.len()
+                let kbase = {
+                    let n = cs.stack.len()
+                    if n > 0 {
+                        let kv = cs.key_bases.view_of()
+                        kv[n - 1]
+                    } else {
+                        0
+                    }
+                }
+                key_limit = kbase + CANON_KEY_BYTES_MAX
+                i += 1
+                continue
+            }
+            return false
+        }
+        if state == CS_OBJ_KEY {
+            if b == '"' {
+                state = CS_STR
+                in_key = true
+                key_start = cs.keys_buf.len()
+                let kbase = {
+                    let n = cs.stack.len()
+                    if n > 0 {
+                        let kv = cs.key_bases.view_of()
+                        kv[n - 1]
+                    } else {
+                        0
+                    }
+                }
+                key_limit = kbase + CANON_KEY_BYTES_MAX
+                i += 1
+                continue
+            }
+            return false
+        }
+        if state == CS_OBJ_COLON {
+            if b == ':' {
+                state = CS_VALUE
+                i += 1
+                continue
+            }
+            return false
+        }
+        if state == CS_OBJ_AFTER {
+            if b == ',' {
+                state = CS_OBJ_KEY
+                i += 1
+                continue
+            }
+            if b == '}' {
+                canon_pop(mut cs)
+                state = canon_after_state(cs)
+                i += 1
+                continue
+            }
+            return false
+        }
+        if state == CS_TOP_AFTER {
+            if b == '\n' {
+                state = CS_START
+                i += 1
+                continue
+            }
+            return false
+        }
+        return false
+    }
+    cs.state = state
+    cs.in_key = in_key
+    cs.key_start = key_start
+    cs.key_limit = key_limit
+    cs.lit_kind = lit_kind
+    cs.lit_pos = lit_pos
+    cs.utf8_rem = utf8_rem
+    cs.utf8_lo = utf8_lo
+    cs.utf8_hi = utf8_hi
+    true
+}
+
+priv fn canon_finish(mut cs: CanonState) -> CanonicalCheck {
+    let state = cs.state
+    if state == CS_NUM_ZERO || state == CS_NUM_INT || state == CS_NUM_FRAC || state == CS_LIT_END {
+        let ns = canon_after_state(cs)
+        if cs.utf8_rem != 0 || cs.stack.len() != 0 || ns != CS_TOP_AFTER {
+            return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+        }
+        return CanonicalCheck { status: CANON_OK, needs_final_newline: true }
+    }
+    if cs.utf8_rem != 0 || cs.stack.len() != 0 {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    if state == CS_TOP_AFTER {
+        return CanonicalCheck { status: CANON_OK, needs_final_newline: true }
+    }
+    if state == CS_START {
+        return CanonicalCheck { status: CANON_OK, needs_final_newline: false }
+    }
+    CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+}
+
+@inline(always)
+priv fn canon_allow_final_newline(
+    check: CanonicalCheck,
+    allow_no_final_newline: bool,
+) -> CanonicalCheck {
+    if check.status == CANON_OK && check.needs_final_newline && !allow_no_final_newline {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    CanonicalCheck {
+        status: check.status,
+        needs_final_newline: check.needs_final_newline && allow_no_final_newline,
+    }
+}
