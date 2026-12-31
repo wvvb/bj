@@ -363,3 +363,44 @@ test "framer documents, adjacent values and batching" {
     let crlf = ft_scan(b"[1]\r\n{}\r\n\"x\"\r\n", def)
     assert crlf.spans.len() == 1
     ft_assert_span(crlf, 0, 0, b"[1]\r\n{}\r\n\"x\"\r\n".len(), 3)
+}
+
+test "framer primitive tokens and malformed top-level bytes" {
+    let def = FramerConfig.new()
+    let tf = ft_scan(b"truefalse", def)
+    assert tf.spans.len() == 1
+    ft_assert_span(tf, 0, 0, 9, 1)
+    assert !tf.flags.malformed
+
+    let split = ft_scan(b"123 true null[1] \"a\"", def)
+    ft_assert_span(split, 0, 0, 20, 5)
+
+    // Primitive immediately before a malformed structural byte stays in the
+    // same span (jq suppresses the primitive value in that call).
+    let c1 = ft_scan(b"1,2", def)
+    assert c1.spans.len() == 1
+    ft_assert_span(c1, 0, 0, 3, 0)
+    assert c1.flags.malformed
+    let c2 = ft_scan(b"1]", def)
+    ft_assert_span(c2, 0, 0, 2, 0)
+    assert c2.flags.malformed
+    let c3 = ft_scan(b"1}", def)
+    ft_assert_span(c3, 0, 0, 2, 0)
+    assert c3.flags.malformed
+    let c4 = ft_scan(b"1:", def)
+    ft_assert_span(c4, 0, 0, 2, 0)
+    assert c4.flags.malformed
+
+    // Whitespace first flushes the primitive, so the value survives.
+    let c5 = ft_scan(b"1 ,2", def)
+    assert c5.spans.len() == 1
+    ft_assert_span(c5, 0, 0, 4, 1)
+    assert c5.flags.malformed
+
+    let bads: Vec<[u8]> = [b"}", b"]", b",", b":"]
+    for bad in bads {
+        let r = ft_scan(bad, def)
+        assert r.spans.len() == 1
+        ft_assert_span(r, 0, 0, 1, 0)
+        assert r.flags.malformed
+    }
