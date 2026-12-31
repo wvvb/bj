@@ -3414,34 +3414,80 @@ priv fn match_root_call_special(
             .Func(x) => x,
             .Param { .. } => return .None,
         }
-        let opts = ScanOpts { allow_each: false, x_var: .Some(xvar) }
-        let out = match scan_range(p, fid, mut b, start + 1, e_pc, opts) {
-            .Some(x) => x,
-            .None => return .None,
-        };
-        if !out.x_seen || out.optional || out.each_seen {
+        if !validate_map_func(p, map_f) {
             return .None
         }
-        return .Some((op, out.expr))
+        if (c1.arg0_raw & 0x1000) == 0 {
+            return .None
+        }
+        let lam = match c1.arg0 {
+            .Some(.Func(x)) => x,
+            _ => return .None,
+        }
+        let out = match parse_lambda_expr(p, lam, mut b) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let sp = split_select(b, out.expr)
+        if !sp.has || !expr_is_identity(b, sp.body) {
+            return .None
+        }
+        return .Some(PlanKind.CountWhere { opt: false, pred: sp.pred })
+    }
+    if c1.next != ret {
+        return .None
+    }
+    if c1.nargs == 0 {
+        match c1.callee {
+            .Func(to_f) => {
+                if validate_to_entries_func(p, to_f) {
+                    return .Some(PlanKind.ToEntries)
+                }
+            }
+            .Param { .. } => {}
+        }
+    }
+    if call_kind_keyed(p, c1) {
+        return match_keyed_call_root(p, c1, mut b)
+    }
+    if call_callee_is_map(p, c1) {
+        return match_map_call_root(p, c1, mut b)
+    }
+    if call_callee_is_add(p, c1) {
+        return match_add_call_root(p, c1, mut b)
     }
     .None
 }
 
-priv fn match_explicit_reduce_root(
+priv fn call_callee_is_map(p: bj.jq.bytecode.Program, call: CallDecoded) -> bool {
+    match call.callee {
+        .Func(f) => validate_map_func(p, f),
+        .Param { .. } => false,
+    }
+}
+
+priv fn call_kind_keyed(p: bj.jq.bytecode.Program, call: CallDecoded) -> bool {
+    match call.callee {
+        .Func(f) => validate_keyed_func(p, f).is_some(),
+        .Param { .. } => false,
+    }
+}
+
+priv fn call_callee_is_add(p: bj.jq.bytecode.Program, call: CallDecoded) -> bool {
+    match call.callee {
+        .Func(f) => validate_add_wrapper(p, f).is_some(),
+        .Param { .. } => false,
+    }
+}
+
+priv fn match_root_collector_stream(
     p: bj.jq.bytecode.Program,
     fid: u64,
     start: u64,
     ret: u64,
     mut b: Build,
 ) -> Option<PlanKind> {
-    if start + 10 > ret {
-        return .None
-    }
-    let pc = start
-    if code_at(p, fid, pc) != OP_DUP {
-        return .None
-    }
-    let pc1 = pc + 1
+    if code_at(p, fid, start) != OP_DUP {
     if code_at(p, fid, pc1) != OP_LOADK {
         return .None
     }
