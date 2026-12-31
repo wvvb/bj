@@ -921,6 +921,8 @@ priv fn cmp_plain_literals(h: Heap, ma: DecMeta, mb: DecMeta) -> Option<Ordering
         return .Some(raw_decimal_cmp(ra, rb))
     }
     .None
+}
+
 /// Fast exact numeric comparison without decNumber FFI when possible.
 /// Mirrors `num_cmp` semantics: native/native and mixed native/literal compare
 /// via f64; literal/literal compares exactly (fast ints directly, fast
@@ -969,12 +971,10 @@ pub fn fast_num_cmp_inline(h: Heap, a: Val, b: Val) -> Option<Ordering> {
                 }
                 _ => {}
             }
-            if (ma.flags & DF_RAW) != 0 && (mb.flags & DF_RAW) != 0 {
-                let ra = h.dec_raw.view_of()[ma.raw_off..ma.raw_off + ma.raw_len.to_u64()]
-                let rb = h.dec_raw.view_of()[mb.raw_off..mb.raw_off + mb.raw_len.to_u64()]
-                return .Some(raw_decimal_cmp(ra, rb))
+            match cmp_plain_literals(h, ma, mb) {
+                .Some(o) => .Some(o),
+                .None => .None,
             }
-            .None
         }
         _ => .None,
     }
@@ -1014,10 +1014,9 @@ pub fn num_cmp(h: Heap, a: Val, b: Val) -> Ordering needs { bj.ffi.decnumber.Dec
                 }
                 _ => {}
             }
-            if (ma.flags & DF_RAW) != 0 && (mb.flags & DF_RAW) != 0 {
-                let ra = h.dec_raw.view_of()[ma.raw_off..ma.raw_off + ma.raw_len.to_u64()]
-                let rb = h.dec_raw.view_of()[mb.raw_off..mb.raw_off + mb.raw_len.to_u64()]
-                return raw_decimal_cmp(ra, rb)
+            match cmp_plain_literals(h, ma, mb) {
+                .Some(o) => return o,
+                .None => {}
             }
             if (ma.flags & DF_BLOB) != 0 && (mb.flags & DF_BLOB) != 0 {
                 let ba = h.dec_words.view_of()[ma.off..ma.off + ma.words.to_u64()]
@@ -1025,6 +1024,9 @@ pub fn num_cmp(h: Heap, a: Val, b: Val) -> Ordering needs { bj.ffi.decnumber.Dec
                 return order_from_i32(bj.ffi.decnumber.compare(ba, bb))
             }
             if (ma.flags & DF_BLOB) != 0 {
+                let ba = h.dec_words.view_of()[ma.off..ma.off + ma.words.to_u64()]
+                if (mb.flags & DF_FAST_INT) != 0 {
+                    let buf: [u8; 24] = [0; 24]
                 let rb = h.dec_raw.view_of()[mb.raw_off..mb.raw_off + mb.raw_len.to_u64()]
                 let tmp = parse_temp_blob(rb)
                 let ba = h.dec_words.view_of()[ma.off..ma.off + ma.words.to_u64()]
