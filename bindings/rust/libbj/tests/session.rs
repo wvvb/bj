@@ -136,3 +136,26 @@ fn null_input_session_is_done_at_creation() {
         }
         out.extend_from_slice(&buf[..n]);
     }
+    assert_eq!(out, b"1\n");
+    assert_eq!(session.pull_err(&mut buf).unwrap(), 0);
+
+    let info = session.info().unwrap();
+    assert_eq!(info.out_len, 2);
+    assert_eq!(info.exit_code, 0);
+    assert_eq!(session.exit_code().unwrap(), 0);
+}
+
+#[test]
+fn session_parse_error_sets_info_and_stderr() {
+    let program = Program::compile(".").unwrap();
+    let opts = EvalOptions::default().compact();
+    let mut session = program.session(&opts).unwrap();
+    let (stdout, stderr, info) = session.feed_all_and_drain(b"not json").unwrap();
+    assert!(stdout.is_empty());
+    assert!(session.done());
+    assert_eq!(info.exit_code, 5);
+    assert!(info.had_parse_error);
+    assert!(!info.had_runtime_error);
+    assert!(String::from_utf8_lossy(&stderr).contains("jq: parse error:"));
+    assert_eq!(info.err_len as usize, stderr.len());
+    assert_eq!(info.out_len as usize, stdout.len());
