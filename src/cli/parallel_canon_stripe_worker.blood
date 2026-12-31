@@ -1,0 +1,365 @@
+namespace bj.cli.parallel
+
+priv struct CanonStripeResult {
+    seq: u64,
+    clean: bool,
+    needs_newline: bool,
+    docs: u64,
+    nl_count: u64,
+    payload: std.bytes.Bytes,
+}
+
+priv struct CanonStripeJob {
+    seq: u64,
+    start: u64,
+    end: u64,
+    last: bool,
+    ok: bool,
+    payload: std.bytes.Bytes,
+}
+
+/// Dedicated sequential canonical stripe reader: one descriptor, one recycled
+/// payload per stripe, preads in file order while compute workers validate.
+priv fn canon_stripe_reader(
+    path: str,
+    move credit_rx: std.sync.Receiver<std.bytes.Bytes>,
+    move job_sink: std.sync.Sink<CanonStripeJob>,
+    move bounds_sh: std.sync.Shared<Vec<u64>>,
+    stop: std.sync.Atomic<bool>,
+    stripe_cfg: StripeConfig,
+    stripe_count: u64,
+) needs { std.sys.Fs } {
+    let pre = stripe_payload_prealloc(stripe_cfg)
+    let limit = stripe_payload_limit(stripe_cfg)
+    match (try std.sys.Fs.open(path, .Read)) {
+        .Err(_) => {
+            if stripe_count > 0u64 && !stop.load(std.sync.Ordering.Relaxed) {
+                match (try credit_rx.recv()) {
+                    .Ok(tok) => {
+                        if stop.load(std.sync.Ordering.Relaxed) {
+                            let _ = tok
+                        } else {
+                            let job = CanonStripeJob {
+                                seq: 0,
+                                start: 0,
+                                end: 0,
+                                last: stripe_count == 1u64,
+                                ok: false,
+                                payload: tok,
+                            }
+                            match job_sink.send(job) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        .Ok(fd) => {
+            let seq: u64 = 0
+            let running = true
+            while running && seq < stripe_count {
+                if stop.load(std.sync.Ordering.Relaxed) {
+                    running = false
+                } else {
+                    match (try credit_rx.recv()) {
+                        .Err(_) => {
+                            running = false
+                        }
+                        .Ok(tok) => {
+                            if stop.load(std.sync.Ordering.Relaxed) {
+                                let _ = tok
+                                running = false
+                            } else {
+                                let payload = tok
+                                if payload.cap() > limit {
+                                    payload = std.bytes.Bytes.with_capacity(pre)
+                                } else {
+                                    payload.clear()
+                                }
+                                let (start, end) = std.sync.Shared.with(bounds_sh) { b =>
+                                    (b[seq], b[seq + 1u64])
+                                }
+                                let last = seq + 1u64 == stripe_count
+                                let slen = end - start
+                                let ok = stripe_read_full(
+                                    fd, start, slen, mut payload
+                                )
+                                if stop.load(std.sync.Ordering.Relaxed) {
+                                    let _ = payload
+                                    running = false
+                                } else {
+                                    let job = CanonStripeJob {
+                                        seq: seq,
+                                        start: start,
+                                        end: end,
+                                        last: last,
+                                        ok: ok,
+                                        payload: payload,
+                                    }
+                                    let sent = match job_sink.send(job) {
+                                        .Ok(_) => true,
+                                        .Err(_) => false,
+                                    }
+                                    if !ok || !sent {
+                                        running = false
+                                    } else {
+                                        seq += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    std.sync.Sink.close(job_sink)
+    std.sync.Sink.release(move job_sink)
+    std.sync.Receiver.release(move credit_rx)
+    std.sync.Shared.release(move bounds_sh)
+}
+
+priv fn canon_stripe_compute_worker(
+    move job_rx: std.sync.Receiver<CanonStripeJob>,
+    move result_sink: std.sync.Sink<CanonStripeResult>,
+    stop: std.sync.Atomic<bool>,
+) {
+    let validator = bj.cli.input.CanonValidator.new()
+    let running = true
+    while running {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            running = false
+        } else {
+            match (try job_rx.recv()) {
+                .Err(_) => {
+                    running = false
+                }
+                .Ok(job) => {
+                    let CanonStripeJob {
+                        seq,
+                        start,
+                        end,
+                        last,
+                        ok,
+                        payload,
+                    } = move job
+                    let _ = start
+                    let _ = end
+                    if stop.load(std.sync.Ordering.Relaxed) {
+                        let _ = payload
+                        running = false
+                    } else if !ok {
+                        let bad = CanonStripeResult {
+                            seq: seq,
+                            clean: false,
+                            needs_newline: false,
+                            docs: 0,
+                            nl_count: 0,
+                            payload: payload,
+                        }
+                        match result_sink.send(bad) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                        running = false
+                    } else {
+                        let nls = std.bytes.count_byte(payload.view_of(), '\n')
+                        validator.reset()
+                        let feed_ok = validator.feed(payload.view_of())
+                        let check = if feed_ok {
+                            validator.finish(last)
+                        } else {
+                            bj.cli.input.CanonicalCheck {
+                                status: bj.cli.input.CANON_REJECT,
+                                needs_final_newline: false,
+                            }
+                        }
+                        let clean = feed_ok
+                            && check.status == bj.cli.input.CANON_OK
+                        let needs_nl = clean && check.needs_final_newline
+                        let docs = if clean {
+                            if last && payload.len() > 0u64
+                                && payload.view_of()[payload.len() - 1u64] != '\n' {
+                                nls + 1u64
+                            } else {
+                                nls
+                            }
+                        } else {
+                            0u64
+                        }
+                        let res = CanonStripeResult {
+                            seq: seq,
+                            clean: clean,
+                            needs_newline: needs_nl,
+                            docs: docs,
+                            nl_count: nls,
+                            payload: payload,
+                        }
+                        let sent = match result_sink.send(res) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        if !sent || !clean {
+                            running = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.sync.Receiver.release(move job_rx)
+    std.sync.Sink.release(move result_sink)
+}
+
+priv fn canon_stripe_worker(
+    path: str,
+    move credit_rx: std.sync.Receiver<std.bytes.Bytes>,
+    move result_sink: std.sync.Sink<CanonStripeResult>,
+    move bounds_sh: std.sync.Shared<Vec<u64>>,
+    next_idx: std.sync.Atomic<u64>,
+    stop: std.sync.Atomic<bool>,
+    stripe_cfg: StripeConfig,
+    stripe_count: u64,
+) needs { std.sys.Fs } {
+    let validator = bj.cli.input.CanonValidator.new()
+    let pre = stripe_payload_prealloc(stripe_cfg)
+    let limit = stripe_payload_limit(stripe_cfg)
+    match (try std.sys.Fs.open(path, .Read)) {
+        .Err(_) => {
+            match (try credit_rx.recv()) {
+                .Ok(tok) => {
+                    if stop.load(std.sync.Ordering.Relaxed) {
+                        let _ = tok
+                    } else {
+                        let idx = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                        if idx < stripe_count {
+                            let bad = CanonStripeResult {
+                                seq: idx,
+                                clean: false,
+                                needs_newline: false,
+                                docs: 0,
+                                nl_count: 0,
+                                payload: tok,
+                            }
+                            match result_sink.send(bad) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        } else {
+                            let _ = tok
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Ok(fd) => {
+            let running = true
+            while running {
+                if stop.load(std.sync.Ordering.Relaxed) {
+                    running = false
+                } else {
+                    match (try credit_rx.recv()) {
+                        .Ok(tok) => {
+                            if stop.load(std.sync.Ordering.Relaxed) {
+                                let _ = tok
+                                running = false
+                            } else {
+                                let idx = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                if idx >= stripe_count {
+                                    let _ = tok
+                                    running = false
+                                } else {
+                                    let payload = tok
+                                    if payload.cap() > limit {
+                                        payload = std.bytes.Bytes.with_capacity(pre)
+                                    } else {
+                                        payload.clear()
+                                    }
+                                    let start = std.sync.Shared.with(bounds_sh) { b =>
+                                        b[idx]
+                                    }
+                                    let end = std.sync.Shared.with(bounds_sh) { b =>
+                                        b[idx + 1u64]
+                                    }
+                                    let slen = end - start
+                                    if !stripe_read_full(fd, start, slen, mut payload) {
+                                        let bad = CanonStripeResult {
+                                            seq: idx,
+                                            clean: false,
+                                            needs_newline: false,
+                                            docs: 0,
+                                            nl_count: 0,
+                                            payload: payload,
+                                        }
+                                        match result_sink.send(bad) {
+                                            .Ok(_) => {}
+                                            .Err(_) => {}
+                                        }
+                                        running = false
+                                    } else {
+                                        let nls = std.bytes.count_byte(
+                                            payload.view_of(), '\n'
+                                        )
+                                        let last = idx + 1u64 == stripe_count
+                                        validator.reset()
+                                        let feed_ok = validator.feed(payload.view_of())
+                                        let check = if feed_ok {
+                                            validator.finish(last)
+                                        } else {
+                                            bj.cli.input.CanonicalCheck {
+                                                status: bj.cli.input.CANON_REJECT,
+                                                needs_final_newline: false,
+                                            }
+                                        }
+                                        let clean = feed_ok
+                                            && check.status == bj.cli.input.CANON_OK
+                                        let needs_nl = clean
+                                            && check.needs_final_newline
+                                        let docs = if clean {
+                                            if last && payload.len() > 0u64
+                                                && payload.view_of()[payload.len() - 1u64] != '\n' {
+                                                nls + 1u64
+                                            } else {
+                                                nls
+                                            }
+                                        } else {
+                                            0u64
+                                        }
+                                        let res = CanonStripeResult {
+                                            seq: idx,
+                                            clean: clean,
+                                            needs_newline: needs_nl,
+                                            docs: docs,
+                                            nl_count: nls,
+                                            payload: payload,
+                                        }
+                                        let sent = match result_sink.send(res) {
+                                            .Ok(_) => true,
+                                            .Err(_) => false,
+                                        }
+                                        if !sent || !clean {
+                                            running = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            running = false
+                        }
+                    }
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    std.sync.Shared.release(move bounds_sh)
+    std.sync.Receiver.release(move credit_rx)
+    std.sync.Sink.release(move result_sink)
+}
+
