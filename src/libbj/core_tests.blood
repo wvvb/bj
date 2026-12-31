@@ -838,3 +838,38 @@ test "libbj session null input, buffers, and huge stream" {
         std.sys.Host,
     } {
         // Null input session is done immediately after new.
+        let p = ct_compile_prog(".")
+        let sn = session_new(p, ct_opts(FLAG_NULL_INPUT | FLAG_COMPACT))
+        assert sn.status == STATUS_OK
+        let s = sn.session
+        assert session_done(s)
+        assert ct_text(ct_pull_out_all(s)) == "null\n"
+        let ni = ct_zero_info()
+        assert session_info(s, mut ni) == STATUS_OK
+        assert ni.out_len == 5 && ni.err_len == 0 && ni.exit_code == 0
+        assert session_feed(s, std.bytes.of_str("1\n").view_of(), false) == STATUS_INVALID_ARGUMENT
+        assert session_free(s) == STATUS_OK
+
+        // Small output buffer, zero-length buffer, and cumulative info totals.
+        let pj = ct_compile_prog(".")
+        let sj = ct_session_new(pj, FLAG_COMPACT)
+        assert session_feed(sj, std.bytes.of_str("12345\n").view_of(), true) == STATUS_OK
+        assert session_done(sj)
+        let z = std.bytes.Bytes.new()
+        assert session_pull_out(sj, mut z.slice_mut(0, 0)) == 0
+        let acc = std.bytes.Bytes.new()
+        let b2: [u8; 2] = [0; 2]
+        let running = true
+        while running {
+            let n = session_pull_out(sj, mut b2)
+            assert n >= 0
+            if n == 0 {
+                running = false
+            } else {
+                let nn = n.to_u64()
+                let j: u64 = 0
+                while j < nn {
+                    acc.push_byte(b2[j])
+                    j += 1
+                }
+            }
