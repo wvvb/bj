@@ -1528,3 +1528,40 @@ pub fn session_pull_out(session: u64, mut buf: [u8]) -> i64 needs {
                 .Budget => {
                     last_need_more = false
                 }
+            },
+        }
+    }
+    copied.to_i64()
+}
+
+pub fn session_info(session: u64, mut info: bj_eval_info) -> i32 {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return STATUS_INVALID_HANDLE,
+        .Busy => return STATUS_BUSY,
+    }
+    let live = program_live(program)
+    if live != STATUS_OK {
+        return live
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Busy => STATUS_BUSY,
+        .Claimed { value } => {
+            let s = value
+            let got = engine_info(s.engine)
+            info.out_len = got.out_len
+            info.err_len = got.err_len
+            info.exit_code = got.exit_code
+            info.halted = got.halted
+            info.had_runtime_error = got.had_runtime_error
+            info.had_parse_error = got.had_parse_error
+            info.had_output_error = got.had_output_error
+            info.reserved = got.reserved
+            std.hot.box_put<Session>(session, move s)
+            STATUS_OK
+        }
+    }
+}
+
+pub fn session_status(session: u64) -> i32 {
