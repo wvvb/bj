@@ -1,0 +1,139 @@
+namespace bj.jq.vops
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+/// Iterative `jv_getpath`.
+pub fn jv_getpath(
+    mut h: bj.value.Heap,
+    root0: bj.value.Val,
+    path: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(path) != .Array {
+        return .Err("Path must be specified as an array")
+    }
+    let n = bj.value.array_len(h, path) ?? 0
+    if n > MAX_PATH_DEPTH {
+        return .Err("Path too deep")
+    }
+    let cur = root0
+    let i: u64 = 0
+    while i < n {
+        let k = bj.value.array_get(h, path, i) ?? bj.value.Val.Null
+        match jv_get(mut h, cur, k) {
+            .Ok(v) => {
+                cur = v
+            }
+            .Err(e) => return .Err(e),
+        }
+        i += 1
+    }
+    .Ok(cur)
+}
+
+@derive(Copy)
+priv struct SetPathFrame {
+    root: bj.value.Val,
+    key: bj.value.Val,
+}
+
+/// Iterative `jv_setpath` (avoids Bison/Blood recursion at the 10000 path
+/// depth bound). Mirrors jq's error ordering for non-slice keys without
+/// pre-copying every parent: a top-down pass calls `jv_get` and checks the
+/// conditions under which `jv_set(parent, key, null)` would fail, then a
+/// bottom-up pass applies each `jv_set` once to the original parent. Object
+/// slice keys skip the top-down set validation and get their `jv_set` checks
+/// (including `Cannot update string slices`) in the bottom-up pass, matching
+/// the old pre-set loop.
+pub fn jv_setpath(
+    mut h: bj.value.Heap,
+    root0: bj.value.Val,
+    path: bj.value.Val,
+    value: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(path) != .Array {
+        return .Err("Path must be specified as an array")
+    }
+    let n = bj.value.array_len(h, path) ?? 0
+    if n > MAX_PATH_DEPTH {
+        return .Err("Path too deep")
+    }
+    if n == 0 {
+        return .Ok(value)
+    }
+    let frames = Vec.with_capacity<SetPathFrame>(n)
+    let cur_root = root0
+    let i: u64 = 0
+    while i < n {
+        let key = bj.value.array_get(h, path, i) ?? bj.value.Val.Null
+        let sub = match jv_get(mut h, cur_root, key) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let kk = bj.value.kind(key)
+        if kk != .Object {
+            let rk = bj.value.kind(cur_root)
+            if kk == .String {
+                if rk == .Object {
+                    if bj.value.object_get(h, cur_root, key).is_none() {
+                        let olen = bj.value.object_len(h, cur_root) ?? 0
+                        if olen > MAX_ARRAY_INDEX_I.to_u64() {
+                            return .Err("Object too big")
+                        }
+                    }
+                } else if rk != .Null {
+                    let kname = bj.value.type_name(key)
+                    let tname = bj.value.type_name(cur_root)
+                    return .Err("Cannot update field at ${kname} index of ${tname}")
+                }
+            } else if kk == .Number {
+                if rk == .Array || rk == .Null {
+                    if bj.value.num_is_nan(h, key) {
+                        return .Err("Cannot set array element at NaN index")
+                    }
+                    let idx = clamp_i32(num_value(h, key))
+                    let len: i64 = if rk == .Array {
+                        (bj.value.array_len(h, cur_root) ?? 0).to_i64()
+                    } else {
+                        0
+                    }
+                    let eff = if idx < 0 { idx + len } else { idx }
+                    if eff < 0 {
+                        return .Err("Out of bounds negative array index")
+                    }
+                    let off: i64 = if rk == .Array {
+                        bj.value.array_offset(h, cur_root).to_i64()
+                    } else {
+                        0
+                    }
+                    if eff > MAX_ARRAY_INDEX_I - off {
+                        return .Err("Array index too large")
+                    }
+                } else {
+                    let kname = bj.value.type_name(key)
+                    let tname = bj.value.type_name(cur_root)
+                    return .Err("Cannot update field at ${kname} index of ${tname}")
+                }
+            } else {
+                let kname = bj.value.type_name(key)
+                let tname = bj.value.type_name(cur_root)
+                return .Err("Cannot update field at ${kname} index of ${tname}")
+            }
+        }
+        frames.push(SetPathFrame { root: cur_root, key })
+        cur_root = sub
+        i += 1
+    }
+    let result = value
+    let fi = frames.len()
+    while fi > 0 {
+        fi -= 1
+        let fr = frames.get_cloned(fi) ?? SetPathFrame { root: bj.value.Val.Null, key: bj.value.Val.Null }
+        result = match jv_set(mut h, fr.root, fr.key, result) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(result)
+}
