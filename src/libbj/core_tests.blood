@@ -803,3 +803,38 @@ test "libbj session errors, info, exit codes, halt and side effects" {
         let di = ct_zero_info()
         assert session_info(sde, mut di) == STATUS_OK
         assert di.out_len == 2 && di.err_len == 13
+        assert session_feed(sde, b"", true) == STATUS_OK
+        assert session_done(sde)
+        assert session_free(sde) == STATUS_OK
+
+        // No-output program must not spin in pull_out.
+        let pempty = ct_compile_prog("empty")
+        let se = ct_session_new(pempty, FLAG_COMPACT)
+        assert session_feed(se, std.bytes.of_str("1\n").view_of(), false) == STATUS_OK
+        assert session_pull_out(se, mut b2) == 0
+        assert !session_done(se)
+        assert session_feed(se, b"", true) == STATUS_OK
+        assert session_done(se)
+        assert session_pull_out(se, mut b2) == 0
+        let ei = ct_zero_info()
+        assert session_info(se, mut ei) == STATUS_OK
+        assert ei.out_len == 0 && ei.exit_code == 0
+        assert session_free(se) == STATUS_OK
+
+        assert free_program(pe) == STATUS_OK
+        assert free_program(pp) == STATUS_OK
+        assert free_program(pd) == STATUS_OK
+        assert free_program(ph) == STATUS_OK
+        assert free_program(pdbg) == STATUS_OK
+        assert free_program(pempty) == STATUS_OK
+    }
+}
+
+test "libbj session null input, buffers, and huge stream" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        // Null input session is done immediately after new.
