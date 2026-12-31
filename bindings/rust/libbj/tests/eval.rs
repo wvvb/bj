@@ -67,3 +67,26 @@ fn output_formatting_options() {
     let out = dot
         .eval(b"{\"a\":1}", &EvalOptions::default().indent(0))
         .unwrap();
+    assert_eq!(out.stdout, b"{\n\"a\": 1\n}\n");
+    // Values above 7 are clamped to 7.
+    let out = dot
+        .eval(b"{\"a\":1}", &EvalOptions::default().indent(9))
+        .unwrap();
+    assert_eq!(out.stdout, b"{\n       \"a\": 1\n}\n");
+
+    // tab
+    let out = dot
+        .eval(b"{\"a\":1}", &EvalOptions::default().tab())
+        .unwrap();
+    assert_eq!(out.stdout, b"{\n\t\"a\": 1\n}\n");
+
+    // compact wins over tab and indent, in either builder order.
+    let out = dot
+        .eval(b"{\"a\":1}", &EvalOptions::default().tab().compact())
+        .unwrap();
+    assert_eq!(out.stdout, b"{\"a\":1}\n");
+    let out = dot
+        .eval(b"{\"a\":1}", &EvalOptions::default().compact().tab())
+        .unwrap();
+    assert_eq!(out.stdout, b"{\"a\":1}\n");
+    let out = dot
