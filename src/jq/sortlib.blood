@@ -391,6 +391,67 @@ priv fn cmp_running(_frames: u64, _have: bool) -> bool {
 /// Iterative jq total-order comparator matching `bj.value.cmp` (including
 /// depth accounting for array elements and object keys/values) with reusable
 /// scratch buffers instead of per-comparison Vec allocations.
+priv fn generic_cmp(
+    h: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+    mut scratch: CmpScratch,
+) -> Result<Ordering, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ra = val_rank(a)
+    let rb = val_rank(b)
+    if ra != rb {
+        if ra < rb {
+            return .Ok(.Less)
+        }
+        return .Ok(.Greater)
+    }
+    if ra < 4 {
+        return .Ok(.Equal)
+    }
+    if ra == 4 {
+        return number_order(h, a, b)
+    }
+    if ra == 5 {
+        let ab = bj.value.string_bytes(h, a) ?? b""
+        let bb = bj.value.string_bytes(h, b) ?? b""
+        return .Ok(std.bytes.cmp(ab, bb))
+    }
+    scratch.frames.clear()
+    scratch.list_a.clear()
+    scratch.list_b.clear()
+    let cur_a = a
+    let cur_b = b
+    let cur_d: u64 = 0
+    let have_result = false
+    let result: Ordering = .Equal
+    while cmp_running(scratch.frames.len(), have_result) {
+        if !have_result {
+            if cur_d > MAX_DEPTH {
+                return .Err("Comparison too deep")
+            }
+            let cra = val_rank(cur_a)
+            let crb = val_rank(cur_b)
+            if cra != crb {
+                if cra < crb {
+                    result = .Less
+                } else {
+                    result = .Greater
+                }
+                have_result = true
+            } else if cra < 4 {
+                result = .Equal
+                have_result = true
+            } else if cra == 4 {
+                match number_order(h, cur_a, cur_b) {
+                    .Ok(o) => {
+                        result = o
+                        have_result = true
+                    }
+                    .Err(e) => return .Err(e),
+                }
+            } else if cra == 5 {
+                let ab = bj.value.string_bytes(h, cur_a) ?? b""
+                let bb = bj.value.string_bytes(h, cur_b) ?? b""
     input: bj.value.Val,
     keys: bj.value.Val,
 ) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
