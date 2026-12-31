@@ -2301,3 +2301,31 @@ test "input resume_file long lines and >4091 byte chunk positions" {
         // Long-line suffix positions after resume cannot be observed from the
         // prefix here; add an error-position parity check at a long line.
         let badlong = long.clone()
+        badlong.push("{\n \"x\": }\n")
+        it_write_text("/resume_badlong.json", badlong)?
+        let sf2 = InputState.new(it_json_config(), ["/resume_badlong.json"])
+        let m1 = ""
+        let r1 = true
+        while r1 {
+            match sf2.next(mut h) {
+                .Value(_) => {}
+                .ParseError(m) => {
+                    m1 = m
+                    r1 = false
+                }
+                .Eof => r1 = false,
+                .IgnoredParseError(_) => {}
+            }
+        }
+        sf2.close()
+        let sr2 = InputState.new(it_json_config(), ["/resume_badlong.json"])
+        sr2.resume_file(long.len(), 2, 0, 1)
+        let m2 = ""
+        match sr2.next(mut h) {
+            .ParseError(m) => m2 = m,
+            _ => assert false,
+        }
+        assert m2 == m1
+        sr2.close()
+    }
+}
