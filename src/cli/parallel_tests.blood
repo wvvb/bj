@@ -1531,3 +1531,23 @@ test "parallel projection plans, fallback categories and parser reuse" {
         while gi < 5000u64 {
             geo.push_byte(' ')
             gi += 1
+        }
+        geo.push_bytes(b"{\"a\":\"x\"}\n{\"a\":{\"b\":2}}\n")
+        pt_write_bytes("/proj_geo", std.bytes.Bytes.into_vec(move geo))?
+        pt_compare(["-c", ".a | .b", "/proj_geo"], 4)
+
+        // Parser reuse across batches: fast-path anomaly near the end must
+        // produce the same values/errors as the sequential bulk reader.
+        let pref = std.bytes.Bytes.with_capacity(400000)
+        let pi: u64 = 0
+        while pi < 30000u64 {
+            pref.push_bytes(b"{\"a\":1}\n")
+            pi += 1
+        }
+        pref.push_bytes(b"1\"y\"\n1[2]\n{\"a\":2}\n")
+        pt_write_bytes("/proj_reuse", std.bytes.Bytes.into_vec(move pref))?
+        let rr = pt_compare(["-c", ".a", "/proj_reuse"], 4)
+        assert rr.rc == 0
+        assert rr.err.len() > 0
+    }
+}
