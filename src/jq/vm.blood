@@ -2775,6 +2775,78 @@ priv fn fast_const_num(cp: CompiledProgram, slot: u64) -> Option<f64> {
 @inline(always)
 priv fn fast_field_get(
     heap: bj.value.Heap,
+    container: bj.value.Val,
+    key: [u8],
+) -> Option<bj.value.Val> {
+    match container {
+        .Obj(_) => match bj.value.object_get_bytes(heap, container, key) {
+            .Some(v) => .Some(v),
+            .None => .Some(bj.value.Val.Null),
+        },
+        .Null => .Some(bj.value.Val.Null),
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn fast_array_index_get(
+    heap: bj.value.Heap,
+    container: bj.value.Val,
+    x: f64,
+) -> Option<bj.value.Val> {
+    if std.f64.is_nan(x) {
+        return .Some(bj.value.Val.Null)
+    }
+    let idx0: i64 = if x < -2147483648.0 {
+        -2147483648
+    } else if x > 2147483647.0 {
+        2147483647
+    } else {
+        x.to_i64()
+    }
+    let len = (bj.value.array_len(heap, container) ?? 0).to_i64()
+    let idx = if idx0 < 0 { idx0 + len } else { idx0 }
+    if idx < 0 || idx >= len {
+        return .Some(bj.value.Val.Null)
+    }
+    match bj.value.array_get(heap, container, idx.to_u64()) {
+        .Some(v) => .Some(v),
+        .None => .Some(bj.value.Val.Null),
+    }
+}
+
+@inline(always)
+priv fn fast_numeric_index_get(
+    heap: bj.value.Heap,
+    container: bj.value.Val,
+    x: f64,
+) -> Option<bj.value.Val> {
+    match container {
+        .Arr(_) => fast_array_index_get(heap, container, x),
+        .Null => .Some(bj.value.Val.Null),
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn fast_dynamic_get(
+    heap: bj.value.Heap,
+    container: bj.value.Val,
+    key: bj.value.Val,
+) -> Option<bj.value.Val> {
+    match container {
+        .Obj(_) => match key {
+            .Str(_) => match bj.value.object_get(heap, container, key) {
+                .Some(v) => .Some(v),
+                .None => .Some(bj.value.Val.Null),
+            },
+            _ => .None,
+        },
+        .Null => match key {
+            .Str(_) | .Num(_) | .Dec(_) | .Obj(_) => .Some(bj.value.Val.Null),
+            _ => .None,
+        },
+        .Arr(_) => match key {
 // ---------------------------------------------------------------------------
 // Lazy compacting GC (M4-GC-B)
 // ---------------------------------------------------------------------------
