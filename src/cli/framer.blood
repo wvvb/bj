@@ -372,6 +372,8 @@ priv fn check_active_size(mut f: Framer, end_abs: u64) {
 
 /// Lexically completes the active top-level document. The batch boundary is
 /// finalized only after trailing whitespace is absorbed (or at EOF).
+@inline(always)
+@overflow(trap)
 priv fn complete_top_doc(mut f: Framer, doc_end_abs: u64) {
     if doc_end_abs > f.doc_start_abs && doc_end_abs - f.doc_start_abs > f.cfg.max_single_doc_bytes {
         f.single_doc_too_large = true
@@ -382,6 +384,7 @@ priv fn complete_top_doc(mut f: Framer, doc_end_abs: u64) {
 
 /// Newline stats at an absolute boundary inside the currently scanned block
 /// or scalar byte.
+@inline(always)
 priv fn boundary_stats(f: Framer, boundary_abs: u64) -> (u64, u64, bool) {
     let width_u64 = f.scan_width.to_u64()
     if f.scan_width > 0u32 && boundary_abs >= f.scan_abs && boundary_abs <= f.scan_abs + width_u64 {
@@ -410,6 +413,7 @@ priv fn boundary_stats(f: Framer, boundary_abs: u64) -> (u64, u64, bool) {
 /// when it reached `target_batch_bytes`. Completed sub-target batches are
 /// remembered so a streaming caller can flush through a newline boundary when
 /// the producer pauses.
+@inline(always)
 priv fn finalize_boundary(mut f: Framer, boundary_abs: u64, at_newline: bool, mut out: Vec<FrameSpan>) {
     if boundary_abs > f.batch_start_abs
         && boundary_abs - f.batch_start_abs >= f.cfg.target_batch_bytes {
@@ -592,25 +596,32 @@ priv fn process_byte(mut f: Framer, b: u8, abs: u64, mut out: Vec<FrameSpan>) {
     }
 }
 
-/// Processes a 16/32-byte block from precomputed SIMD masks.
+/// Per-block quote/bracket classification shared by the depth fast path and
+/// the full mask scanner so escape, quote parity and outside-string masks are
+/// computed once per SIMD block.
+@derive(Copy)
+priv struct BlockClass {
+    unesc_quotes: u32,
+    inside_after: u32,
+    outside: u32,
+    open_active: u32,
+    close_active: u32,
+    outside_bs: u32,
+    brackets: u32,
+    esc_carry: bool,
+}
+
+@inline(always)
 @overflow(wrap)
-priv fn process_masks(
-    mut f: Framer,
+priv fn classify_block(
     quote_raw: u32,
-    bs_raw: u32,
+    raw_bs: u32,
+    esc: EscResult,
     open_raw: u32,
     close_raw: u32,
-    ws_raw: u32,
-    colon_raw: u32,
-    comma_raw: u32,
-    nl_raw: u32,
-    width: u32,
     width_mask: u32,
-    abs_base: u64,
-    mut out: Vec<FrameSpan>,
-) {
-    let raw_bs = bs_raw & width_mask
-    let esc = escape_mask(raw_bs, f.escape_parity, width)
+    in_string: bool,
+) -> BlockClass {
     let unesc_quotes = (quote_raw & width_mask) & ~esc.escaped
     let pfx = prefix_xor32(unesc_quotes)
     let inside_after: u32 = if f.in_string {
