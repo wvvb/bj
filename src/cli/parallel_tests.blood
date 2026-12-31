@@ -353,3 +353,35 @@ test "parallel exit status, runtime errors, halt and multiline positions" {
         }
         ml.push_str("{\n  \"a\": 1,\n  \"b\": 2\n}\n")
         std.sys.Fs.write("/ml.json", std.bytes.Bytes.into_vec(move ml))?
+        let rml = pt_compare(["-c", ".a", "/ml.json"], 4)
+        assert rml.rc == 0
+        let rmlb = pt_compare(["-c", ".a | .x", "/ml.json"], 4)
+        assert rmlb.rc == 5
+
+        // Halt / halt_error across batches preserve prefix output and exit.
+        let haltdata = std.bytes.Bytes.with_capacity(300000)
+        let h: u64 = 0
+        while h < 9000 {
+            haltdata.push_u64(h)
+            haltdata.push_byte('\n')
+            h += 1
+        }
+        std.sys.Fs.write("/halt.json", std.bytes.Bytes.into_vec(move haltdata))?
+        let rh1 = pt_compare(["-c", "if . == 5000 then halt else . end", "/halt.json"], 4)
+        assert rh1.rc == 0
+        let rh2 = pt_compare(["-c", "if . == 5000 then halt_error(7) else . end", "/halt.json"], 4)
+        assert rh2.rc == 7
+        let rh3 = pt_compare(["-c", "if . == 5000 then halt_error(5) else . end", "/halt.json"], 4)
+        assert rh3.rc == 5
+        let rh4 = pt_compare(["-c", "if . == 5000 then halt_error(\"boom\") else . end", "/halt.json"], 4)
+        assert rh4.rc == 0
+    }
+}
+
+test "parallel long-line runtime line semantics" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Snapshot,
