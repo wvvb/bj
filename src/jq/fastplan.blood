@@ -5083,50 +5083,45 @@ priv fn proj_is_field_chain(plan: FastPlan, expr: u32) -> bool {
 
 priv fn proj_build_field_chain(
     plan: FastPlan,
-    mut s: FastState,
-    mut heap: bj.value.Heap,
+    expr: u32,
     consts: bj.jq.ops.ConstPool,
-    kind: KeyAggKind,
-    key_expr: u32,
-) -> Out needs { bj.ffi.decnumber.DecNumber } {
-    let container = s.input
-    let ck = bj.value.kind(container)
-    if ck != .Array && ck != .Object {
-        return .Err(cannot_iterate_val(mut heap, container))
-    }
-    let len = container_len(heap, container, ck)
-    let keys_ob = bj.value.ArrayBuilder.new()
-    let i: u64 = 0
-    while i < len {
-        let elem = container_value(heap, container, ck, i)
-        let ko = eval_expr(plan, mut s, mut heap, consts, key_expr, elem)
-        match ko {
-            .Fallback => return .Fallback,
-            .Err(x) => return .Err(x),
-            .Zero => return .Fallback,
-            .One(kv) => {
-                // jq's sort_by(f) collects `[f]` per element; keep the same
-                // one-element array key so comparison depth matches exactly.
-                let one = bj.value.ArrayBuilder.new()
-                bj.value.ArrayBuilder.push(mut one, kv)
-                let pair_val = bj.value.array_finish(mut heap, one)
-                bj.value.ArrayBuilder.push(mut keys_ob, pair_val)
-            }
+) -> bj.json.project.ProjectionPlan {
+    // Walk outer -> inner collecting keys, then build root -> leaf.
+    let names = Vec.new<str>()
+    let slots = Vec.new<u64>()
+    let any_opt = false
+    let cur = expr
+    let steps: u64 = 0
+    let walking = true
+    while walking {
+        let e = match plan.exprs.get_cloned(cur.to_u64()) {
+            .Some(x) => x,
+            .None => return bj.json.project.ProjectionPlan.rejected(.UnsupportedExpr),
         }
-        i += 1
+        match e {
+            .Identity => {
+                walking = false
+            }
+            .FieldStr { base, slot, opt } => {
+                if steps >= bj.json.project.PROJ_MAX_SCHEMA_DEPTH {
+                    return bj.json.project.ProjectionPlan.rejected(.TooDeep)
+                }
+                let name = match proj_key_name(consts, slot) {
+                    .Some(x) => x,
+                    .None => return bj.json.project.ProjectionPlan.rejected(.BadKey),
+                }
+                if opt {
+                    any_opt = true
+                }
+                names.push(name)
+                slots.push(slot)
+                cur = base
+                steps += 1
+            }
+            _ => return bj.json.project.ProjectionPlan.rejected(.UnsupportedExpr),
+        }
     }
-    let keys = bj.value.array_finish(mut heap, keys_ob)
-    match kind {
-        .SortBy => match bj.jq.sortlib.sort_by_impl(mut heap, container, keys) {
-            .Ok(v) => .One(v),
-            .Err(msg) => error_from_str(mut heap, msg),
-        },
-        .GroupBy => match bj.jq.sortlib.group_by_impl(mut heap, container, keys) {
-            .Ok(v) => .One(v),
-            .Err(msg) => error_from_str(mut heap, msg),
-        },
-        .UniqueBy => match bj.jq.sortlib.unique_by_impl(mut heap, container, keys) {
-            .Ok(v) => .One(v),
+    if names.len() == 0 {
             .Err(msg) => error_from_str(mut heap, msg),
         },
         .MinBy => match bj.jq.sortlib.min_by_impl(heap, container, keys) {
