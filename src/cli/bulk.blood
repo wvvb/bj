@@ -592,6 +592,34 @@ priv fn stream_seed_at(mut r: BulkReader, p_local: u64) -> (u64, u64, u64) needs
         if part.0 > 0u64 {
             total_nl += part.0
             last_stream = prefix + part.1
+        }
+    }
+    r.ckpt_abs = stream_abs
+    r.ckpt_nl = total_nl
+    r.ckpt_last = last_stream
+    r.ckpt_valid = true
+    let line_start = if last_stream != u64.MAX { last_stream + 1u64 } else { r.bom_len }
+    let col = if stream_abs >= line_start { stream_abs - line_start } else { 0u64 }
+    (1u64 + total_nl, col, stream_abs)
+}
+
+priv fn checkpoint_from_batch(
+    mut r: BulkReader,
+    start_local: u64,
+    consumed: u64,
+    newlines: u64,
+    last_local: u64,
+) {
+    let start_abs = r.buf_stream_abs + start_local
+    if r.ckpt_valid && r.ckpt_abs == start_abs {
+        r.ckpt_nl += newlines
+        if newlines > 0u64 && last_local != u64.MAX {
+            r.ckpt_last = r.buf_stream_abs + last_local
+        }
+        r.ckpt_abs = start_abs + consumed
+    } else {
+        r.ckpt_valid = false
+    }
 }
 
 /// Grows the buffer (appending new file chunks without moving existing bytes)
@@ -606,6 +634,12 @@ priv fn grow_doc_complete(mut r: BulkReader) needs { std.sys.Fs } {
     if r.cur_file_open && r.cur_file_size != u64.MAX
         && r.cur_file_size >= r.cur_file_read_pos
         && r.cur_file_size - r.cur_file_read_pos + r.buf.len() <= 67108864u64 {
+        // Reserve the exact remaining suffix once so capacity lands at the
+        // file size (no quadratic spare-capacity growth and no next-power-of-2
+        // overshoot from Bytes.reserve on a nonempty buffer).
+        let rem = r.cur_file_size - r.cur_file_read_pos
+        if rem > 0u64 {
+            let need_total = r.buf.len() + rem
         let read_done = false
         while !read_done && r.cur_file_open {
             let before = r.buf.len()
