@@ -618,3 +618,40 @@ priv fn process_batch(
     if guard == 1 {
         parser.feed(b" ")
     }
+    parser.feed(payload)
+    parser.finish()
+    let total_fed = payload.len() + guard
+    let lc = LineCache.new()
+    let running = true
+    while running {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            running = false
+        } else {
+            bj.value.Heap.reset_to(mut heap, mark)
+            match parser.next(mut heap) {
+                .Eof => {
+                    running = false
+                }
+                .NeedMore => {
+                    // Parser is finished; treat an unexpected NeedMore as end.
+                    running = false
+                }
+                .Error(e) => {
+                    let adj = adjust_parse_error(move e, batch, guard)
+                    batch_err.push_str("jq: parse error: ")
+                    batch_err.push_str(adj.jq_message())
+                    batch_err.push_byte('\n')
+                    set_ret = true
+                    ret_val = bj.cli.app.JQ_ERROR_UNKNOWN
+                    fatal = true
+                    running = false
+                }
+                .Value(v) => {
+                    let rem = bj.json.Parser.remaining(parser)
+                    let consumed_fed = if total_fed >= rem { total_fed - rem } else { 0 }
+                    let stream_scan = if consumed_fed > guard { consumed_fed - guard } else { 0 }
+                    let p_abs: u64 = if stream_scan > 0 {
+                        batch.start_abs + stream_scan - 1
+                    } else {
+                        batch.start_abs
+                    }
