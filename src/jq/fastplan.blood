@@ -3692,28 +3692,67 @@ priv fn cannot_iterate_val(
     container: bj.value.Val,
 ) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
     let kname = bj.value.type_name(container)
-        .Some(x) => x,
-        .None => return .None,
-    }
-    .Some(PlanKind.ReduceEach {
-        opt: false,
-        init_slot,
-        op: FastBinOp.Plus,
-        elem_expr: 0,
-        defer_binop_err: false,
-    })
+    let d = bj.jq.ops.dump_trunc(heap, container, 30)
+    let msg = "Cannot iterate over ${kname} (${d})"
+    bj.value.string_from_str(mut heap, msg)
 }
 
-priv fn match_root_call_special(
-    p: bj.jq.bytecode.Program,
-    fid: u64,
-    start: u64,
-    ret: u64,
-    mut b: Build,
-) -> Option<PlanKind> {
-    if code_at(p, fid, start) != OP_CALL_JQ {
-        return .None
+priv fn error_from_str(mut heap: bj.value.Heap, msg: str) -> Out {
+    .Err(bj.value.string_from_str(mut heap, msg))
+}
+
+priv fn binop_to_ops(op: FastBinOp) -> bj.jq.ops.BinOp {
+    match op {
+        .Plus => bj.jq.ops.BinOp.Plus,
+        .Minus => bj.jq.ops.BinOp.Minus,
+        .Multiply => bj.jq.ops.BinOp.Multiply,
+        .Divide => bj.jq.ops.BinOp.Divide,
+        .Mod => bj.jq.ops.BinOp.Mod,
+        .Equal => bj.jq.ops.BinOp.Equal,
+        .NotEqual => bj.jq.ops.BinOp.NotEqual,
+        .Less => bj.jq.ops.BinOp.Less,
+        .LessEq => bj.jq.ops.BinOp.LessEq,
+        .Greater => bj.jq.ops.BinOp.Greater,
+        .GreaterEq => bj.jq.ops.BinOp.GreaterEq,
     }
+}
+
+priv fn order_bool(op: FastBinOp, ord: Ordering) -> bj.value.Val {
+    let res = match op {
+        .Less => ord == .Less,
+        .LessEq => ord != .Greater,
+        .Greater => ord == .Greater,
+        .GreaterEq => ord != .Less,
+        _ => false,
+    }
+    bj.value.bool_val(res)
+}
+
+/// Operand-kind fast path for Binary/reduce arithmetic and comparisons. All
+/// native-num and cached-fast-literal cases avoid the generic binop dispatch;
+/// blob literals, containers, strings and nulls fall through to `apply_binop`
+/// unchanged.
+priv fn fast_binary(
+    mut heap: bj.value.Heap,
+    op: FastBinOp,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(a) == .Number && bj.value.kind(b) == .Number {
+        match op {
+            .Plus => match (bj.value.fast_num_f64(heap, a), bj.value.fast_num_f64(heap, b)) {
+                (.Some(x), .Some(y)) => return .Ok(bj.value.num(x + y)),
+                _ => {}
+            },
+            .Minus => match (bj.value.fast_num_f64(heap, a), bj.value.fast_num_f64(heap, b)) {
+                (.Some(x), .Some(y)) => return .Ok(bj.value.num(x - y)),
+                _ => {}
+            },
+            .Multiply => match (bj.value.fast_num_f64(heap, a), bj.value.fast_num_f64(heap, b)) {
+                (.Some(x), .Some(y)) => return .Ok(bj.value.num(x * y)),
+                _ => {}
+            },
+            .Divide => match (bj.value.fast_num_f64(heap, a), bj.value.fast_num_f64(heap, b)) {
     let c1 = match decode_call_at(p, fid, start) {
         .Some(x) => x,
         .None => return .None,
