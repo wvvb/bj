@@ -1893,35 +1893,45 @@ priv fn scan_chain_object_k(
             }
             skip_ws_acc(d, mut i, mut nl, mut last_nl)
             if i >= end {
-            return .Fallback
+                return .NeedMore
+            }
+            if d[i] != ':' {
+                return .Fallback
+            }
         }
         i += 1
-        i = skip_ws(data, i, end)
         if i >= end {
             return .NeedMore
         }
         let vpos = i
+        let c = d[vpos]
+        if c <= 0x20u8 {
+            skip_ws_acc(d, mut vpos, mut nl, mut last_nl)
+            if vpos >= end {
+                return .NeedMore
+            }
+            c = d[vpos]
+        }
         if matched {
-            let c = data[vpos]
             if child < 0 {
                 // Leaf: only scalars are directly emittable; containers bail.
                 if c == '"' {
-                    let sr = scan_json_string(data, vpos, end)
-                    if sr.kind == .NeedMore {
-                        return .NeedMore
-                    }
-                    if sr.kind == .Bad {
+                    let sr = scan_json_string(d, vpos)
+                    if sr >= SCAN_BAD {
+                        if sr == SCAN_NEEDMORE {
+                            return .NeedMore
+                        }
                         return .Fallback
                     }
                     found = true
                     res_kind = .String
                     res_start = vpos
-                    res_end = sr.next
-                    i = sr.next
+                    res_end = sr
+                    i = sr
                 } else if c == 't' {
-                    let lr = scan_literal_token(data, vpos, end, b"true")
-                    if lr.kind == .NeedMore {
-                        return .NeedMore
+                    let lr = scan_true(d, vpos)
+                    if lr >= SCAN_BAD {
+                        if lr == SCAN_NEEDMORE {
                     }
                     if lr.kind == .Bad {
                         return .Fallback
