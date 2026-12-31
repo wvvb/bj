@@ -495,3 +495,44 @@ static void test_compile_config_and_errors(void) {
         EXPECT_OK(p, "null\n", &compact, "5\n");
         CHECK_INT(bj_program_free(p), BJ_OK);
     }
+
+    /* User args named ARGS / JQ_BUILD_CONFIGURATION are injected as expected. */
+    {
+        const char *cfg =
+            "{\"args\":{\"ARGS\":\"ignored\",\"JQ_BUILD_CONFIGURATION\":\"custom\"}}";
+        const char *filter = "[ $ARGS, $JQ_BUILD_CONFIGURATION, $ARGS.named.ARGS ]";
+        bj_program_t p = COMPILE_OK(filter, cfg);
+        bj_eval_options compact = opts_with_flags(BJ_EVAL_COMPACT);
+        EXPECT_OK(p, "null\n", &compact,
+                  "[{\"positional\":[],\"named\":{\"ARGS\":\"ignored\",\"JQ_BUILD_CONFIGURATION\":\"custom\"}},\"custom\",\"ignored\"]\n");
+        CHECK_INT(bj_program_free(p), BJ_OK);
+    }
+
+    /* library_paths, jq_origin and prog_origin are honored. */
+    {
+        char tmpl[] = "/tmp/libbj-test-XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        CHECK(dir != NULL);
+        if (dir) {
+            char modpath[512];
+            snprintf(modpath, sizeof modpath, "%s/m.jq", dir);
+            FILE *f = fopen(modpath, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                const char *src = "def f: 42;\n";
+                CHECK(fwrite(src, 1, strlen(src), f) == strlen(src));
+                CHECK(fclose(f) == 0);
+            }
+            char cfg[768];
+            snprintf(cfg, sizeof cfg,
+                     "{\"library_paths\":[\"%s\"],\"jq_origin\":\"/jq\","
+                     "\"prog_origin\":\"/prog\"}",
+                     dir);
+            bj_program_t p = COMPILE_OK(
+                "import \"m\" as m; [m::f, (get_search_list | length), "
+                "get_prog_origin, get_jq_origin]",
+                cfg);
+            bj_eval_options compact = opts_with_flags(BJ_EVAL_COMPACT);
+            EXPECT_OK(p, "null\n", &compact, "[42,1,\"/prog\",\"/jq\"]\n");
+            CHECK_INT(bj_program_free(p), BJ_OK);
+            (void)unlink(modpath);
