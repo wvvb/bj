@@ -4665,71 +4665,49 @@ pub fn FastState.next(
                                     }
                                 }
                             } else {
-                                .Zero
+                                s.emitted = true
+                                return .Value(bv)
                             }
                         }
                     }
                 }
             }
+            .Done
         }
     }
 }
 
-priv fn eval_map_collect(
-    plan: FastPlan,
+/// Direct Single-plan evaluation driver for callers that dispatch one
+/// document themselves instead of streaming through `FastState.next`. Returns
+/// `.Fallback` for non-Single plans. Uses `state`'s constant cache (and keeps
+/// it) so a caller can pair it with `reset_keep_consts`.
+pub fn FastPlan.eval_single(
+    p: FastPlan,
     mut s: FastState,
     mut heap: bj.value.Heap,
     consts: bj.jq.ops.ConstPool,
-    opt: bool,
-    has_select: bool,
-    pred: u32,
-    body: u32,
-) -> Out needs { bj.ffi.decnumber.DecNumber } {
-    let container = s.input
-    let ck = bj.value.kind(container)
-    let ob = bj.value.ArrayBuilder.new()
-    if ck != .Array && ck != .Object {
-        if opt {
-            return .One(bj.value.array_finish(mut heap, ob))
-        }
-        return .Err(cannot_iterate_val(mut heap, container))
-    }
-    let idx: u64 = 0
-    let looping = true
-    while looping {
-        let len = container_len(heap, container, ck)
-        if idx >= len {
-            looping = false
-        } else {
-            let elem = container_value(heap, container, ck, idx)
-            idx += 1
-            let bout = eval_expr(plan, mut s, mut heap, consts, body, elem)
-            match bout {
-                .Fallback => return .Fallback,
-                .Err(x) => return .Err(x),
-                .Zero => {}
-                .One(bv) => {
-                    if has_select {
-                        let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
-                        match pout {
-                            .Fallback => return .Fallback,
-                            .Err(x) => return .Err(x),
-                            .Zero => {}
-                            .One(pv) => {
-                                if bj.value.is_truthy(pv) {
-                                    bj.value.ArrayBuilder.push(mut ob, bv)
-                                }
-                            }
-                        }
-                    } else {
-                        bj.value.ArrayBuilder.push(mut ob, bv)
-                    }
+    input: bj.value.Val,
+) -> FastNext needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    match p.kind {
+        .Single { expr } => {
+            let out = eval_expr(p, mut s, mut heap, consts, expr, input)
+            match out {
+                .One(v) => {
+                    s.emitted = true
+                    .Value(v)
                 }
+                .Zero => .Done,
+                .Err(e) => .Error(e),
+                .Fallback => .Fallback,
             }
         }
+        _ => .Fallback,
     }
-    .One(bj.value.array_finish(mut heap, ob))
 }
+
+// ---------------------------------------------------------------------------
+// Projection schema extraction (P0 selective-skip / sparse projection)
+// ---------------------------------------------------------------------------
 
 priv fn eval_count_where(
     plan: FastPlan,
