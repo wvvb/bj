@@ -647,6 +647,18 @@ pub fn Heap.reset_to_pin(mut h: Heap) {
         truncate_arena(mut h, h.pin)
         h.small_streak = 0
         return
+    }
+    reset_to_with_policy(mut h, h.pin, default_shrink_policy())
+}
+
+priv fn reset_to_with_policy(mut h: Heap, m: HeapMark, pol: ShrinkPolicy) {
+    let current = Heap.mark(h)
+    let target = clamp_mark(m, h.pin, current)
+    let doc_bytes = Heap.byte_len(h)
+    let cap_bytes = Heap.byte_cap(h)
+    let (shrink, next_streak) = shrink_decision(cap_bytes, doc_bytes, h.small_streak, pol)
+    h.small_streak = next_streak
+    truncate_arena(mut h, target)
     if shrink {
         shrink_arena(mut h, target, pol)
     }
@@ -721,6 +733,7 @@ priv fn rank(v: Val) -> i32 {
 
 /// Creates a string from raw bytes, applying jq's exact UTF-8 sanitization
 /// (invalid sequences become U+FFFD). Embedded NUL bytes are preserved.
+@inline
 pub fn string_from_bytes(mut h: Heap, bytes: [u8]) -> Val {
     let off = h.str_bytes.len()
     if bj.value.utf8.is_valid(bytes) {
@@ -736,6 +749,7 @@ pub fn string_from_bytes(mut h: Heap, bytes: [u8]) -> Val {
 /// Creates a string from bytes the caller has proven are valid UTF-8
 /// (ASCII-only scanner output or sanitizer output). Skips the validation scan;
 /// passing invalid bytes would violate the string arena's UTF-8 invariant.
+@inline(always)
 pub fn string_from_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
     let off = h.str_bytes.len()
     h.str_bytes.push_bytes(bytes)
@@ -745,6 +759,7 @@ pub fn string_from_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
 }
 
 /// Creates a string from a Blood `str` without re-validating UTF-8.
+@inline
 pub fn string_from_str(mut h: Heap, s: str) -> Val {
     let off = h.str_bytes.len()
     h.str_bytes.push_bytes(s)
@@ -753,6 +768,7 @@ pub fn string_from_str(mut h: Heap, s: str) -> Val {
     Val.Str(h.str_meta.len() - 1)
 }
 
+@inline
 priv fn str_bytes_at(h: Heap, idx: u64) -> Option<[u8]> {
     match h.str_meta.get_view(idx) {
         .Some(m) => .Some(h.str_bytes.view_of()[m.off..m.off + m.len]),
@@ -761,6 +777,7 @@ priv fn str_bytes_at(h: Heap, idx: u64) -> Option<[u8]> {
 }
 
 /// Borrowed bytes of a string value (empty slice for non-strings).
+@inline
 pub fn string_bytes(h: Heap, v: Val) -> Option<[u8]> {
     match v {
         .Str(idx) => str_bytes_at(h, idx),
@@ -780,6 +797,7 @@ priv fn str_bytes_or_empty(h: Heap, v: Val) -> [u8] {
     }
 }
 
+@inline
 pub fn string_len(h: Heap, v: Val) -> Option<u64> {
     match string_bytes(h, v) {
         .Some(b) => .Some(b.len()),
@@ -1026,6 +1044,7 @@ pub fn array_new(mut h: Heap) -> Val {
     Val.Arr(node)
 }
 
+@inline(always)
 pub fn array_from_slice(mut h: Heap, vals: [Val]) -> Val {
     let off = h.array_vals.len()
     let len = vals.len()
