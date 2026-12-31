@@ -96,3 +96,28 @@ impl<'a> Session<'a> {
         self.feed_raw(&[], 1)
     }
 
+    fn feed_raw(&mut self, data: &[u8], eof: u8) -> Result<(), Error> {
+        // SAFETY: `self.handle` is a live session handle; the data pointer is
+        // valid for `data.len()` bytes (or null when empty), and the call does
+        // not retain the pointer past return.
+        let status = unsafe { ffi::bj_session_feed(self.handle, slice_ptr(data), data.len(), eof) };
+        if status != libbj_sys::BJ_OK {
+            return Err(Error::from_status(status, "bj_session_feed"));
+        }
+        Ok(())
+    }
+
+    /// Pulls available stdout bytes into `buf`, returning the number copied.
+    ///
+    /// Returns `Ok(0)` when no output is currently available (more input is
+    /// needed or the session is done).
+    pub fn pull_out(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        // SAFETY: `self.handle` is a live session handle; `buf` is valid for
+        // writes for `buf.len()` bytes (or null when empty).
+        let raw = unsafe { ffi::bj_session_pull_out(self.handle, slice_mut_ptr(buf), buf.len()) };
+        pull_result(raw, "bj_session_pull_out")
+    }
+
+    /// Pulls available stderr bytes into `buf`, returning the number copied.
+    pub fn pull_err(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        // SAFETY: `self.handle` is a live session handle; `buf` is valid for
