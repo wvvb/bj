@@ -1,0 +1,350 @@
+namespace bj.cli.bulk
+
+priv fn bulk_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn seg_find(r: BulkReader, p_local: u64) -> i64 {
+    let i: u64 = 0
+    while i < r.segs.len() {
+        let s = r.segs[i]
+        if p_local >= s.buf_off && p_local < s.buf_off + s.len {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn mark_seg_done(mut r: BulkReader) {
+    let i: u64 = 0
+    while i < r.segs.len() {
+        let s = r.segs[i]
+        if s.file_idx == r.cur_file_idx && !s.file_done {
+            r.segs[i] = BulkSeg {
+                buf_off: s.buf_off,
+                len: s.len,
+                file_idx: s.file_idx,
+                file_abs_start: s.file_abs_start,
+                file_done: true,
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn append_seg(mut r: BulkReader, old_len: u64, n: u64, file_abs_start: u64) {
+    let nl = r.segs.len()
+    if nl > 0 {
+        let last = r.segs[nl - 1]
+        if last.file_idx == r.cur_file_idx && !last.file_done
+            && last.buf_off + last.len == old_len {
+            r.segs[nl - 1] = BulkSeg {
+                buf_off: last.buf_off,
+                len: last.len + n,
+                file_idx: last.file_idx,
+                file_abs_start: last.file_abs_start,
+                file_done: false,
+            }
+            return
+        }
+    }
+    r.segs.push(BulkSeg {
+        buf_off: old_len,
+        len: n,
+        file_idx: r.cur_file_idx,
+        file_abs_start: file_abs_start,
+        file_done: false,
+    })
+}
+
+priv fn bulk_read_more(mut r: BulkReader) -> bool needs { std.sys.Fs } {
+    match r.io_err {
+        .Some(_) => return false,
+        .None => {}
+    }
+    let running = true
+    while running {
+        if r.cur_file_open {
+            let before = r.buf.len()
+            let start_abs = r.cur_file_read_pos
+            r.buf.reserve(BULK_READ_SIZE)
+            let fd = std.os.from_raw(r.cur_fd_raw)
+            let res = try std.sys.Fs.read_some_max(fd, mut r.buf, BULK_READ_SIZE)
+            r.cur_fd_raw = std.os.into_raw(move fd)
+            match res {
+                .Ok(n) => {
+                    if n == 0 {
+                        mark_seg_done(mut r)
+                        let fd2 = std.os.from_raw(r.cur_fd_raw)
+                        std.sys.Fs.close_quiet(move fd2)
+                        r.cur_fd_raw = -1
+                        r.cur_file_open = false
+                        r.cur_file_done = true
+                    } else {
+                        append_seg(mut r, before, n, start_abs)
+                        r.cur_file_read_pos = start_abs + n
+                        return true
+                    }
+                }
+                .Err(e) => {
+                    let fd2 = std.os.from_raw(r.cur_fd_raw)
+                    std.sys.Fs.close_quiet(move fd2)
+                    r.cur_fd_raw = -1
+                    r.cur_file_open = false
+                    r.cur_file_done = true
+                    r.io_err = .Some("jq: error: ${bulk_reason_of(e.kind)}")
+                    r.eof_stream = true
+                    return false
+                }
+            }
+        } else {
+            if r.next_file >= r.files.len() {
+                r.eof_stream = true
+                return false
+            }
+            let idx = r.next_file
+            r.next_file += 1
+            let path = r.files[idx].clone()
+            match (try std.sys.Fs.open(path, .Read)) {
+                .Ok(fd) => {
+                    r.cur_fd_raw = std.os.into_raw(move fd)
+                    r.cur_file_open = true
+                    r.cur_file_idx = idx
+                    r.cur_file_read_pos = 0
+                    r.cur_file_done = false
+                    r.cur_file_size = u64.MAX
+                    match (try std.sys.Fs.stat(path)) {
+                        .Ok(st) => {
+                            if st.kind == .File {
+                                r.cur_file_size = st.len
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .Err(e) => {
+                    r.io_err = .Some(
+                        "jq: error: Could not open file ${path}: ${bulk_reason_of(e.kind)}",
+                    )
+                    r.eof_stream = true
+                    return false
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn compact_to(mut r: BulkReader, keep_from: u64) {
+    if keep_from == 0 {
+        return
+    }
+    let old_base = r.buf_stream_abs
+    let new_base = old_base + keep_from
+    // No eager newline scans: the checkpoint stays valid only when every
+    // dropped byte was already counted (Tier 1A batches); otherwise error-time
+    // lookups re-read from the file start.
+    if r.ckpt_valid && r.ckpt_abs < new_base {
+        r.ckpt_valid = false
+    }
+    let newsegs = Vec.with_capacity<BulkSeg>(r.segs.len())
+    let si: u64 = 0
+    while si < r.segs.len() {
+        let s = r.segs[si]
+        let s_end = s.buf_off + s.len
+        if s_end <= keep_from {
+            // whole segment dropped
+        } else if s.buf_off < keep_from {
+            let drop = keep_from - s.buf_off
+            newsegs.push(BulkSeg {
+                buf_off: 0,
+                len: s.len - drop,
+                file_idx: s.file_idx,
+                file_abs_start: s.file_abs_start + drop,
+                file_done: s.file_done,
+            })
+        } else {
+            newsegs.push(BulkSeg {
+                buf_off: s.buf_off - keep_from,
+                len: s.len,
+                file_idx: s.file_idx,
+                file_abs_start: s.file_abs_start,
+                file_done: s.file_done,
+            })
+        }
+        si += 1
+    }
+    r.segs = newsegs
+    r.buf.consume(keep_from)
+    r.buf_stream_abs = new_base
+    if r.pos >= keep_from {
+        r.pos = r.pos - keep_from
+    } else {
+        r.pos = 0
+    }
+}
+
+priv fn ensure_bom(mut r: BulkReader) -> bool needs { std.sys.Fs } {
+    if r.bom_skipped {
+        return true
+    }
+    let running = true
+    while r.buf.len() < r.bom_len && running {
+        match r.io_err {
+            .Some(_) => return false,
+            .None => {}
+        }
+        if r.eof_stream {
+            running = false
+        } else {
+            let got = bulk_read_more(mut r)
+            if !got && r.buf.len() < r.bom_len {
+                match r.io_err {
+                    .Some(_) => return false,
+                    .None => {}
+                }
+                if r.eof_stream {
+                    running = false
+                }
+            }
+        }
+    }
+    if r.buf.len() >= r.bom_len {
+        r.pos = r.bom_len
+        r.bom_skipped = true
+        return true
+    }
+    false
+}
+
+priv fn advance_to_doc(mut r: BulkReader) -> bool needs { std.sys.Fs } {
+    let running = true
+    while running {
+        match r.io_err {
+            .Some(_) => return false,
+            .None => {}
+        }
+        if r.pos < r.buf.len() {
+            let pv = r.buf.view_of()
+            if bulk_is_ws(pv[r.pos]) {
+                r.pos += 1
+            } else {
+                return true
+            }
+        } else {
+            if r.pos > 0 {
+                compact_to(mut r, r.pos)
+                r.pos = 0
+            }
+            if r.eof_stream {
+                return false
+            }
+            let _ = bulk_read_more(mut r)
+        }
+    }
+    false
+}
+
+/// Grows the buffer (appending new file chunks without moving existing bytes)
+/// until the top-level document at buffer index 0 is lexically complete, a
+/// malformed boundary is seen, or the stream ends. Used only when a document
+/// already spans a large buffered prefix so retrying the scanner does not
+/// rescan the prefix on every 256 KiB refill.
+priv fn grow_doc_complete(mut r: BulkReader) needs { std.sys.Fs } {
+    // Small/medium remaining current-file suffix: read the whole file suffix
+    // directly so a single large document is parsed once instead of being
+    // rescanned after each refill (and without an extra lexical pass).
+    if r.cur_file_open && r.cur_file_size != u64.MAX
+        && r.cur_file_size >= r.cur_file_read_pos
+        && r.cur_file_size - r.cur_file_read_pos + r.buf.len() <= 67108864u64 {
+        // Reserve the exact remaining suffix once so capacity lands at the
+        // file size (no quadratic spare-capacity growth and no next-power-of-2
+        // overshoot from Bytes.reserve on a nonempty buffer).
+        let rem = r.cur_file_size - r.cur_file_read_pos
+        if rem > 0u64 {
+            let need_total = r.buf.len() + rem
+            if r.buf.cap() < need_total {
+                let bigger = std.bytes.Bytes.with_capacity(need_total)
+                bigger.push_bytes(r.buf.view_of())
+                r.buf = bigger
+            }
+        }
+        let read_done = false
+        while !read_done && r.cur_file_open {
+            let before = r.buf.len()
+            let start_abs = r.cur_file_read_pos
+            let left = if r.cur_file_size >= start_abs { r.cur_file_size - start_abs } else { 0u64 }
+            let want = if left < BULK_READ_SIZE { left } else { BULK_READ_SIZE }
+            let fd = std.os.from_raw(r.cur_fd_raw)
+            let res = try std.sys.Fs.read_some_max(fd, mut r.buf, want)
+            r.cur_fd_raw = std.os.into_raw(move fd)
+            match res {
+                .Ok(n) => {
+                    if n == 0 {
+                        mark_seg_done(mut r)
+                        let fd2 = std.os.from_raw(r.cur_fd_raw)
+                        std.sys.Fs.close_quiet(move fd2)
+                        r.cur_fd_raw = -1
+                        r.cur_file_open = false
+                        r.cur_file_done = true
+                        read_done = true
+                    } else {
+                        append_seg(mut r, before, n, start_abs)
+                        r.cur_file_read_pos = start_abs + n
+                    }
+                }
+                .Err(e) => {
+                    let fd2 = std.os.from_raw(r.cur_fd_raw)
+                    std.sys.Fs.close_quiet(move fd2)
+                    r.cur_fd_raw = -1
+                    r.cur_file_open = false
+                    r.cur_file_done = true
+                    r.io_err = .Some("jq: error: ${bulk_reason_of(e.kind)}")
+                    r.eof_stream = true
+                    read_done = true
+                }
+            }
+        }
+        return
+    }
+    let fr = bj.cli.framer.Framer.new(bj.cli.framer.FramerConfig {
+        target_batch_bytes: 1u64,
+        max_single_doc_bytes: 4611686018427387904u64,
+    })
+    let spans = Vec.new<bj.cli.framer.FrameSpan>()
+    fr.feed(r.buf.view_of(), 0u64, mut spans)
+    let flags0 = bj.cli.framer.Framer.flags(fr)
+    let running = !(spans.len() > 0u64 || fr.complete_docs() > 0u64
+        || flags0.malformed || flags0.fallback)
+    while running {
+        match r.io_err {
+            .Some(_) => return,
+            .None => {}
+        }
+        if r.eof_stream {
+            return
+        }
+        let before = r.buf.len()
+        let _ = bulk_read_more(mut r)
+        let new_len = r.buf.len()
+        if new_len > before {
+            let view = r.buf.view_of()
+            fr.feed(view[before..new_len], before, mut spans)
+            let fl = bj.cli.framer.Framer.flags(fr)
+            if spans.len() > 0u64 || fr.complete_docs() > 0u64
+                || fl.malformed || fl.fallback {
+                return
+            }
+        } else {
+            match r.io_err {
+                .Some(_) => return,
+                .None => {}
+            }
+            if r.eof_stream {
+                return
+            }
+        }
+    }
+}
+
