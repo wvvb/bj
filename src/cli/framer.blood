@@ -1,4 +1,4 @@
-/// SIMD top-level JSON document framer for future parallel parsing.
+/// SIMD top-level JSON document framer for parallel parsing.
 ///
 /// The framer performs a lexical scan only (no number/literal/grammar
 /// validation) and splits a JSON byte stream into contiguous batches that
@@ -13,6 +13,11 @@
 ///   called: the first span starts at the stream origin, each next span starts
 ///   at the previous span end, and the final span ends at the stream end.
 ///   Empty streams produce no spans.
+/// * After a top-level value completes, trailing JSON whitespace through the
+///   first `\n` is absorbed into the same document span (or until the next
+///   value starts when no newline follows). This makes NDJSON batches end on
+///   the newline after the last document in the batch, so callers can flush
+///   without lookahead.
 /// * A span's `docs` counts lexically completed top-level documents whose
 ///   final byte is at or before `end`. Batches are emitted as soon as the
 ///   bytes since the previous emitted end reach `target_batch_bytes` at a
@@ -47,6 +52,10 @@
 /// * `whitespace_only` is true when no non-whitespace, non-BOM value byte was
 ///   seen (empty stream, whitespace-only, full BOM-only, or a partial BOM at
 ///   EOF).
+/// * `line_stats` exposes inline SIMD newline accounting (`nl_count`,
+///   `last_nl_abs`, `has_nl`) over all bytes fed so far; `flush_ready` is true
+///   when completed documents are waiting for a caller-driven flush (after
+///   their trailing newline was absorbed).
 ///
 /// For parallel execution (PAR-C): for valid streams, parse each span with a
 /// fresh `bj.json.Parser` and concatenate results in span order. If a parser
@@ -58,9 +67,11 @@
 /// Public API (namespace `bj.cli.framer`):
 /// * `FramerConfig { target_batch_bytes, max_single_doc_bytes }`,
 ///   `FramerConfig.new()`.
-/// * `FrameSpan { start, end, docs }`, `FramerFlags`, `FramerResult`.
+/// * `FrameSpan { start, end, docs, nl_count, last_nl_abs, has_nl }`,
+///   `FramerFlags`, `FramerResult`, `LineStats`.
 /// * `Framer.new(opts)`, `Framer.feed(bytes, base_abs, out)`,
-///   `Framer.finish(out) -> FramerFlags`, `Framer.flags() -> FramerFlags`.
+///   `Framer.finish(out) -> FramerFlags`, `Framer.flags() -> FramerFlags`,
+///   `Framer.line_stats(f) -> LineStats`, `Framer.flush_ready(f) -> bool`.
 /// * `scan_all(data, opts) -> FramerResult`.
 namespace bj.cli.framer
 
@@ -91,6 +102,9 @@ pub struct FrameSpan {
     pub start: u64,
     pub end: u64,
     pub docs: u64,
+    pub nl_count: u64 = 0,
+    pub last_nl_abs: u64 = 0,
+    pub has_nl: bool = false,
 }
 
 /// Framer status flags (sticky until reset by a new Framer).
@@ -107,6 +121,15 @@ pub struct FramerFlags {
     pub single_doc_too_large: bool,
     /// No non-whitespace, non-BOM byte was seen (empty/whitespace/BOM only).
     pub whitespace_only: bool,
+}
+
+/// Inline newline statistics over bytes fed through the framer scanner.
+@derive(Copy, Eq, Show)
+pub struct LineStats {
+    pub nl_count: u64,
+    /// Absolute stream offset of the most recent `\n` when `has_nl` is true.
+    pub last_nl_abs: u64,
+    pub has_nl: bool,
 }
 
 /// Result of `scan_all`.
@@ -136,7 +159,23 @@ pub struct Framer {
     in_string: bool,
     escape_parity: bool,
     primitive: bool,
+    after_doc: bool,
     doc_start_abs: u64,
+    nl_count: u64,
+    last_nl_abs: u64,
+    has_nl: bool,
+    batch_nl_start: u64,
+    scan_abs: u64,
+    scan_width: u32,
+    scan_nl_mask: u32,
+    scan_nl_base: u64,
+    scan_prev_last: u64,
+    scan_prev_has: bool,
+    ready_end_abs: u64,
+    ready_nl: u64,
+    ready_last_nl: u64,
+    ready_has_nl: bool,
+    ready_line: bool,
 }
 
 pub fn Framer.new(opts: FramerConfig) -> Framer {
@@ -160,7 +199,23 @@ pub fn Framer.new(opts: FramerConfig) -> Framer {
         in_string: false,
         escape_parity: false,
         primitive: false,
+        after_doc: false,
         doc_start_abs: 0,
+        nl_count: 0,
+        last_nl_abs: 0,
+        has_nl: false,
+        batch_nl_start: 0,
+        scan_abs: 0,
+        scan_width: 0,
+        scan_nl_mask: 0,
+        scan_nl_base: 0,
+        scan_prev_last: 0,
+        scan_prev_has: false,
+        ready_end_abs: 0,
+        ready_nl: 0,
+        ready_last_nl: 0,
+        ready_has_nl: false,
+        ready_line: false,
     }
 }
 
@@ -174,6 +229,7 @@ pub fn Framer.flags(f: Framer) -> FramerFlags {
     }
 }
 
+pub fn Framer.line_stats(f: Framer) -> LineStats {
 @overflow(wrap)
 priv fn prefix_xor32(x: u32) -> u32 {
     let v = x
