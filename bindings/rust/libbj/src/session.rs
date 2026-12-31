@@ -245,3 +245,28 @@ fn pull_result(raw: i64, context: &str) -> Result<usize, Error> {
         });
     }
     let status = if raw >= i64::from(i32::MIN) && raw <= i64::from(i32::MAX) {
+        match (raw as i32).checked_neg() {
+            Some(status) => status,
+            None => libbj_sys::BJ_ERR_INTERNAL,
+        }
+    } else {
+        libbj_sys::BJ_ERR_INTERNAL
+    };
+    Err(Error::from_status(status, context))
+}
+
+fn slice_ptr(bytes: &[u8]) -> *const u8 {
+    if bytes.is_empty() {
+        std::ptr::null()
+    } else {
+        bytes.as_ptr()
+    }
+}
+
+fn slice_mut_ptr(bytes: &mut [u8]) -> *mut u8 {
+    if bytes.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        bytes.as_mut_ptr()
+    }
+}
