@@ -1576,16 +1576,35 @@ priv fn skip_value(data: [u8], start: u64, base_depth: u64) -> SkipScan {
 @overflow(wrap)
 priv fn skip_container(
     data: [u8],
-    while true {
-        if want_value {
-            i = skip_ws(data, i, end)
+    at: u64,
+    base_depth: u64,
+    initial_nl: u64,
+) -> SkipScan {
+    if base_depth >= SKIP_MAX_DEPTH {
+        return SkipScan { kind: .Bad, next: at, nl: initial_nl }
+    }
+    let d = data
+    let end = d.len()
+    let c0 = d[at]
+    let i = at + 1
+    let nl = initial_nl
+    if c0 == '[' {
+        skip_ws_count(d, mut i, mut nl)
+        if i >= end {
+            return SkipScan { kind: .NeedMore, next: end, nl }
+        }
+        if d[i] == ']' {
+            return SkipScan { kind: .Ok, next: i + 1u64, nl }
+        }
+        while true {
             if i >= end {
-                return SkipScan { kind: .NeedMore, next: end }
+                return SkipScan { kind: .NeedMore, next: end, nl }
             }
-            let c = data[i]
+            let c = d[i]
             if c == '{' || c == '[' {
-                if base_depth + sp >= SKIP_MAX_DEPTH {
-                    return SkipScan { kind: .Bad, next: i }
+                let sub = skip_container(d, i, base_depth + 1u64, 0u64)
+                if sub.kind == .NeedMore {
+                    return SkipScan { kind: .NeedMore, next: end, nl: nl + sub.nl }
                 }
                 if sp > 0 {
                     let ps = stack[sp - 1]
