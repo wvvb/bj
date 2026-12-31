@@ -3895,17 +3895,32 @@ priv fn next_engine(
                                     if !is_truthy_val(t) {
                                         pc += off
                                     }
-                            if !is_truthy_val(t) {
-                                pc += off
+                                } else {
+                                    let t = stack_pop(mut st)
+                                    if !is_truthy_val(t) {
+                                        pc += off
+                                    }
+                                    stack_push(mut st, t)
+                                }
+                                Flow.Continue
                             }
                         } else {
-                            let t = stack_pop(mut st)
-                            if !is_truthy_val(t) {
-                                pc += off
+                            let off = code_at(cp.cache, base, flen, pc).to_u64()
+                            pc += 1
+                            if stack_top_physical(st) {
+                                let t = st.data_stack[st.data_stack.len() - 1].val
+                                if !is_truthy_val(t) {
+                                    pc += off
+                                }
+                            } else {
+                                let t = stack_pop(mut st)
+                                if !is_truthy_val(t) {
+                                    pc += off
+                                }
+                                stack_push(mut st, t)
                             }
-                            stack_push(mut st, t)
+                            Flow.Continue
                         }
-                        Flow.Continue
                     }
                     OP_EACH | OP_EACH_OPT => {
                         let opt = raw == OP_EACH_OPT
@@ -4090,7 +4105,26 @@ priv fn next_engine(
                                         let iv0 = st.data_stack[dlen - 1].val
                                         let iv1 = if n >= 2 { st.data_stack[dlen - 2].val } else { bj.value.Val.Null }
                                         let iv2 = if n >= 3 { st.data_stack[dlen - 3].val } else { bj.value.Val.Null }
-                                        match fast_builtin_result(mut heap, id, nargs, iv0, iv1, iv2) {
+                                        let fres: Option<bj.value.Val> = if nargs == 2 && id == .Getpath {
+                                            match bj.jq.vops.jv_getpath(mut heap, iv0, iv1) {
+                                                .Ok(v) => {
+                                                    if st.subexp_nest == 0 && st.path_is_array
+                                                        && bj.value.identical(heap, iv0, st.value_at_path) {
+                                                        path_extend(mut st, heap, iv1, v)
+                                                    }
+                                                    Option.Some(v)
+                                                }
+                                                .Err(_) => Option.None,
+                                            }
+                                        } else if nargs == 3 {
+                                            match fast_binop3_inline(heap, id, iv1, iv2) {
+                                                .Some(v) => Option.Some(v),
+                                                .None => fast_builtin_result(mut heap, id, nargs, iv0, iv1, iv2),
+                                            }
+                                        } else {
+                                            fast_builtin_result(mut heap, id, nargs, iv0, iv1, iv2)
+                                        }
+                                        match fres {
                                             .Some(res) => {
                                                 let base_i = dlen - n
                                                 st.data_stack[base_i].val = res
@@ -4110,6 +4144,9 @@ priv fn next_engine(
                             if done {
                                 Flow.Continue
                             } else {
+                            if gc_on {
+                                gc_ticks = gc_safepoint_boundary(mut st, mut heap, gc_ticks)
+                            }
                             let v0 = stack_pop(mut st)
                             let v1 = if nargs >= 2 { stack_pop(mut st) } else { bj.value.Val.Null }
                             let v2 = if nargs >= 3 { stack_pop(mut st) } else { bj.value.Val.Null }
@@ -4210,7 +4247,7 @@ priv fn next_engine(
                             }
                             frame_pop(mut st)
                         }
-                        let pushed = frame_push(cp, mut st, callee, op_func, arg_pc, nclosures, new_retdata, new_retaddr)
+                        let pushed = frame_push(cp, mut st, callee, base, flen, arg_pc, nclosures, new_retdata, new_retaddr)
                         if !pushed {
                             set_error_msg(mut st, mut heap, "Stack overflow")
                             Flow.Backtrack
@@ -4227,6 +4264,9 @@ priv fn next_engine(
                                 cp.cache.func_len[op_func].to_u64()
                             } else {
                                 0
+                            }
+                            if gc_on {
+                                gc_ticks = gc_safepoint_boundary(mut st, mut heap, gc_ticks)
                             }
                             Flow.Continue
                         }
@@ -4253,7 +4293,7 @@ priv fn next_engine(
                                 } else {
                                     0
                                 }
-                                Flow.Continue
+                                    Flow.Continue
                             } else {
                                 let sp_data = st.data_top
                                 let sp_frame = st.curr_frame
@@ -4296,7 +4336,7 @@ priv fn next_engine(
                 return .Halted
             }
             .Backtrack => {
-                let np = stack_restore(mut st)
+                let np = fast_restore_fork(mut st)
                 if np != NONE {
                     pc = np
                     backtracking = true
@@ -4310,6 +4350,9 @@ priv fn next_engine(
                         cp.cache.func_len[op_func].to_u64()
                     } else {
                         0
+                    }
+                    if gc_on {
+                        gc_ticks = gc_safepoint_boundary(mut st, mut heap, gc_ticks)
                     }
                 } else {
                     if gc_on {
@@ -4418,6 +4461,10 @@ pub fn Vm.next(
     std.sys.Fs,
     std.sys.Stdio,
 } {
+    match fast_try_step(vm.compiled, mut vm.state, mut heap) {
+        .Some(n) => return n,
+        .None => {}
+    }
     next_engine(
         vm.compiled,
         mut vm.state,
@@ -4451,6 +4498,10 @@ pub fn exec_next(
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
 } {
+    match fast_try_step(compiled, mut st, mut heap) {
+        .Some(n) => return n,
+        .None => {}
+    }
     next_engine(
         compiled,
         mut st,
