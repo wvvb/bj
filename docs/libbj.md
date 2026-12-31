@@ -59,3 +59,34 @@ Status codes are `int32_t`:
 | `BJ_ERR_INVALID_ARGUMENT` | 1 | Invalid argument, configuration, or filter |
 | `BJ_ERR_INVALID_HANDLE` | 2 | Invalid or stale handle |
 | `BJ_ERR_COMPILE` | 3 | Filter compilation failed |
+| `BJ_ERR_INTERNAL` | 4 | Internal library failure |
+| `BJ_ERR_BUFFER_TOO_SMALL` | 5 | Caller buffer too small; sizes are in `bj_eval_info` |
+| `BJ_ERR_BUSY` | 6 | Session is already in use by another call/thread |
+
+A Blood trap is a bug path, not normal error handling. If one occurs, exports
+return `0` and the trap details are available from `blood_last_trap_code()`
+and `blood_last_trap_msg()` (check on the calling thread immediately; `0`
+means no trap).
+
+## Evaluation options
+
+`bj_eval_options` is 16 bytes. Call `bj_eval_options_init(&opts)` before use
+(it returns `BJ_OK` and sets `struct_size = 16`, flags `0`, indent `2`, and
+reserved `0`). Fields:
+
+- `struct_size` — `16`.
+- `flags` — bitmask below.
+- `indent` — pretty-print spaces indent; default `2`, valid range `0..7`
+  unless compact or tab output is selected.
+- `reserved` — reserved; leave to `bj_eval_options_init`.
+
+`bj_program_eval` and `bj_session_new` reject an options struct whose
+`struct_size` is not `16`, that contains unknown flag bits, or whose `indent`
+is outside `0..7` when neither `BJ_EVAL_COMPACT` nor `BJ_EVAL_TAB` is set.
+They return `BJ_ERR_INVALID_ARGUMENT` and put `libbj: invalid options\n` in the
+stderr bytes.
+
+| Flag | Value | jq equivalent |
+|---|---:|---|
+| `BJ_EVAL_COMPACT` | 1 | `-c` |
+| `BJ_EVAL_TAB` | 2 | `--tab` |
