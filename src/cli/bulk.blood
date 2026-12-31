@@ -133,3 +133,71 @@ pub fn BulkReader.new(
             ascii_only: cfg.print.ascii_only,
             join_output: cfg.join_output,
             raw_output0: cfg.raw_output0,
+            color: false,
+        },
+        no_lf: cfg.join_output || cfg.raw_output0,
+        raw_output0: cfg.raw_output0,
+        buf: std.bytes.Bytes.with_capacity(BULK_READ_SIZE),
+        buf_stream_abs: 0,
+        pos: 0,
+        segs: Vec.with_capacity<BulkSeg>(4),
+        next_file: 0,
+        cur_file_open: false,
+        cur_fd_raw: -1,
+        cur_file_idx: 0,
+        cur_file_read_pos: 0,
+        cur_file_size: 0,
+        cur_file_done: false,
+        cur_file_nl: 0,
+        cur_file_line_start: 0,
+        eof_stream: false,
+        bom_len: bom_len,
+        bom_skipped: bom_len == 0,
+        stream_nl_discarded: 0,
+        stream_line_start_discarded: bom_len,
+        io_err: .None,
+        parser: bj.json.Parser.new(),
+        lc_seg: u64.MAX,
+        lc_local_pos: 0,
+        lc_nl: 0,
+        lc_last_nl_local: u64.MAX,
+        gs_local_pos: 0,
+        gs_nl: 0,
+        gs_last_nl_local: u64.MAX,
+    }
+}
+
+pub fn BulkReader.close(mut r: BulkReader) needs { std.sys.Fs } {
+    if r.cur_file_open {
+        let fd = std.os.from_raw(r.cur_fd_raw)
+        std.sys.Fs.close_quiet(move fd)
+        r.cur_fd_raw = -1
+        r.cur_file_open = false
+    }
+}
+
+priv fn bulk_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn seg_find(r: BulkReader, p_local: u64) -> i64 {
+    let i: u64 = 0
+    while i < r.segs.len() {
+        let s = r.segs[i]
+        if p_local >= s.buf_off && p_local < s.buf_off + s.len {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn mark_seg_done(mut r: BulkReader) {
+    let i: u64 = 0
+    while i < r.segs.len() {
+        let s = r.segs[i]
+        if s.file_idx == r.cur_file_idx && !s.file_done {
+            r.segs[i] = BulkSeg {
+                buf_off: s.buf_off,
+                len: s.len,
+                file_idx: s.file_idx,
