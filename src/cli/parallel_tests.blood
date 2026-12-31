@@ -2442,3 +2442,43 @@ test "parallel canonical stripe valid, strict rejects and app parity" {
         // Clean canonical stream spanning many stripes, with trailing newline.
         let canon = pt_canon_lines(120, "")
         pt_write("/cs_ok.json", canon)?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        match run_canonical_identity_stream_with_config("/cs_ok.json", 4, cfg) {
+            .Done(rc) => assert rc == 0,
+            _ => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == canon
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        // Missing trailing newline on final document: output gets one newline.
+        let canon_nonl = pt_canon_lines(120, "{\"a\":999}")
+        pt_write("/cs_nonl.json", canon_nonl)?
+        std.sys.Stdio.Capture.clear_stdout()
+        match run_canonical_identity_stream_with_config("/cs_nonl.json", 4, cfg) {
+            .Done(rc) => assert rc == 0,
+            _ => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == pt_canon_lines(120, "{\"a\":999}\n")
+
+        // Invalid in the first stripe -> Fallback with no output.
+        let bad_first = " {\"a\":1}\n{\"a\":2}\n"
+        pt_write("/cs_bad0.json", bad_first)?
+        std.sys.Stdio.Capture.clear_stdout()
+        match run_canonical_identity_stream_with_config("/cs_bad0.json", 4, cfg) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+
+        // Strict rejects placed after a clean canonical prefix; all should
+        // emit exactly the clean prefix values then FallbackAfter(k).
+        let rejects: [str; 8] = [
+            " {\"a\":1}\n",
+            "{\"a\": 1}\n",
+            "\"a\\u0041\"\n",
+            "{\"a\":1,\"a\":2}\n",
+            "1e2\n",
+            "01\n",
+            "\n",
+            "\"\\u00e9\"\n",
