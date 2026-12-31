@@ -3356,48 +3356,63 @@ priv fn match_root_call_special(
             .None => return .None,
         }
         if c2.next == ret && c1.nargs == 1 && c2.nargs == 0 {
-        let cur = start + 1
-        let mut_depth: u64 = 1
-        let e_pc: u64 = 0
-        let found = false
-        let clen = code_len(p, fid)
-        while cur < end && cur < clen {
-            let raw = code_at(p, fid, cur)
-            if raw == OP_SUBEXP_BEGIN {
-                mut_depth += 1
-            } else if raw == OP_SUBEXP_END {
-                mut_depth -= 1
-                if mut_depth == 0 {
-                    e_pc = cur
-                    found = true
-                    break
-                }
+            let map_f = match c1.callee {
+                .Func(x) => x,
+                .Param { .. } => return .None,
             }
-            let step = match p.funcs.get_view(fid) {
-                .Some(f) => bj.jq.bytecode.bytecode_operation_length(f.code.view_of(), cur),
-                .None => return .None,
-            }
-            if step == 0 {
+            if !validate_map_func(p, map_f) {
                 return .None
             }
-            cur += step
+            if (c1.arg0_raw & 0x1000) == 0 {
+                return .None
+            }
+            let lam = match c1.arg0 {
+                .Some(.Func(x)) => x,
+                _ => return .None,
+            }
+            let out = match parse_lambda_expr(p, lam, mut b) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if out.optional || out.each_seen {
+                return .None
+            }
+            let add_f = match c2.callee {
+                .Func(x) => x,
+                .Param { .. } => return .None,
+            }
+            let init_slot = match validate_add_wrapper(p, add_f) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            return .Some(PlanKind.ReduceEach {
+                opt: false,
+                init_slot,
+                op: FastBinOp.Plus,
+                elem_expr: out.expr,
+                defer_binop_err: true,
+            })
         }
-        if !found || e_pc + 5 != end {
+        return .None
+    }
+    // Sequence: map(select(pred)) | length
+    if c1.next < ret && code_at(p, fid, c1.next) == OP_CALL_BUILTIN {
+        if c1.next + 3 != ret {
             return .None
         }
-        if code_at(p, fid, e_pc) != OP_SUBEXP_END || code_at(p, fid, e_pc + 1) != OP_DUP || code_at(p, fid, e_pc + 2) != OP_CALL_BUILTIN {
-            return .None
-        }
-        let info = match call_builtin_info(p, fid, e_pc + 2) {
+        let info = match call_builtin_info(p, fid, c1.next) {
             .Some(x) => x,
             .None => return .None,
-        };
-        if info.0 != 3 {
+        }
+        if info.0 != 1 || info.1 != .Length {
             return .None
         }
-        let op = match binop_from_native(info.1) {
-            .Some(x) => x,
-            .None => return .None,
+        if c1.nargs != 1 {
+            return .None
+        }
+        let map_f = match c1.callee {
+            .Func(x) => x,
+            .Param { .. } => return .None,
         }
         let opts = ScanOpts { allow_each: false, x_var: .Some(xvar) }
         let out = match scan_range(p, fid, mut b, start + 1, e_pc, opts) {
