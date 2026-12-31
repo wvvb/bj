@@ -554,9 +554,44 @@ priv fn stream_seed_at(mut r: BulkReader, p_local: u64) -> (u64, u64, u64) needs
                     .None => {}
                 }
             }
+            r.ckpt_abs = stream_abs
+            let line_start = if r.ckpt_last != u64.MAX { r.ckpt_last + 1u64 } else { r.bom_len }
+            let col = if stream_abs >= line_start { stream_abs - line_start } else { 0u64 }
+            return (1u64 + r.ckpt_nl, col, stream_abs)
         }
     }
-    (out_file, out_line)
+    let si_i = seg_for_seed(r, p_local)
+    if si_i < 0 {
+        let line_start = if r.ckpt_last != u64.MAX { r.ckpt_last + 1u64 } else { r.bom_len }
+        let col = if stream_abs >= line_start { stream_abs - line_start } else { 0u64 }
+        return (1u64 + r.ckpt_nl, col, stream_abs)
+    }
+    let seg = r.segs[si_i.to_u64()]
+    let rel = if p_local >= seg.buf_off { p_local - seg.buf_off } else { 0u64 }
+    let p_abs = seg.file_abs_start + rel
+    let fi = seg.file_idx
+    let total_nl: u64 = 0
+    let last_stream: u64 = u64.MAX
+    let prefix: u64 = 0
+    let k: u64 = 0
+    while k < fi && k < r.files.len() {
+        let fsz = match (try std.sys.Fs.stat(r.files[k])) {
+            .Ok(st) => if st.kind == .File { st.len } else { 0u64 },
+            .Err(_) => 0u64,
+        }
+        let part = file_count_nl(r.files[k], 0, fsz)
+        if part.0 > 0u64 {
+            total_nl += part.0
+            last_stream = prefix + part.1
+        }
+        prefix += fsz
+        k += 1
+    }
+    if fi < r.files.len() {
+        let part = file_count_nl(r.files[fi], 0, p_abs)
+        if part.0 > 0u64 {
+            total_nl += part.0
+            last_stream = prefix + part.1
 }
 
 /// Grows the buffer (appending new file chunks without moving existing bytes)
