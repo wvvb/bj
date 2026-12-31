@@ -135,3 +135,38 @@ test "gc vm state roots all fields with identity and pinned prefix" {
         st.err_value = obj
         st.err_wrap = 1
         st.has_exit_code = true
+        st.exit_code = dec
+        st.has_error_message = true
+        st.error_message = s1b
+
+        let ses = Vec.new<SideEffect>()
+        ses.push(SideEffect { kind: 0, value: garbage3 })
+        ses.push(SideEffect { kind: 1, value: obj })
+        ses.push(SideEffect { kind: 2, value: dec })
+        st.side_effects = ses
+        st.side_effect_pos = 1
+
+        let cc = Vec.new<ConstSlot>()
+        cc.push(ConstSlot { ready: true, val: pinned })
+        cc.push(ConstSlot { ready: false, val: bj.value.Val.Null })
+        cc.push(ConstSlot { ready: true, val: grow })
+        cc.push(ConstSlot { ready: true, val: dec })
+        st.const_cache = cc
+        st.fast_input = s1b
+
+        gc_collect_state(mut st, mut h)
+
+        // Pinned prefix/handles unchanged.
+        assert bj.value.Heap.byte_len(h) == pinned_bytes + bj.value.Heap.ephemeral_bytes(h)
+        assert gcv_str(h, pinned) == "pinned-const"
+        assert gcv_dump(h, pinned_obj) == "{\"pk\":9}"
+        assert gcv_str(h, st.const_cache[0].val) == "pinned-const"
+        assert bj.value.identical(h, st.const_cache[0].val, pinned)
+
+        // Live data stack values and sharing identities survive.
+        let d0 = st.data_stack[0].val
+        let d1 = st.data_stack[1].val
+        let d2 = st.data_stack[2].val
+        assert gcv_str(h, d0) == "shared-live"
+        assert gcv_str(h, d2) == "shared-live"
+        assert !bj.value.identical(h, d0, d2)
