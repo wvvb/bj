@@ -5238,43 +5238,58 @@ pub fn FastPlan.projection(
             if freason != .None {
                 return bj.json.project.ProjectionPlan.rejected(freason)
             }
+            st.plan
         }
-        .ReduceEach { opt, init_slot, op, elem_expr, defer_binop_err } => {
-            if s.done {
-                return .Done
+        .MapCollect { opt: _, has_select, pred, body } => {
+            let st = ProjState {
+                plan: bj.json.project.ProjectionPlan.empty(.ArrayElemSparse),
+                reason: .None,
             }
-            let out = eval_reduce_each(plan, mut s, mut heap, consts, opt, init_slot, op, elem_expr, defer_binop_err)
-            s.done = true
-            out_to_next(mut s, mut heap, out)
-        }
-        .KeyedArrayOp { kind, key_expr } => {
-            if s.done {
-                return .Done
+            let root = match proj_add_node(mut st, 0) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
             }
-            let out = eval_keyed(plan, mut s, mut heap, consts, kind, key_expr)
-            s.done = true
-            out_to_next(mut s, mut heap, out)
-        }
-        .EachStream { opt, has_select, pred, body } => {
-            if s.done {
-                return .Done
+            if !proj_complete(plan, mut st, body, .Node(root), consts) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
             }
-            let container = s.input
-            let ck = bj.value.kind(container)
-            if ck != .Array && ck != .Object {
-                s.done = true
-                if opt {
-                    return .Done
+            if has_select {
+                if !proj_complete(plan, mut st, pred, .Full, consts) {
+                    return bj.json.project.ProjectionPlan.rejected(st.reason)
                 }
-                return .Error(cannot_iterate_val(mut heap, container))
             }
-            let looping = true
-            while looping {
-                let len = container_len(heap, container, ck)
-                if s.cursor >= len {
-                    s.done = true
-                    looping = false
-                } else {
+            let freason = proj_finish_array_plan(mut st, root)
+            if freason != .None {
+                return bj.json.project.ProjectionPlan.rejected(freason)
+            }
+            st.plan
+        }
+        .CountWhere { opt: _, pred } => {
+            let st = ProjState {
+                plan: bj.json.project.ProjectionPlan.empty(.ArrayElemSparse),
+                reason: .None,
+            }
+            let root = match proj_add_node(mut st, 0) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            if !proj_complete(plan, mut st, pred, .Node(root), consts) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
+            }
+            let freason = proj_finish_array_plan(mut st, root)
+            if freason != .None {
+                return bj.json.project.ProjectionPlan.rejected(freason)
+            }
+            st.plan
+        }
+        .ReduceEach { opt: _, init_slot: _, op: _, elem_expr, defer_binop_err: _ } => {
+            let st = ProjState {
+                plan: bj.json.project.ProjectionPlan.empty(.ArrayElemSparse),
+                reason: .None,
+            }
+            let root = match proj_add_node(mut st, 0) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
                     let idx = s.cursor
                     s.cursor = idx + 1
                     let elem = container_value(heap, container, ck, idx)
