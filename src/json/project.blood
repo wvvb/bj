@@ -641,19 +641,46 @@ priv fn scan_json_string_escaped(data: [u8], first_stop: u64) -> u64 {
                 return i + 1u64
             }
             if b < 0x20 {
+                return SCAN_BAD
+            }
+            if b == '\\' {
+                backslash = true
+                break
+            }
+            i += 1
+        }
+        if !backslash {
+            return SCAN_NEEDMORE
+        }
+    }
+    SCAN_NEEDMORE
+}
+
 /// Validates a complete JSON string starting at `pos` (which must be `"`).
 /// Raw bytes >= 0x80 are allowed (jq accepts and sanitizes only when
 /// materializing); raw controls < 0x20 are rejected. `\uXXXX` validates hex
-/// and surrogate pairing per jq's `decode_string_token`.
+/// and surrogate pairing per jq's `decode_string_token`. Short values resolve
+/// via the 8-byte SWAR probe; longer values use the u8x16 probe + u8x32 body.
+/// Returns the next offset after the closing quote, or SCAN_NEEDMORE / SCAN_BAD.
+@inline(always)
 @overflow(wrap)
-priv fn scan_json_string(data: [u8], pos: u64, end: u64) -> StrScan {
+priv fn scan_json_string(data: [u8], pos: u64) -> u64 {
+    let end = data.len()
     if pos >= end {
-        return StrScan { kind: .NeedMore, content_start: pos, content_end: pos, next: pos }
+        return SCAN_NEEDMORE
     }
-    if data[pos] != '"' {
-        return StrScan { kind: .Bad, content_start: pos, content_end: pos, next: pos }
+    let d = data
+    if d[pos] != '"' {
+        return SCAN_BAD
     }
-    let content_start = pos + 1
+    let i = pos + 1
+    if i + 8u64 <= end {
+        let w = std.bytes.load_u64_le(d, i)
+        let markers = swar_eq_markers(w, SWAR_QUOTE)
+            | swar_eq_markers(w, SWAR_SLASH)
+            | swar_ctrl_markers(w)
+        if markers != 0u64 {
+            let stop = i + swar_first_byte(markers)
     let i = content_start
     while true {
         let stop = end
