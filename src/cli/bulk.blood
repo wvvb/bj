@@ -337,3 +337,71 @@ priv fn compact_to(mut r: BulkReader, keep_from: u64) {
             let mut_s = s
             if n > 0 {
                 match std.bytes.rfind_byte(dropped, '\n') {
+                    .Some(idx) => {
+                        r.stream_line_start_discarded = old_base + s.buf_off + idx + 1u64
+                        mut_s.line_start_before = s.file_abs_start + idx + 1u64
+                    }
+                    .None => {}
+                }
+                mut_s.nl_before = s.nl_before + n
+            }
+            r.stream_nl_discarded += n
+            if s.file_idx == r.cur_file_idx {
+                r.cur_file_nl = mut_s.nl_before
+                r.cur_file_line_start = mut_s.line_start_before
+            }
+        } else if s.buf_off < keep_from {
+            let drop = keep_from - s.buf_off
+            let dropped = old[s.buf_off..s.buf_off + drop]
+            let n = std.bytes.count_byte(dropped, '\n')
+            let mut_s = s
+            if n > 0 {
+                match std.bytes.rfind_byte(dropped, '\n') {
+                    .Some(idx) => {
+                        r.stream_line_start_discarded = old_base + s.buf_off + idx + 1u64
+                        mut_s.line_start_before = s.file_abs_start + idx + 1u64
+                    }
+                    .None => {}
+                }
+                mut_s.nl_before = s.nl_before + n
+            }
+            r.stream_nl_discarded += n
+            if s.file_idx == r.cur_file_idx {
+                r.cur_file_nl = mut_s.nl_before
+                r.cur_file_line_start = mut_s.line_start_before
+            }
+            let remain = s.len - drop
+            newsegs.push(BulkSeg {
+                buf_off: 0,
+                len: remain,
+                file_idx: s.file_idx,
+                file_abs_start: s.file_abs_start + drop,
+                nl_before: mut_s.nl_before,
+                line_start_before: mut_s.line_start_before,
+                file_done: s.file_done,
+            })
+        } else {
+            newsegs.push(BulkSeg {
+                buf_off: s.buf_off - keep_from,
+                len: s.len,
+                file_idx: s.file_idx,
+                file_abs_start: s.file_abs_start,
+                nl_before: s.nl_before,
+                line_start_before: s.line_start_before,
+                file_done: s.file_done,
+            })
+        }
+        si += 1
+    }
+    r.segs = newsegs
+    r.lc_seg = u64.MAX
+    r.lc_local_pos = 0
+    r.lc_nl = 0
+    r.lc_last_nl_local = u64.MAX
+    r.gs_local_pos = 0
+    r.gs_nl = 0
+    r.gs_last_nl_local = u64.MAX
+    r.buf.consume(keep_from)
+    r.buf_stream_abs = old_base + keep_from
+    if r.pos >= keep_from {
+        r.pos = r.pos - keep_from
