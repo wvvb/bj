@@ -10,6 +10,7 @@ priv struct GipResult {
     after_bytes: u64,
     pinned_bytes: u64,
     live_before_reset: u64,
+    input_ok: bool,
 }
 
 priv fn gip_compile(src: str) -> bj.jq.compile.CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
@@ -54,6 +55,16 @@ priv fn gip_input_json() -> str {
     s
 }
 
+priv fn gip_doc_hash(h: bj.value.Heap, input: bj.value.Val) -> u64 {
+    match bj.value.object_get_bytes(h, input, b"pad") {
+        .Some(v) => match bj.value.string_bytes(h, v) {
+            .Some(b) => bj.value.hash_bytes(h, b),
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
 priv fn gip_run(
     src: str,
     doc_json: str,
@@ -86,6 +97,7 @@ priv fn gip_run(
     } else {
         bj.value.Val.Null
     }
+    let input_hash = if parse_doc { gip_doc_hash(heap, input) } else { 0u64 }
     let io = bj.jq.native.IoState.none()
     let out = OutputBuffer.new()
     let cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
@@ -94,6 +106,8 @@ priv fn gip_run(
     let stdout = std.sys.Stdio.Capture.stdout_text() ?? ""
     let stderr = std.sys.Stdio.Capture.stderr_text() ?? ""
     let pin_ok = bj.value.Heap.pin_mark(heap) == mark
+    let input_ok = !parse_doc
+        || (input_hash != 0u64 && gip_doc_hash(heap, input) == input_hash)
     let live_before_reset = bj.value.Heap.byte_len(heap)
     bj.value.Heap.reset_to(mut heap, mark)
     let reset_ok = bj.value.Heap.mark(heap) == mark
@@ -111,6 +125,7 @@ priv fn gip_run(
         after_bytes,
         pinned_bytes,
         live_before_reset,
+        input_ok,
     }
 }
 
@@ -135,16 +150,20 @@ test "gc CLI process_value pins large input document across collections and rest
         assert off.pin_ok
         assert off.reset_ok
         assert off.after_bytes == off.pinned_bytes
+        assert off.input_ok
 
+        // At least two GCs exercise keep-prefix compaction after pinning the
+        // >1 MiB input document and compacting an already-compacted suffix.
         let on = gip_run(src, doc.clone(), true, 4096, true)
         assert on.ret == 0
-        assert on.cols > 0u64
+        assert on.cols > 1u64
         assert on.stdout == off.stdout
         assert on.stderr == ""
         assert on.pin_ok
         assert on.reset_ok
         assert on.after_bytes == on.pinned_bytes
         assert on.live_before_reset > on.pinned_bytes + 1024u64 * 1024u64
+        assert on.input_ok
     }
 }
 
@@ -166,6 +185,7 @@ test "gc CLI process_value restores input pin on error halt and null input" {
         assert re.cols > 0u64
         assert re.pin_ok
         assert re.reset_ok
+        assert re.input_ok
         assert re.after_bytes == re.pinned_bytes
         assert re.live_before_reset > re.pinned_bytes + 1024u64 * 1024u64
         assert re.stderr.len() > 0u64
@@ -176,6 +196,7 @@ test "gc CLI process_value restores input pin on error halt and null input" {
         assert rh.cols > 0u64
         assert rh.pin_ok
         assert rh.reset_ok
+        assert rh.input_ok
         assert rh.after_bytes == rh.pinned_bytes
         assert rh.live_before_reset > rh.pinned_bytes + 1024u64 * 1024u64
 
