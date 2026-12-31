@@ -1,0 +1,161 @@
+namespace bj.cli.input
+
+// ---------------------------------------------------------------------------
+// Pull API
+// ---------------------------------------------------------------------------
+
+/// Pulls the next input value/error. See module docs.
+pub fn InputState.next(
+    mut s: InputState,
+    mut h: bj.value.Heap,
+) -> InputOutcome needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio, std.sys.Fs } {
+    if s.all_done {
+        return .Eof
+    }
+    if s.config.raw_input {
+        return next_raw(mut s, mut h)
+    }
+    next_json(mut s, mut h)
+}
+
+priv fn next_raw(
+    mut s: InputState,
+    mut h: bj.value.Heap,
+) -> InputOutcome needs { std.sys.Stdio, std.sys.Fs } {
+    s.raw_acc.clear()
+    let have_acc = false
+    let running = true
+    while running {
+        let is_last = read_more(mut s)
+        let clen = s.chunk.len()
+        if clen > 0 {
+            let cv = s.chunk.view_of()
+            if s.config.slurp {
+                // jq sanitizes each read chunk separately (jv_string_sized
+                // before concatenation), so invalid UTF-8 split across files
+                // becomes separate U+FFFD replacements.
+                if bj.value.utf8.is_valid(cv) {
+                    s.raw_acc.push_bytes(cv)
+                } else {
+                    bj.value.utf8.sanitize_into(cv, mut s.raw_acc)
+                }
+            } else {
+                let last = cv[clen - 1]
+                if last == '\n' {
+                    let part = cv[0..clen - 1]
+                    if !have_acc {
+                        // Single-chunk line: string_from_bytes performs the
+                        // same UTF-8 validation/sanitization and copy.
+                        let v = bj.value.string_from_bytes(mut h, part)
+                        return .Value(v)
+                    }
+                    if bj.value.utf8.is_valid(part) {
+                        s.raw_acc.push_bytes(part)
+                    } else {
+                        bj.value.utf8.sanitize_into(part, mut s.raw_acc)
+                    }
+                    let v = bj.value.string_from_bytes(mut h, s.raw_acc.view_of())
+                    return .Value(v)
+                }
+                if bj.value.utf8.is_valid(cv) {
+                    s.raw_acc.push_bytes(cv)
+                } else {
+                    bj.value.utf8.sanitize_into(cv, mut s.raw_acc)
+                }
+                have_acc = true
+            }
+        }
+        if is_last {
+            running = false
+        }
+    }
+    if s.config.slurp {
+        s.all_done = true
+        let v = bj.value.string_from_bytes(mut h, s.raw_acc.view_of())
+        return .Value(v)
+    }
+    if have_acc {
+        let v = bj.value.string_from_bytes(mut h, s.raw_acc.view_of())
+        return .Value(v)
+    }
+    s.all_done = true
+    .Eof
+}
+
+/// Feeds one complete fgets logical chunk directly from `src_buf` into the
+/// JSON parser when it is a newline-terminated line, avoiding the copy into
+/// `chunk`. Boundaries, `current_line`, and EOF handling match `fill_chunk`;
+/// any non-newline-terminated or multi-refill chunk falls back to `read_more`.
+priv fn feed_direct_line(mut s: InputState) -> bool {
+    if s.src_kind == SRC_NONE || s.src_eof || s.src_error {
+        return false
+    }
+    let avail = src_avail(s)
+    if avail == 0 {
+        return false
+    }
+    let start = s.src_pos
+    let limit = if avail < READ_CHUNK_MAX { avail } else { READ_CHUNK_MAX }
+    let view = s.src_buf.view_of()
+    let nl_at = std.bytes.find_byte(view, start, start + limit, '\n')
+    if nl_at >= start + limit {
+        return false
+    }
+    let take = nl_at - start + 1
+    bj.json.Parser.feed(mut s.parser, view[start..start + take])
+    s.src_pos = start + take
+    s.current_line_value += 1
+    true
+}
+
+priv fn next_json(
+    mut s: InputState,
+    mut h: bj.value.Heap,
+) -> InputOutcome needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio, std.sys.Fs } {
+    let is_last = false
+    let running = true
+    while running {
+        if bj.json.Parser.remaining(s.parser) == 0 {
+            if !feed_direct_line(mut s) {
+                is_last = read_more(mut s)
+                if is_last && !s.parser_finished {
+                    s.parser_finished = true
+                    bj.json.Parser.finish(mut s.parser)
+                }
+                if s.chunk.len() > 0 {
+                    bj.json.Parser.feed(mut s.parser, s.chunk.view_of())
+                }
+            }
+        }
+        let outcome = bj.json.Parser.next(mut s.parser, mut h)
+        match outcome {
+            .Value(v) => {
+                if s.config.slurp {
+                    bj.value.ArrayBuilder.push(mut s.slurp_builders[0], v)
+                } else {
+                    return .Value(v)
+                }
+            }
+            .Error(e) => {
+                let msg = e.jq_message()
+                if s.config.seq {
+                    return .IgnoredParseError(msg)
+                }
+                return .ParseError(msg)
+            }
+            .NeedMore => {}
+            .Eof => {}
+        }
+        if is_last {
+            running = false
+        }
+    }
+    if s.config.slurp {
+        s.all_done = true
+        let b = s.slurp_builders.try_pop() ?? bj.value.ArrayBuilder.new()
+        let arr = bj.value.array_finish(mut h, b)
+        return .Value(arr)
+    }
+    s.all_done = true
+    .Eof
+}
