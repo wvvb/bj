@@ -553,3 +553,34 @@ let info = session.info()?;
 signals EOF with no data; feeding after EOF or after `done` returns
 `ErrorKind::InvalidArgument`. `pull_out(&mut buf)` and `pull_err(&mut buf)` copy
 pending bytes into a caller buffer and return the byte count; `0` means no
+bytes are currently available, not completion unless `session.done()` is true.
+`read_out_chunk(max)` is a convenience that allocates up to `max` bytes and
+performs one `pull_out`; `pull_err` only drains pending stderr (processing is
+driven by `feed`, `feed_eof`, `finish`, or `pull_out`). After `done`, drain
+both streams with `pull_out`/`pull_err` until both return `0`. `Session::info()`
+returns cumulative `EvalInfo`, `done()` reports completion, `exit_code()`
+returns the current/final jq exit code, and `feed_all_and_drain(&[u8])` feeds
+an input with EOF and returns `(stdout, stderr, EvalInfo)`. A null-input
+session is already done after creation and rejects feeding. `Session<'a>`
+borrows its `Program`.
+
+`Program` is immutable and `Send + Sync`; `Session` is conservatively neither
+`Send` nor `Sync`.
+
+## Limitations and differences from the `jq` CLI
+
+- Sessions stream with bounded buffers, but a single large result may be
+  buffered before it can be pulled. `bj_session_pull_err` only drains pending
+  stderr; `bj_session_feed` and `bj_session_pull_out` drive processing.
+- Keep the program handle alive while a session is used. After the program is
+  freed, all session calls return `BJ_ERR_INVALID_HANDLE` except
+  `bj_session_free`, which still frees the session and returns `BJ_OK`.
+- No `input`/`inputs`-style input callback in the worker-safe VM: `input`
+  raises `"break"`, `inputs` yields empty, and all top-level input comes from
+  one-shot eval or session feed bytes.
+- No file paths as input; eval and sessions accept bytes only. Read file
+  contents in the caller and feed them as bytes.
+- `modulemeta` is unavailable at runtime in the worker VM (`call_core`);
+  module imports/includes still work at compile time through
+  `library_paths`.
+- No tty color auto-detection; color is controlled only by
