@@ -1,0 +1,425 @@
+namespace bj.jq.vm
+
+test "vm regex cache clears and stays reusable across documents" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = vmt_compile("match(\"a+\"; \"g\") | length")
+        assert c.is_ok()
+        let vm = Vm.new(move c.program)
+        let heap = bj.value.Heap.new()
+        let io = bj.jq.native.IoState.none()
+        let i: u64 = 0
+        while i < 2 {
+            let input = vmt_parse(mut heap, "\"baaa\"")
+            vm.start(input)
+            match vm.next(mut heap, mut io) {
+                .Value(v) => assert bj.jq.ops.dump_compact(heap, v) == "4",
+                _ => assert false,
+            }
+            match vm.next(mut heap, mut io) {
+                .Done => assert true,
+                _ => assert false,
+            }
+            if i == 0 {
+                vm.clear_regex_cache()
+            }
+            bj.value.Heap.reset(mut heap)
+            i += 1
+        }
+        vm.clear_regex_cache()
+    }
+}
+
+priv fn vmt_collect_outs(
+    mut vm: Vm,
+    mut heap: bj.value.Heap,
+) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let io = bj.jq.native.IoState.none()
+    let out = ""
+    let running = true
+    while running {
+        match vm.next(mut heap, mut io) {
+            .Value(v) => {
+                if out.len() > 0 {
+                    out.push(";")
+                }
+                out.push(bj.jq.ops.dump_compact(heap, v))
+            }
+            .Done => running = false,
+            .Error(e) => {
+                out.push("ERR:")
+                out.push(bj.jq.ops.dump_compact(heap, e.payload))
+                running = false
+            }
+            .Halted => {
+                out.push("HALT")
+                running = false
+            }
+        }
+    }
+    out
+}
+
+test "vm pinned constants reset_to and copy-on-write across documents" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let obj_json = "{"
+        let oi: u64 = 0
+        while oi < 40 {
+            if oi > 0 {
+                obj_json.push(",")
+            }
+            obj_json.push("\"k")
+            std.text.push_u64(mut obj_json, oi)
+            obj_json.push("\":")
+            std.text.push_u64(mut obj_json, oi)
+            oi += 1
+        }
+        obj_json.push("}")
+        let parsed = bj.jq.parse.parse_str(
+            "[($$cfg | .k0 = 99 | .k39 = 98 | .extra = 7 | [.k0, .k39, .extra, .k1]), $$cfg.k0, $$cfg.k39, ($$cfg.extra // -1), $$arr[0], ($$arr | .[0] = 77 | .[0]), $$arr[0], ($$arr | . + [4] | .[3]), $$s, ($$s + \"!\"), 1.2300, 1.0000000000000000000000000001]",
+            "<top-level>",
+        )
+        let args = bj.jq.compile.CompileArgs.new()
+        args.use_process_env(false)
+        let ob = std.bytes.of_str(obj_json)
+        match parsed.consts.add_json(ob.view_of()) {
+            .Ok(slot) => args.set_named("cfg", slot),
+            .Err(_) => {}
+        }
+        let ab = std.bytes.of_str("[1,2,3]")
+        match parsed.consts.add_json(ab.view_of()) {
+            .Ok(slot) => args.set_named("arr", slot),
+            .Err(_) => {}
+        }
+        let sb = std.bytes.of_str("\"abc\"")
+        match parsed.consts.add_json(sb.view_of()) {
+            .Ok(slot) => args.set_named("s", slot),
+            .Err(_) => {}
+        }
+        let c2 = bj.jq.compile.jq_compile(move parsed, args)
+        assert c2.is_ok()
+        let vm = Vm.new(move c2.program)
+        let heap = bj.value.Heap.new()
+        let mark = vm.pin_constants(mut heap)
+        assert bj.value.Heap.pin_mark(heap) == mark
+        let pinned_bytes = bj.value.Heap.byte_len(heap)
+        let expected = "[[99,98,7,1],0,39,-1,1,77,1,4,\"abc\",\"abc!\",1.2300,1.0000000000000000000000000001]"
+        let i: u64 = 0
+        while i < 3 {
+            let input = vmt_parse(mut heap, "null")
+            vm.start(input)
+            let out = vmt_collect_outs(mut vm, mut heap)
+            assert out == expected
+            bj.value.Heap.reset_to(mut heap, mark)
+            assert bj.value.Heap.mark(heap) == mark
+            assert bj.value.Heap.byte_len(heap) == pinned_bytes
+            i += 1
+        }
+
+        // Recognized fast-plan path also keeps pinned constants and resets
+        // its FastState constant cache across documents via reset_to.
+        let cf = vmt_compile("map(.a + 1)")
+        assert cf.is_ok()
+        let vmf = Vm.new(move cf.program)
+        assert vmf.has_fast_plan()
+        let heapf = bj.value.Heap.new()
+        let markf = vmf.pin_constants(mut heapf)
+        let pinned_f = bj.value.Heap.byte_len(heapf)
+        let k: u64 = 0
+        while k < 3 {
+            let input = vmt_parse(mut heapf, "[{\"a\":1},{\"a\":2}]")
+            vmf.start(input)
+            assert vmf.fast_plan_active()
+            assert vmt_collect_outs(mut vmf, mut heapf) == "[2,3]"
+            bj.value.Heap.reset_to(mut heapf, markf)
+            assert bj.value.Heap.mark(heapf) == markf
+            assert bj.value.Heap.byte_len(heapf) == pinned_f
+            k += 1
+        }
+        // A pinned object returned through STORE_GLOBAL/LOADK is reused
+        // directly: no per-document constant clone or arena growth.
+        let parsed_short = bj.jq.parse.parse_str("$$cfg", "<top-level>")
+        let args_short = bj.jq.compile.CompileArgs.new()
+        args_short.use_process_env(false)
+        let sob = std.bytes.of_str("{\"a\":1,\"b\":[2,3]}")
+        match parsed_short.consts.add_json(sob.view_of()) {
+            .Ok(slot) => args_short.set_named("cfg", slot),
+            .Err(_) => {}
+        }
+        let cs = bj.jq.compile.jq_compile(move parsed_short, args_short)
+        assert cs.is_ok()
+        let vms = Vm.new(move cs.program)
+        let hs = bj.value.Heap.new()
+        let ms = vms.pin_constants(mut hs)
+        let base_len = bj.value.Heap.byte_len(hs)
+        let iosh = bj.jq.native.IoState.none()
+        let di: u64 = 0
+        while di < 3 {
+            let input = vmt_parse(mut hs, "null")
+            vms.start(input)
+            match vms.next(mut hs, mut iosh) {
+                .Value(v) => assert bj.jq.ops.dump_compact(hs, v) == "{\"a\":1,\"b\":[2,3]}",
+                _ => assert false,
+            }
+            assert bj.value.Heap.mark(hs) == ms
+            assert bj.value.Heap.byte_len(hs) == base_len
+            match vms.next(mut hs, mut iosh) {
+                .Done => assert true,
+                _ => assert false,
+            }
+            bj.value.Heap.reset_to(mut hs, ms)
+            di += 1
+        }
+
+        // A constant-folded ERRORK payload is served from the pinned cache.
+        let ce = vmt_compile("1 + \"x\"")
+        assert ce.is_ok()
+        let vme = Vm.new(move ce.program)
+        let he = bj.value.Heap.new()
+        let me = vme.pin_constants(mut he)
+        let base_e = bj.value.Heap.byte_len(he)
+        let input_e = vmt_parse(mut he, "null")
+        vme.start(input_e)
+        let ioe = bj.jq.native.IoState.none()
+        match vme.next(mut he, mut ioe) {
+            .Error(e) => assert bj.jq.ops.dump_compact(he, e.payload) == "\"number (1) and string (\\\"x\\\") cannot be added\"",
+            _ => assert false,
+        }
+        assert bj.value.Heap.mark(he) == me
+        assert bj.value.Heap.byte_len(he) == base_e
+        vme.clear_regex_cache()
+        vms.clear_regex_cache()
+        vm.clear_regex_cache()
+        vmf.clear_regex_cache()
+    }
+}
+
+test "vm fast state cache clears across heap reset and new heap" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = vmt_compile(".[] | .a")
+        assert c.is_ok()
+        let vm = Vm.new(move c.program)
+        assert vm.has_fast_plan()
+        let io = bj.jq.native.IoState.none()
+        let h1 = bj.value.Heap.new()
+        let in1 = vmt_parse(mut h1, "[{\"a\":1}]")
+        vm.start(in1)
+        assert vm.fast_plan_active()
+        match vm.next(mut h1, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(h1, v) == "1",
+            _ => assert false,
+        }
+        // Abandon the stream mid-document, reset the old heap and switch to a
+        // fresh heap; FastState must not reuse the old cached "a" handle.
+        bj.value.Heap.reset(mut h1)
+        let h2 = bj.value.Heap.new()
+        let in2 = vmt_parse(mut h2, "[{\"a\":2},{\"a\":3}]")
+        vm.start(in2)
+        assert vm.fast_plan_active()
+        let out = vmt_collect_outs(mut vm, mut h2)
+        assert out == "2;3"
+        vm.clear_regex_cache()
+    }
+}
+
+test "vm fast plan fallback replays canonical before output" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = vmt_compile(".")
+        assert c.is_ok()
+        let vm = Vm.new(move c.program)
+        assert vm.has_fast_plan()
+        let exprs = Vec.new<bj.jq.fastplan.FastExpr>()
+        exprs.push(bj.jq.fastplan.FastExpr.Identity)
+        exprs.push(bj.jq.fastplan.FastExpr.Const { slot: 999 })
+        vm.compiled.fast_plan = bj.jq.fastplan.FastPlan {
+            kind: bj.jq.fastplan.PlanKind.Single { expr: 1 },
+            exprs,
+            arg_exprs: Vec.new<u32>(),
+        }
+        let heap = bj.value.Heap.new()
+        let input = vmt_parse(mut heap, "42")
+        let io = bj.jq.native.IoState.none()
+        vm.start(input)
+        assert vm.fast_plan_active()
+        match vm.next(mut heap, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(heap, v) == "42",
+            _ => assert false,
+        }
+        assert !vm.fast_plan_active()
+        match vm.next(mut heap, mut io) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        vm.clear_regex_cache()
+    }
+}
+
+test "vm superinstructions field, dynamic index and path semantics" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run_canon(".a", "{\"a\":1}") == "V:1|DONE"
+        assert vmt_run_canon(".a", "null") == "V:null|DONE"
+        assert vmt_run_canon(".a", "{}") == "V:null|DONE"
+        assert vmt_run_canon(".a?", "[1]") == "V:|DONE"
+        assert vmt_run_canon(".a.b", "{\"a\":{\"b\":2}}") == "V:2|DONE"
+        assert vmt_run_canon(".a.b", "{\"a\":null}") == "V:null|DONE"
+        assert vmt_run_canon(".a", "1") == "V:|ERR:Cannot index number with string (\"a\"):1"
+        assert vmt_run_canon(".a?", "1") == "V:|DONE"
+        assert vmt_run_canon(".[\"a\"]", "{\"a\":5}") == "V:5|DONE"
+        assert vmt_run_canon(".[\"a\"]?", "[1]") == "V:|DONE"
+        assert vmt_run_canon(".[\"a\\u0000b\"]", "{\"a\\u0000b\":3}") == "V:3|DONE"
+        assert vmt_run_canon(".[0]", "[10,20]") == "V:10|DONE"
+        assert vmt_run_canon(".[1]", "[10,20]") == "V:20|DONE"
+        assert vmt_run_canon(".[5]", "[10]") == "V:null|DONE"
+        assert vmt_run_canon(".[-1]", "[10,20]") == "V:20|DONE"
+        assert vmt_run_canon(".[0]", "null") == "V:null|DONE"
+        assert vmt_run_canon(".[0]?", "{}") == "V:|DONE"
+        assert vmt_run_canon("try .[0] catch .", "\"x\"") == "V:\"Cannot index string with number (0)\"|DONE"
+        assert vmt_run_canon("try .[\"a\"] catch .", "[1]") == "V:\"Cannot index array with string (\\\"a\\\")\"|DONE"
+        assert vmt_run_canon(". as $$x | $$x.a", "{\"a\":7}") == "V:7|DONE"
+        assert vmt_run_canon(". as $$x | $$x.a?", "1") == "V:|DONE"
+        assert vmt_run_canon(". as $$x | $$x[\"a\"]", "{\"a\":8}") == "V:8|DONE"
+        assert vmt_run_canon("to_entries", "{\"a\":1,\"b\":2}") ==
+            "V:[{\"key\":\"a\",\"value\":1},{\"key\":\"b\",\"value\":2}]|DONE"
+        assert vmt_run_canon("{key: .a, value: .b} | .key", "{\"a\":1,\"b\":2}") == "V:1|DONE"
+        assert vmt_run_canon("[keys[] as $$k | {key: $$k, value: .[$$k]}]", "{\"a\":1,\"b\":2}") ==
+            "V:[{\"key\":\"a\",\"value\":1},{\"key\":\"b\",\"value\":2}]|DONE"
+        assert vmt_run_canon("path(.a.b)", "{\"a\":{\"b\":1}}") == "V:[\"a\",\"b\"]|DONE"
+        assert vmt_run_canon("[paths]", "{\"a\":{\"b\":1}}") == "V:[[\"a\"],[\"a\",\"b\"]]|DONE"
+        assert vmt_run_canon(".a |= . + 1", "{\"a\":1,\"b\":2}") == "V:{\"a\":2,\"b\":2}|DONE"
+        assert vmt_run_canon("del(.a.b)", "{\"a\":{\"b\":1},\"c\":2}") == "V:{\"a\":{},\"c\":2}|DONE"
+        assert vmt_run_canon("path(.[0])", "[5]") == "V:[0]|DONE"
+        assert vmt_run_canon("path(.[\"a\"])", "{\"a\":1}") == "V:[\"a\"]|DONE"
+        assert vmt_run_canon("path(.a?)", "{\"a\":1}") == "V:[\"a\"]|DONE"
+        assert vmt_run_canon("path(.a?)", "[1]") == "V:|DONE"
+        assert vmt_run_canon("[paths]", "[{\"a\":1}]") == "V:[[0],[0,\"a\"]]|DONE"
+        assert vmt_run_canon(".a.b", "{\"a\":{\"b\":{\"c\":1}}}") == "V:{\"c\":1}|DONE"
+        assert vmt_run_canon("try path(.a + 1) catch .", "{\"a\":1}") ==
+            "V:\"Invalid path expression with result 2\"|DONE"
+        assert vmt_run_canon("[{a:(1,2), b:3} | .a + .b]", "null") == "V:[4,5]|DONE"
+        assert vmt_run_canon("[try (.[] | {a: .} | .a) catch .]", "[1,2]") == "V:[1,2]|DONE"
+        let wide_input = "{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k10\":10,\"k11\":11,\"k12\":12,\"k13\":13,\"k14\":14,\"k15\":15,\"k16\":16,\"k17\":17,\"k18\":18,\"k19\":19}"
+        assert vmt_run_canon("[.k17, .k3, (.missing // -1), (to_entries | map(.key) | join(\",\") | .[0:5])]", wide_input) ==
+            "V:[17,3,-1,\"k0,k1\"]|DONE"
+        assert vmt_run_canon("keys", wide_input) ==
+            "V:[\"k0\",\"k1\",\"k10\",\"k11\",\"k12\",\"k13\",\"k14\",\"k15\",\"k16\",\"k17\",\"k18\",\"k19\",\"k2\",\"k3\",\"k4\",\"k5\",\"k6\",\"k7\",\"k8\",\"k9\"]|DONE"
+        assert vmt_run_canon(".[\"k19\"]", wide_input) == "V:19|DONE"
+        assert vmt_run_canon("del(.k10) | [.k10 // -1, length]", wide_input) == "V:[-1,19]|DONE"
+    }
+}
+
+test "vm superinstructions builtin arithmetic and branch fusions" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert vmt_run_canon(". + 1", "2") == "V:3|DONE"
+        assert vmt_run_canon("1 + .", "2") == "V:3|DONE"
+        assert vmt_run_canon(". - 1", "2") == "V:1|DONE"
+        assert vmt_run_canon("1 - .", "2") == "V:-1|DONE"
+        assert vmt_run_canon(". * 3", "2") == "V:6|DONE"
+        assert vmt_run_canon("3 * .", "2") == "V:6|DONE"
+        assert vmt_run_canon(". / 2", "5") == "V:2.5|DONE"
+        assert vmt_run_canon("6 / .", "2") == "V:3|DONE"
+        assert vmt_run_canon(". % 2", "5") == "V:1|DONE"
+        assert vmt_run_canon("7 % .", "4") == "V:3|DONE"
+        assert vmt_run_canon(". > 0", "1") == "V:true|DONE"
+        assert vmt_run_canon("0 < .", "1") == "V:true|DONE"
+        assert vmt_run_canon(". <= 0", "0") == "V:true|DONE"
+        assert vmt_run_canon(". >= .", "0") == "V:true|DONE"
+        assert vmt_run_canon("\"a\" + .", "\"b\"") == "V:\"ab\"|DONE"
+        assert vmt_run_canon(". + \"a\"", "\"b\"") == "V:\"ba\"|DONE"
+        assert vmt_run_canon("[nan < nan, nan <= nan, nan > nan, nan >= nan, nan == nan, nan != nan]", "null") ==
+            "V:[true,true,false,false,false,true]|DONE"
+        assert vmt_run_canon("[-0 == 0, 0 == -0, -0 < 0, 0 < -0]", "null") == "V:[true,true,false,false]|DONE"
+        assert vmt_run_canon("[1.2300 + 0, 1.2300 == 1.2300, 9007199254740993 == 9007199254740992]", "null") ==
+            "V:[1.23,true,false]|DONE"
+        assert vmt_run_canon("try (1 / 0) catch .", "null") ==
+            "V:\"number (1) and number (0) cannot be divided because the divisor is zero\"|DONE"
+        assert vmt_run_canon("try (1 % 0) catch .", "null") ==
+            "V:\"number (1) and number (0) cannot be divided (remainder) because the divisor is zero\"|DONE"
+        assert vmt_run_canon("try (. + \"x\") catch .", "1") ==
+            "V:\"number (1) and string (\\\"x\\\") cannot be added\"|DONE"
+        assert vmt_run_canon("try (\"x\" - 1) catch .", "null") ==
+            "V:\"string (\\\"x\\\") and number (1) cannot be subtracted\"|DONE"
+        assert vmt_run_canon("[if true then 1 else 2 end, if false then 1 else 2 end]", "null") == "V:[1,2]|DONE"
+        assert vmt_run_canon("[(true,false) | if . then 1 else 2 end]", "null") == "V:[1,2]|DONE"
+        assert vmt_run_canon("[.[] | select(. > 1)]", "[1,2,3]") == "V:[2,3]|DONE"
+        assert vmt_run_canon("[.[] | select(.active) | .id]", "[{\"active\":true,\"id\":1},{\"active\":false,\"id\":2}]") ==
+            "V:[1]|DONE"
+        assert vmt_run_canon("[.[] | if . then select(. > 1) else . end]", "[1,2,3]") == "V:[2,3]|DONE"
+        assert vmt_run_canon("(.a // 1)", "{\"a\":2}") == "V:2|DONE"
+        assert vmt_run_canon("(.a // 1)", "{\"a\":false}") == "V:1|DONE"
+        assert vmt_run_canon("[label $$out | range(10) | if . == 3 then break $$out else . end]", "null") ==
+            "V:[0,1,2]|DONE"
+        assert vmt_run_canon("[range(4) | {id: ., v: (.+1)} | .id + .v] | add", "null") == "V:16|DONE"
+        assert vmt_run_canon("def inc: . + 1; [range(5) | inc]", "null") == "V:[1,2,3,4,5]|DONE"
+        assert vmt_run_canon("reduce range(10) as $$x (0; . + $$x)", "null") == "V:45|DONE"
+        assert vmt_run_canon("[foreach range(3) as $$x (0; . + $$x; .)]", "null") == "V:[0,1,3]|DONE"
+        assert vmt_run_canon("[try (1, error(\"x\"), 2) catch .]", "null") == "V:[1,\"x\"]|DONE"
+    }
+}
+
+test "vm superinstructions with GC compaction active" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = vmt_compile("[range(600) | {id: ., v: (. + 1)} | .id + .v] | add")
+        assert c.is_ok()
+        let vm = Vm.new(move c.program)
+        vm.set_fast_plan_enabled(false)
+        vm.set_gc_enabled(true)
+        vm.set_gc_threshold(512)
+        let heap = bj.value.Heap.new()
+        let input = vmt_parse(mut heap, "null")
+        vm.start(input)
+        let out = vmt_collect_outs(mut vm, mut heap)
+        assert out == "360000"
+        assert vm.gc_collection_count() > 0
+        vm.clear_regex_cache()
+
+        let cp = vmt_compile("[range(500) | {\"a\": {\"b\": .}}.a.b] | add")
+        assert cp.is_ok()
+        let vmp = Vm.new(move cp.program)
+        vmp.set_fast_plan_enabled(false)
+        vmp.set_gc_enabled(true)
+        vmp.set_gc_threshold(256)
+        let hp = bj.value.Heap.new()
+        let inp = vmt_parse(mut hp, "null")
+        vmp.start(inp)
+        assert vmt_collect_outs(mut vmp, mut hp) == "124750"
+        assert vmp.gc_collection_count() > 0
+        vmp.clear_regex_cache()
+    }
+}
+
+test "vm superinstructions trace and disassembly stay canonical" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = vmt_compile(".a + 1")
+        assert c.is_ok()
+        let dis = bj.jq.bytecode.dump_disassembly(c.program, 0)
+        assert dis.contains("PUSHK_UNDER \"a\"")
+        assert dis.contains("INDEX")
+        assert dis.contains("CALL_BUILTIN _plus")
+        let vm = Vm.new(move c.program)
+        vm.set_fast_plan_enabled(false)
+        vm.set_debug_trace(true)
+        let heap = bj.value.Heap.new()
+        let input = vmt_parse(mut heap, "{\"a\":1}")
+        vm.start(input)
+        let io = bj.jq.native.IoState.none()
+        match vm.next(mut heap, mut io) {
+            .Value(v) => assert bj.jq.ops.dump_compact(heap, v) == "2",
+            _ => assert false,
+        }
+        match vm.next(mut heap, mut io) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        let trace = vm.take_trace()
+        assert trace.contains("PUSHK_UNDER \"a\"")
+        assert trace.contains("INDEX")
+        assert trace.contains("CALL_BUILTIN _plus")
+        vm.clear_regex_cache()
+    }
+}
