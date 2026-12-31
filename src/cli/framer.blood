@@ -256,3 +256,32 @@ priv fn is_json_ws_byte(b: u8) -> bool {
 
 priv fn mark_malformed(mut f: Framer) {
     f.malformed = true
+    f.stopped = true
+}
+
+priv fn check_active_size(mut f: Framer, end_abs: u64) {
+    if f.depth > 0u32 || f.in_string || f.primitive {
+        if end_abs > f.doc_start_abs && end_abs - f.doc_start_abs > f.cfg.max_single_doc_bytes {
+            f.single_doc_too_large = true
+        }
+    }
+}
+
+priv fn complete_doc(mut f: Framer, end_abs: u64, mut out: Vec<FrameSpan>) {
+    if end_abs > f.doc_start_abs && end_abs - f.doc_start_abs > f.cfg.max_single_doc_bytes {
+        f.single_doc_too_large = true
+    }
+    f.pending_docs += 1u64
+    if end_abs - f.batch_start_abs >= f.cfg.target_batch_bytes {
+        out.push(FrameSpan { start: f.batch_start_abs, end: end_abs, docs: f.pending_docs })
+        f.batch_start_abs = end_abs
+        f.pending_docs = 0u64
+    }
+}
+
+/// Processes one byte in the scalar state machine. Must stay semantically
+/// identical to `process_masks` for chunk-invariance.
+priv fn process_byte(mut f: Framer, b: u8, abs: u64, mut out: Vec<FrameSpan>) {
+    if f.stopped {
+        return
+    }
