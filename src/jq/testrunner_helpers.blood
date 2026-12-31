@@ -1,0 +1,103 @@
+// jq 1.8.2 `--run-tests`: test-file format helpers.
+
+namespace bj.jq.run_tests
+
+/// C `atoi`: optional leading whitespace, sign, then digits; stops at the
+/// first non-digit. Saturates on overflow instead of overflowing.
+pub fn atoi(s: str) -> i64 {
+    let i: u64 = 0
+    let n = s.len()
+    let skipping = true
+    while skipping && i < n {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\x0b' || c == '\x0c' {
+            i += 1
+        } else {
+            skipping = false
+        }
+    }
+    let neg = false
+    if i < n && (s.byte(i) == '-' || s.byte(i) == '+') {
+        neg = s.byte(i) == '-'
+        i += 1
+    }
+    let acc: i64 = 0
+    let reading = true
+    while reading && i < n {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            let d = (c - '0').to_i64()
+            if acc > (9223372036854775807 - d) / 10 {
+                acc = 9223372036854775807
+            } else {
+                acc = acc * 10 + d
+            }
+            i += 1
+        } else {
+            reading = false
+        }
+    }
+    if neg {
+        -acc
+    } else {
+        acc
+    }
+}
+
+/// Splits text into fgets-like lines including their trailing `\n` (the
+/// last line keeps no newline when the input does not end with one).
+pub fn split_lines(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '\n' {
+            let piece: str = text[start..i + 1].clone()
+            out.push(piece)
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        let tail: str = text[start..n].clone()
+        out.push(tail)
+    }
+    out
+}
+
+pub fn is_skipline(line: str) -> bool {
+    let p: u64 = 0
+    let n = line.len()
+    let scanning = true
+    while scanning && p < n {
+        let c = line.byte(p)
+        if c == ' ' || c == '\t' {
+            p += 1
+        } else {
+            scanning = false
+        }
+    }
+    if p >= n {
+        return true
+    }
+    let c = line.byte(p)
+    c == '#' || c == '\n'
+}
+
+pub fn is_fail_line(line: str) -> bool {
+    line == "%%FAIL\n" || line == "%%FAIL IGNORE MSG\n"
+}
+
+pub fn is_check_msg_line(line: str) -> bool {
+    line == "%%FAIL\n"
+}
+
+/// Removes one trailing newline, like `fgets` + `prog[strlen(prog)-1]='\0'`.
+pub fn strip_trailing_nl(line: str) -> str {
+    let n = line.len()
+    if n > 0 && line.byte(n - 1) == '\n' {
+        return line[0..n - 1]
+    }
+    line.clone()
+}
