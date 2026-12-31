@@ -1391,3 +1391,23 @@ test "parallel stdin and fallback replay parity" {
         std.sys.Stdio.Capture,
         std.sys.Poll.Live,
         std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // NDJSON stdin implicit, explicit "-", mixed, duplicate "-".
+        let r1 = pt_compare_input(["-c", ".a"], "{\"a\":1}\n{\"a\":2}\n", 4)
+        assert r1.rc == 0
+        let r2 = pt_compare_input(["-c", ".a", "-"], "{\"a\":1}\n{\"a\":2}\n", 4)
+        assert r2.rc == 0
+        pt_write("/in_f1", "{\"a\":1}\n{\"a\":2}\n")?
+        pt_write("/in_f2", "{\"a\":4}\n")?
+        pt_write("/in_empty", "")?
+        pt_write("/in_ws", " \n\t\r\n")?
+        let r3 = pt_compare_input([
+            "-c", "[., input_filename, input_line_number]",
+            "/in_f1", "/in_empty", "-", "/in_f2",
+        ], "{\"a\":3}\n", 4)
+        assert r3.rc == 0
+        let rdup = pt_compare_input(["-c", ".a", "-", "-"], "{\"a\":1}\n", 4)
+        let _ = rdup
+        // Malformed/partial BOM and empty/ws fallback replay.
