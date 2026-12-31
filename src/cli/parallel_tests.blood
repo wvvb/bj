@@ -2122,3 +2122,43 @@ test "parallel stripe parse/runtime errors, halts and -e" {
         let r1d = ""
         let r1i: u64 = 0
         while r1i < 9 {
+            r1d.push("{\"a\":1}\n")
+            r1i += 1
+        }
+        r1d.push("{\"a\":2}\n{\"a\":1}\n{\"a\":1}\n{\"a\":1}\n")
+        pt_write("/st_rterr1.json", r1d)?
+        let r1e = pt_compare_stripes([
+            "-c", "if .a == 2 then error(\"e1\") else .a end", "/st_rterr1.json"
+        ], 4, cfg)
+        assert r1e.rc == 0
+        assert r1e.err.len() > 0
+
+        // Runtime errors inside stripes with clean docs before/after.
+        let rtd = ""
+        let ri: u64 = 0
+        while ri < 100 {
+            rtd.push("{\"id\":")
+            std.text.push_u64(mut rtd, ri)
+            rtd.push("}\n")
+            ri += 1
+        }
+        pt_write("/st_rt.json", rtd)?
+        // `.id | .x` errors on every clean doc at first doc.
+        let r0 = pt_compare_stripes(["-c", ".id | .x", "/st_rt.json"], 4, cfg)
+        assert r0.rc == 5
+        // Error only at id==65, docs before/after in same and later stripe.
+        let rk = pt_compare_stripes([
+            "-c", "if .id == 65 then .id | .x else .id end", "/st_rt.json"
+        ], 4, cfg)
+        assert rk.rc == 0
+        assert rk.err.len() > 0
+        // Runtime error in stripe 0 but later docs still processed.
+        let r0b = pt_compare_stripes([
+            "-c", "if .id == 1 then error(\"boom\") else .id end", "/st_rt.json"
+        ], 4, cfg)
+        assert r0b.rc == 0
+        assert r0b.err.len() > 0
+        // wrap in try so stripe is clean; ensures error path inside filter
+        // does not mark stripe unclean when caught.
+        let rtry = pt_compare_stripes([
+            "-c", "if .id == 65 then (try (.id | .x) catch -1) else .id end", "/st_rt.json"
