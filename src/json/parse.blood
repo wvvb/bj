@@ -1017,6 +1017,46 @@ priv fn attach_object_value(mut p: Parser, h: bj.value.Heap, key: bj.value.Val, 
                 .Some(eb) => {
                     if eb == kb {
                         p.obj_stage[i].value = value
+                        return true
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    if end - start >= OBJ_SMALL_MAX {
+        return promote_staged_object(mut p, h, start, key, value)
+    }
+    p.obj_stage.push(bj.value.SmallPair { key, value })
+    p.obj_stage_lens.push(ktag)
+    true
+}
+
+/// Finishes the top open staged object and pops its stack entry. Returns
+/// None only if the staged keys violate the small-pair contract (unreachable
+/// for parser-produced string keys).
+priv fn finish_top_object(mut p: Parser, mut h: bj.value.Heap) -> Option<bj.value.Val> {
+    let top = p.obj_starts.len() - 1
+    let start = p.obj_starts[top]
+    let _ = p.obj_starts.try_pop()
+    if start == OBJ_WIDE {
+        let b = p.obj_builders.try_pop() ?? bj.value.ObjectBuilder.new()
+        let obj = bj.value.object_finish_reuse(mut h, mut b)
+        if bj.value.ObjectBuilder.poolable(b) && p.obj_pool.len() < OBJ_POOL_MAX {
+            p.obj_pool.push(b)
+        }
+        return .Some(obj)
+    }
+    let res = match (try bj.value.object_from_small_pairs(mut h, p.obj_stage.view_of()[start..])) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    p.obj_stage.truncate(start)
+    p.obj_stage_lens.truncate(start)
+    res
+}
+
 /// Mirrors `parse_token` for the six JSON structural characters.
 @overflow(wrap)
 priv fn parse_token(mut p: Parser, mut h: bj.value.Heap, ch: u8) -> Option<ParseError> {
@@ -1096,10 +1136,9 @@ priv fn parse_token(mut p: Parser, mut h: bj.value.Heap, ch: u8) -> Option<Parse
                 p.key_entries -= 1
             }
             p.have_next = false
-            let b = p.obj_builders.try_pop() ?? bj.value.ObjectBuilder.new()
-            let obj = bj.value.object_finish_reuse(mut h, mut b)
-            if bj.value.ObjectBuilder.poolable(b) && p.obj_pool.len() < OBJ_POOL_MAX {
-                p.obj_pool.push(b)
+            let obj = match finish_top_object(mut p, mut h) {
+                .Some(v) => v,
+                .None => return .Some(parse_error(p, "Objects must consist of key:value pairs", false)),
             }
             p.frames.truncate(fi)
             p.next_val = obj
@@ -1110,14 +1149,14 @@ priv fn parse_token(mut p: Parser, mut h: bj.value.Heap, ch: u8) -> Option<Parse
         if f.kind != FrameKind.Object || f.has_key {
             return .Some(parse_error(p, "Unmatched '}'", false))
         }
-        let idx = p.obj_builders.len() - 1
-        if bj.value.ObjectBuilder.len(p.obj_builders[idx]) != 0 {
+        let top = p.obj_starts.len() - 1
+        let start = p.obj_starts[top]
+        if start == OBJ_WIDE || p.obj_stage.len() != start {
             return .Some(parse_error(p, "Expected another key-value pair", false))
         }
-        let b = p.obj_builders.try_pop() ?? bj.value.ObjectBuilder.new()
-        let obj = bj.value.object_finish_reuse(mut h, mut b)
-        if bj.value.ObjectBuilder.poolable(b) && p.obj_pool.len() < OBJ_POOL_MAX {
-            p.obj_pool.push(b)
+        let obj = match finish_top_object(mut p, mut h) {
+            .Some(v) => v,
+            .None => return .Some(parse_error(p, "Objects must consist of key:value pairs", false)),
         }
         p.frames.truncate(fi)
         p.next_val = obj
@@ -1131,8 +1170,7 @@ priv fn parse_token(mut p: Parser, mut h: bj.value.Heap, ch: u8) -> Option<Parse
         if p.have_next {
             return .Some(parse_error(p, "Expected separator between values", false))
         }
-        let b = p.obj_pool.try_pop() ?? bj.value.ObjectBuilder.new()
-        p.obj_builders.push(b)
+        p.obj_starts.push(p.obj_stage.len())
         p.frames.push(Frame { kind: .Object, has_key: false, key: bj.value.Val.Null })
         return .None
     }
@@ -1240,6 +1278,8 @@ priv fn reset_runtime(mut p: Parser) {
     p.frames.clear()
     p.arr_stage.clear()
     p.arr_starts.clear()
+    p.obj_stage.clear()
+    p.obj_stage_lens.clear()
     let oi: u64 = 0
     while oi < p.obj_builders.len() {
         let b = p.obj_builders.get_cloned(oi) ?? bj.value.ObjectBuilder.new()
