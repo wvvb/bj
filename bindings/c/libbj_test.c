@@ -577,3 +577,45 @@ static void test_compile_config_and_errors(void) {
         CHECK_INT(rc, BJ_ERR_COMPILE);
         CHECK(prog == 0);
         CHECK_INT(elen, strlen(err_plus));
+        check_bytes(__FILE__, __LINE__, "compile err", full, (size_t)elen,
+                    err_plus, strlen(err_plus));
+
+        /* Size query with (NULL, 0): returns primary status and full length. */
+        prog = 54321;
+        elen = 1;
+        rc = compile_raw(filter_if, strlen(filter_if), NULL, 0, NULL, 0,
+                         &prog, NULL, 0, &elen);
+        CHECK_INT(rc, BJ_ERR_COMPILE);
+        CHECK(prog == 0);
+        CHECK_INT(elen, strlen(err_if));
+
+        /* Truncated buffer: copies prefix, no overflow, full err_len. */
+        uint8_t small[24];
+        memset(small, 0xEE, sizeof small);
+        prog = 54321;
+        rc = compile_raw(filter_if, strlen(filter_if), NULL, 0, NULL, 0,
+                         &prog, small, 8, &elen);
+        CHECK_INT(rc, BJ_ERR_COMPILE);
+        CHECK(prog == 0);
+        CHECK_INT(elen, strlen(err_if));
+        check_bytes(__FILE__, __LINE__, "compile truncated", small, 8,
+                    err_if, 8);
+        for (size_t i = 8; i < sizeof small; i++)
+            CHECK_INT(small[i], 0xEE);
+
+        /* Retry with exact buffer gets the whole message. */
+        uint8_t *exact = (uint8_t *)malloc((size_t)elen);
+        CHECK(exact != NULL);
+        if (exact) {
+            prog = 54321;
+            uint64_t elen2 = 0;
+            rc = compile_raw(filter_if, strlen(filter_if), NULL, 0, NULL, 0,
+                             &prog, exact, (size_t)elen, &elen2);
+            CHECK_INT(rc, BJ_ERR_COMPILE);
+            CHECK(prog == 0);
+            CHECK_INT(elen2, elen);
+            check_bytes(__FILE__, __LINE__, "compile exact", exact,
+                        (size_t)elen2, err_if, strlen(err_if));
+            free(exact);
+        }
+
