@@ -1,0 +1,373 @@
+/// Option file loading, library paths, run-tests scanning and parallel flag tests.
+namespace bj.cli.options
+
+test "options rawfile and slurpfile loading" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs } {
+        ot_dir("/f")?
+        ot_write("/f/good.txt", "line1\nline2\n")?
+        ot_write("/f/nul.bin", "a\x00b")?
+        ot_write_bytes("/f/raw.bin", b"abc\xff\xfe\n")?
+        ot_write("/f/empty", "")?
+        ot_write("/f/bad.json", "{\"a\":")?
+        ot_write("/f/vals.json", "1 2.50\n{\"b\":2,\"a\":1}\n")?
+        ot_write("/f/ws.json", " \n\t ")?
+        ot_dir("/f/adir")?
+
+        let r = ot_ok(["--rawfile", "x", "/f/good.txt", "-n"])
+        assert r.null_input
+        let rn = r.named.get_cloned(0) ?? ot_named_const()
+        assert rn.name == "x"
+        assert rn.kind == .RawFile
+        assert rn.value == "line1\nline2\n"
+
+        let rnul = ot_ok(["--rawfile", "x", "/f/nul.bin"])
+        let rnuln = rnul.named.get_cloned(0) ?? ot_named_const()
+        let nul_b = std.bytes.of_str(rnuln.value)
+        assert nul_b.view_of() == b"a\x00b"
+
+        let rbin = ot_ok(["--rawfile", "x", "/f/raw.bin"])
+        let rbinn = rbin.named.get_cloned(0) ?? ot_named_const()
+        let rbin_b = std.bytes.of_str(rbinn.value)
+        assert rbin_b.view_of() == b"abc\xEF\xBF\xBD\xEF\xBF\xBD\n"
+
+        let rempty = ot_ok(["--rawfile", "x", "/f/empty"])
+        let remptyn = rempty.named.get_cloned(0) ?? ot_named_const()
+        assert remptyn.value == ""
+
+        let s = ot_ok(["--slurpfile", "y", "/f/vals.json"])
+        assert s.named.len() == 1
+        let sn = s.named.get_cloned(0) ?? ot_named_const()
+        assert sn.name == "y"
+        assert sn.kind == .SlurpFile
+        assert sn.value == "[1,2.50,{\"b\":2,\"a\":1}]"
+
+        let se = ot_ok(["--slurpfile", "y", "/f/empty", "--slurpfile", "z", "/f/ws.json"])
+        assert se.named.len() == 2
+        let sen = se.named.get_cloned(0) ?? ot_named_const()
+        assert sen.value == "[]"
+        let sez = se.named.get_cloned(1) ?? ot_named_const()
+        assert sez.value == "[]"
+
+        let dup = ot_ok(["--rawfile", "x", "/f/good.txt", "--rawfile", "x", "/f/missing"])
+        assert dup.named.len() == 1
+        let dupn = dup.named.get_cloned(0) ?? ot_named_const()
+        assert dupn.value == "line1\nline2\n"
+
+        let dup2 = ot_ok(["--slurpfile", "x", "/f/vals.json", "--slurpfile", "x", "/f/missing"])
+        assert dup2.named.len() == 1
+        let dup2n = dup2.named.get_cloned(0) ?? ot_named_const()
+        assert dup2n.kind == .SlurpFile
+        assert dup2n.value == "[1,2.50,{\"b\":2,\"a\":1}]"
+
+        let cross = ot_ok(["--arg", "x", "hi", "--rawfile", "x", "/f/missing"])
+        assert cross.named.len() == 1
+        let crossn = cross.named.get_cloned(0) ?? ot_named_const()
+        assert crossn.kind == .Str
+        assert crossn.value == "hi"
+
+        let cross2 = ot_ok(["--rawfile", "x", "/f/good.txt", "--argjson", "x", "{bad"])
+        assert cross2.named.len() == 1
+        let cross2n = cross2.named.get_cloned(0) ?? ot_named_const()
+        assert cross2n.kind == .RawFile
+
+        let arity_raw = ot_err(["--arg", "a", "b", "--rawfile"])
+        assert arity_raw.message == ot_die("jq: --rawfile takes two parameters (e.g. --rawfile varname filename)\n")
+        let arity_sl = ot_err(["--arg", "a", "b", "--slurpfile", "x"])
+        assert arity_sl.message == ot_die("jq: --slurpfile takes two parameters (e.g. --slurpfile varname filename)\n")
+
+        let miss = ot_err(["--rawfile", "x", "/f/missing"])
+        assert miss.exit_code == 2
+        assert miss.message == "jq: Bad JSON in --rawfile x /f/missing: Could not open /f/missing: No such file or directory\n"
+
+        let miss_s = ot_err(["--slurpfile", "x", "/f/missing"])
+        assert miss_s.exit_code == 2
+        assert miss_s.message == "jq: Bad JSON in --slurpfile x /f/missing: Could not open /f/missing: No such file or directory\n"
+
+        let dir_e = ot_err(["--rawfile", "x", "/f/adir"])
+        assert dir_e.exit_code == 2
+        assert dir_e.message == "jq: Bad JSON in --rawfile x /f/adir: Could not open /f/adir: It's a directory\n"
+
+        let bad_s = ot_err(["--slurpfile", "x", "/f/bad.json"])
+        assert bad_s.exit_code == 2
+        assert bad_s.message == "jq: Bad JSON in --slurpfile x /f/bad.json: Unfinished JSON term at EOF at line 1, column 5\n"
+    }
+}
+
+test "options library paths realpath" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs } {
+        ot_dir("/m1/sub")?
+        ot_dir("/m2")?
+
+        let o = ot_ok(["-L", "/m1", "--library-path", "/m2"])
+        assert o.library_paths.len() == 2
+        assert (o.library_paths.get_cloned(0) ?? "") == "/m1"
+        assert (o.library_paths.get_cloned(1) ?? "") == "/m2"
+
+        let norm = ot_ok(["-L", "/m1//sub"])
+        assert norm.library_paths.len() == 1
+        assert (norm.library_paths.get_cloned(0) ?? "") == "/m1/sub"
+
+        let missing = ot_ok(["-L", "/no/such//lib"])
+        assert (missing.library_paths.get_cloned(0) ?? "") == "/no/such//lib"
+
+        let att = ot_ok(["-L/m1"])
+        assert (att.library_paths.get_cloned(0) ?? "") == "/m1"
+
+        let stack = ot_ok(["-nL/m1"])
+        assert stack.null_input
+        assert (stack.library_paths.get_cloned(0) ?? "") == "/m1"
+
+        let stack2 = ot_ok(["-nL", "/m1"])
+        assert stack2.null_input
+        assert (stack2.library_paths.get_cloned(0) ?? "") == "/m1"
+
+        let attached = ot_ok(["-nLmissing"])
+        assert attached.null_input
+        assert (attached.library_paths.get_cloned(0) ?? "") == "missing"
+
+        let consumes = ot_ok(["-L", "-n"])
+        assert !consumes.null_input
+        assert consumes.library_paths.len() == 1
+        assert (consumes.library_paths.get_cloned(0) ?? "") == "-n"
+
+        let order = ot_ok(["-s", "-L", "/m1", "-r", "-L", "/m2", "-n"])
+        assert order.slurp
+        assert order.raw_output
+        assert order.null_input
+        assert order.library_paths.len() == 2
+        assert (order.library_paths.get_cloned(0) ?? "") == "/m1"
+        assert (order.library_paths.get_cloned(1) ?? "") == "/m2"
+    }
+}
+
+test "options run-tests stops scanning immediately" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Fs.Empty } {
+        let r = ot_ok(["--run-tests"])
+        assert r.mode == .RunTests
+        assert r.run_tests_args.len() == 0
+        assert r.program.is_none()
+        assert !r.debug_dump_disasm
+        assert !r.debug_trace
+        assert !r.debug_trace_all
+        assert !r.run_tests_verbose()
+
+        let r2 = ot_ok(["--run-tests", "--skip", "1", "file.jq", "-V", "--bad", "--args"])
+        assert r2.mode == .RunTests
+        assert r2.run_tests_args.len() == 6
+        assert (r2.run_tests_args.get_cloned(0) ?? "") == "--skip"
+        assert (r2.run_tests_args.get_cloned(1) ?? "") == "1"
+        assert (r2.run_tests_args.get_cloned(2) ?? "") == "file.jq"
+        assert (r2.run_tests_args.get_cloned(3) ?? "") == "-V"
+        assert (r2.run_tests_args.get_cloned(4) ?? "") == "--bad"
+        assert (r2.run_tests_args.get_cloned(5) ?? "") == "--args"
+        assert r2.program.is_none()
+        assert !r2.null_input
+        assert r2.mode != .Version
+
+        let r3 = ot_ok(["--debug-trace", "--run-tests", "f"])
+        assert r3.mode == .RunTests
+        assert r3.debug_trace
+        assert !r3.debug_trace_all
+        assert r3.run_tests_verbose()
+        assert r3.run_tests_args.len() == 1
+        assert (r3.run_tests_args.get_cloned(0) ?? "") == "f"
+
+        let r4 = ot_ok(["--debug-trace=all", "--run-tests", "f"])
+        assert r4.mode == .RunTests
+        assert r4.debug_trace
+        assert r4.debug_trace_all
+        assert r4.run_tests_verbose()
+
+        let r5 = ot_ok(["-f", "p", "--run-tests"])
+        assert r5.mode == .RunTests
+        assert r5.from_file
+        assert ot_program(r5) == "p"
+        assert r5.run_tests_args.len() == 0
+
+        let r6 = ot_ok(["--", "--run-tests"])
+        assert r6.mode == .Run
+        assert ot_program(r6) == "--run-tests"
+        assert r6.run_tests_args.len() == 0
+
+        let r7 = ot_ok(["--run-tests", "-L", "/bad"])
+        assert r7.mode == .RunTests
+        assert r7.library_paths.len() == 0
+        assert r7.run_tests_args.len() == 2
+        assert (r7.run_tests_args.get_cloned(0) ?? "") == "-L"
+        assert (r7.run_tests_args.get_cloned(1) ?? "") == "/bad"
+
+        let r8 = ot_ok(["-n", ".", "--run-tests", "--skip", "2"])
+        assert r8.mode == .RunTests
+        assert r8.null_input
+        assert ot_program(r8) == "."
+        assert r8.run_tests_args.len() == 2
+        assert (r8.run_tests_args.get_cloned(0) ?? "") == "--skip"
+        assert (r8.run_tests_args.get_cloned(1) ?? "") == "2"
+    }
+}
+
+test "options run-tests keeps library paths and disasm flags from before" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs } {
+        ot_dir("/rt")?
+        let r = ot_ok(["-L", "/rt", "-n", "--debug-dump-disasm", "--run-tests", "--skip", "2"])
+        assert r.mode == .RunTests
+        assert r.null_input
+        assert r.debug_dump_disasm
+        assert r.run_tests_verbose()
+        assert r.library_paths.len() == 1
+        assert (r.library_paths.get_cloned(0) ?? "") == "/rt"
+        assert r.run_tests_args.len() == 2
+        assert (r.run_tests_args.get_cloned(0) ?? "") == "--skip"
+        assert (r.run_tests_args.get_cloned(1) ?? "") == "2"
+    }
+}
+
+test "options parallel flag forms and precedence" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Fs.Empty } {
+        let auto = ot_ok(["--parallel"])
+        assert auto.parallel == AUTO_PARALLEL
+        assert auto.parallel != 0
+
+        let o1 = ot_ok(["--parallel=1"])
+        assert o1.parallel == 1
+        let o2 = ot_ok(["--parallel=2"])
+        assert o2.parallel == 2
+        let o8 = ot_ok(["--parallel=8"])
+        assert o8.parallel == 8
+        let o64 = ot_ok(["--parallel=64"])
+        assert o64.parallel == 64
+        // Leading zeroes are still strict decimal digits.
+        let o064 = ot_ok(["--parallel=064"])
+        assert o064.parallel == 64
+        let o0001 = ot_ok(["--parallel=0001"])
+        assert o0001.parallel == 1
+
+        // Off by default, including with unrelated flags.
+        let off = ot_ok(["-c", "-n", "."])
+        assert off.parallel == 0
+
+        // Last occurrence wins, for both explicit and auto forms.
+        let pa = ot_ok(["--parallel=4", "--parallel"])
+        assert pa.parallel == AUTO_PARALLEL
+        let pb = ot_ok(["--parallel", "--parallel=4"])
+        assert pb.parallel == 4
+        let pc = ot_ok(["--parallel=2", "--parallel=16"])
+        assert pc.parallel == 16
+        let pd = ot_ok(["--parallel=16", "--parallel=2"])
+        assert pd.parallel == 2
+
+        // Stacked with other options/program/files.
+        let mix = ot_ok(["-n", "--parallel=3", "-c", "prog", "f1", "f2"])
+        assert mix.null_input
+        assert !mix.pretty
+        assert mix.parallel == 3
+        assert ot_program(mix) == "prog"
+        assert mix.files.len() == 2
+        assert (mix.files.get_cloned(0) ?? "") == "f1"
+        assert (mix.files.get_cloned(1) ?? "") == "f2"
+
+        // Bare --parallel does not consume the next argument; it becomes the
+        // program when no earlier non-option was seen.
+        let bare = ot_ok(["--parallel", "3"])
+        assert bare.parallel == AUTO_PARALLEL
+        assert ot_program(bare) == "3"
+        assert bare.files.len() == 0
+
+        let bare2 = ot_ok(["--parallel", ".", "f"])
+        assert bare2.parallel == AUTO_PARALLEL
+        assert ot_program(bare2) == "."
+        assert bare2.files.len() == 1
+
+        let after_prog = ot_ok([".", "--parallel", "f"])
+        assert after_prog.parallel == AUTO_PARALLEL
+        assert ot_program(after_prog) == "."
+        assert after_prog.files.len() == 1
+        assert (after_prog.files.get_cloned(0) ?? "") == "f"
+
+        // After "--" the flag is data, not an option.
+        let dash = ot_ok(["--", "--parallel=4", "f"])
+        assert dash.parallel == 0
+        assert ot_program(dash) == "--parallel=4"
+        assert dash.files.len() == 1
+
+        // --args keeps option parsing for optish tokens until "--"; after
+        // "--", every token is data and --parallel is not recognized.
+        let args = ot_ok(["-n", "--args", "--", "--parallel=4", r#"$ARGS"#])
+        assert args.parallel == 0
+        assert ot_program(args) == "--parallel=4"
+        assert args.positional.len() == 1
+        assert args.positional[0].value == r#"$ARGS"#
+
+        let args_optish = ot_ok(["-n", "--args", "--parallel=4", "foo"])
+        assert args_optish.parallel == 4
+        assert ot_program(args_optish) == "foo"
+        assert args_optish.positional.len() == 0
+
+        // --run-tests stops scanning immediately; later tokens are verbatim.
+        let rt = ot_ok(["--run-tests", "--parallel=4"])
+        assert rt.mode == .RunTests
+        assert rt.parallel == 0
+        assert rt.run_tests_args.len() == 1
+        assert (rt.run_tests_args.get_cloned(0) ?? "") == "--parallel=4"
+
+        // Early help before an invalid parallel value wins; error before help.
+        let help_first = ot_ok(["-h", "--parallel=0"])
+        assert help_first.mode == .Help
+        let err_first = ot_err(["--parallel=0", "-h"])
+        assert err_first.exit_code == 2
+        assert err_first.message == ot_die("jq: --parallel takes a worker count between 1 and 64\n")
+    }
+}
+
+test "options parallel flag errors and unknown forms" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Fs.Empty } {
+        let bad_values = [
+            "",
+            "0",
+            "00",
+            "000",
+            "65",
+            "66",
+            "100",
+            "-1",
+            "-0",
+            "+1",
+            " 1",
+            "1 ",
+            "1\n",
+            " 1 ",
+            "1x",
+            "x1",
+            "0x10",
+            "1.0",
+            "1e1",
+            "1_0",
+            "18446744073709551615",
+            "18446744073709551616",
+            "999999999999999999999999999999999999",
+            "６",
+        ]
+        let i: u64 = 0
+        while i < bad_values.len() {
+            let arg = "--parallel=${bad_values[i]}"
+            let e = ot_err([arg.clone()])
+            assert e.exit_code == 2
+            assert e.message == ot_die("jq: --parallel takes a worker count between 1 and 64\n")
+            i += 1
+        }
+
+        // Separate-argument numeric value is never consumed; it is positional.
+        let sep = ot_ok(["--parallel", "0"])
+        assert sep.parallel == AUTO_PARALLEL
+        assert ot_program(sep) == "0"
+
+        // Near-miss long names stay unknown options.
+        ot_check_err(["--parallelfoo"], "jq: Unknown option --parallelfoo\n")
+        ot_check_err(["--parallel=4x"], "jq: --parallel takes a worker count between 1 and 64\n")
+        ot_check_err(["--parallel-4"], "jq: Unknown option --parallel-4\n")
+        ot_check_err(["--parallel="], "jq: --parallel takes a worker count between 1 and 64\n")
+        ot_check_err(["--parallel==4"], "jq: --parallel takes a worker count between 1 and 64\n")
+        ot_check_err(["--parallel", "--parallel=x"], "jq: --parallel takes a worker count between 1 and 64\n")
+        ot_check_err([".", "--parallel=99"], "jq: --parallel takes a worker count between 1 and 64\n")
+    }
+}
