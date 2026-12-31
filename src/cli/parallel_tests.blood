@@ -1051,3 +1051,23 @@ test "parallel multi-file large second doc and large output recycling" {
         std.sys.Stdio.Capture,
         std.sys.Poll.Live,
         std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pt_write("/f1.json", "1\n")?
+        // File 1 delivers batches of small docs; file 2 is one >16 MiB array
+        // document (mixed large single doc after batches were already sent).
+        let small = std.bytes.Bytes.with_capacity(400000)
+        let si: u64 = 0
+        while si < 40000 {
+            small.push_str("{\"a\":1}\n")
+            si += 1
+        }
+        pt_write_bytes("/mf_small.json", std.bytes.Bytes.into_vec(move small))?
+
+        let big = std.bytes.Bytes.with_capacity(18000000)
+        big.push_byte('[')
+        let chunk = std.bytes.Bytes.with_capacity(2048)
+        let ci: u64 = 0
+        while ci < 1024 {
+            chunk.push_str("1,")
