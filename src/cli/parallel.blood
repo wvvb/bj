@@ -1170,25 +1170,27 @@ priv fn FramerState.flush(
                 end: v.end,
                 nl_count: v.nl_count,
                 last_nl_abs: v.last_nl_abs,
-            .None => 0,
+                has_nl: v.has_nl,
+                flush_out: v.flush_out,
+            },
+            .None => break,
         }
-        if !eof && st.total_read < end_abs + LOOKAHEAD_BYTES {
+        if !st.slot_ready(slot, eof) {
             break
         }
-        let slot = match st.queue.pop_front() {
+        let last_queued = st.queue.len() == 1u64
+        let popped = match st.queue.pop_front() {
             .Some(s) => s,
             .None => break,
         }
         if stop.load(std.sync.Ordering.Relaxed) {
             ok = false
         } else {
-            // Credit bound: keeps outstanding batches (and the writer's
-            // reorder map) bounded even when one early document is slow.
             match (try credit_rx.recv()) {
-                .Ok(_) => {
+                .Ok(tok) => {
                     if stop.load(std.sync.Ordering.Relaxed) {
                         ok = false
-                    } else if !st.send_batch(work_sink, slot) {
+                    } else if !st.send_batch(work_sink, popped, move tok, eof && last_queued) {
                         ok = false
                     }
                 }
@@ -1199,14 +1201,59 @@ priv fn FramerState.flush(
     ok
 }
 
-priv fn framer_send_fallback(result_sink: std.sync.Sink<WorkResult>) {
-    let res = empty_result(RESULT_FALLBACK)
+priv fn make_io_error_result(seq: u64, full_line: str) -> WorkResult {
+    let res = empty_result(RESULT_IO)
+    res.seq = seq
+    res.set_ret = true
+    res.ret = bj.cli.app.JQ_ERROR_SYSTEM
+    res.fatal = true
+    res.token.err.push_str(full_line)
+    res.token.err.push_byte('\n')
+    res
+}
+
+/// Sends an ordered fatal I/O error result. Waits for one credit token so
+/// `seq` stays inside the writer's credit-window ring, then drops that token.
+priv fn framer_send_io_error(
+    result_sink: std.sync.Sink<WorkResult>,
+    credit_rx: std.sync.Receiver<BufferToken>,
+    stop: std.sync.Atomic<bool>,
+    seq: u64,
+    full_line: str,
+) {
+    if stop.load(std.sync.Ordering.Relaxed) {
+        return
+    }
+    match (try credit_rx.recv()) {
+        .Ok(tok) => {
+            let _ = tok
+        }
+        .Err(_) => return,
+    }
+    let res = make_io_error_result(seq, full_line)
     match result_sink.send(res) {
         .Ok(_) => {}
         .Err(_) => {}
     }
 }
 
+// Poll readiness helpers (stdin pipe path). The poller lives in the framer
+// task; the Waker is sent once to the writer thread for instant cancellation.
+
+priv fn poll_wait_event(
+    move poll_opt: Option<std.sys.Poller>,
+    stop: std.sync.Atomic<bool>,
+    timeout_ns: Option<u64>,
+) -> (Option<std.sys.Poller>, u8) needs { std.sys.Poll } {
+    match move poll_opt {
+        .None => (.None, 3u8),
+        .Some(p) => {
+            let evs = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+            let wr = try std.sys.Poll.wait(mut p, mut evs, timeout_ns)
+            match wr {
+                .Err(_) => (.Some(p), 3u8),
+                .Ok(_) => {
+                    if stop.load(std.sync.Ordering.Relaxed) {
 priv fn framer_main(
     path: str,
     move work_sink: std.sync.Sink<WorkBatch>,
