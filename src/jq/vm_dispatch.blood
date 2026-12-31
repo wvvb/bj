@@ -1,6 +1,80 @@
 /// jq VM step entry points and sequential/worker native dispatch (namespace `bj.jq.vm`).
 namespace bj.jq.vm
 
+/// Handles one FastPlan step before the canonical VM is entered. Returns
+/// `Some(Next)` when the fast path answered the step; `None` means canonical
+/// execution should run now (already set up).
+@inline(always)
+priv fn fast_try_step(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Option<Next> needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    if !st.fast_active {
+        return .None
+    }
+    if st.fast_done {
+        st.fast_active = false
+        st.fast_done = false
+        return .Some(.Done)
+    }
+    if st.debug_trace && !st.fast_emitted {
+        canonical_prepare(cp, mut st, st.fast_input)
+        return .None
+    }
+    let single = match cp.fast_plan.kind {
+        .Single { .. } => true,
+        _ => false,
+    }
+    if single {
+        match cp.fast_plan.eval_single(mut st.fast_state, mut heap, cp.program.consts, st.fast_input) {
+            .Value(v) => {
+                st.fast_emitted = true
+                st.fast_done = true
+                return .Some(.Value(v))
+            }
+            .Done => {
+                st.fast_active = false
+                st.fast_done = false
+                return .Some(.Done)
+            }
+            .Error(payload) => {
+                st.fast_active = false
+                st.fast_done = false
+                return .Some(.Error(VmError { payload, wrap: 1 }))
+            }
+            .Fallback => {}
+        }
+    } else {
+        match st.fast_state.next(cp.fast_plan, mut heap, cp.program.consts) {
+            .Value(v) => {
+                st.fast_emitted = true
+                return .Some(.Value(v))
+            }
+            .Done => {
+                st.fast_active = false
+                st.fast_done = false
+                return .Some(.Done)
+            }
+            .Error(payload) => {
+                st.fast_active = false
+                st.fast_done = false
+                return .Some(.Error(VmError { payload, wrap: 1 }))
+            }
+            .Fallback => {}
+        }
+    }
+    st.fast_active = false
+    st.fast_done = false
+    if st.fast_emitted {
+        let msg = bj.value.string_from_str(mut heap, "Invalid fast plan")
+        return .Some(.Error(VmError { payload: msg, wrap: 1 }))
+    }
+    // No output yet: replay the document on the canonical VM.
+    canonical_prepare(cp, mut st, st.fast_input)
+    .None
+}
+
 /// Sequential native dispatch: exact pre-split behavior, including CLI input
 /// callbacks, live environment/modulemeta and debug/stderr side effects.
 priv fn dispatch_sequential(
