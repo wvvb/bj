@@ -1761,6 +1761,38 @@ test "input canonical validator chunk invariance at every boundary" {
         while reps <= 12 {
             let p = std.bytes.Bytes.with_capacity(reps * 3)
             let ri: u64 = 0
+            while ri < reps {
+                p.push_bytes(b"\xe2\x82\xac")
+                ri += 1
+            }
+            let w = it_canon_wrap_string(p.view_of())
+            assert validate_canonical_bytes(w.view_of(), false).status == CANON_OK
+            it_canon_chunk_matrix(w.view_of())
+            reps += 1
+        }
+        let mixed = it_canon_wrap_string(b"a\xc3\xa9b\xe2\x82\xacc\xf0\x9f\x98\x80d")
+        assert validate_canonical_bytes(mixed.view_of(), false).status == CANON_OK
+        it_canon_chunk_matrix(mixed.view_of())
+
+        // Invalid UTF-8 split at every byte must stay rejected.
+        let bad1 = it_canon_wrap_string(b"\xc0\x80")
+        assert validate_canonical_bytes(bad1.view_of(), false).status == CANON_REJECT
+        it_canon_chunk_matrix(bad1.view_of())
+        let bad2 = it_canon_wrap_string(b"\xed\xa0\x80")
+        assert validate_canonical_bytes(bad2.view_of(), false).status == CANON_REJECT
+        it_canon_chunk_matrix(bad2.view_of())
+        let bad3 = it_canon_wrap_string(b"\xf4\x90\x80\x80")
+        assert validate_canonical_bytes(bad3.view_of(), false).status == CANON_REJECT
+        it_canon_chunk_matrix(bad3.view_of())
+        let bad4 = it_canon_wrap_string(b"\xe2\x82")
+        assert validate_canonical_bytes(bad4.view_of(), false).status == CANON_REJECT
+        it_canon_chunk_matrix(bad4.view_of())
+        let bad5 = std.bytes.Bytes.with_capacity(48)
+        bad5.push_byte('"')
+        it_fill_repeat(mut bad5, 'a', 40)
+        bad5.push_byte(0xff)
+        bad5.push_bytes(b"\"\n")
+        assert validate_canonical_bytes(bad5.view_of(), false).status == CANON_REJECT
     }
 }
 
