@@ -321,3 +321,35 @@ test "parallel exit status, runtime errors, halt and multiline positions" {
             args.push("-c")
             args.push("-e")
             if i == 0 {
+                args.push(".")
+            } else if i == 1 {
+                args.push("empty")
+            } else if i == 2 {
+                args.push("if type == \"number\" then . else empty end")
+            } else {
+                args.push("if type == \"boolean\" then . else . end")
+            }
+            args.push("/m.json")
+            let r = pt_compare(args.view_of(), 4)
+            assert r.rc <= 4
+        }
+        let re = pt_compare(["-e", "-c", ".a", "/m.json"], 4)
+        assert re.rc == 5
+
+        pt_write("/rt.json", "1\n{\"a\":2}\n3 4\n\"x\"\n")?
+        let rr = pt_compare(["-c", ".a", "/rt.json"], 4)
+        assert rr.rc == 5
+        let rre = pt_compare(["-c", "-e", ".a", "/rt.json"], 4)
+        assert rre.rc == 5
+
+        // Multiline document runtime error line positions across batches.
+        let ml = std.bytes.Bytes.with_capacity(350000)
+        let j: u64 = 0
+        while j < 4000 {
+            ml.push_str("{\n  \"a\": ")
+            ml.push_u64(j)
+            ml.push_str("\n}\n")
+            j += 1
+        }
+        ml.push_str("{\n  \"a\": 1,\n  \"b\": 2\n}\n")
+        std.sys.Fs.write("/ml.json", std.bytes.Bytes.into_vec(move ml))?
