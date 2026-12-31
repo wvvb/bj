@@ -2318,33 +2318,66 @@ priv fn subst_expr(
             }
             if nb == base {
                 return .Some(id)
-                }
-                let imm = code_at(p, fid, pc + 1).to_u64()
-                let slot = match const_slot_at(p, fid, imm) {
-                    .Some(x) => x,
-                    .None => return .None,
-                }
-                let n = stack.len()
-                if n == 0 {
-                    return .None
-                }
-                let cid = b_add(mut b, .Const { slot }, false)
-                stack.truncate(n - 1)
-                stack.push(.E(cid))
-                pc += 2
             }
-            .Loadv => {
-                if pc + 3 > end {
-                    return .None
-                }
-                let lvl = code_at(p, fid, pc + 1).to_u64()
-                let var = code_at(p, fid, pc + 2).to_u64()
-                let xv = match opts.x_var {
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .FieldStr { base: nb, slot, opt }, no))
+        }
+        .FieldIdx { base, idx, opt } => {
+            let nb = match subst_expr(p, mut b, base, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            let ni = match subst_expr(p, mut b, idx, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if nb == base && ni == idx {
+                return .Some(id)
+            }
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .FieldIdx { base: nb, idx: ni, opt }, no))
+        }
+        .Unary { op, arg } => {
+            let na = match subst_expr(p, mut b, arg, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if na == arg {
+                return .Some(id)
+            }
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .Unary { op, arg: na }, no))
+        }
+        .Binary { op, lhs, rhs } => {
+            let nl = match subst_expr(p, mut b, lhs, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            let nr = match subst_expr(p, mut b, rhs, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if nl == lhs && nr == rhs {
+                return .Some(id)
+            }
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .Binary { op, lhs: nl, rhs: nr }, no))
+        }
+        .ArrayLit { start, len } => {
+            let n = len.to_u64()
+            let vals = Vec.with_capacity<u32>(n)
+            let changed = false
+            let i: u64 = 0
+            while i < n {
+                let eid = match b.args.get_cloned(start.to_u64() + i) {
                     .Some(x) => x,
                     .None => return .None,
                 }
-                if lvl != 0 || var != xv {
-                    return .None
+                let ne = match subst_expr(p, mut b, eid, repl) {
+                    .Some(x) => x,
+                    .None => return .None,
+                }
+                if ne != eid {
                 }
                 let n = stack.len()
                 if n == 0 {
