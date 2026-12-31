@@ -96,7 +96,10 @@ python3 bench/gen_data.py
 `libbj` exposes the same engine as a native C ABI library with a Rust wrapper
 crate in [`bindings/rust/`](bindings/rust/) and C/C++ ABI tests in
 [`bindings/c/`](bindings/c/). It is a new `bj_*` ABI, not jq's `libjq` ABI.
-crate in [`bindings/rust/`](bindings/rust/). It is a new `bj_*` ABI, not jq's
+
+```sh
+scripts/build-libbj.sh
+```
 `libjq` ABI. See [`docs/libbj.md`](docs/libbj.md) for the API, build steps, and
 current limitations.
 
