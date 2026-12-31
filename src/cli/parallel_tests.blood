@@ -579,3 +579,35 @@ test "parallel fallback modes, stdin, multi-file and disallowed builtins" {
             let _ = r
             pi += 1
         }
+
+        // Program file, named args and raw/slurp files.
+        pt_write("/prog.jq", ".a + 1")?
+        pt_write("/raw.txt", "raw\nfile")?
+        pt_write("/slurp.json", "1 2 3")?
+        let rpf = pt_compare(["-c", "-f", "/prog.jq", "/f1.json"], 4)
+        assert rpf.rc == 0
+        let ra = pt_compare([
+            "-c",
+            "--arg", "x", "hello",
+            "--argjson", "y", "[1,2]",
+            "--rawfile", "r", "/raw.txt",
+            "--slurpfile", "s", "/slurp.json",
+            r#"[.a, $x, $y, $r, $s]"#,
+            "/f1.json",
+        ], 4)
+        assert ra.rc == 0
+
+        // Bare --parallel auto matches sequential.
+        let rauto = pt_run(["--parallel", "-c", ".a", "/f1.json"])
+        let rseqf = pt_run(["-c", ".a", "/f1.json"])
+        pt_assert_same(rseqf, rauto)
+
+        // Invalid --parallel value errors exactly as jq option parsing.
+        let rbad = pt_run(["--parallel=0", "-c", ".", "/f1.json"])
+        assert rbad.rc == 2
+        let badmsg = std.text.from_utf8_lossy(rbad.err.view_of())
+        assert badmsg.contains("jq: --parallel takes a worker count between 1 and 64\n")
+    }
+}
+
+test "parallel scheduling bounds, ordering and early stop" {
