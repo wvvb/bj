@@ -1,0 +1,388 @@
+/// Parallel raw input, --seq input and stdin replay parity tests.
+namespace bj.cli.parallel
+
+// ---------------------------------------------------------------------------
+// stdin/mixed-file, raw input and --seq parallel coverage
+// ---------------------------------------------------------------------------
+
+priv fn pt_clear_stdin() needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let running = true
+    while running {
+        match (try std.sys.Stdio.read_in_max(mut buf, 65536)) {
+            .Ok(n) => {
+                if n == 0 {
+                    running = false
+                } else {
+                    buf.clear()
+                }
+            }
+            .Err(_) => {
+                running = false
+            }
+        }
+    }
+}
+
+priv fn pt_compare_input_bytes(args: [str], input: [u8], workers: u64) -> PtRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    pt_clear_stdin()
+    std.sys.Stdio.Capture.feed(input)
+    let seq = pt_run(args)
+
+    pt_clear_stdin()
+    std.sys.Stdio.Capture.feed(input)
+    let pargs = Vec.with_capacity<str>(args.len() + 1)
+    let opt = "--parallel="
+    std.text.push_u64(mut opt, workers)
+    pargs.push(opt)
+    let i: u64 = 0
+    while i < args.len() {
+        pargs.push(args[i].clone())
+        i += 1
+    }
+    let par = pt_run(pargs.view_of())
+    pt_assert_same(seq, par)
+    seq
+}
+
+priv fn pt_compare_input(args: [str], input: str, workers: u64) -> PtRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    let b = std.bytes.of_str(input)
+    pt_compare_input_bytes(args, b.view_of(), workers)
+}
+
+test "parallel raw input modes, boundaries and positions" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pt_write_bytes("/raw_a", b"a\r\nb\x00c\n\nd")?
+        pt_write_bytes("/raw_b", b"e\nlast")?
+        pt_write_bytes("/raw_empty", b"")?
+        pt_write_bytes("/raw_blank", b"\n\n")?
+        let pre = std.bytes.Bytes.with_capacity(4094)
+        let pi: u64 = 0
+        while pi < 4090u64 {
+            pre.push_byte('x')
+            pi += 1
+        }
+        pre.push_bytes(b"\xe2")
+        pre.push_byte('\n')
+        pre.push_bytes(b"tail\n")
+        pt_write_bytes("/raw_edge", std.bytes.Bytes.into_vec(move pre))?
+        let pre2 = std.bytes.Bytes.with_capacity(4100)
+        pi = 0
+        while pi < 4090u64 {
+            pre2.push_byte('y')
+            pi += 1
+        }
+        pre2.push_bytes(b"\xff\xfe\nnext\n")
+        pt_write_bytes("/raw_bad", std.bytes.Bytes.into_vec(move pre2))?
+
+        let exprs: [str; 4] = [
+            "[., input_filename, input_line_number]",
+            "length",
+            ".",
+            "error(\"E\")",
+        ]
+        let ei: u64 = 0
+        while ei < 4 {
+            let r = pt_compare(["-R", "-c", exprs[ei].clone(), "/raw_a", "/raw_b"], 4)
+            assert r.rc == 0 || exprs[ei] == "error(\"E\")"
+            let re = pt_compare(["-R", "-c", exprs[ei].clone(), "/raw_edge"], 4)
+            let rb = pt_compare(["-R", "-c", exprs[ei].clone(), "/raw_bad"], 4)
+            let _ = re
+            let _ = rb
+            ei += 1
+        }
+        // Output flag combinations.
+        let _ = pt_compare(["-R", "-r", ".", "/raw_a"], 4)
+        let _ = pt_compare(["-R", "-j", ".", "/raw_a"], 4)
+        let _ = pt_compare(["-R", "--raw-output0", ".", "/raw_a"], 4)
+        let _ = pt_compare(["-R", "--raw-output0", "-a", ".", "/raw_a"], 4)
+        // Exit status, halt and halt_error.
+        let r_e = pt_compare(["-R", "-e", "-c", "if . == \"d\" then empty else . end", "/raw_a", "/raw_b"], 4)
+        let _ = r_e
+        let r_h = pt_compare(["-R", "-c", "if . == \"b\\u0000c\" then halt else . end", "/raw_a"], 4)
+        assert r_h.rc == 0
+        let r_he = pt_compare(["-R", "-c", "if . == \"b\\u0000c\" then halt_error(7) else . end", "/raw_a"], 4)
+        assert r_he.rc == 7
+        // Raw + --seq output framing.
+        let r_rs = pt_compare(["-R", "--seq", "-c", ".", "/raw_a", "/raw_b"], 4)
+        let _ = r_rs
+        // Multi-file empty/blank files preserve splicing and positions.
+        let r_m = pt_compare([
+            "-R", "-c", "[., input_filename, input_line_number]",
+            "/raw_empty", "/raw_a", "/raw_blank", "/raw_b", "/raw_empty",
+        ], 4)
+        let _ = r_m
+
+        // Stdin: implicit, explicit "-", mixed and duplicate "-".
+        let rin = pt_compare_input(["-R", "-c", "[., input_line_number]"], "s1\ns2\ns3", 4)
+        assert rin.rc == 0
+        let rd = pt_compare_input(["-R", "-c", ".", "-"], "s1\ns2\n", 4)
+        assert rd.rc == 0
+        let rmx = pt_compare_input([
+            "-R", "-c", "[., input_filename, input_line_number]", "/raw_a", "-", "/raw_b",
+        ], "mid1\nmid2\n", 4)
+        assert rmx.rc == 0
+        let rdup = pt_compare_input(["-R", "-c", ".", "-", "-"], "dup1\ndup2\n", 4)
+        assert rdup.rc == 0
+        let rempty = pt_compare_input(["-R", "-c", "."], "", 4)
+        assert rempty.rc == 0
+        let rblank = pt_compare_input(["-R", "-c", "."], "\n\n", 4)
+        assert rblank.rc == 0
+        let rctx = pt_compare_input(
+            ["-R", "-c", "[input_filename, input_line_number, .]"],
+            "a\nb\n",
+            4,
+        )
+        assert rctx.rc == 0
+    }
+}
+
+test "parallel seq input modes, errors and batching" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let seq_cases: [[str; 2]; 7] = [
+            ["empty", ""],
+            ["garbage", "abc\x1e1 "],
+            ["rs", "\x1e\x1e\x1e"],
+            ["seqerr", "\x1e[1,]\x1e2 "],
+            ["strrs", "\x1e\"a\x1e2"],
+            ["truncnum", "\x1e123\x1e4"],
+            ["multi", "\x1e1 \x1e[4,5]true\"ab\"{}\x1efalse\n"],
+        ]
+        let ci: u64 = 0
+        while ci < 7 {
+            let c = seq_cases[ci]
+            let path = "/sq_${c[0]}"
+            pt_write("/sq_${c[0]}", c[1].clone())?
+            let r = pt_compare(["--seq", "-c", "[., input_line_number]", path.clone()], 4)
+            let re = pt_compare(["--seq", "-e", "-c", ".", path], 4)
+            let _ = r
+            let _ = re
+            let rs = pt_compare_input(["--seq", "-c", ".", "-"], c[1].clone(), 4)
+            let _ = rs
+            ci += 1
+        }
+        // BOM variants need raw bytes (BOM bytes are not ASCII escapes).
+        pt_write_bytes("/sq_bom", b"\xef\xbb\xbf\x1e1 ") ?
+        pt_write_bytes("/sq_badbom", b"\xef\xbb\x1e1 ") ?
+        pt_write_bytes("/sq_partbom", b"\xef\xbb") ?
+        let rbom = pt_compare(["--seq", "-c", ".", "/sq_bom"], 4)
+        let _ = rbom
+        let rbad = pt_compare(["--seq", "-c", ".", "/sq_badbom"], 4)
+        let _ = rbad
+        let rpart = pt_compare(["--seq", "-c", ".", "/sq_partbom"], 4)
+        let _ = rpart
+        let rbom_s = pt_compare_input_bytes(["--seq", "-c", "."], b"\xef\xbb\xbf\x1e1 ", 4)
+        assert rbom_s.rc == 0
+        let rbad_s = pt_compare_input_bytes(["--seq", "-c", "."], b"\xef\xbb\x1e1 ", 4)
+        let _ = rbad_s
+        let rpart_s = pt_compare_input_bytes(["--seq", "-c", "."], b"\xef\xbb", 4)
+        let _ = rpart_s
+        pt_write("/sq_a", "\x1e1 \x1e[2")?
+        pt_write("/sq_b", ",3]\x1e4 ")?
+        let rm = pt_compare(["--seq", "-c", ".", "/sq_a", "/sq_b"], 4)
+        assert rm.rc == 0
+        let rmi = pt_compare_input(["--seq", "-c", ".", "/sq_a", "-", "/sq_b"], "\x1e99 ", 4)
+        assert rmi.rc == 0
+        let rdup = pt_compare_input(["--seq", "-c", ".", "-", "-"], "\x1e1 ", 4)
+        let _ = rdup
+        // Halt suppresses later errors; runtime errors continue.
+        pt_write("/sq_halt", "\x1e1 \x1ebad \x1e2 ")?
+        let rh = pt_compare(["--seq", "-c", "if . == 1 then halt else . end", "/sq_halt"], 4)
+        assert rh.rc == 0
+        let rht = pt_compare(["--seq", "-c", "if . == 1 then halt_error(7) else . end", "/sq_halt"], 4)
+        assert rht.rc == 7
+        let rrun = pt_compare(["--seq", "-c", "if . == 1 then error(\"boom\") else . end", "/sq_halt"], 4)
+        let _ = rrun
+        let rraw = pt_compare(["--seq", "-r", ".", "/sq_a", "/sq_b"], 4)
+        let _ = rraw
+        let rseqraw = pt_compare(["--seq", "-R", "-c", ".", "/sq_a", "/sq_b"], 4)
+        let _ = rseqraw
+        let rctx = pt_compare_input(
+            ["--seq", "-c", "[., input_filename, input_line_number]"],
+            "\x1e{\n \"a\": 1\n}\x1e2 ",
+            4,
+        )
+        assert rctx.rc == 0
+
+        // Batched sequence stream (> target) with multiline values and
+        // recoverable errors exercises split boundaries and positions.
+        let big = std.bytes.Bytes.with_capacity(200000)
+        let i: u64 = 0
+        while i < 2000 {
+            if i % 37 == 0 {
+                big.push_str("\x1e[1,]\x1e")
+            } else if i % 41 == 0 {
+                big.push_str("\x1e{\n \"a\": ")
+                big.push_u64(i)
+                big.push_str("\n}\n")
+            } else {
+                big.push_str("\x1e{\"a\":")
+                big.push_u64(i)
+                big.push_str("} ")
+            }
+            i += 1
+        }
+        pt_write_bytes("/sq_big", std.bytes.Bytes.into_vec(move big))?
+        let bigstr = std.sys.Fs.read_text("/sq_big")?
+        let rb1 = pt_compare(["--seq", "-c", "[., input_filename, input_line_number]", "/sq_big"], 4)
+        assert rb1.rc == 0
+        let rb2 = pt_compare(["--seq", "-c", ".a | .x", "/sq_big"], 4)
+        let _ = rb2
+        let rb3 = pt_compare_input(["--seq", "-c", "[., input_line_number]"], bigstr, 4)
+        assert rb3.rc == 0
+
+        // Ineligible combinations stay sequential-equivalent.
+        let rslurp = pt_compare(["--seq", "-s", "-c", ".", "/sq_a"], 4)
+        let _ = rslurp
+        let rstream = pt_compare(["--seq", "--stream", "-c", ".", "/sq_a"], 4)
+        let _ = rstream
+    }
+}
+
+test "parallel stdin and fallback replay parity" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // NDJSON stdin implicit, explicit "-", mixed, duplicate "-".
+        let r1 = pt_compare_input(["-c", ".a"], "{\"a\":1}\n{\"a\":2}\n", 4)
+        assert r1.rc == 0
+        let r2 = pt_compare_input(["-c", ".a", "-"], "{\"a\":1}\n{\"a\":2}\n", 4)
+        assert r2.rc == 0
+        pt_write("/in_f1", "{\"a\":1}\n{\"a\":2}\n")?
+        pt_write("/in_f2", "{\"a\":4}\n")?
+        pt_write("/in_empty", "")?
+        pt_write("/in_ws", " \n\t\r\n")?
+        let r3 = pt_compare_input([
+            "-c", "[., input_filename, input_line_number]",
+            "/in_f1", "/in_empty", "-", "/in_f2",
+        ], "{\"a\":3}\n", 4)
+        assert r3.rc == 0
+        let rdup = pt_compare_input(["-c", ".a", "-", "-"], "{\"a\":1}\n", 4)
+        let _ = rdup
+        // Malformed/partial BOM and empty/ws fallback replay.
+        let rb1 = pt_compare_input_bytes(["-c", "."], b"\xef\xbbx{\"a\":1}\n", 4)
+        assert rb1.rc == 5
+        let rb2 = pt_compare_input_bytes(["-c", "."], b"\xef\xbb", 4)
+        assert rb2.rc == 0
+        let rb3 = pt_compare_input(["-c", "."], "", 4)
+        assert rb3.rc == 0
+        let rb4 = pt_compare_input(["-e", "-c", "."], "", 4)
+        assert rb4.rc == 4
+        let rb5 = pt_compare_input(["-c", "."], " \n\t", 4)
+        assert rb5.rc == 0
+        // Earlier empty/whitespace file before malformed stdin fallback.
+        let rmx = pt_compare_input_bytes(["-c", ".", "/in_empty", "/in_ws", "-"], b"\xef\xbb1\n", 4)
+        assert rmx.rc == 5
+        // Stdin replay after a later regular file triggers fallback.
+        let big = std.bytes.Bytes.with_capacity(17000000)
+        big.push_byte('[')
+        let chunk = std.bytes.Bytes.with_capacity(2048)
+        let ci: u64 = 0
+        while ci < 1024 {
+            chunk.push_str("1,")
+            ci += 1
+        }
+        let bi: u64 = 0
+        while bi < 8200 {
+            big.push_bytes(chunk.view_of())
+            bi += 1
+        }
+        big.push_str("1]")
+        pt_write_bytes("/in_bigdoc", std.bytes.Bytes.into_vec(move big))?
+        let rmix = pt_compare_input([
+            "-c", "if type == \"array\" then length else . end", "-", "/in_bigdoc", "/in_f2",
+        ], "7\n", 4)
+        assert rmix.rc == 0
+
+        // >16 MiB single stdin document: lossless replay then sequential
+        // continues reading the rest of stdin.
+        let jbig = std.bytes.Bytes.with_capacity(17000000)
+        jbig.push_byte('[')
+        let ci2: u64 = 0
+        while ci2 < 1024 {
+            jbig.push_bytes(chunk.view_of())
+            ci2 += 1
+        }
+        let bi2: u64 = 0
+        while bi2 < 8200 {
+            jbig.push_bytes(chunk.view_of())
+            bi2 += 1
+        }
+        jbig.push_str("1]")
+        let rbig = pt_compare_input_bytes(["-c", "length"], jbig.view_of(), 4)
+        assert rbig.rc == 0
+
+        // >16 MiB raw line and --seq record stdin fallback too.
+        let rline = std.bytes.Bytes.with_capacity(17000000)
+        let ci3: u64 = 0
+        while ci3 < 8300 {
+            rline.push_bytes(chunk.view_of())
+            ci3 += 1
+        }
+        rline.push_byte('\n')
+        rline.push_str("tail\n")
+        let rrawbig = pt_compare_input_bytes(
+            ["-R", "-c", "[length, input_line_number]"],
+            rline.view_of(),
+            4,
+        )
+        assert rrawbig.rc == 0
+
+        let sline = std.bytes.Bytes.with_capacity(17000000)
+        sline.push_byte(0x1E)
+        sline.push_str("[")
+        let ci4: u64 = 0
+        while ci4 < 8600 {
+            sline.push_bytes(chunk.view_of())
+            ci4 += 1
+        }
+        sline.push_str("1]\n\x1e2 ")
+        let rseqbig = pt_compare_input_bytes(["--seq", "-c", "."], sline.view_of(), 4)
+        let _ = rseqbig
+    }
+}
