@@ -1095,3 +1095,35 @@ test "tier1a batch scanner parity framing and limits" {
                 }
                 .Fallback => {
                     assert false
+                    draining = false
+                }
+            }
+        }
+        assert total == 5u64
+        assert rounds >= 2u64
+        assert start == data.len() - 2u64
+
+        // max_docs caps a batch to one complete document.
+        out.clear()
+        match scan_field_chain_batch(proj, data, 0, mut out, c, 100000u64, 1u64, true) {
+            .Emitted { count, consumed, .. } => {
+                assert count == 1u64
+                assert consumed == 9u64
+            }
+            _ => assert false,
+        }
+
+        // Fallback mid-stream returns prior docs, then stops untouched.
+        let mix = pjt_bytes("{\"a\":1}\n{\"a\":1e2}\n{\"a\":2}")
+        out.clear()
+        match scan_field_chain_batch(
+            proj, mix.view_of(), 0, mut out, c, 100000u64, u64.MAX, true,
+        ) {
+            .Emitted { count, consumed, last_falsy, .. } => {
+                assert count == 1u64
+                assert consumed == 7u64
+                assert !last_falsy
+                assert out.view_of() == b"1\n"
+            }
+            _ => assert false,
+        }
