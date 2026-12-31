@@ -330,6 +330,67 @@ priv fn load_sorted_object(
             let mid0 = left + width
             let mid = if mid0 < n { mid0 } else { n }
             let right0 = mid0 + width
+            let right = if right0 < n { right0 } else { n }
+            let li = left
+            let ri = mid
+            while li < mid && ri < right {
+                let x = scratch.sort_buf.get_cloned(li) ?? ObjPair {
+                    key: bj.value.Val.Null,
+                    value: bj.value.Val.Null,
+                }
+                let y = scratch.sort_buf.get_cloned(ri) ?? ObjPair {
+                    key: bj.value.Val.Null,
+                    value: bj.value.Val.Null,
+                }
+                let ord = pair_key_cmp(h, x, y)
+                let take_left = match ord {
+                    .Greater => false,
+                    _ => true,
+                }
+                if take_left {
+                    scratch.sort_tmp.push(x)
+                    li += 1
+                } else {
+                    scratch.sort_tmp.push(y)
+                    ri += 1
+                }
+            }
+            while li < mid {
+                scratch.sort_tmp.push(scratch.sort_buf.get_cloned(li) ?? ObjPair {
+                    key: bj.value.Val.Null,
+                    value: bj.value.Val.Null,
+                })
+                li += 1
+            }
+            while ri < right {
+                scratch.sort_tmp.push(scratch.sort_buf.get_cloned(ri) ?? ObjPair {
+                    key: bj.value.Val.Null,
+                    value: bj.value.Val.Null,
+                })
+                ri += 1
+            }
+            left += 2 * width
+        }
+        let q: u64 = 0
+        while q < n {
+            scratch.sort_buf[q] = scratch.sort_tmp.get_cloned(q) ?? ObjPair {
+                key: bj.value.Val.Null,
+                value: bj.value.Val.Null,
+            }
+            q += 1
+        }
+        width = width * 2
+    }
+}
+
+// Unconditional loop condition lets the body reassign locals and return early.
+priv fn cmp_running(_frames: u64, _have: bool) -> bool {
+    true
+}
+
+/// Iterative jq total-order comparator matching `bj.value.cmp` (including
+/// depth accounting for array elements and object keys/values) with reusable
+/// scratch buffers instead of per-comparison Vec allocations.
     input: bj.value.Val,
     keys: bj.value.Val,
 ) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
