@@ -1161,34 +1161,66 @@ priv fn in_skip_index(i: u64, skip: [u64]) -> bool {
             return true
         }
         k += 1
-priv fn collector_layout(
+    }
+    false
+}
+
+/// Like `code_equals` but ignores operands whose raw closure index depends on
+/// the program's prelude function layout (callers resolve those targets and
+/// validate each target function's own canonical shape).
+priv fn code_equals_masked(
     p: bj.jq.bytecode.Program,
     fid: u64,
-    pc: u64,
-) -> Option<CollectorLayout> {
-    let clen = code_len(p, fid)
-    if pc + 8 > clen {
-        return .None
+    expected: [u16],
+    skip: [u64],
+) -> bool {
+    if code_len(p, fid) != expected.len() {
+        return false
     }
-    if code_at(p, fid, pc) != OP_DUP {
-        return .None
-    }
-    if code_at(p, fid, pc + 1) != OP_LOADK {
-        return .None
-    }
-    let eslot = match const_slot_at(p, fid, code_at(p, fid, pc + 2).to_u64()) {
-        .Some(x) => x,
-        .None => return .None,
-    }
-    match p.consts.const_val(eslot) {
-        .Some(v) => {
-            if bj.value.kind(v) != .Array {
-                return .None
-            }
-            if (bj.value.array_len(p.consts.heap, v) ?? 0) != 0 {
-                return .None
-            }
+    let i: u64 = 0
+    while i < expected.len() {
+        if !in_skip_index(i, skip) && code_at(p, fid, i) != expected[i] {
+            return false
         }
+        i += 1
+    }
+    true
+}
+
+priv fn func_name_is(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    name: str,
+) -> bool {
+    match p.func_name(fid) {
+        .Some(s) => s == name,
+        .None => false,
+    }
+}
+
+priv fn parent_is(
+    p: bj.jq.bytecode.Program,
+    child: u64,
+    parent: u64,
+) -> bool {
+    match func_parent(p, child) {
+        .Some(x) => x == parent.to_i64(),
+        .None => false,
+    }
+}
+
+priv fn bytes_eq_lit(b: [u8], s: str) -> bool {
+    if b.len() != s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != s.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
         .None => return .None,
     }
     let q0 = pc + 3
