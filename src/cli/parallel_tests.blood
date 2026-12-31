@@ -288,3 +288,36 @@ test "parallel NDJSON filters, output flags and colors" {
         std.sys.Env.Test.set("JQ_COLORS", "1;30:0;31:0;32:0;33:0;34:0;35:0;36:0;37")
         let rc = pt_compare(["-C", "-c", ".", path.clone()], 4)
         assert rc.rc == 0
+        assert rc.out.len() > 1000
+        let rm = pt_compare(["-M", "-c", ".", path.clone()], 4)
+        assert rm.rc == 0
+        // --unbuffered must fall back (excluded from parallel eligibility).
+        let ru = pt_compare(["--unbuffered", "-c", ".a", path.clone()], 4)
+        assert ru.rc == 0
+
+        // Raw-output0 NUL error: current document errors, later docs continue.
+        pt_write("/nul.json", "\"ok\"\n\"a\\u0000b\"\n\"after\"\n")?
+        let rnul = pt_compare(["--raw-output0", ".", "/nul.json"], 4)
+        assert rnul.rc == 0
+        assert rnul.err.len() > 0
+        let rnula = pt_compare(["--raw-output0", "-a", ".", "/nul.json"], 4)
+        assert rnula.rc == 0
+    }
+}
+
+test "parallel exit status, runtime errors, halt and multiline positions" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pt_write("/m.json", "1\nfalse\nnull\ntrue\n\"s\"\n")?
+        for i in 0..4 {
+            let args = Vec.with_capacity<str>(4)
+            args.push("-c")
+            args.push("-e")
+            if i == 0 {
