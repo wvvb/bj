@@ -114,3 +114,26 @@ pull output/error chunks:
 ```rust
 use libbj::{EvalOptions, Program};
 
+let program = Program::compile(".")?;
+let opts = EvalOptions::default().compact();
+let mut session = program.session(&opts)?;
+session.feed(b"{\"a\":1}\n")?;
+// pull_out / read_out_chunk yields the first document before EOF.
+session.finish()?;
+// drain pull_out in a loop until done() is true, then until pull_out/pull_err return 0.
+```
+
+## API notes and preconditions
+
+- `Program` handles are immutable, `Send + Sync`, and safe to share/evaluate
+  concurrently from multiple threads. Drop frees the handle.
+- `Session` borrows `&Program`, is conservatively `!Send + !Sync`, and must be
+  used from one thread at a time. Drop frees the session.
+- `Program::eval` / `eval_str` use a session internally: when `null_input` is
+  set, input is ignored and not fed to the already-done session; otherwise the
+  whole input is fed with EOF. Runtime/parse errors are returned in
+  `EvalOutput` (`exit_code`, `had_*`, `stderr`), not as `Err`; `Err` is for API
+  failures.
+- `Session::feed`/`feed_eof` do not clone input. Do not feed after EOF or after
+  the session is done (`ErrorKind::InvalidArgument`). For `null_input`, the
+  session is done immediately after creation and feeding returns
