@@ -4831,6 +4831,38 @@ priv fn run_general_stripe_core(
         std.sync.Channel.close(credit_ch)
         std.sync.Channel.close(job_ch)
         std.sync.Sink.close(credit_sink)
+        std.sync.Sink.close(job_sink)
+        tasks.drain_with { move t => t.join_ok() }
+        if write_failed || ws.out.failed {
+            let _ = finalize_writer(mut ws.out, bj.cli.app.JQ_ERROR_SYSTEM)
+            end = StripeCoreEnd.Done(2)
+        } else if unclean {
+            ws.out.flush()
+            if ws.out.failed {
+                let _ = finalize_writer(mut ws.out, bj.cli.app.JQ_ERROR_SYSTEM)
+                end = StripeCoreEnd.Done(2)
+            } else if unclean_seq == 0u64 {
+                end = StripeCoreEnd.FallbackStart
+            } else {
+                end = StripeCoreEnd.Resume {
+                    offset: bounds[unclean_seq],
+                    parser_line: ws.total_nl + 1u64,
+                    parser_col: 0u64,
+                    current_line: ws.total_nl,
+                    ret: ws.ret,
+                    last_result: ws.last_result,
+                }
+            }
+        } else if planned_fallback {
+            ws.out.flush()
+            if ws.out.failed {
+                let _ = finalize_writer(mut ws.out, bj.cli.app.JQ_ERROR_SYSTEM)
+                end = StripeCoreEnd.Done(2)
+            } else {
+                end = StripeCoreEnd.Resume {
+                    offset: bounds[stripe_count],
+                    parser_line: ws.total_nl + 1u64,
+                    parser_col: 0u64,
     }
 }
 
