@@ -525,3 +525,44 @@ test "framer BOM handling" {
     assert bad2.spans.len() == 1
     ft_assert_span(bad2, 0, 0, 3, 0)
     assert bad2.flags.fallback
+    assert bad2.flags.malformed
+
+    // Partial BOM prefix at EOF: jq Parser returns Eof (no error).
+    let part1 = ft_scan(b"\xEF", def)
+    assert part1.spans.len() == 1
+    ft_assert_span(part1, 0, 0, 1, 0)
+    assert part1.flags.fallback
+    assert part1.flags.incomplete_tail
+    assert !part1.flags.malformed
+    assert part1.flags.whitespace_only
+
+    let part2 = ft_scan(b"\xEF\xBB", def)
+    assert part2.spans.len() == 1
+    ft_assert_span(part2, 0, 0, 2, 0)
+    assert part2.flags.fallback
+    assert part2.flags.incomplete_tail
+    assert !part2.flags.malformed
+
+    // BOM bytes inside strings/later positions are ordinary bytes.
+    let inner = ft_scan(b"\"\xEF\xBB\xBF\"", def)
+    assert inner.spans.len() == 1
+    ft_assert_span(inner, 0, 0, 5, 1)
+    assert !inner.flags.fallback
+    assert !inner.flags.malformed
+}
+
+test "framer incomplete tails, nested depth and malformed containers" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let def = FramerConfig.new()
+    let inc: Vec<[u8]> = [b"[", b"{\"a\":", b"\"abc", b"[[[", b"{\"a\":\"b"]
+    for inp in inc {
+        let r = scan_all(inp, def)
+        assert r.spans.len() == 1
+        ft_assert_span(r, 0, 0, inp.len(), 0)
+        assert r.flags.incomplete_tail
+        assert !r.flags.malformed
+        assert !r.flags.fallback
+    }
+
+    let nested = ft_scan(b"[[[{\"a\":[1,2,3]}]]]", def)
+    assert nested.spans.len() == 1
