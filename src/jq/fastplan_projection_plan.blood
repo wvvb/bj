@@ -1,0 +1,280 @@
+namespace bj.jq.fastplan
+
+/// True when an expression is exactly Identity with zero or more FieldStr
+/// wrappers (rooted at Identity), used to select Tier 1A direct emit.
+priv fn proj_is_field_chain(plan: FastPlan, expr: u32) -> bool {
+    let cur = expr
+    let steps: u64 = 0
+    while steps <= 4096 {
+        let e = match plan.exprs.get_cloned(cur.to_u64()) {
+            .Some(x) => x,
+            .None => return false,
+        }
+        match e {
+            .Identity => return true,
+            .FieldStr { base, slot: _, opt: _ } => {
+                cur = base
+                steps += 1
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn proj_build_field_chain(
+    plan: FastPlan,
+    expr: u32,
+    consts: bj.jq.ops.ConstPool,
+) -> bj.json.project.ProjectionPlan {
+    // Walk outer -> inner collecting keys, then build root -> leaf.
+    let names = Vec.new<str>()
+    let slots = Vec.new<u64>()
+    let any_opt = false
+    let cur = expr
+    let steps: u64 = 0
+    let walking = true
+    while walking {
+        let e = match plan.exprs.get_cloned(cur.to_u64()) {
+            .Some(x) => x,
+            .None => return bj.json.project.ProjectionPlan.rejected(.UnsupportedExpr),
+        }
+        match e {
+            .Identity => {
+                walking = false
+            }
+            .FieldStr { base, slot, opt } => {
+                if steps >= bj.json.project.PROJ_MAX_SCHEMA_DEPTH {
+                    return bj.json.project.ProjectionPlan.rejected(.TooDeep)
+                }
+                let name = match proj_key_name(consts, slot) {
+                    .Some(x) => x,
+                    .None => return bj.json.project.ProjectionPlan.rejected(.BadKey),
+                }
+                if opt {
+                    any_opt = true
+                }
+                names.push(name)
+                slots.push(slot)
+                cur = base
+                steps += 1
+            }
+            _ => return bj.json.project.ProjectionPlan.rejected(.UnsupportedExpr),
+        }
+    }
+    if names.len() == 0 {
+        return bj.json.project.ProjectionPlan.rejected(.NoRootFields)
+    }
+    let st = ProjState {
+        plan: bj.json.project.ProjectionPlan.empty(.FieldChain),
+        reason: .None,
+    }
+    let root = match proj_add_node(mut st, 0) {
+        .Some(x) => x,
+        .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+    }
+    let node = root
+    let depth: u32 = 0
+    let k = names.len()
+    let pos = k
+    while pos > 0 {
+        pos -= 1
+        let name = match names.get_cloned(pos) {
+            .Some(x) => x,
+            .None => return bj.json.project.ProjectionPlan.rejected(.UnsupportedExpr),
+        }
+        let slot = slots.get_cloned(pos) ?? bj.json.project.PROJ_NO_SLOT
+        let ki = match proj_add_edge(mut st, node, name, slot, false) {
+            .Some(x) => x,
+            .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+        }
+        if pos == 0 {
+            if !proj_mark_full(mut st, ki) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
+            }
+        } else {
+            depth += 1
+            let child = match proj_add_node(mut st, depth) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            st.plan.key_children[ki.to_u64()] = child.to_i32()
+            node = child
+        }
+    }
+    st.plan.chain_len = k.to_u32()
+    st.plan.optional_fields = any_opt
+    st.plan.kind = .FieldChain
+    st.plan.eligible = true
+    st.plan.reject = .None
+    st.plan
+}
+
+/// Extracts a conservative selective-projection schema for a recognized
+/// `FastPlan`:
+/// * Tier 1A `FieldChain`: `Single` pure FieldStr chain (`.a`, `.a.b`, `?`);
+/// * Tier 1B `ObjectSparse`: `Single` expression whose root object fields are
+///   only consumed through field access / Select predicates / value shapers
+///   (Binary, Unary, IfElse, ArrayLit, Format), with no root identity leak,
+///   no FieldIdx/dynamic index, <=8 schema depth, <=16 keys/node, <=64 nodes;
+/// * Tier 1B `ArrayElemSparse`: `EachStream`/`MapCollect`/`CountWhere`/
+///   `ReduceEach` element expressions consuming object fields (no whole
+///   element leak).
+/// Any other shape returns an ineligible plan with a reject reason.
+pub fn FastPlan.projection(
+    plan: FastPlan,
+    consts: bj.jq.ops.ConstPool,
+) -> bj.json.project.ProjectionPlan {
+    if plan.is_none() {
+        return bj.json.project.ProjectionPlan.rejected(.PlanNone)
+    }
+    match plan.kind {
+        .None => bj.json.project.ProjectionPlan.rejected(.PlanNone),
+        .ToEntries => bj.json.project.ProjectionPlan.rejected(.UnsupportedPlanKind),
+        .Single { expr } => {
+            if proj_is_field_chain(plan, expr) {
+                return proj_build_field_chain(plan, expr, consts)
+            }
+            let st = ProjState {
+                plan: bj.json.project.ProjectionPlan.empty(.ObjectSparse),
+                reason: .None,
+            }
+            let root = match proj_add_node(mut st, 0) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            if !proj_complete(plan, mut st, expr, .Node(root), consts) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
+            }
+            let nlen = match st.plan.nodes.get_cloned(root.to_u64()) {
+                .Some(n) => n.key_len.to_u64(),
+                .None => 0,
+            }
+            if nlen == 0 {
+                return bj.json.project.ProjectionPlan.rejected(.NoRootFields)
+            }
+            st.plan.kind = .ObjectSparse
+            st.plan.eligible = true
+            st.plan.reject = .None
+            st.plan
+        }
+        .EachStream { opt: _, has_select, pred, body, pre_select } => {
+            let st = ProjState {
+                plan: bj.json.project.ProjectionPlan.empty(.ArrayElemSparse),
+                reason: .None,
+            }
+            let root = match proj_add_node(mut st, 0) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            match pre_select {
+                .Some(ps) => {
+                    st.plan.has_select = true
+                    if !proj_complete(plan, mut st, ps, .Node(root), consts) {
+                        return bj.json.project.ProjectionPlan.rejected(st.reason)
+                    }
+                }
+                .None => {}
+            }
+            if !proj_complete(plan, mut st, body, .Node(root), consts) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
+            }
+            if has_select {
+                if !proj_complete(plan, mut st, pred, .Full, consts) {
+                    return bj.json.project.ProjectionPlan.rejected(st.reason)
+                }
+            }
+            let freason = proj_finish_array_plan(mut st, root)
+            if freason != .None {
+                return bj.json.project.ProjectionPlan.rejected(freason)
+            }
+            st.plan
+        }
+        .MapCollect { opt: _, has_select, pred, body, pre_select } => {
+            let st = ProjState {
+                plan: bj.json.project.ProjectionPlan.empty(.ArrayElemSparse),
+                reason: .None,
+            }
+            let root = match proj_add_node(mut st, 0) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            match pre_select {
+                .Some(ps) => {
+                    st.plan.has_select = true
+                    if !proj_complete(plan, mut st, ps, .Node(root), consts) {
+                        return bj.json.project.ProjectionPlan.rejected(st.reason)
+                    }
+                }
+                .None => {}
+            }
+            if !proj_complete(plan, mut st, body, .Node(root), consts) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
+            }
+            if has_select {
+                if !proj_complete(plan, mut st, pred, .Full, consts) {
+                    return bj.json.project.ProjectionPlan.rejected(st.reason)
+                }
+            }
+            let freason = proj_finish_array_plan(mut st, root)
+            if freason != .None {
+                return bj.json.project.ProjectionPlan.rejected(freason)
+            }
+            st.plan
+        }
+        .CountWhere { opt: _, pred } => {
+            let st = ProjState {
+                plan: bj.json.project.ProjectionPlan.empty(.ArrayElemSparse),
+                reason: .None,
+            }
+            let root = match proj_add_node(mut st, 0) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            if !proj_complete(plan, mut st, pred, .Node(root), consts) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
+            }
+            let freason = proj_finish_array_plan(mut st, root)
+            if freason != .None {
+                return bj.json.project.ProjectionPlan.rejected(freason)
+            }
+            st.plan
+        }
+        .ReduceEach { opt: _, init_slot: _, op: _, elem_expr, defer_binop_err: _ } => {
+            let st = ProjState {
+                plan: bj.json.project.ProjectionPlan.empty(.ArrayElemSparse),
+                reason: .None,
+            }
+            let root = match proj_add_node(mut st, 0) {
+                .Some(x) => x,
+                .None => return bj.json.project.ProjectionPlan.rejected(st.reason),
+            }
+            if !proj_complete(plan, mut st, elem_expr, .Node(root), consts) {
+                return bj.json.project.ProjectionPlan.rejected(st.reason)
+            }
+            let freason = proj_finish_array_plan(mut st, root)
+            if freason != .None {
+                return bj.json.project.ProjectionPlan.rejected(freason)
+            }
+            st.plan
+        }
+        .KeyedArrayOp { .. } => bj.json.project.ProjectionPlan.rejected(.UnsupportedPlanKind),
+    }
+}
+
+priv fn proj_finish_array_plan(
+    mut st: ProjState,
+    root: u32,
+) -> bj.json.project.ProjReject {
+    let nlen = match st.plan.nodes.get_cloned(root.to_u64()) {
+        .Some(n) => n.key_len.to_u64(),
+        .None => 0,
+    }
+    if nlen == 0 {
+        return .NoRootFields
+    }
+    st.plan.kind = .ArrayElemSparse
+    st.plan.eligible = true
+    st.plan.reject = .None
+    .None
+}
