@@ -1239,3 +1239,35 @@ test "tier1b interned keys scratch parser and gc" {
         let value2 = match materialize_with_parser(
             proj2, b"{\"id\":7}", 0, mut hp, mut scratch2,
         ) {
+            .Value { value, .. } => value,
+            _ => {
+                assert false
+                bj.value.Val.Null
+            }
+        }
+        assert bj.jq.ops.dump_compact(hp, pinned) == "\"pinned\""
+        let roots2 = Vec.new<bj.value.Val>()
+        roots2.push(value2)
+        let c2 = bj.value.Heap.compact_ephemeral(mut hp, move roots2)
+        assert bj.jq.ops.dump_compact(hp, c2[0]) == "{\"id\":7}"
+        assert bj.jq.ops.dump_compact(hp, pinned) == "\"pinned\""
+        assert bj.value.Heap.pin_mark(hp) == pin
+    }
+}
+
+test "tier1b cold leaves exotic parity and slice cuts" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let (pname, cname) = pjt_plan_for("map(.name)")
+        let (pid, cid) = pjt_plan_for("map(.id)")
+        let scratch = bj.json.Parser.new()
+
+        let ndoc = std.bytes.Bytes.with_capacity(512)
+        ndoc.push_bytes(b"[{\"name\":\"a\\\"b\"},{\"name\":\"\\u00e9\"},{\"name\":\"\\ud83d\\udca9\"},{\"name\":\"bad\xff\"},{\"name\":\"del\x7f\"},{\"name\":\"\xe6\x97\xa5\xe6\x9c\xac\"},{\"name\":1234567890123456789012345},{\"name\":1e5},{\"name\":[1,2]},{\"name\":{\"k\":true}},{\"name\":null},{\"name\":true}]")
+        assert pjt_check_materialize_scratch(pname, cname, ndoc.view_of(), mut scratch, true)
+        assert pjt_check_materialize_scratch(pname, cname, ndoc.view_of(), mut scratch, true)
+
+        let idoc = pjt_bytes("[{\"id\":1e5},{\"id\":1e0},{\"id\":0.0000001},{\"id\":-0.0},{\"id\":1234567890123456789012345},{\"id\":1},{\"id\":null}]")
+        assert pjt_check_materialize_scratch(pid, cid, idoc.view_of(), mut scratch, true)
+        assert pjt_check_materialize_scratch(pid, cid, idoc.view_of(), mut scratch, true)
+
+        // Every-byte cut of an exotic array doc never materializes early and
