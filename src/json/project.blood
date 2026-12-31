@@ -1501,6 +1501,13 @@ priv fn scan_false(data: [u8], start: u64) -> u64 {
         return SCAN_BAD
     }
     let i = start + 5
+    if i >= end {
+        return SCAN_NEEDMORE
+    }
+    if !is_token_delim(d[i]) {
+        return SCAN_BAD
+    }
+    i
 }
 
 // ---------------------------------------------------------------------------
@@ -1511,17 +1518,30 @@ priv fn scan_false(data: [u8], start: u64) -> u64 {
 priv struct SkipScan {
     kind: Ck,
     next: u64,
+    nl: u64,
 }
 
-// Fixed-stack container states for skip_value.
-priv const ST_ARR_EMPTY: u8 = 1
-priv const ST_ARR_AFTER: u8 = 2
-priv const ST_ARR_REQ: u8 = 3
-priv const ST_OBJ_EMPTY: u8 = 4
-priv const ST_OBJ_KEY: u8 = 5
-priv const ST_OBJ_COLON: u8 = 6
-priv const ST_OBJ_VALUE: u8 = 7
-priv const ST_OBJ_AFTER: u8 = 8
+/// Validates one scalar token at `at` (string, literal, or strict number).
+@inline(always)
+@overflow(wrap)
+priv fn scan_scalar_known(data: [u8], at: u64, c: u8) -> u64 {
+    if c == '"' {
+        return scan_json_string(data, at)
+    }
+    if c == 't' {
+        return scan_true(data, at)
+    }
+    if c == 'f' {
+        return scan_false(data, at)
+    }
+    if c == 'n' {
+        return scan_null(data, at)
+    }
+    if c == '-' || is_digit(c) {
+        return scan_strict_number(data, at)
+    }
+    SCAN_BAD
+}
 
 /// Validates one JSON value starting at `start` (leading whitespace skipped).
 /// `base_depth` is the number of already-open containers enclosing this value;
