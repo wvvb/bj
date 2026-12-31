@@ -150,3 +150,29 @@ fn encode_json_string(value: &str) -> String {
     out
 }
 
+fn write_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let code = c as u32;
+                out.push_str("\\u00");
+                if let Some(hi) = char::from_digit((code >> 4) & 0x0F, 16) {
+                    out.push(hi);
+                }
+                if let Some(lo) = char::from_digit(code & 0x0F, 16) {
+                    out.push(lo);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
