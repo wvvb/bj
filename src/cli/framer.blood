@@ -1022,41 +1022,51 @@ priv fn process_masks(
     let esc_parity = f.escape_parity
 
     // All-whitespace idle block: no state changes, no cursor loop.
-    if !f.after_doc && !f.primitive && f.depth == 0u32 && !f.in_string && non_ws == 0u32 {
-        if !f.stopped {
-            check_active_size(mut f, abs_base + width.to_u64())
+    if !after_doc && !primitive && depth == 0u32 && !in_string && non_ws == 0u32 {
+        if !stopped {
+            check_active_size_state(
+                mut f, depth, in_string, primitive, abs_base + width.to_u64(),
+            )
         }
         return
     }
     // Primitive run with no delimiter/escape: stays primitive across the block.
-    if !f.after_doc && f.primitive && f.depth == 0u32 && !f.in_string {
-        let delim = ws_bits | struct_raw | (quote_raw & width_mask)
+    if !after_doc && primitive && depth == 0u32 && !in_string {
+        let delim = ws_bits | struct_raw | quote_bits
         if delim == 0u32 && outside_bs == 0u32 {
-            if !f.stopped {
-                check_active_size(mut f, abs_base + width.to_u64())
+            if !stopped {
+                check_active_size_state(
+                    mut f, depth, in_string, primitive, abs_base + width.to_u64(),
+                )
             }
             return
         }
     }
 
     let cursor: u32 = 0u32
-    while cursor < width && !f.stopped {
-        if f.after_doc {
+    while cursor < width && !stopped {
+        if after_doc {
             let nl_pos = first_bit_ge(nl_bits, cursor, width)
             let non_ws_pos = first_bit_ge(non_ws, cursor, width)
             if nl_pos <= non_ws_pos && nl_pos < width {
                 finalize_boundary(mut f, abs_base + nl_pos.to_u64() + 1u64, true, mut out)
+                after_doc = false
                 cursor = nl_pos + 1u32
             } else if non_ws_pos < width {
                 finalize_boundary(mut f, abs_base + non_ws_pos.to_u64(), false, mut out)
+                after_doc = false
                 cursor = non_ws_pos
             } else {
                 cursor = width
             }
             continue
         }
-        if f.depth > 0u32 {
-            let brackets = open_active | close_active
+        if depth > 0u32 {
+            let bp = if brackets == 0u32 {
+                width
+            } else {
+                first_bit_ge(brackets, cursor, width)
+            }
             let bp = first_bit_ge(brackets, cursor, width)
             let mp = first_bit_ge(outside_bs, cursor, width)
             if mp < bp {
