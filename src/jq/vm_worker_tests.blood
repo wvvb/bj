@@ -26,3 +26,30 @@ priv fn vwt_err_text(h: bj.value.Heap, e: VmError) -> str needs { bj.ffi.decnumb
             .Err(_) => "",
         }
     } else {
+        bj.jq.ops.dump_compact(h, e.payload)
+    }
+}
+
+/// Worker-safe single document run on a borrowed CompiledProgram. Needs only
+/// shareable services (decNumber, Onig, time).
+priv fn vwt_run_one(cp: CompiledProgram, doc: str) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let st = VmState.new_for_worker()
+    let heap = bj.value.Heap.new()
+    let _mark = VmState.pin_constants(mut st, cp, mut heap)
+    let io = bj.jq.native.IoState.none()
+    let input = vwt_parse(mut heap, doc)
+    VmState.start(mut st, cp, input)
+    let out = ""
+    let running = true
+    while running {
+        match exec_next(cp, mut st, mut heap, mut io) {
+            .Value(v) => {
+                if out.len() > 0 {
+                    out.push(";")
+                }
+                out.push(bj.jq.ops.dump_compact(heap, v))
+            }
