@@ -743,3 +743,45 @@ static void test_eval_buffer_protocol(void) {
     CHECK_INT(info.had_parse_error, 0);
     CHECK_INT(info.had_output_error, 0);
     CHECK_INT(info.reserved, 0);
+
+    /* Retry with exact buffer; sentinel beyond out_len untouched. */
+    uint8_t out[4];
+    memset(out, 0xCC, sizeof out);
+    memset(&info, 0xA5, sizeof info);
+    rc = bj_program_eval(dot, one, 2, &pretty, out, 2, NULL, 0, &info);
+    CHECK_INT(rc, BJ_OK);
+    CHECK_INT(info.out_len, 2);
+    CHECK_INT(info.err_len, 0);
+    check_bytes(__FILE__, __LINE__, "out", out, 2, "1\n", 2);
+    CHECK_INT(out[2], 0xCC);
+    CHECK_INT(out[3], 0xCC);
+
+    /* Larger buffer also succeeds and leaves the tail untouched. */
+    uint8_t big[16];
+    memset(big, 0xDD, sizeof big);
+    rc = bj_program_eval(dot, one, 2, &pretty, big, sizeof big, NULL, 0, &info);
+    CHECK_INT(rc, BJ_OK);
+    check_bytes(__FILE__, __LINE__, "out", big, 2, "1\n", 2);
+    for (size_t i = 2; i < sizeof big; i++)
+        CHECK_INT(big[i], 0xDD);
+
+    /* Empty input stream: success, no output, exit 0; -e gives exit 4. */
+    rc = bj_program_eval(dot, NULL, 0, &compact, NULL, 0, NULL, 0, &info);
+    CHECK_INT(rc, BJ_OK);
+    CHECK_INT(info.out_len, 0);
+    CHECK_INT(info.err_len, 0);
+    CHECK_INT(info.exit_code, 0);
+    bj_eval_options exit_status =
+        opts_with_flags(BJ_EVAL_COMPACT | BJ_EVAL_EXIT_STATUS);
+    rc = bj_program_eval(dot, NULL, 0, &exit_status, NULL, 0, NULL, 0, &info);
+    CHECK_INT(rc, BJ_OK);
+    CHECK_INT(info.out_len, 0);
+    CHECK_INT(info.err_len, 0);
+    CHECK_INT(info.exit_code, 4);
+
+    /* Invalid handle reports full diagnostic length even with empty buffers. */
+    const char *invalid_handle_msg = "libbj: invalid handle\n";
+    memset(&info, 0xA5, sizeof info);
+    rc = bj_program_eval(0, one, 2, &pretty, NULL, 0, NULL, 0, &info);
+    CHECK_INT(rc, BJ_ERR_INVALID_HANDLE);
+    CHECK_INT(info.out_len, 0);
