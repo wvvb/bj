@@ -542,31 +542,16 @@ priv fn seg_for_seed(r: BulkReader, p_local: u64) -> i64 {
 /// current buffer; otherwise lazily re-reads files from the stream start.
 priv fn stream_seed_at(mut r: BulkReader, p_local: u64) -> (u64, u64, u64) needs { std.sys.Fs } {
     let stream_abs = r.buf_stream_abs + p_local
-                    out_line = lines_before + if has_nl { 1u64 } else { 0u64 }
-                    running = false
-                } else {
-                    let got = bulk_read_more(mut r)
-                    match r.io_err {
-                        .Some(_) => {
-                            out_file = seg.file_idx
-                            out_line = lines_before
-                            running = false
-                        }
-                        .None => {}
-                    }
-                    if !got && running {
-                        // Segment/file EOF or I/O error resolves on the next
-                        // iteration (mark_seg_done / io_err).
-                        if r.io_err is .Some(_) {
-                            out_file = seg.file_idx
-                            out_line = lines_before
-                            running = false
-                        } else if r.eof_stream && !seg.file_done {
-                            // No more bytes; segment EOF may not have been
-                            // marked if it was the only file; mark now.
-                            mark_seg_done(mut r)
-                        }
-                    }
+    if r.ckpt_valid && r.ckpt_abs <= stream_abs && r.ckpt_abs >= r.buf_stream_abs {
+        let ckpt_local = r.ckpt_abs - r.buf_stream_abs
+        if ckpt_local <= p_local && p_local <= r.buf.len() {
+            let added = r.buf.view_of()[ckpt_local..p_local]
+            let n = std.bytes.count_byte(added, '\n')
+            if n > 0u64 {
+                r.ckpt_nl += n
+                match std.bytes.rfind_byte(added, '\n') {
+                    .Some(idx) => r.ckpt_last = r.ckpt_abs + idx,
+                    .None => {}
                 }
             }
         }
