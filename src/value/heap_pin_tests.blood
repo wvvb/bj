@@ -786,3 +786,17 @@ test "heap reset_to_pin fast path and large-cap shrink hysteresis" {
     assert Heap.byte_cap(hu) == capu
 
     // Capacity above 16 MiB uses the exact default hysteresis path: the first
+    // reset still has a large live doc (no shrink), subsequent small resets
+    // increment the streak and the 8th triggers shrink while preserving pin.
+    let big = std.bytes.Bytes.with_capacity(9 * 1024 * 1024)
+    big.resize(9 * 1024 * 1024, 'a')
+    let hb = Heap.new()
+    let bp = string_from_str(mut hb, "base")
+    let bpin = Heap.pin(mut hb)
+    let _big1 = string_from_valid_utf8(mut hb, big.view_of())
+    let _big2 = string_from_valid_utf8(mut hb, big.view_of())
+    let bcap = Heap.byte_cap(hb)
+    assert bcap > 16 * 1024 * 1024
+    Heap.reset_to_pin(mut hb)
+    assert Heap.mark(hb) == bpin
+    assert Heap.byte_cap(hb) == bcap
