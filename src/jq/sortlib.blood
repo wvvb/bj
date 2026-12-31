@@ -147,6 +147,67 @@ priv fn number_order(
     h: bj.value.Heap,
     a: bj.value.Val,
     b: bj.value.Val,
+) -> Result<Ordering, str> needs { bj.ffi.decnumber.DecNumber } {
+    match (a, b) {
+        (.Num(x), .Num(y)) => {
+            if std.f64.is_nan(x) {
+                return .Ok(.Less)
+            }
+            if std.f64.is_nan(y) {
+                return .Ok(.Greater)
+            }
+            if x < y {
+                return .Ok(.Less)
+            }
+            if x == y {
+                return .Ok(.Equal)
+            }
+            return .Ok(.Greater)
+        }
+        _ => {}
+    }
+    if bj.value.num_is_nan(h, a) {
+        return .Ok(.Less)
+    }
+    if bj.value.num_is_nan(h, b) {
+        return .Ok(.Greater)
+    }
+    match bj.value.fast_num_cmp_inline(h, a, b) {
+        .Some(o) => return .Ok(o),
+        .None => {}
+    }
+    match (try bj.value.num_cmp(h, a, b)) {
+        .Ok(o) => .Ok(o),
+        .Err(_) => .Err("Comparison too deep"),
+    }
+}
+
+priv fn scalar_cmp(
+    h: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Result<Ordering, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ra = val_rank(a)
+    let rb = val_rank(b)
+    if ra != rb {
+        if ra < rb {
+            return .Ok(.Less)
+        }
+        return .Ok(.Greater)
+    }
+    if ra < 4 {
+        return .Ok(.Equal)
+    }
+    if ra == 4 {
+        return number_order(h, a, b)
+    }
+    if ra == 5 {
+        let ab = bj.value.string_bytes(h, a) ?? b""
+        let bb = bj.value.string_bytes(h, b) ?? b""
+        return .Ok(std.bytes.cmp(ab, bb))
+    }
+    match (try bj.value.cmp(h, a, b)) {
+        .Ok(o) => .Ok(o),
     input: bj.value.Val,
     keys: bj.value.Val,
 ) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
