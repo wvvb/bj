@@ -195,3 +195,28 @@ impl Drop for Session<'_> {
             // SAFETY: `self.handle` is owned by this session and freed once.
             let _ = unsafe { ffi::bj_session_free(self.handle) };
         }
+    }
+}
+
+pub(crate) fn drain_session(
+    session: &mut Session<'_>,
+    stdout: &mut Vec<u8>,
+    stderr: &mut Vec<u8>,
+) -> Result<EvalInfo, Error> {
+    const CHUNK: usize = 8192;
+    let mut out_buf = [0u8; CHUNK];
+    let mut err_buf = [0u8; CHUNK];
+
+    // With EOF already fed, pull output until the session reports done (or
+    // pulls no more bytes). Then drain both streams to zero as required.
+    while !session.done() {
+        let out_n = session.pull_out(&mut out_buf)?;
+        if out_n > 0 {
+            stdout.extend_from_slice(&out_buf[..out_n]);
+        }
+        let err_n = session.pull_err(&mut err_buf)?;
+        if err_n > 0 {
+            stderr.extend_from_slice(&err_buf[..err_n]);
+        }
+    }
+    loop {
