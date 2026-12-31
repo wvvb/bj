@@ -33,10 +33,7 @@
 ///   needs (`Env`, `Fs`, `Stdio`, `DecNumber`, `Onig`, `Time`).
 /// * `IoState` (re-exported alias of `bj.jq.native.IoState`): runtime I/O
 ///   and attr context; default `IoState.none()` makes `input` raise `"break"`
-///   and `debug`/`stderr` pass through silently. `Vm.next` needs
-///   `std.sys.Env` because `env/0` reads the process environment, and
-///   `std.sys.Fs` because native dispatch includes `modulemeta/0`; also
-///   `bj.ffi.time.Time` for the date/time builtins.
+///   and `debug`/`stderr` pass through silently.
 ///
 /// The stack is a cactus forest split into compact typed pools (data slots,
 /// call frames, forkpoints) plus frame local/closure side pools. Every block
@@ -184,8 +181,8 @@ priv struct ConstSlot {
 
 /// Flattened immutable copies of the pieces of `Program` the VM reads on
 /// every instruction (function code/constants/subfunctions/cfunc native ids
-/// and raw constant values). Built once in `Vm.new` so dispatch never chases
-/// `Vec<Bytecode>` views or clones frame-sized metadata.
+/// and raw constant values). Built once in `CompiledProgram.new` so dispatch
+/// never chases `Vec<Bytecode>` views or clones frame-sized metadata.
 priv struct ProgramCache {
     code: Vec<u16>,
     func_base: Vec<u64>,
@@ -294,9 +291,10 @@ priv enum Flow {
     Halted,
 }
 
-/// The backtracking VM. Owns the compiled program; the caller owns the
-/// per-document value heap passed to `next`.
-pub struct Vm {
+/// Immutable compiled jq program: bytecode, flattened dispatch cache and
+/// recognized FastPlan. Built once and read-only during execution; worker
+/// threads share it through `std.sync.Shared<CompiledProgram>`.
+pub struct CompiledProgram {
     program: bj.jq.bytecode.Program,
     cache: ProgramCache,
     data_stack: Vec<DataSlot>,
