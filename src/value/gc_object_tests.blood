@@ -1,0 +1,317 @@
+namespace bj.value
+
+test "compact_ephemeral canonicalizes objects preserving order hashes equality and contains" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0xCAFEBABE12345678, 0xDEADBEEF87654321)
+        let small = object_set(mut h, object_new(mut h), string_from_str(mut h, "a"), num(1.0))?
+        let small = object_set(mut h, small, string_from_str(mut h, "b"), num(2.0))?
+        let small_eq = object_set(mut h, object_new(mut h), string_from_str(mut h, "a"), num(1.0))?
+        let small_eq = object_set(mut h, small_eq, string_from_str(mut h, "b"), num(2.0))?
+        let small_sub = object_set(mut h, object_new(mut h), string_from_str(mut h, "a"), num(1.0))?
+
+        let pair = gc_build_obj(mut h, 40, "k")?
+        let big = pair.0
+        let keys = pair.1
+        let big_upd = object_set(mut h, big, keys[3], num(333.0))?
+        let big_del = object_delete(mut h, big_upd, keys[5])?
+        let big_re = object_set(mut h, big_del, keys[5], num(555.0))?
+        let sub = object_set(mut h, object_new(mut h), keys[0], num(0.0))?
+        let sub = object_set(mut h, sub, keys[39], num(39.0))?
+        let sub2 = object_set(mut h, object_new(mut h), keys[0], num(0.0))?
+        let sub2 = object_set(mut h, sub2, keys[39], num(999.0))?
+
+        let k_shared = string_from_str(mut h, "shared")
+        let k_equal_distinct = string_from_str(mut h, "shared")
+        let child = array_from_slice(mut h, [num(9.0), string_from_str(mut h, "v")])
+        let oa = object_set(mut h, object_new(mut h), k_shared, child)?
+        let ob = object_set(mut h, object_new(mut h), k_shared, child)?
+        let oc = object_set(mut h, object_new(mut h), k_equal_distinct, child)?
+
+        let order_big = gc_keys_names(h, big)
+        let order_upd = gc_keys_names(h, big_upd)
+        let order_del = gc_keys_names(h, big_del)
+        let order_re = gc_keys_names(h, big_re)
+        let dump_small = gc_dump(h, small)
+        let dump_upd = gc_dump(h, big_upd)
+        let dump_del = gc_dump(h, big_del)
+        let dump_re = gc_dump(h, big_re)
+        assert equal(h, small, small_eq)?
+        assert !identical(h, small, small_eq)
+        assert equal(h, small, small)? == true
+        assert cmp(h, small, small_eq)? == .Equal
+        assert cmp(h, small, big_upd)? == .Less
+        assert cmp(h, big_upd, small)? == .Greater
+        assert contains(h, big_upd, sub)?
+        assert !contains(h, big_upd, sub2)?
+        assert contains(h, small, small_sub)?
+        assert gc_num(object_get_bytes(h, big_upd, b"k3") ?? Val.Null) == 333.0
+        assert identical(h, object_get(h, oa, k_shared) ?? Val.Null, child)
+        assert identical(h, object_get(h, oa, k_shared) ?? Val.Null, object_get(h, ob, k_shared) ?? Val.Null)
+
+        let roots = Vec.new<Val>()
+        roots.push(small)
+        roots.push(small_eq)
+        roots.push(small_sub)
+        roots.push(big)
+        roots.push(big_upd)
+        roots.push(big_del)
+        roots.push(big_re)
+        roots.push(sub)
+        roots.push(sub2)
+        roots.push(keys[0])
+        roots.push(keys[3])
+        roots.push(keys[5])
+        roots.push(keys[39])
+        roots.push(k_shared)
+        roots.push(k_equal_distinct)
+        roots.push(child)
+        roots.push(oa)
+        roots.push(ob)
+        roots.push(oc)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+
+        let nsmall = out[0]
+        let nsmall_eq = out[1]
+        let nsmall_sub = out[2]
+        let nbig = out[3]
+        let nupd = out[4]
+        let ndel = out[5]
+        let nre = out[6]
+        let nsub = out[7]
+        let nsub2 = out[8]
+        let nk0 = out[9]
+        let nk3 = out[10]
+        let nk5 = out[11]
+        let nk39 = out[12]
+        let nks = out[13]
+        let nked = out[14]
+        let nchild = out[15]
+        let noa = out[16]
+        let nob = out[17]
+        let noc = out[18]
+
+        {
+            assert gc_same_names(gc_keys_names(h, nbig), order_big)
+            assert gc_same_names(gc_keys_names(h, nupd), order_upd)
+            assert gc_same_names(gc_keys_names(h, ndel), order_del)
+            assert gc_same_names(gc_keys_names(h, nre), order_re)
+            assert gc_dump(h, nsmall) == dump_small
+            assert gc_dump(h, nupd) == dump_upd
+            assert gc_dump(h, ndel) == dump_del
+            assert gc_dump(h, nre) == dump_re
+            assert (object_len(h, nbig) ?? 0u64) == 40u64
+            assert (object_len(h, nupd) ?? 0u64) == 40u64
+            assert (object_len(h, ndel) ?? 0u64) == 39u64
+            assert (object_len(h, nre) ?? 0u64) == 40u64
+            assert gc_num(object_get(h, nupd, nk3) ?? Val.Null) == 333.0
+            assert gc_num(object_get_bytes(h, nupd, b"k3") ?? Val.Null) == 333.0
+            assert gc_num(object_get_bytes(h, nupd, b"k39") ?? Val.Null) == 39.0
+            assert object_get_bytes(h, nupd, b"missing").is_none()
+            assert gc_num(object_get(h, ndel, nk39) ?? Val.Null) == 39.0
+            assert object_get(h, ndel, nk5).is_none()
+            assert gc_str(h, object_key_at(h, nre, 39) ?? Val.Null) == "k5"
+            assert gc_num(object_get(h, nre, nk5) ?? Val.Null) == 555.0
+        }
+        assert equal(h, nsmall, nsmall_eq)?
+        assert !identical(h, nsmall, nsmall_eq)
+        assert cmp(h, nsmall, nsmall_eq)? == .Equal
+        assert cmp(h, nsmall, nupd)? == .Less
+        assert cmp(h, nupd, nsmall)? == .Greater
+        assert contains(h, nupd, nsub)?
+        assert !contains(h, nupd, nsub2)?
+        assert contains(h, nsmall, nsmall_sub)?
+        assert gc_num(object_get(h, nupd, nk0) ?? Val.Null) == 0.0
+        assert gc_num(object_get(h, nupd, nk39) ?? Val.Null) == 39.0
+        assert identical(h, object_get(h, noa, nks) ?? Val.Null, nchild)
+        assert identical(h, object_get(h, nob, nks) ?? Val.Null, nchild)
+        assert identical(h, object_get(h, noc, nks) ?? Val.Null, nchild)
+        assert !identical(h, nks, nked)
+        assert gc_str(h, nks) == "shared"
+        assert gc_str(h, nked) == "shared"
+        assert !identical(h, noa, nob)
+        assert equal(h, noa, noc)?
+
+        // Hash indexes and CoW mutation remain usable after compaction.
+        let newk = string_from_str(mut h, "fresh")
+        let nupd2 = object_set(mut h, nupd, newk, num(77.0))?
+        assert (object_len(h, nupd) ?? 0u64) == 40u64
+        assert (object_len(h, nupd2) ?? 0u64) == 41u64
+        assert gc_num(object_get(h, nupd2, newk) ?? Val.Null) == 77.0
+        assert gc_num(object_get_bytes(h, nupd2, b"fresh") ?? Val.Null) == 77.0
+        assert gc_num(object_get(h, nupd2, nk0) ?? Val.Null) == 0.0
+        let nupd3 = object_set(mut h, nupd2, nk5, num(888.0))?
+        assert gc_num(object_get(h, nupd2, nk5) ?? Val.Null) == 5.0
+        assert gc_num(object_get(h, nupd3, nk5) ?? Val.Null) == 888.0
+        let ndel2 = object_delete(mut h, nupd3, newk)?
+        assert object_get(h, ndel2, newk).is_none()
+        assert (object_len(h, ndel2) ?? 0u64) == 40u64
+        let del_keys: [Val; 2] = [nk0, nk39]
+        let ndel3 = object_delete_keys(mut h, nupd3, del_keys)?
+        assert object_get(h, ndel3, nk0).is_none()
+        assert object_get(h, ndel3, nk39).is_none()
+        assert (object_len(h, ndel3) ?? 0u64) == 39u64
+        assert gc_num(object_get(h, ndel3, nk5) ?? Val.Null) == 888.0
+    }
+}
+
+test "compact_ephemeral handles deep arrays and objects iteratively" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let depth: u64 = 10050
+        let leaf = string_from_str(mut h, "deep-leaf")
+        let mut_arr: Val = leaf
+        let i: u64 = 0
+        while i < depth {
+            let one: [Val; 1] = [mut_arr]
+            mut_arr = array_from_slice(mut h, one)
+            i += 1
+        }
+        let roots = Vec.new<Val>()
+        roots.push(mut_arr)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let walk = out[0]
+        let count: u64 = 0
+        let running = true
+        while running {
+            match walk {
+                .Arr(_) => {
+                    count += 1
+                    match array_get(h, walk, 0) {
+                        .Some(v) => walk = v,
+                        .None => running = false,
+                    }
+                }
+                .Str(_) => running = false,
+                _ => running = false,
+            }
+        }
+        assert count == depth
+        assert gc_str(h, walk) == "deep-leaf"
+
+        // Deep object chain with a pinned key (pinned prefix is untouched).
+        let h2 = Heap.new()
+        let pk = string_from_str(mut h2, "k")
+        let pin = Heap.pin(mut h2)
+        let oleaf = string_from_str(mut h2, "obj-leaf")
+        let mut_obj: Val = oleaf
+        let j: u64 = 0
+        while j < depth {
+            let ob = ObjectBuilder.new()
+            object_builder_set(mut ob, h2, pk, mut_obj)?
+            mut_obj = object_finish(mut h2, ob)
+            j += 1
+        }
+        let roots2 = Vec.new<Val>()
+        roots2.push(mut_obj)
+        let out2 = Heap.compact_ephemeral(mut h2, move roots2)
+        let ow = out2[0]
+        let ocount: u64 = 0
+        let orun = true
+        while orun {
+            match ow {
+                .Obj(_) => {
+                    ocount += 1
+                    match object_value_at(h2, ow, 0) {
+                        .Some(v) => ow = v,
+                        .None => orun = false,
+                    }
+                }
+                .Str(_) => orun = false,
+                _ => orun = false,
+            }
+        }
+        assert ocount == depth
+        assert gc_str(h2, ow) == "obj-leaf"
+        assert identical(h2, object_key_at(h2, out2[0], 0) ?? Val.Null, pk)
+        assert Heap.pin_mark(h2) == pin
+    }
+}
+
+test "compact_ephemeral small objects stay hashless and fast ints rawless" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x123456789ABCDEF0, 0x0FEDCBA987654321)
+        let _pk = string_from_str(mut h, "pin")
+        let pin = Heap.pin(mut h)
+        let k0 = string_from_str(mut h, "id")
+        let k1 = string_from_str(mut h, "score")
+        let k2 = string_from_str(mut h, "name")
+        let pairs: [SmallPair; 3] = [
+            SmallPair { key: k0, value: num_literal(mut h, b"12345678901234567")? },
+            SmallPair { key: k1, value: num_literal(mut h, b"1.250")? },
+            SmallPair { key: k2, value: string_from_str(mut h, "v") },
+        ]
+        let small = object_from_small_pairs(mut h, pairs)?
+        // Big object crossing HASH_THRESHOLD must materialize hashes.
+        let big0 = object_new(mut h)
+        let keys = Vec.new<Val>()
+        let ki: u64 = 0
+        while ki < 20u64 {
+            let ks = "key_"
+            std.text.push_u64(mut ks, ki)
+            let kk = string_from_str(mut h, ks)
+            keys.push(kk)
+            ki += 1
+        }
+        let big1 = object_set(mut h, big0, keys[0], num(0.0))?
+        ki = 1
+        while ki < 20u64 {
+            big1 = object_set(mut h, big1, keys[ki], num(ki.to_f64()))?
+            ki += 1
+        }
+        let big = big1
+        let roots = Vec.new<Val>()
+        roots.push(small)
+        roots.push(big)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let ns = out[0]
+        let nb = out[1]
+        assert Heap.pin_mark(h) == pin
+        match ns {
+            .Obj(ni) => {
+                let n = h.obj_nodes.get_view(ni) ?? ObjectNode {
+                    entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false, dir_off: 0,
+                }
+                assert n.len == 3u64
+                assert n.index_len == 0u64
+                let j: u64 = 0
+                while j < 3u64 {
+                    match h.obj_entries.get_view(n.entry_off + j) {
+                        .Some(e) => assert e.hash == 0u64,
+                        .None => assert false,
+                    }
+                    j += 1
+                }
+                let e0 = h.obj_entries.get_view(n.entry_off) ?? Entry {
+                    key: Val.Null, value: Val.Null, hash: 0,
+                }
+                assert gc_token(h, e0.value)? == "12345678901234567"
+            }
+            _ => assert false,
+        }
+        match nb {
+            .Obj(ni) => {
+                let n = h.obj_nodes.get_view(ni) ?? ObjectNode {
+                    entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false, dir_off: 0,
+                }
+                assert n.len == 20u64
+                assert n.index_len > 0u64
+                let j: u64 = 0
+                while j < 20u64 {
+                    let e = h.obj_entries.get_view(n.entry_off + j) ?? Entry {
+                        key: Val.Null, value: Val.Null, hash: 0,
+                    }
+                    assert e.hash == hash_bytes(h, str_bytes_or_empty(h, e.key))
+                    j += 1
+                }
+            }
+            _ => assert false,
+        }
+        // Fast int stayed rawless; only the fast decimal contributed raw bytes.
+        assert h.dec_raw.len() == 5u64
+        let fk21 = string_from_str(mut h, "fresh")
+        let big_mut = object_set(mut h, nb, fk21, num(99.0))?
+        assert gc_num(object_get(h, big_mut, fk21) ?? Val.Null) == 99.0
+        let small_mut = object_set(mut h, ns, string_from_str(mut h, "id"), num(5.0))?
+        assert gc_num(object_get(h, small_mut, string_from_str(mut h, "id")) ?? Val.Null) == 5.0
+    }
+}
