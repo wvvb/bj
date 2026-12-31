@@ -709,6 +709,7 @@ test "mark and reset_to preserve pinned dec literals across cycles" {
         let h = Heap.new()
         let fast = num_literal(mut h, b"12345")?
         let blob = num_literal(mut h, b"1.5e1000")?
+        let fast_dec = num_literal(mut h, b"1.50")?
         let pin = Heap.pin(mut h)
         let pin_meta = h.dec_meta.len()
         let pin_words = h.dec_words.len()
@@ -739,8 +740,21 @@ test "mark and reset_to preserve pinned dec literals across cycles" {
             assert Heap.byte_len(h) == base_len
             assert hp_token(h, fast)? == "12345"
             assert hp_token(h, blob)? == "1.5E+1000"
+            assert hp_token(h, fast_dec)? == "1.50"
             assert num_cmp(h, fast, num(12345.0))? == .Equal
             cycle += 1
         }
     }
 }
+
+test "heap reset_to_pin fast path and large-cap shrink hysteresis" {
+    let h = Heap.new()
+    let ps = string_from_str(mut h, "pinned")
+    let pk = string_from_str(mut h, "pk")
+    let po = object_set(mut h, object_new(mut h), pk, num(9.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+    let i: u64 = 0
+    while i < 200 {
+        let _ep = string_from_str(mut h, "ephemeral-string-data-0123456789")
+        i += 1
