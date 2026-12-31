@@ -3895,6 +3895,46 @@ priv fn probe_stripe_chunk(
                         let idx = std.bytes.find_byte(view, 0, view.len(), '\n')
                         if idx < view.len() {
                             boundary = pos + idx + 1u64
+                            hit = true
+                        } else {
+                            pos += n
+                        }
+                    }
+                }
+                .Err(_) => {
+                    io_err = true
+                }
+            }
+        }
+        if io_err {
+            let j = k
+            while j < k_end {
+                out.push(u64.MAX)
+                j += 1u64
+            }
+            stopped = true
+        } else if hit {
+            out.push(boundary)
+            k += 1u64
+        } else if pos >= size {
+            out.push(size)
+            k += 1u64
+        } else {
+            out.push(0u64)
+            k += 1u64
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
+
+/// Splits fixed boundary probes into up to 8 chunks (capped by workers) and
+/// probes them through `par_map`; each task owns its descriptor and returns
+/// candidates in k order. The ordered walk below reproduces the sequential
+/// state machine exactly: stop at the first invalid window or completion,
+/// and report I/O only if a sentinel is reached before completion.
+priv fn plan_stripes_parallel(
+    path: str,
     }
 }
 
