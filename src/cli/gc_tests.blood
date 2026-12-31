@@ -23,3 +23,29 @@ priv fn gct_process_docs(
     docs: [str],
     use_gc: bool,
     threshold: u64,
+) -> (str, u64) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+} {
+    let c = gct_compile(src)
+    assert c.is_ok()
+    let heap = bj.value.Heap.new()
+    let vm = bj.jq.vm.Vm.new(move c.program)
+    let mark = vm.pin_constants(mut heap)
+    if use_gc {
+        vm.set_gc_threshold(threshold)
+        vm.set_gc_enabled(true)
+    }
+    let io = bj.jq.native.IoState.none()
+    let out = OutputBuffer.new()
+    let cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+    let di: u64 = 0
+    while di < docs.len() {
+        let input = gct_parse(mut heap, docs[di].clone())
+        let _ret = process_value(
+            mut vm,
