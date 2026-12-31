@@ -4975,6 +4975,14 @@ priv fn run_general_stripe(
                     current_line: current_line,
                     ret: ret,
                     last_result: last_result,
+                },
+                .Err(sh_left) => {
+                    std.sync.Shared.release(move sh_left)
+                    write_stderr_text("jq: error: parallel fallback failed\n")
+                    StripeGeneralOutcome.Done(2)
+                }
+            }
+        }
     }
 }
 
@@ -5146,7 +5154,6 @@ pub fn validate_canonical_parallel(
 // Streaming canonical identity (`--parallel -c .` on large files)
 // ---------------------------------------------------------------------------
 
-const CANON_STREAM_MIN_BYTES: u64 = 67108864
 const CANON_BATCH_TARGET: u64 = 524288
 
 /// Result of the parallel canonical-identity fast path.
@@ -5544,9 +5551,30 @@ priv fn run_canonical_core(
     outcome
 }
 
-/// One-pass streaming canonical validation + raw output for large files.
-/// Readers split at newline boundaries; workers validate whole line-aligned
-/// batches; the ordered writer emits validated payloads directly. On a bad
+// ---------------------------------------------------------------------------
+// Canonical identity stripe pipeline (`--parallel -c .` on large files)
+// ---------------------------------------------------------------------------
+
+priv struct CanonStripeResult {
+    seq: u64,
+    clean: bool,
+    needs_newline: bool,
+    docs: u64,
+    nl_count: u64,
+    payload: std.bytes.Bytes,
+}
+
+priv struct CanonStripeJob {
+    seq: u64,
+    start: u64,
+    end: u64,
+    last: bool,
+    ok: bool,
+    payload: std.bytes.Bytes,
+}
+
+/// Dedicated sequential canonical stripe reader: one descriptor, one recycled
+/// payload per stripe, preads in file order while compute workers validate.
 /// batch after some output, returns `.FallbackAfter(k)` with the number of
 /// canonical values already written.
 pub fn run_canonical_identity_stream(
