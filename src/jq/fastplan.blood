@@ -2505,6 +2505,7 @@ priv fn scan_range(
     let each_seen = false
     let each_opt = false
     let x_seen = false
+    let pre_select: Option<u32> = .None
     let pc = start
     while pc < end {
         let raw = code_at(p, fid, pc)
@@ -2872,6 +2873,38 @@ priv fn scan_range(
                 let callee_fid = match callee {
                     .Some(.Func(x)) => x,
                     _ => return .None,
+                }
+                // Lift a leading `select(pred)` on the stream element into a
+                // pre-filter when a body follows. The predicate is parsed as
+                // a plain lambda (no nested pre-select) and must be strictly
+                // single-output (non-optional), so the pre-filter yields 0/1.
+                if !is_tail && opts.allow_pre_select && pre_select is .None
+                    && stack.len() == 1 && nargs == 1 && pc + total < end
+                    && (each_seen || !opts.allow_each)
+                    && validate_select_func(p, callee_fid) {
+                    let top = stack.get_cloned(0) ?? return .None
+                    if !tok_is_identity(top) || tok_opt(b, top) {
+                        return .None
+                    }
+                    let arg_raw = code_at(p, fid, pc + 5)
+                    if (arg_raw & 0x1000) == 0 {
+                        return .None
+                    }
+                    let arg_t = resolve_target(p, fid, code_at(p, fid, pc + 4), arg_raw)
+                    let pred_fid = match arg_t {
+                        .Some(.Func(x)) => x,
+                        _ => return .None,
+                    }
+                    let pred_out = match parse_lambda_expr(p, pred_fid, mut b) {
+                        .Some(x) => x,
+                        .None => return .None,
+                    }
+                    if pred_out.optional || pred_out.each_seen {
+                        return .None
+                    }
+                    pre_select = .Some(pred_out.expr)
+                    pc += total
+                    continue
                 }
                 if nargs == 0 && validate_not_func(p, callee_fid) {
                     if stack.len() == 0 {
