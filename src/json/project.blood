@@ -835,3 +835,79 @@ priv fn skip_value(data: [u8], start: u64, end: u64, base_depth: u64) -> SkipSca
         if st == ST_OBJ_AFTER {
             if c == ',' {
                 stack[sp - 1] = ST_OBJ_KEY
+                i += 1
+                continue
+            }
+            if c == '}' {
+                sp -= 1
+                i += 1
+                if sp == 0 {
+                    return SkipScan { kind: .Ok, next: i }
+                }
+                continue
+            }
+            return SkipScan { kind: .Bad, next: i }
+        }
+        return SkipScan { kind: .Bad, next: i }
+    }
+    SkipScan { kind: .Bad, next: i }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1A: direct field-chain scalar emit
+// ---------------------------------------------------------------------------
+
+/// Mirrors `bj.value.number.scan_plain_literal`'s accepted canonical classes
+/// (kinds 1/2/3): plain RFC number syntax whose raw literal is retained and
+/// emitted verbatim by `decNumberToString` / `format_number`. Rejects
+/// exponents, fractions of zero with >6 digits, and fractions with >5 leading
+/// zeros (which decNumberToString rewrites as E-notation).
+priv fn number_direct_canonical(bytes: [u8]) -> bool {
+    let len = bytes.len()
+    let i: u64 = 0
+    if i < len && bytes[i] == '-' {
+        i += 1
+    }
+    if i >= len || !is_digit(bytes[i]) {
+        return false
+    }
+    let int_zero = false
+    let int_digits: u64 = 0
+    if bytes[i] == '0' {
+        int_zero = true
+        int_digits = 1
+        i += 1
+        if i < len && is_digit(bytes[i]) {
+            return false
+        }
+    } else {
+        while i < len && is_digit(bytes[i]) {
+            int_digits += 1
+            i += 1
+        }
+    }
+    if i == len {
+        // Integer: zero or <=17 digits are fast-int; longer canonical plain
+        // integers keep raw text (kind 3). All emit verbatim.
+        return true
+    }
+    if bytes[i] != '.' {
+        return false
+    }
+    i += 1
+    let frac_start = i
+    while i < len && is_digit(bytes[i]) {
+        i += 1
+    }
+    let frac_len = i - frac_start
+    if frac_len == 0 || i != len {
+        return false
+    }
+    if int_zero {
+        let j = frac_start
+        let first_nz = len
+        while j < len {
+            if bytes[j] != '0' {
+                first_nz = j
+                break
+            }
