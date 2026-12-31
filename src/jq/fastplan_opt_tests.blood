@@ -117,3 +117,62 @@ priv fn fpo_has_regex_node(plan: FastPlan) -> bool {
         match plan.exprs.get_cloned(i) {
             .Some(.RegexReplace { .. }) => return true,
             _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+test "fastplan opt recognizes gsub/sub and to_entries shapes" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
+        for src in [
+            "gsub(\"a\";\"A\")",
+            "sub(\"a\";\"A\")",
+            "gsub(\"a\";\"A\";\"\")",
+            "sub(\"a\";\"A\";\"\")",
+            "gsub(\"a\";\"A\";\"g\")",
+            "sub(\"a\";\"A\";\"g\")",
+            "gsub(\"é\";\"E\")",
+            "gsub(\"[a-z]+\"; \"X\")",
+            "sub(\"[a-z]+\"; \"X\")",
+            "gsub(\"a+\";\"A\")",
+            "gsub(\".\";\"X\")",
+            "gsub(\"a|b\";\"X\")",
+            "gsub(\"^a\";\"X\")",
+            "gsub(\"a$\";\"X\")",
+            "gsub(\"a*\";\"X\")",
+            "gsub(\"(?=a)\";\"X\")",
+            "gsub(\"(\";\"X\")",
+            "gsub(\"a\\u0000b\";\"X\")",
+            "gsub(\"a\"; \"A\"; \"i\")",
+            "gsub(\"a\"; \"A\"; \"gi\")",
+            "sub(\"a\"; \"A\"; \"gi\")",
+            "gsub(\"a\"; \"A\"; \"x\")",
+            "gsub(\"a\"; \"A\"; \"m\")",
+            "gsub(\"a\"; \"A\"; \"s\")",
+            "gsub(\"a\"; \"A\"; \"p\")",
+            "gsub(\"a\"; \"A\"; \"l\")",
+            "gsub(\"a\"; \"A\"; \"n\")",
+            "gsub(\"a\"; \"A\"; null)",
+            "sub(\"a\"; \"A\"; null)",
+            "gsub(\"a+\"; \"A\"; \"g\")",
+            "gsub(\"a+\"; \"A\"; \"\")",
+            "map(.name | gsub(\"a\"; \"A\"))",
+            "map(.name | sub(\"a\"; \"A\"))",
+            ".a | gsub(\"a+\";\"A\") | length",
+            "map(.name | gsub(\"a+\"; \"A\"))",
+            "map(.name | sub(\"a+\"; \"A\"))",
+        ] {
+            let p = fpo_plan(src)
+            assert !p.is_none()
+            assert fpo_has_regex_node(p)
+        }
+        // Unsupported: empty patterns, invalid flags, non-string flags,
+        // dynamic/capture/multi-output filters, shadowed definitions and
+        // streaming plans (collector/keyed fallbacks happen before output).
+        for src in [
+            "gsub(\"\";\"y\")",
+            "gsub(\"a\";\"A\";\"z\")",
+            "sub(\"a\";\"A\";\"q\")",
+            "gsub(\"a\";\"A\";1)",
+            "sub(\"a\";\"A\";true)",
