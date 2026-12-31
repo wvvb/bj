@@ -2704,23 +2704,38 @@ priv fn scan_object_node(
             return .NeedMore
         }
         let vpos = i
-        let edge = plan.edge_for_key(node_id, key_bytes)
-        if edge is .Some(ki) {
-            let child = match plan.key_children.get_cloned(ki.to_u64()) {
+        if local >= 0 {
+            let lu = local.to_u64()
+            let gi = f.key_first.to_u64() + lu
+            let child = match plan.key_children.get_cloned(gi) {
                 .Some(x) => x,
                 .None => return .Fallback,
             }
-            let vr = scan_schema_value(plan, child, data, vpos, end, mut heap, depth)
+            let vr = scan_schema_value(
+                plan, child, filters, root_keys, use_intern,
+                d, vpos, end, mut heap, depth, mut parser,
+            )
             match vr {
                 .NeedMore => return .NeedMore,
                 .Fallback => return .Fallback,
                 .Ok { next, value } => {
-                    let kname = match plan.key_names.get_view(ki.to_u64()) {
-                        .Some(x) => x,
-                        .None => return .Fallback,
-                    }
-                    let keyv = bj.value.string_from_str(mut heap, kname)
-                    match (try bj.value.object_builder_set(mut builder, heap, keyv, value)) {
+                    if lu < 16u64 {
+                        if slots[lu] == 255u8 {
+                            let keyv = if use_intern && node_u == 0u64 && lu < root_keys.len() {
+                                root_keys[lu]
+                            } else {
+                                let kname = match plan.key_names.get_view(gi) {
+                                    .Some(x) => x,
+                                    .None => return .Fallback,
+                                }
+                                bj.value.string_from_str(mut heap, kname)
+                            }
+                            if count >= 16u64 {
+                                return .Fallback
+                            }
+                            pairs[count] = bj.value.SmallPair { key: keyv, value }
+                            slots[lu] = count.to_u8()
+                            count += 1
                         .Ok(_) => {}
                         .Err(_) => return .Fallback,
                     }
