@@ -71,3 +71,28 @@ pub const BJ_EVAL_INFO_SIZE: u32 = 32;
 pub struct BjEvalOptions {
     /// Must be [`BJ_EVAL_OPTIONS_SIZE`] (16).
     pub struct_size: u32,
+    /// Bitwise OR of `BJ_EVAL_*` flags.
+    pub flags: u32,
+    /// Pretty-print indentation width (default 2, valid 0..=7).
+    pub indent: i32,
+    /// Reserved, must be zero.
+    pub reserved: u32,
+}
+
+/// Evaluation result metadata.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct BjEvalInfo {
+    /// Total stdout bytes (one-shot required length; session cumulative).
+    pub out_len: u64,
+    /// Total stderr bytes (one-shot required length; session cumulative).
+    pub err_len: u64,
+    /// jq CLI-style exit code (0..=255).
+    pub exit_code: i32,
+    /// Non-zero when `halt`/`halt_error` stopped evaluation.
+    pub halted: u8,
+    /// Non-zero when a runtime error occurred.
+    pub had_runtime_error: u8,
+    /// Non-zero when an input parse error occurred.
+    pub had_parse_error: u8,
+    /// Non-zero when an output error occurred.
