@@ -1519,3 +1519,80 @@ priv fn scan_array_root(
                 return .Fallback
             }
             i += 1
+            let arr = bj.value.array_finish(mut heap, builder)
+            return .Value { consumed: i - start, value: arr }
+        }
+        if data[i] != '{' {
+            // Non-object element (including null): bail to canonical so
+            // field-access error/null/empty semantics are exact.
+            return .Fallback
+        }
+        let r = scan_object_node(plan, 0, data, i, end, mut heap, 2)
+        match r {
+            .NeedMore => return .NeedMore,
+            .Fallback => return .Fallback,
+            .Ok { next, value } => {
+                bj.value.ArrayBuilder.push(mut builder, value)
+                i = skip_ws(data, next, end)
+                if i >= end {
+                    return .NeedMore
+                }
+                let sep = data[i]
+                if sep == ',' {
+                    i += 1
+                    first = false
+                    continue
+                }
+                if sep == ']' {
+                    i += 1
+                    let arr = bj.value.array_finish(mut heap, builder)
+                    return .Value { consumed: i - start, value: arr }
+                }
+                return .Fallback
+            }
+        }
+    }
+    .Fallback
+}
+
+/// Tier 1B entry point: materializes a sparse object (`ObjectSparse`) or an
+/// array of sparse objects (`ArrayElemSparse`) into the caller's heap. Root
+/// type is validated strictly (object / array of objects); all skipped content
+/// is validated. On `.Value`, `consumed` bytes from `start` are consumed and
+/// `value` is complete; on NeedMore/Fallback reset heap to the pre-call mark.
+pub fn materialize(
+    plan: ProjectionPlan,
+    data: [u8],
+    start: u64,
+    mut heap: bj.value.Heap,
+) -> ScanOutcome needs { bj.ffi.decnumber.DecNumber } {
+    if !plan.is_eligible() {
+        return .Fallback
+    }
+    let end = data.len()
+    if start > end {
+        return .Fallback
+    }
+    let pos = skip_ws(data, start, end)
+    if pos >= end {
+        return .NeedMore
+    }
+    if plan.kind == .ObjectSparse {
+        if data[pos] != '{' {
+            return .Fallback
+        }
+        let r = scan_object_node(plan, 0, data, pos, end, mut heap, 1)
+        match r {
+            .NeedMore => .NeedMore,
+            .Fallback => .Fallback,
+            .Ok { next, value } => .Value { consumed: next - start, value },
+        }
+    } else if plan.kind == .ArrayElemSparse {
+        if data[pos] != '[' {
+            return .Fallback
+        }
+        scan_array_root(plan, data, start, mut heap, pos, end)
+    } else {
+        .Fallback
+    }
+}
