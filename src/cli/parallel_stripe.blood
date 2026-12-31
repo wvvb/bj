@@ -1,0 +1,384 @@
+namespace bj.cli.parallel
+
+const STRIPE_PLAN_OK: u8 = 0
+const STRIPE_PLAN_IO: u8 = 1
+
+priv struct StripePlan {
+    bounds: Vec<u64>,
+    stripe_count: u64,
+    planned_fallback: bool,
+    status: u8,
+}
+
+/// Plans stripe boundaries from fixed positions `k * stripe_bytes`, using
+/// bounded positional reads only. Stops at the first boundary whose 64 KiB
+/// search window finds no newline before EOF; earlier stripes remain valid
+/// and `bounds[stripe_count]` is then the exact fallback offset. When the
+/// stripe is wider than the search window, fixed probes are independent
+/// (`prev < s` always) and large plans probe them concurrently.
+priv fn plan_stripes(
+    path: str,
+    size: u64,
+    cfg: StripeConfig,
+    workers: u64,
+) -> StripePlan needs { std.sys.Fs, std.tasks.Tasks } {
+    let stripe_bytes = if cfg.stripe_bytes == 0u64 { 1u64 } else { cfg.stripe_bytes }
+    let k_count = if size == 0u64 { 0u64 } else { (size - 1u64) / stripe_bytes }
+    if stripe_bytes > cfg.max_search && k_count >= 64u64 && workers > 1u64 {
+        return plan_stripes_parallel(path, size, cfg, stripe_bytes, k_count, workers)
+    }
+    let bounds = Vec.with_capacity<u64>(64)
+    bounds.push(0u64)
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            return StripePlan {
+                bounds: bounds,
+                stripe_count: 0,
+                planned_fallback: false,
+                status: STRIPE_PLAN_IO,
+            }
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let prev: u64 = 0
+    let s = stripe_bytes
+    let complete = false
+    let invalid = false
+    let io_err = false
+    while s < size && !complete && !invalid && !io_err {
+        let start = if s > prev { s } else { prev }
+        let rem_to_file = size - start
+        let end = if cfg.max_search >= rem_to_file {
+            size
+        } else {
+            start + cfg.max_search
+        }
+        let pos = start
+        let hit = false
+        let boundary: u64 = 0
+        while pos < end && !hit && !io_err {
+            let rem = end - pos
+            let want = if rem < 4096u64 { rem } else { 4096u64 }
+            buf.clear()
+            match (try std.sys.Fs.read_at(fd, pos, want, mut buf)) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        io_err = true
+                    } else {
+                        let view = buf.view_of()
+                        let idx = std.bytes.find_byte(view, 0, view.len(), '\n')
+                        if idx < view.len() {
+                            boundary = pos + idx + 1u64
+                            hit = true
+                        } else {
+                            pos += n
+                        }
+                    }
+                }
+                .Err(_) => {
+                    io_err = true
+                }
+            }
+        }
+        if !io_err {
+            if hit {
+                bounds.push(boundary)
+                prev = boundary
+                if boundary >= size {
+                    complete = true
+                } else {
+                    s += stripe_bytes
+                }
+            } else if pos >= size {
+                // EOF reached inside the window without a newline: valid
+                // final boundary, stripe may lack a trailing newline.
+                bounds.push(size)
+                prev = size
+                complete = true
+            } else {
+                invalid = true
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if io_err {
+        return StripePlan {
+            bounds: bounds,
+            stripe_count: 0,
+            planned_fallback: false,
+            status: STRIPE_PLAN_IO,
+        }
+    }
+    if invalid {
+        let sc = bounds.len() - 1u64
+        return StripePlan {
+            bounds: bounds,
+            stripe_count: sc,
+            planned_fallback: true,
+            status: STRIPE_PLAN_OK,
+        }
+    }
+    if prev < size {
+        bounds.push(size)
+        prev = size
+    }
+    let sc = bounds.len() - 1u64
+    StripePlan {
+        bounds: bounds,
+        stripe_count: sc,
+        planned_fallback: false,
+        status: STRIPE_PLAN_OK,
+    }
+}
+
+/// Probes fixed candidate boundaries `k_lo..k_end` on one private read-only
+/// descriptor. Candidate values: 0 = search window exhausted without a
+/// newline before EOF, `u64.MAX` = open/read error, size = EOF without a
+/// newline (also a valid final boundary), otherwise the byte after the first
+/// newline in `[k*stripe_bytes, min(size, k*stripe_bytes+max_search))`.
+priv fn probe_stripe_chunk(
+    path: str,
+    size: u64,
+    stripe_bytes: u64,
+    max_search: u64,
+    k_lo: u64,
+    k_end: u64,
+) -> Vec<u64> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<u64>(k_end - k_lo)
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            let i = k_lo
+            while i < k_end {
+                out.push(u64.MAX)
+                i += 1u64
+            }
+            return out
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let k = k_lo
+    let stopped = false
+    while k < k_end && !stopped {
+        let s = k * stripe_bytes
+        let rem_to_file = size - s
+        let end = if max_search >= rem_to_file {
+            size
+        } else {
+            s + max_search
+        }
+        let pos = s
+        let hit = false
+        let boundary: u64 = 0
+        let io_err = false
+        while pos < end && !hit && !io_err {
+            let rem = end - pos
+            let want = if rem < 4096u64 { rem } else { 4096u64 }
+            buf.clear()
+            match (try std.sys.Fs.read_at(fd, pos, want, mut buf)) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        io_err = true
+                    } else {
+                        let view = buf.view_of()
+                        let idx = std.bytes.find_byte(view, 0, view.len(), '\n')
+                        if idx < view.len() {
+                            boundary = pos + idx + 1u64
+                            hit = true
+                        } else {
+                            pos += n
+                        }
+                    }
+                }
+                .Err(_) => {
+                    io_err = true
+                }
+            }
+        }
+        if io_err {
+            let j = k
+            while j < k_end {
+                out.push(u64.MAX)
+                j += 1u64
+            }
+            stopped = true
+        } else if hit {
+            out.push(boundary)
+            k += 1u64
+        } else if pos >= size {
+            out.push(size)
+            k += 1u64
+        } else {
+            out.push(0u64)
+            k += 1u64
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
+
+/// Splits fixed boundary probes into up to 8 chunks (capped by workers) and
+/// probes them through `par_map`; each task owns its descriptor and returns
+/// candidates in k order. The ordered walk below reproduces the sequential
+/// state machine exactly: stop at the first invalid window or completion,
+/// and report I/O only if a sentinel is reached before completion.
+priv fn plan_stripes_parallel(
+    path: str,
+    size: u64,
+    cfg: StripeConfig,
+    stripe_bytes: u64,
+    k_count: u64,
+    workers: u64,
+) -> StripePlan needs { std.sys.Fs, std.tasks.Tasks } {
+    let bounds = Vec.with_capacity<u64>(64)
+    bounds.push(0u64)
+    let nchunks = if workers < 8u64 { workers } else { 8u64 }
+    let base = k_count / nchunks
+    let rem = k_count % nchunks
+    let items = Vec.with_capacity<u64>(nchunks)
+    let ii: u64 = 0
+    while ii < nchunks {
+        items.push(ii)
+        ii += 1u64
+    }
+    let chunks = std.tasks.par_map(items.view_of(), { ci: u64 =>
+        let before = ci * base + (if ci < rem { ci } else { rem })
+        let count = base + (if ci < rem { 1u64 } else { 0u64 })
+        probe_stripe_chunk(
+            path,
+            size,
+            stripe_bytes,
+            cfg.max_search,
+            1u64 + before,
+            1u64 + before + count,
+        )
+    })
+    let prev: u64 = 0
+    let complete = false
+    let invalid = false
+    let io_err = false
+    let ci: u64 = 0
+    while ci < chunks.len() && !complete && !invalid && !io_err {
+        let chunk = chunks[ci]
+        let j: u64 = 0
+        while j < chunk.len() && !complete && !invalid && !io_err {
+            let c = chunk[j]
+            if c == u64.MAX {
+                io_err = true
+            } else if c == 0u64 {
+                invalid = true
+            } else {
+                let b = if c >= size { size } else { c }
+                bounds.push(b)
+                prev = b
+                if b >= size {
+                    complete = true
+                }
+            }
+            j += 1u64
+        }
+        ci += 1u64
+    }
+    if io_err {
+        return StripePlan {
+            bounds: bounds,
+            stripe_count: 0,
+            planned_fallback: false,
+            status: STRIPE_PLAN_IO,
+        }
+    }
+    if invalid {
+        let sc = bounds.len() - 1u64
+        return StripePlan {
+            bounds: bounds,
+            stripe_count: sc,
+            planned_fallback: true,
+            status: STRIPE_PLAN_OK,
+        }
+    }
+    if prev < size {
+        bounds.push(size)
+        prev = size
+    }
+    let sc = bounds.len() - 1u64
+    StripePlan {
+        bounds: bounds,
+        stripe_count: sc,
+        planned_fallback: false,
+        status: STRIPE_PLAN_OK,
+    }
+}
+
+priv fn stripe_payload_prealloc(cfg: StripeConfig) -> u64 {
+    cfg.stripe_bytes + cfg.max_search + 4096u64
+}
+
+priv fn stripe_payload_limit(cfg: StripeConfig) -> u64 {
+    let pre = stripe_payload_prealloc(cfg)
+    if pre > MAX_POOL_CAP { pre } else { MAX_POOL_CAP }
+}
+
+priv fn stripe_out_prealloc(cfg: StripeConfig) -> u64 {
+    let b = cfg.stripe_bytes
+    let x = if b < 65536u64 { b } else { 65536u64 }
+    if x < 256u64 { 256u64 } else { x }
+}
+
+priv fn make_stripe_token(cfg: StripeConfig) -> BufferToken {
+    BufferToken {
+        payload: std.bytes.Bytes.with_capacity(stripe_payload_prealloc(cfg)),
+        out: std.bytes.Bytes.with_capacity(stripe_out_prealloc(cfg)),
+        err: std.bytes.Bytes.with_capacity(ERR_PREALLOC),
+        segments: Vec.with_capacity<FileSegment>(1),
+    }
+}
+
+priv fn normalize_stripe_token(mut tok: BufferToken, cfg: StripeConfig) {
+    if tok.payload.cap() > stripe_payload_limit(cfg) {
+        tok.payload = std.bytes.Bytes.with_capacity(stripe_payload_prealloc(cfg))
+    } else {
+        tok.payload.clear()
+    }
+    if tok.out.cap() > MAX_POOL_CAP {
+        tok.out = std.bytes.Bytes.with_capacity(stripe_out_prealloc(cfg))
+    } else {
+        tok.out.clear()
+    }
+    if tok.err.cap() > ERR_CAP_LIMIT {
+        tok.err = std.bytes.Bytes.with_capacity(ERR_PREALLOC)
+    } else {
+        tok.err.clear()
+    }
+    tok.segments.clear()
+}
+
+/// Reads exactly `len` bytes at absolute file offset `start` into `buf`
+/// (append semantics; `buf` is expected empty). Short reads/errors fail.
+priv fn stripe_read_full(
+    fd: std.os.Fd,
+    start: u64,
+    len: u64,
+    mut buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    let ok = true
+    let before = buf.len()
+    while ok && done < len {
+        let rem = len - done
+        match (try std.sys.Fs.read_at(fd, start + done, rem, mut buf)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    ok = false
+                } else {
+                    done += n
+                }
+            }
+            .Err(_) => {
+                ok = false
+            }
+        }
+    }
+    ok && done == len && buf.len() == before + len
+}
+
