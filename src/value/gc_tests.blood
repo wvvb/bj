@@ -789,3 +789,43 @@ test "compact_ephemeral handles deep arrays and objects iteratively" {
                     ocount += 1
                     match object_value_at(h2, ow, 0) {
                         .Some(v) => ow = v,
+                        .None => orun = false,
+                    }
+                }
+                .Str(_) => orun = false,
+                _ => orun = false,
+            }
+        }
+        assert ocount == depth
+        assert gc_str(h2, ow) == "obj-leaf"
+        assert identical(h2, object_key_at(h2, out2[0], 0) ?? Val.Null, pk)
+        assert Heap.pin_mark(h2) == pin
+    }
+}
+
+test "compact_ephemeral preserves decimal variants and string bytes" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x0102030405060708, 0x1112131415161718)
+        let roots = Vec.new<Val>()
+
+        let d_i = gc_lit(mut h, b"12345")?
+        let d_neg = gc_lit(mut h, b"-42")?
+        let d_zero = gc_lit(mut h, b"0")?
+        let d_neg0 = gc_lit(mut h, b"-0.0")?
+        let d_dec = gc_lit(mut h, b"1.2300")?
+        let d_blob = gc_lit(mut h, b"1.5e1000")?
+        let d_blob2 = gc_lit(mut h, b"-2.5E-1000")?
+        let d_big = gc_lit(mut h, b"13911860366432393")?
+        let d_exp = gc_lit(mut h, b"1E123456789")?
+        let d_inf = gc_lit(mut h, b"Infinity")?
+        let d_ninf = gc_lit(mut h, b"-Infinity")?
+        let d_nan = gc_lit(mut h, b"NaN")?
+        let d_snan = gc_lit(mut h, b"sNaN")?
+        let d_native_nan = num(std.f64.NAN)
+        let d_native_inf = num(std.f64.INFINITY)
+        let d_native_nzero = num(-0.0)
+
+        // Shared vs distinct equal literal handles.
+        let d_i_same = d_i
+        let d_i_distinct = gc_lit(mut h, b"12345")?
+        let d_blob_same = d_blob
