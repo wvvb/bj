@@ -737,21 +737,26 @@ pub fn CompiledProgram.worker_eligible_with_context(cp: CompiledProgram) -> bool
 }
 
 /// Materializes every constant referenced by bytecode into `heap` once,
-/// fills the VM constant cache, pins the arena prefix, and keeps those cache
-/// entries across `Vm.start` calls. Call on a fresh document heap before the
-/// input loop; return the pin mark for per-document `Heap.reset_to`.
-pub fn Vm.pin_constants(mut vm: Vm, mut heap: bj.value.Heap) -> bj.value.HeapMark {
-    let used = collect_used_consts(vm.program)
+/// fills the state constant cache, pins the arena prefix, and keeps those
+/// cache entries across `VmState.start` calls. Call on a fresh document heap
+/// before the input loop; return the pin mark for per-document
+/// `Heap.reset_to`. Worker states pin into their own worker heap.
+pub fn VmState.pin_constants(
+    mut st: VmState,
+    compiled: CompiledProgram,
+    mut heap: bj.value.Heap,
+) -> bj.value.HeapMark {
+    let used = collect_used_consts(compiled.program)
     let cache = Vec.new<ConstSlot>()
     let slots = Vec.new<u64>()
     let n = used.len()
     let i: u64 = 0
     while i < n {
         if used[i] {
-            let raw = vm.cache.const_vals.get_cloned(i) ?? bj.value.Val.Null
+            let raw = compiled.cache.const_vals.get_cloned(i) ?? bj.value.Val.Null
             let v = match raw {
                 .Null | .False | .True | .Num(_) => raw,
-                _ => bj.value.clone_into(vm.program.consts.heap, raw, mut heap),
+                _ => bj.value.clone_into(compiled.program.consts.heap, raw, mut heap),
             }
             cache.push(ConstSlot { ready: true, val: v })
             slots.push(i)
