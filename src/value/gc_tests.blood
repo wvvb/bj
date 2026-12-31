@@ -710,3 +710,43 @@ test "compact_ephemeral canonicalizes objects preserving order hashes equality a
         // Hash indexes and CoW mutation remain usable after compaction.
         let newk = string_from_str(mut h, "fresh")
         let nupd2 = object_set(mut h, nupd, newk, num(77.0))?
+        assert (object_len(h, nupd) ?? 0u64) == 40u64
+        assert (object_len(h, nupd2) ?? 0u64) == 41u64
+        assert gc_num(object_get(h, nupd2, newk) ?? Val.Null) == 77.0
+        assert gc_num(object_get_bytes(h, nupd2, b"fresh") ?? Val.Null) == 77.0
+        assert gc_num(object_get(h, nupd2, nk0) ?? Val.Null) == 0.0
+        let nupd3 = object_set(mut h, nupd2, nk5, num(888.0))?
+        assert gc_num(object_get(h, nupd2, nk5) ?? Val.Null) == 5.0
+        assert gc_num(object_get(h, nupd3, nk5) ?? Val.Null) == 888.0
+        let ndel2 = object_delete(mut h, nupd3, newk)?
+        assert object_get(h, ndel2, newk).is_none()
+        assert (object_len(h, ndel2) ?? 0u64) == 40u64
+        let del_keys: [Val; 2] = [nk0, nk39]
+        let ndel3 = object_delete_keys(mut h, nupd3, del_keys)?
+        assert object_get(h, ndel3, nk0).is_none()
+        assert object_get(h, ndel3, nk39).is_none()
+        assert (object_len(h, ndel3) ?? 0u64) == 39u64
+        assert gc_num(object_get(h, ndel3, nk5) ?? Val.Null) == 888.0
+    }
+}
+
+test "compact_ephemeral handles deep arrays and objects iteratively" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let depth: u64 = 10050
+        let leaf = string_from_str(mut h, "deep-leaf")
+        let mut_arr: Val = leaf
+        let i: u64 = 0
+        while i < depth {
+            let one: [Val; 1] = [mut_arr]
+            mut_arr = array_from_slice(mut h, one)
+            i += 1
+        }
+        let roots = Vec.new<Val>()
+        roots.push(mut_arr)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let walk = out[0]
+        let count: u64 = 0
+        let running = true
+        while running {
+            match walk {
