@@ -2847,6 +2847,79 @@ priv fn fast_dynamic_get(
             _ => .None,
         },
         .Arr(_) => match key {
+            .Num(x) => fast_array_index_get(heap, container, x),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Out-of-line handlers for fused fast-path instructions. Returning None
+/// leaves `st` and `heap` untouched so the caller replays the canonical
+/// opcode stream at the same canonical PC (keeping trace, path errors and
+/// branch semantics exact). Handlers update the stack with the same physical
+/// allocation shape as the canonical sequence so cactus backtracking stays
+/// exact.
+@inline(always)
+priv fn fast_pushk_insn(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    base: u64,
+    flen: u64,
+    op_index: u64,
+    fi: FastInsn,
+) -> Option<(Flow, u64)> needs { bj.ffi.decnumber.DecNumber } {
+    let next_pc = op_index + fi.len.to_u64()
+    match fi.tag {
+        FOP_PUSH_STR_INDEX | FOP_PUSH_STR_INDEX_OPT => {
+            if st.subexp_nest == 0 && st.path_is_array {
+                return .None
+            }
+            let container = match stack_peek(st) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let key = match fast_const_bytes(cp, fi.ext.to_u64()) {
+                .Some(b) => b,
+                .None => return .None,
+            }
+            match fast_field_get(heap, container, key) {
+                .Some(v) => {
+                    stack_replace_top(mut st, v)
+                    .Some((Flow.Continue, next_pc))
+                }
+                .None => .None,
+            }
+        }
+        FOP_PUSH_STR_LOADV_INDEX | FOP_PUSH_STR_LOADV_INDEX_OPT => {
+            if st.subexp_nest == 0 && st.path_is_array {
+                return .None
+            }
+            let container = get_local(
+                st,
+                code_at(cp.cache, base, flen, op_index + 3).to_u32(),
+                code_at(cp.cache, base, flen, op_index + 4).to_u32(),
+            )
+            let key = match fast_const_bytes(cp, fi.ext.to_u64()) {
+                .Some(b) => b,
+                .None => return .None,
+            }
+            if stack_peek(st) is .None {
+                return .None
+            }
+            match fast_field_get(heap, container, key) {
+                .Some(v) => {
+                    stack_replace_top(mut st, v)
+                    .Some((Flow.Continue, next_pc))
+                }
+                .None => .None,
+            }
+        }
+        FOP_PUSH_NUM_INDEX | FOP_PUSH_NUM_INDEX_OPT => {
+            if st.subexp_nest == 0 && st.path_is_array {
+                return .None
+            }
 // ---------------------------------------------------------------------------
 // Lazy compacting GC (M4-GC-B)
 // ---------------------------------------------------------------------------
