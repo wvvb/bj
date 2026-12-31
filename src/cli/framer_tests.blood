@@ -1053,3 +1053,43 @@ test "framer differential against Parser on curated streams" {
 
 test "framer differential against Parser on generated and mutated streams" {
     provide { bj.ffi.decnumber.DecNumber } {
+        let def = FramerConfig.new()
+        let seeds: Vec<u64> = [11u64, 222u64, 3333u64]
+        for seed in seeds {
+            let base = ft_gen_stream(seed, 20u64)
+            let cfgs: Vec<FramerConfig> = [
+                def,
+                ft_cfg(1u64, 100000u64),
+                ft_cfg(23u64, 100000u64),
+                ft_cfg(7u64, 8u64),
+            ]
+            for cfg in cfgs {
+                ft_assert_differential(base.view_of(), cfg)?
+            }
+
+            // Mutated variants: malformed suffix/prefix, truncation, BOM.
+            let suffixes: Vec<[u8]> = [
+                b"",
+                b"}",
+                b"]",
+                b",2",
+                b"1,2",
+                b"\"unterminated",
+                b"\\x",
+                b"[1",
+                b"{\"a\":",
+                b"\xEF\xBB\xBF",
+            ]
+            let j: u64 = 0
+            while j < suffixes.len() {
+                let mut_b = std.bytes.Bytes.new()
+                mut_b.push_bytes(base.view_of())
+                mut_b.push_bytes(suffixes[j])
+                ft_assert_differential(mut_b.view_of(), ft_cfg(5u64, 100000u64))?
+                j += 1
+            }
+
+            let n = base.len()
+            let cuts: Vec<u64> = [0u64, 1u64, 2u64, n / 3u64, n / 2u64, n - 1u64, n]
+            let ci: u64 = 0
+            while ci < cuts.len() {
