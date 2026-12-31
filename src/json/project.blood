@@ -302,3 +302,79 @@ pub enum ScanOutcome {
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq)
+priv enum Ck {
+    Ok,
+    NeedMore,
+    Bad,
+}
+
+@derive(Copy)
+priv struct StrScan {
+    kind: Ck,
+    content_start: u64,
+    content_end: u64,
+    next: u64,
+}
+
+@derive(Copy)
+priv struct TokScan {
+    kind: Ck,
+    next: u64,
+}
+
+@derive(Copy)
+priv struct EscScan {
+    kind: Ck,
+    next: u64,
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+@inline
+priv fn is_json_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+/// Token delimiters of jq's byte scanner (`classify`): whitespace, quote, and
+/// JSON structural bytes. A scalar token must end at one of these or slice end.
+@inline
+priv fn is_token_delim(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '['
+        || c == ']' || c == '{' || c == '}' || c == ':' || c == ','
+}
+
+@inline
+@overflow(wrap)
+priv fn skip_ws(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end {
+        if !is_json_ws(data[i]) {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_i32()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_i32() + 10
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+@derive(Copy)
+priv struct Hex4 {
+    kind: Ck,
+    value: u32,
+    next: u64,
+}
+
