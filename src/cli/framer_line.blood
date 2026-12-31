@@ -1,0 +1,338 @@
+namespace bj.cli.framer
+
+pub const DEFAULT_MAX_SINGLE_LINE_BYTES: u64 = 16777216
+
+@derive(Copy, Eq, Show)
+pub struct LineFramerConfig {
+    pub target_batch_bytes: u64 = DEFAULT_TARGET_BATCH_BYTES,
+    pub max_single_line_bytes: u64 = DEFAULT_MAX_SINGLE_LINE_BYTES,
+}
+
+pub fn LineFramerConfig.new() -> LineFramerConfig {
+    LineFramerConfig {
+        target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
+        max_single_line_bytes: DEFAULT_MAX_SINGLE_LINE_BYTES,
+    }
+}
+
+/// One raw-input batch boundary range. A span always ends after a logical
+/// 4091-byte/backtrack chunk whose final byte is `\n`, except for the final
+/// EOF span which may carry an unterminated final raw line.
+@derive(Copy, Eq, Show)
+pub struct LineSpan {
+    pub start: u64,
+    pub end: u64,
+    /// Number of raw values completed inside this span (including an
+    /// unterminated final value on the EOF span).
+    pub docs: u64,
+    /// True when the span ends at a newline-terminated logical chunk.
+    pub newline_terminated: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LineFramerFlags {
+    pub single_line_too_large: bool,
+    pub empty: bool,
+}
+
+/// Incremental raw-input framer matching `util.c` fgets/backtrack semantics:
+/// each file is split into logical chunks of at most 4091 bytes (or through
+/// the first newline) with the UTF-8 backtrack read applied to full chunks;
+/// a raw value ends exactly when a chunk's final byte is `\n`.
+pub struct LineFramer {
+    cfg: LineFramerConfig,
+    started: bool,
+    finished: bool,
+    origin_abs: u64,
+    stream_end_abs: u64,
+    total_bytes: u64,
+    span_start_abs: u64,
+    last_boundary_abs: u64,
+    line_start_abs: u64,
+    ready_docs: u64,
+    chunk_len: u64,
+    chunk_last: u8,
+    trail_cont: u64,
+    prev_run_len: u8,
+    backtrack: bool,
+    backtrack_remaining: u64,
+    single_line_too_large: bool,
+}
+
+pub fn LineFramer.new(cfg: LineFramerConfig) -> LineFramer {
+    LineFramer {
+        cfg: cfg,
+        started: false,
+        finished: false,
+        origin_abs: 0,
+        stream_end_abs: 0,
+        total_bytes: 0,
+        span_start_abs: 0,
+        last_boundary_abs: 0,
+        line_start_abs: 0,
+        ready_docs: 0,
+        chunk_len: 0,
+        chunk_last: 0,
+        trail_cont: 0,
+        prev_run_len: 0,
+        backtrack: false,
+        backtrack_remaining: 0,
+        single_line_too_large: false,
+    }
+}
+
+priv fn raw_coding_length(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if b < 0xC0 {
+        0xFF
+    } else if b < 0xC2 {
+        0
+    } else if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else if b < 0xF5 {
+        4
+    } else {
+        0
+    }
+}
+
+priv fn LineFramer.reset_chunk(mut f: LineFramer) {
+    f.chunk_len = 0
+    f.chunk_last = 0
+    f.trail_cont = 0
+    f.prev_run_len = 0
+    f.backtrack = false
+    f.backtrack_remaining = 0
+}
+
+/// Updates the trailing UTF-8 continuation run summary for bytes appended to
+/// the active logical chunk. Continuation bytes are 0x80..0xBF.
+priv fn LineFramer.update_trail(mut f: LineFramer, slice: [u8]) {
+    let n = slice.len()
+    if n == 0 {
+        return
+    }
+    let last = slice[n - 1]
+    if last < 0x80u8 || last >= 0xC0u8 {
+        f.trail_cont = 0
+        f.prev_run_len = raw_coding_length(last).to_u8()
+        return
+    }
+    // Trailing continuation run: scan back until a non-continuation byte.
+    let p = n
+    while p > 0 && slice[p - 1] >= 0x80u8 && slice[p - 1] < 0xC0u8 {
+        p -= 1
+    }
+    if p == 0 {
+        f.trail_cont += n
+    } else {
+        f.trail_cont = n - p
+        f.prev_run_len = raw_coding_length(slice[p - 1]).to_u8()
+    }
+}
+
+priv fn line_missing_utf8(prev_run_len: u8, trail_cont: u64, chunk_len: u64) -> u64 {
+    // Matches jq `jvp_utf8_backtrack(end - 1, buf, &len)` for a 4091-byte
+    // chunk (n > 1): count trailing UTF-8 continuation bytes back to the
+    // leading byte, then report missing continuation bytes.
+    if trail_cont == 0 {
+        let length = prev_run_len.to_u64()
+        if length == 0 || length < 1 {
+            0
+        } else {
+            length - 1
+        }
+    } else {
+        if trail_cont >= chunk_len {
+            return 0
+        }
+        let length = prev_run_len.to_u64()
+        let seen = trail_cont + 1
+        if length == 0 || length < seen {
+            0
+        } else {
+            length - seen
+        }
+    }
+}
+
+priv fn LineFramer.on_boundary(mut f: LineFramer, end_abs: u64, mut out: Vec<LineSpan>) {
+    f.last_boundary_abs = end_abs
+    f.line_start_abs = end_abs
+    f.ready_docs += 1
+    if end_abs - f.span_start_abs >= f.cfg.target_batch_bytes {
+        out.push(LineSpan {
+            start: f.span_start_abs,
+            end: end_abs,
+            docs: f.ready_docs,
+            newline_terminated: true,
+        })
+        f.span_start_abs = end_abs
+        f.ready_docs = 0
+    }
+}
+
+/// Feeds the next contiguous chunk of the current input file source.
+pub fn LineFramer.feed(mut f: LineFramer, bytes: [u8], base_abs: u64, mut out: Vec<LineSpan>) {
+    if f.finished || bytes.len() == 0 {
+        return
+    }
+    if !f.started {
+        f.started = true
+        f.origin_abs = base_abs
+        f.span_start_abs = base_abs
+        f.last_boundary_abs = base_abs
+        f.line_start_abs = base_abs
+        f.stream_end_abs = base_abs
+    }
+    let n = bytes.len()
+    f.total_bytes += n
+    let i: u64 = 0
+    while i < n {
+        if f.backtrack {
+            let rem = n - i
+            let left = f.backtrack_remaining
+            let take = if rem < left { rem } else { left }
+            f.chunk_last = bytes[i + take - 1]
+            let abs_end = base_abs + i + take
+            if abs_end > f.line_start_abs
+                && abs_end - f.line_start_abs > f.cfg.max_single_line_bytes {
+                f.single_line_too_large = true
+            }
+            i += take
+            f.backtrack_remaining -= take
+            if f.backtrack_remaining == 0 {
+                let last = f.chunk_last
+                let end_abs = base_abs + i
+                f.reset_chunk()
+                if last == '\n' {
+                    f.on_boundary(end_abs, mut out)
+                }
+            }
+            continue
+        }
+        let cap = 4091u64 - f.chunk_len
+        let avail = n - i
+        let limit = if avail < cap { avail } else { cap }
+        let hit = std.bytes.find_byte(bytes, i, i + limit, '\n')
+        if hit < i + limit {
+            let abs_nl = base_abs + hit
+            if abs_nl > f.line_start_abs && abs_nl - f.line_start_abs > f.cfg.max_single_line_bytes {
+                f.single_line_too_large = true
+            }
+            i = hit + 1
+            f.reset_chunk()
+            f.on_boundary(base_abs + i, mut out)
+            continue
+        }
+        if limit > 0 {
+            let abs_end = base_abs + i + limit
+            if abs_end > f.line_start_abs
+                && abs_end - f.line_start_abs > f.cfg.max_single_line_bytes {
+                f.single_line_too_large = true
+            }
+            f.update_trail(bytes[i..i + limit])
+            f.chunk_len += limit
+            f.chunk_last = bytes[i + limit - 1]
+            i += limit
+        }
+        if f.chunk_len == 4091 {
+            let missing = line_missing_utf8(f.prev_run_len, f.trail_cont, f.chunk_len)
+            if missing > 0 {
+                f.backtrack = true
+                f.backtrack_remaining = missing
+            } else {
+                f.reset_chunk()
+            }
+        }
+    }
+    f.stream_end_abs = base_abs + n
+}
+
+/// Marks the end of the current input file source. Logical chunking and
+/// UTF-8 backtrack never cross file boundaries; raw line accumulation can
+/// continue into the next file, so no raw value is emitted here unless the
+/// file's final logical chunk ended in a newline (a backtrack-pulled newline).
+pub fn LineFramer.end_file(mut f: LineFramer, end_abs: u64, mut out: Vec<LineSpan>) {
+    if f.finished || !f.started {
+        return
+    }
+    if f.chunk_len > 0 {
+        let last = f.chunk_last
+        if last == '\n' {
+            f.on_boundary(end_abs, mut out)
+        }
+        f.reset_chunk()
+    } else if f.backtrack {
+        let last = f.chunk_last
+        if last == '\n' {
+            f.on_boundary(end_abs, mut out)
+        }
+        f.reset_chunk()
+    }
+    f.stream_end_abs = end_abs
+}
+
+/// Flushes completed newline-terminated raw values before the batching target
+/// (used when a polled pipe producer pauses).
+pub fn LineFramer.flush_ready(mut f: LineFramer, mut out: Vec<LineSpan>) -> bool {
+    if f.finished || f.ready_docs == 0 || f.last_boundary_abs <= f.span_start_abs {
+        return false
+    }
+    out.push(LineSpan {
+        start: f.span_start_abs,
+        end: f.last_boundary_abs,
+        docs: f.ready_docs,
+        newline_terminated: true,
+    })
+    f.span_start_abs = f.last_boundary_abs
+    f.ready_docs = 0
+    true
+}
+
+pub fn LineFramer.flags(f: LineFramer) -> LineFramerFlags {
+    LineFramerFlags {
+        single_line_too_large: f.single_line_too_large,
+        empty: f.finished && f.total_bytes == 0,
+    }
+}
+
+pub fn LineFramer.finish(mut f: LineFramer, mut out: Vec<LineSpan>) -> LineFramerFlags {
+    if f.finished {
+        return LineFramer.flags(f)
+    }
+    f.finished = true
+    if !f.started {
+        return LineFramer.flags(f)
+    }
+    if f.chunk_len > 0 || f.backtrack {
+        let last = f.chunk_last
+        let end_abs = f.stream_end_abs
+        let active = f.backtrack
+        f.reset_chunk()
+        if active && last == '\n' {
+            f.on_boundary(end_abs, mut out)
+        }
+    }
+    if f.stream_end_abs > f.span_start_abs {
+        let trailing = f.stream_end_abs > f.last_boundary_abs
+        let docs = f.ready_docs + if trailing { 1u64 } else { 0u64 }
+        out.push(LineSpan {
+            start: f.span_start_abs,
+            end: f.stream_end_abs,
+            docs: docs,
+            newline_terminated: !trailing,
+        })
+        f.span_start_abs = f.stream_end_abs
+        f.ready_docs = 0
+    }
+    LineFramer.flags(f)
+}
+
+// ---------------------------------------------------------------------------
+// JSON text sequence (`--seq`) framer
+// ---------------------------------------------------------------------------
+
