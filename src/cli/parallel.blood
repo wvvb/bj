@@ -684,7 +684,70 @@ priv fn pv_missing_at_end(bytes: [u8], from: u64, to: u64) -> u64 {
         0
     } else {
         length - seen
-priv fn FramerState.enqueue(mut st: FramerState, end_abs: u64) {
+    }
+}
+
+/// Counts `fill_chunk` chunks that increment jq `current_line` (a newline is
+/// found among the first 4091 bytes of the chunk) over a segment that starts
+/// and ends at logical chunk boundaries.
+priv fn raw_saw_nl_count(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < n {
+        let rem = n - i
+        let lim = if rem < 4091u64 { rem } else { 4091u64 }
+        let nl = std.bytes.find_byte(bytes, i, i + lim, '\n')
+        if nl < i + lim {
+            count += 1
+            i = nl + 1u64
+        } else if rem < 4091u64 {
+            i = n
+        } else {
+            let base_end = i + 4091u64
+            let miss = pv_missing_at_end(bytes, i, base_end)
+            let avail = n - base_end
+            let pull = if miss < avail { miss } else { avail }
+            let chunk_end = base_end + pull
+            if chunk_end <= i {
+                i = base_end
+            } else {
+                i = chunk_end
+            }
+        }
+    }
+    count
+}
+
+priv fn FramerState.begin_source(mut st: FramerState, si: u64) {
+    let start = st.total_read
+    st.src_start[si] = start
+    st.src_nl[si] = 0u64
+    st.src_line_start[si] = start
+    let kind = st.files.kinds[si]
+    if kind == SRC_FILE {
+        st.src_end[si] = start + st.files.sizes[si]
+    } else {
+        st.src_end[si] = OPEN_SOURCE_END
+        st.stdin_ranges_start.push(start)
+        st.stdin_ranges_end.push(start)
+    }
+}
+
+priv fn FramerState.end_source(mut st: FramerState, si: u64) {
+    st.src_end[si] = st.total_read
+}
+
+priv fn FramerState.note_stdin_read(mut st: FramerState, n: u64) {
+    st.total_read += n
+    if n > 0 {
+        let last = st.stdin_ranges_end.len() - 1
+        st.stdin_ranges_end[last] = st.total_read
+    }
+}
+
+priv fn FramerState.record_file_read(mut st: FramerState, n: u64) {
+    st.total_read += n
     if end_abs <= st.open_start {
         return
     }
