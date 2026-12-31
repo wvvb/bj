@@ -1660,3 +1660,30 @@ priv fn run_canonical_core(
                 }
             }
         }
+        if write_failed || failed {
+            stop.store(true, std.sync.Ordering.Release)
+            std.sync.Channel.close(work_ch)
+            std.sync.Channel.close(result_ch)
+            std.sync.Sink.close(credit_sink)
+            if write_failed {
+                out.flush()
+                write_stderr_text("jq: error: writing output failed: ")
+                write_stderr_text(out.error)
+                write_stderr_text("\n")
+                outcome = CanonicalParallelRun.Done(2)
+            } else if written_docs == 0 {
+                outcome = CanonicalParallelRun.Fallback
+            } else {
+                outcome = CanonicalParallelRun.FallbackAfter(written_docs)
+            }
+        } else if reader_status.load(std.sync.Ordering.Relaxed) == 1u8 {
+            out.flush()
+            if out.failed {
+                write_stderr_text("jq: error: writing output failed: ")
+                write_stderr_text(out.error)
+                write_stderr_text("\n")
+                outcome = CanonicalParallelRun.Done(2)
+            } else {
+                outcome = CanonicalParallelRun.Done(0)
+            }
+        } else if written_docs == 0 {
