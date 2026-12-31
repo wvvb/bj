@@ -619,3 +619,44 @@ static void test_compile_config_and_errors(void) {
             free(exact);
         }
 
+        /* Filename is reported in compile errors. */
+        const char *fname = "prog.jq";
+        memset(full, 0, sizeof full);
+        prog = 1;
+        elen = 0;
+        rc = compile_raw(filter_if, strlen(filter_if), fname, strlen(fname),
+                         NULL, 0, &prog, full, sizeof full, &elen);
+        CHECK_INT(rc, BJ_ERR_COMPILE);
+        CHECK(prog == 0);
+        const char *needle = "prog.jq";
+        int found = 0;
+        for (size_t i = 0; i + strlen(needle) <= (size_t)elen; i++) {
+            if (memcmp(full + i, needle, strlen(needle)) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        CHECK(found);
+        CHECK(elen > 0 && full[0] == 'j' && full[elen - 1] == '\n');
+    }
+
+    /* Invalid config JSON. */
+    {
+        uint8_t err[512];
+        uint64_t elen = 0;
+        bj_program_t prog = 99;
+        int rc = compile_raw(".", 1, NULL, 0, "{", 1, &prog, err, sizeof err,
+                             &elen);
+        CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+        CHECK(prog == 0);
+        const char *want =
+            "libbj: invalid compile config: Unfinished JSON term at EOF at line 1, column 1\n";
+        CHECK_INT(elen, strlen(want));
+        check_bytes(__FILE__, __LINE__, "invalid config err", err, (size_t)elen,
+                    want, strlen(want));
+
+        prog = 99;
+        rc = compile_raw(".", 1, NULL, 0, "[]", 2, &prog, err, sizeof err, &elen);
+        CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+        CHECK(prog == 0);
+        const char *want2 = "libbj: invalid compile config: expected object\n";
