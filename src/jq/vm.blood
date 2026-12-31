@@ -63,8 +63,8 @@ priv const ARG_NEWCLOSURE_U32: u32 = 4096
 priv const ARG_NEWCLOSURE_MASK: u32 = 0xEFFF
 /// Default ephemeral-growth floor for lazy compacting GC (64 MiB).
 pub const GC_DEFAULT_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024
-/// Dispatch instructions between lazy GC threshold checks.
-priv const GC_CHECK_INTERVAL: u32 = 4096
+/// Backedge/call boundaries between lazy GC threshold checks.
+priv const GC_BACKEDGE_INTERVAL: u32 = 256
 
 // Bytecode opcode numbers (must match bj.jq.bytecode.op_code / opcode_list).
 priv const OP_LOADK: u16 = 0
@@ -200,6 +200,74 @@ priv struct ProgramCache {
     sub_len: Vec<u32>,
     sub_slots: Vec<u64>,
     cfunc_native: Vec<Option<bj.jq.builtins.NativeBuiltin>>,
+    /// Parallel branch-safe superinstruction table indexed like `code` by
+    /// canonical flat PC; tag 0 means execute the canonical opcode stream.
+    fast_code: Vec<FastInsn>,
+}
+
+// Fast superinstruction tags (canonical PCs, lengths and branch targets are
+// never rewritten; the canonical Program remains the source for disassembly
+// and debug trace).
+priv const FAST_TAG_BIT: u16 = 0x8000
+priv const FAST_OP_MASK: u16 = 0x7FFF
+priv const FOP_PUSH_STR_INDEX: u8 = 1
+priv const FOP_PUSH_STR_INDEX_OPT: u8 = 2
+priv const FOP_PUSH_STR_LOADV_INDEX: u8 = 3
+priv const FOP_PUSH_STR_LOADV_INDEX_OPT: u8 = 4
+priv const FOP_SUBEXP_LOADV_UNDER: u8 = 5
+priv const FOP_SUBEXP_LOADV_INDEX: u8 = 6
+priv const FOP_SUBEXP_LOADV_INDEX_OPT: u8 = 7
+priv const FOP_PUSH_CONST_DUP_CALL: u8 = 9
+priv const FOP_DUP_LOADK_STOREV: u8 = 10
+priv const FOP_JUMPF_POP: u8 = 11
+priv const FOP_PUSH_NUM_INDEX: u8 = 12
+priv const FOP_PUSH_NUM_INDEX_OPT: u8 = 13
+priv const FOP_DUP_PUSH_CONST_CALL: u8 = 15
+
+/// One fast-path entry: `len` is the canonical code-unit span it replaces;
+/// `ext` holds a global constant-pool slot or a jump continuation PC; `native`
+/// caches a direct builtin id for fused CALL_BUILTIN forms.
+@derive(Copy)
+priv struct FastInsn {
+    tag: u8,
+    len: u8,
+    native: bj.jq.builtins.NativeBuiltin,
+    ext: u32,
+}
+
+priv fn fast_none() -> FastInsn {
+    FastInsn { tag: 0, len: 0, native: .Length, ext: 0 }
+}
+
+@inline(always)
+priv fn src_word(code: [u16], pc: u64) -> u16 {
+    if pc < code.len() { code[pc] } else { 0xFFFF }
+}
+
+@inline(always)
+priv fn span_no_target(targets: Vec<bool>, pc: u64, len: u64) -> bool {
+    let i: u64 = 1
+    while i < len {
+        let at = pc + i
+        if at < targets.len() {
+            if targets[at] { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn fast_builtin_hot(id: bj.jq.builtins.NativeBuiltin) -> bool {
+    match id {
+        .Length | .Utf8bytelength | .Type | .Negate | .Has | .Plus | .Minus
+        | .Multiply | .Divide | .Mod | .Equal | .Notequal | .Less | .Lesseq
+        | .Greater | .Greatereq => true,
+        _ => false,
+    }
+}
+
+priv fn build_fast_func(
+    p: bj.jq.bytecode.Program,
 }
 
 priv fn build_program_cache(p: bj.jq.bytecode.Program) -> ProgramCache {
