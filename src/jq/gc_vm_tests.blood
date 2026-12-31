@@ -514,3 +514,37 @@ test "gc vm default disabled and opt-in bounds garbage loop with identical resul
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let src = r#"reduce range(30000) as $i (0; {v: .} | .v)"#
+        let base = gcv_run_doc(src, "null", false, 16384, true, false)
+        assert base.out == "0"
+        assert base.collections == 0u64
+        assert base.final_ep > 1000000u64
+        let gc = gcv_run_doc(src, "null", true, 16384, true, false)
+        assert gc.out == "0"
+        assert gc.collections > 5u64
+        assert gc.final_ep < 65536u64
+        assert gc.final_len < base.final_len / 8u64
+        // Enabled but far below threshold: no collections, identical output.
+        let high = gcv_run_doc(src, "null", true, 1000000000u64, true, false)
+        assert high.out == "0"
+        assert high.collections == 0u64
+        // Default Vm/VmState behavior is disabled until explicitly enabled.
+        let st = VmState.new()
+        assert !VmState.gc_enabled(st)
+        assert VmState.gc_collection_count(st) == 0u64
+        VmState.set_gc_enabled(mut st, true)
+        assert VmState.gc_enabled(st)
+        VmState.set_gc_enabled(mut st, false)
+        assert !VmState.gc_enabled(st)
+        VmState.set_gc_threshold(mut st, 1)
+        VmState.clear_regex_cache(mut st)
+    }
+}
+
+test "gc vm preserves path identity, errors, halt, constants and deep layouts" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
