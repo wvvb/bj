@@ -2117,30 +2117,79 @@ priv fn parse_if_expr_at(
         else_id = eo.expr
         else_opt = eo.optional
     }
+    let opt = then_opt || else_opt
+    let id = b_add(mut b, .IfElse { cond: cond_id, then: then_id, alt: else_id }, opt)
+    .Some(ExprAt { expr: id, next: layout.end_pc, optional: opt })
+}
+
+priv fn parse_expr_region(
     p: bj.jq.bytecode.Program,
     fid: u64,
     mut b: Build,
     start: u64,
     end: u64,
-    opts: ScanOpts,
 ) -> Option<ScanOut> {
+    let opts = ScanOpts { allow_each: false, x_var: .None }
+    scan_range(p, fid, mut b, start, end, opts)
+}
+
+priv fn parse_collector_array_at(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    mut b: Build,
+    pc: u64,
+    cl: CollectorLayout,
+) -> Option<ExprAt> {
+    let expr_id = parse_tuple_body(p, fid, mut b, cl.body_start, cl.body_end) ?? return .None
+    .Some(ExprAt { expr: expr_id, next: cl.after_pc, optional: false })
+}
+
+// Forward declaration handled by language; parse_tuple_body defined below.
+priv fn parse_tuple_body(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    mut b: Build,
+    body_start: u64,
+    body_end: u64,
+) -> Option<u32> {
     let clen = code_len(p, fid)
-    if end > clen || start > end {
+    if body_end > clen || body_start > body_end {
         return .None
     }
-    let stack = Vec.new<Tok>()
-    stack.push(.E(0))
-    let each_seen = false
-    let each_opt = false
-    let x_seen = false
-    let pc = start
-    while pc < end {
-        let raw = code_at(p, fid, pc)
-        let op = match bj.jq.bytecode.code_op(raw) {
-            .Some(o) => o,
+    // Collect leading comma FORKs.
+    let targets = Vec.new<u64>()
+    let q = body_start
+    let scanning_forks = true
+    while scanning_forks && q + 2 <= body_end && code_at(p, fid, q) == OP_FORK {
+        let t = q + 2 + code_at(p, fid, q + 1).to_u64()
+        targets.push(t)
+        q += 2
+    }
+    if targets.len() == 0 {
+        let out = match parse_expr_region(p, fid, mut b, body_start, body_end) {
+            .Some(x) => x,
             .None => return .None,
         }
-        match op {
+        if out.optional {
+            return .None
+        }
+        let args_start = b.args.len().to_u32()
+        b.args.push(out.expr)
+        let id = b_add(mut b, .ArrayLit { start: args_start, len: 1 }, false)
+        return .Some(id)
+    }
+    let k = targets.len()
+    let n = k + 1
+    // Validate leading FORK targets and sort copies ascending.
+    let sorted = Vec.with_capacity<u64>(k)
+    let i: u64 = 0
+    while i < k {
+        let t = targets.get_cloned(i) ?? return .None
+        if t <= q || t > body_end {
+            return .None
+        }
+        sorted.push(t)
+        i += 1
             .Top => {
                 pc += 1
             }
