@@ -169,3 +169,28 @@ pub mod ffi {
             out_session: *mut u64,
         ) -> i32;
 
+        /// Feeds input bytes into a session; `eof` is 0 or 1.
+        pub fn bj_session_feed(session: u64, data_ptr: *const u8, data_len: usize, eof: u8) -> i32;
+
+        /// Pulls available stdout bytes from a session.
+        pub fn bj_session_pull_out(session: u64, buf_ptr: *mut u8, buf_cap: usize) -> i64;
+
+        /// Pulls available stderr bytes from a session.
+        pub fn bj_session_pull_err(session: u64, buf_ptr: *mut u8, buf_cap: usize) -> i64;
+
+        /// Reads cumulative evaluation info for a session.
+        pub fn bj_session_info(session: u64, info: *mut BjEvalInfo) -> i32;
+
+        /// Returns `BJ_OK` if the session handle is valid.
+        pub fn bj_session_status(session: u64) -> i32;
+
+        /// Returns the current/final exit code, or negative `-status` on error.
+        pub fn bj_session_exit_code(session: u64) -> i32;
+
+        /// Returns 1 when the session is done, 0 otherwise (including invalid).
+        pub fn bj_session_done(session: u64) -> u8;
+
+        /// Frees a session handle.
+        pub fn bj_session_free(session: u64) -> i32;
+    }
+}
