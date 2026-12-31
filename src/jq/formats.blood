@@ -268,11 +268,17 @@ pub fn format_csv_slice(
     let sep: u8 = if is_csv { ',' } else { '\t' }
     let mode: u8 = if is_csv { 0 } else { 1 }
     let i: u64 = 0
-            return .Err(bj.jq.native_util.type_error(h, x, "is not valid in a csv row"))
+    while i < vals.len() {
+        if i > 0 {
+            out.push_byte(sep)
+        }
+        match format_csv_value(mut out, h, vals[i], is_csv, mode) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
         }
         i += 1
     }
-    .Ok(bj.value.string_from_bytes(mut h, out.view_of()))
+    .Ok(bj.value.string_from_valid_utf8(mut h, out.view_of()))
 }
 
 priv fn format_html(
@@ -280,10 +286,10 @@ priv fn format_html(
     input: bj.value.Val,
 ) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
     let tv = bj.jq.native_util.tostring_val(mut h, input)
-    let raw = bj.jq.native_util.copy_string_bytes(h, tv)
+    let raw = bj.value.string_bytes(h, tv) ?? b""
     let out = std.bytes.Bytes.new()
-    escape_into(raw.view_of(), mut out, 2)
-    .Ok(bj.value.string_from_bytes(mut h, out.view_of()))
+    escape_into(raw, mut out, 2)
+    .Ok(bj.value.string_from_valid_utf8(mut h, out.view_of()))
 }
 
 priv fn format_uri(
@@ -291,9 +297,8 @@ priv fn format_uri(
     input: bj.value.Val,
 ) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
     let tv = bj.jq.native_util.tostring_val(mut h, input)
-    let raw = bj.jq.native_util.copy_string_bytes(h, tv)
+    let bytes = bj.value.string_bytes(h, tv) ?? b""
     let out = std.bytes.Bytes.new()
-    let bytes = raw.view_of()
     let i: u64 = 0
     while i < bytes.len() {
         let c = bytes[i]
@@ -306,7 +311,6 @@ priv fn format_uri(
         }
         i += 1
     }
-    .Ok(bj.value.string_from_bytes(mut h, out.view_of()))
 }
 
 priv fn format_urid(
