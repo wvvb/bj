@@ -26,11 +26,15 @@
 ///   selected leaf type, or non-object root where the schema requires an
 ///   object. No output byte is appended and no returned value is valid; reset
 ///   the heap mark and let the canonical parser produce the exact value/error.
-/// * Tier 1A (`scan_field_chain`) performs zero heap allocations: fixed
-///   `[u8; 64]` skip stack, scalar output appended only after the whole root
-///   object has been validated. `out` is untouched on NeedMore/Fallback.
-///   It emits only value bytes; newline / NUL / RS framing is caller-owned.
-///   `EmitOptions.color == true` always returns `.Fallback`.
+/// * Tier 1A (`scan_field_chain` / `scan_field_chain_batch`) performs zero heap
+///   allocations: scalar tokens are scanned inline, containers use a bounded
+///   depth-limited skipper, and scalar output is appended only after the whole
+///   root object has been validated. `out` is untouched on NeedMore/Fallback
+///   when no documents were emitted; the batch variant stops before a bad doc.
+///   The single-doc scanner emits only value bytes (newline / NUL / RS framing
+///   is caller-owned); the batch scanner appends the bulk framing when its
+///   `frame` argument is true. `EmitOptions.color == true` always returns
+///   `.Fallback`.
 /// * Tier 1B (`materialize`) builds sparse `Val.Obj` nodes (and for
 ///   `ArrayElemSparse` an array of sparse objects) in the supplied heap. The
 ///   whole source document is validated before `.Value` is returned.
@@ -308,19 +312,13 @@ priv enum Ck {
     Bad,
 }
 
-@derive(Copy)
-priv struct StrScan {
-    kind: Ck,
-    content_start: u64,
-    content_end: u64,
-    next: u64,
-}
-
-@derive(Copy)
-priv struct TokScan {
-    kind: Ck,
-    next: u64,
-}
+// Encoded scanner returns: Ok is the next byte offset; these sentinels mean
+// NeedMore / Bad (the not-a-token branch also has no meaningful next offset).
+priv const SCAN_NEEDMORE: u64 = u64.MAX
+priv const SCAN_BAD: u64 = u64.MAX - 1u64
+// Leaf string scan packs a non-ASCII flag above the 63-bit next offset.
+priv const SCAN_NONASCII: u64 = 0x8000000000000000u64
+priv const SCAN_NEXT_MASK: u64 = 0x7FFFFFFFFFFFFFFFu64
 
 @derive(Copy)
 priv struct EscScan {
@@ -328,7 +326,14 @@ priv struct EscScan {
     next: u64,
 }
 
-@inline
+@derive(Copy)
+priv struct WsOut {
+    pos: u64,
+    nl: u64,
+    last: u64,
+}
+
+// Locate the exact stop lane inside a matched 32-byte block via two native
 priv fn is_digit(c: u8) -> bool {
     c >= '0' && c <= '9'
 }
