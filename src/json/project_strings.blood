@@ -1,0 +1,302 @@
+namespace bj.json.project
+
+/// Slow path for strings containing escapes: validates escape/surrogate pairs
+/// and resumes scalar scanning after each escape. Cold because escaped strings
+/// are rare and unselected strings still only need stop-byte validation.
+@cold
+@overflow(wrap)
+priv fn scan_json_string_escaped(data: [u8], first_stop: u64) -> u64 {
+    let d = data
+    let end = d.len()
+    let i = first_stop
+    while true {
+        let c = d[i]
+        if c == '"' {
+            return i + 1u64
+        }
+        if c < 0x20 {
+            return SCAN_BAD
+        }
+        let er = scan_escape(d, i + 1, end)
+        if er.kind != .Ok {
+            if er.kind == .NeedMore {
+                return SCAN_NEEDMORE
+            }
+            return SCAN_BAD
+        }
+        i = er.next
+        let backslash = false
+        while i < end {
+            let b = d[i]
+            if b == '"' {
+                return i + 1u64
+            }
+            if b < 0x20 {
+                return SCAN_BAD
+            }
+            if b == '\\' {
+                backslash = true
+                break
+            }
+            i += 1
+        }
+        if !backslash {
+            return SCAN_NEEDMORE
+        }
+    }
+    SCAN_NEEDMORE
+}
+
+/// Validates a complete JSON string starting at `pos` (which must be `"`).
+/// Raw bytes >= 0x80 are allowed (jq accepts and sanitizes only when
+/// materializing); raw controls < 0x20 are rejected. `\uXXXX` validates hex
+/// and surrogate pairing per jq's `decode_string_token`. Short values resolve
+/// via the 8-byte SWAR probe; longer values use the u8x16 probe + u8x32 body.
+/// Returns the next offset after the closing quote, or SCAN_NEEDMORE / SCAN_BAD.
+@inline(always)
+@overflow(wrap)
+priv fn scan_json_string(data: [u8], pos: u64) -> u64 {
+    let end = data.len()
+    if pos >= end {
+        return SCAN_NEEDMORE
+    }
+    let d = data
+    if d[pos] != '"' {
+        return SCAN_BAD
+    }
+    let i = pos + 1
+    if i + 8u64 <= end {
+        let w = std.bytes.load_u64_le(d, i)
+        let markers = swar_eq_markers(w, SWAR_QUOTE)
+            | swar_eq_markers(w, SWAR_SLASH)
+            | swar_ctrl_markers(w)
+        if markers != 0u64 {
+            let stop = i + swar_first_byte(markers)
+            let c = d[stop]
+            if c == '"' {
+                return stop + 1u64
+            }
+            if c < 0x20 {
+                return SCAN_BAD
+            }
+            if c == '\\' {
+                return scan_json_string_escaped(d, stop)
+            }
+        } else {
+            i += 8
+        }
+    }
+    if i >= end {
+        return SCAN_NEEDMORE
+    }
+    // Probe 16 bytes so short keys/strings resolve in one vector load.
+    if i + 16 <= end {
+        let v: simd<u8, 16> = std.simd.u8x16.load(d, i)
+        let q: simd<u8, 16> = std.simd.u8x16.splat('"')
+        let b: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let m: simd<bool, 16> = (v == q) | (v == b)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+        let bits = m.bitmask()
+        if bits != 0u32 {
+            let stop = i + bits.trailing_zeros().to_u64()
+            let c = d[stop]
+            if c == '"' {
+                return stop + 1u64
+            }
+            if c < 0x20 {
+                return SCAN_BAD
+            }
+            return scan_json_string_escaped(d, stop)
+        }
+        i += 16
+    }
+    if i + 16 <= end {
+        let v: simd<u8, 16> = std.simd.u8x16.load(d, i)
+        let q: simd<u8, 16> = std.simd.u8x16.splat('"')
+        let b: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let m: simd<bool, 16> = (v == q) | (v == b)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+        let bits = m.bitmask()
+        if bits != 0u32 {
+            let stop = i + bits.trailing_zeros().to_u64()
+            let c = d[stop]
+            if c == '"' {
+                return stop + 1u64
+            }
+            if c < 0x20 {
+                return SCAN_BAD
+            }
+            return scan_json_string_escaped(d, stop)
+        }
+        i += 16
+    }
+    let q32: simd<u8, 32> = std.simd.u8x32.splat('"')
+    let b32: simd<u8, 32> = std.simd.u8x32.splat('\\')
+    while i + 32 <= end {
+        let v: simd<u8, 32> = std.simd.u8x32.load(d, i)
+        let m: simd<bool, 32> = (v == q32) | (v == b32)
+            | std.simd.u8x32.in_range(v, 0u8, 0x1fu8)
+        if m.any() {
+            let stop = str_stop_in32(d, i)
+            let c = d[stop]
+            if c == '"' {
+                return stop + 1u64
+            }
+            if c < 0x20 {
+                return SCAN_BAD
+            }
+            return scan_json_string_escaped(d, stop)
+        }
+        i += 32
+    }
+    if i + 16 <= end {
+        let v: simd<u8, 16> = std.simd.u8x16.load(d, i)
+        let q: simd<u8, 16> = std.simd.u8x16.splat('"')
+        let b: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let m: simd<bool, 16> = (v == q) | (v == b)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+        let bits = m.bitmask()
+        if bits != 0u32 {
+            let stop = i + bits.trailing_zeros().to_u64()
+            let c = d[stop]
+            if c == '"' {
+                return stop + 1u64
+            }
+            if c < 0x20 {
+                return SCAN_BAD
+            }
+            return scan_json_string_escaped(d, stop)
+        }
+        i += 16
+    }
+    if i < end {
+        // Padded 16-byte tail avoids a scalar loop for the common 16..47-byte
+        // tail span (average long names land here).
+        let v: simd<u8, 16> = std.simd.u8x16.load_tail(d, i, 0x20u8)
+        let q: simd<u8, 16> = std.simd.u8x16.splat('"')
+        let b: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let m: simd<bool, 16> = (v == q) | (v == b)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+        let bits = m.bitmask()
+        if bits != 0u32 {
+            let stop = i + bits.trailing_zeros().to_u64()
+            let c = d[stop]
+            if c == '"' {
+                return stop + 1u64
+            }
+            if c < 0x20 {
+                return SCAN_BAD
+            }
+            return scan_json_string_escaped(d, stop)
+        }
+    }
+    SCAN_NEEDMORE
+}
+
+/// Fused key scan: accepts only unescaped printable ASCII keys (no backslash,
+/// control, DEL, or >= 0x80 bytes) so key matching never needs a second
+/// eligibility pass. Any stop byte other than `"` is an immediate fallback;
+/// short keys resolve via SWAR, longer keys via the SIMD probe/loop.
+@inline(always)
+@overflow(wrap)
+priv fn scan_key_string(data: [u8], pos: u64) -> u64 {
+    let end = data.len()
+    if pos >= end {
+        return SCAN_NEEDMORE
+    }
+    let d = data
+    if d[pos] != '"' {
+        return SCAN_BAD
+    }
+    let i = pos + 1
+    if i + 8u64 <= end {
+        let w = std.bytes.load_u64_le(d, i)
+        let markers = swar_eq_markers(w, SWAR_QUOTE)
+            | swar_eq_markers(w, SWAR_SLASH)
+            | swar_eq_markers(w, SWAR_DEL)
+            | swar_ctrl_markers(w)
+            | (w & SWAR_HIGHS)
+        if markers != 0u64 {
+            let stop = i + swar_first_byte(markers)
+            let c = d[stop]
+            if c == '"' {
+                return stop + 1u64
+            }
+            if c < 0x20 || c >= 0x7f || c == '\\' {
+                return SCAN_BAD
+            }
+        } else {
+            i += 8
+        }
+    }
+    if i >= end {
+        return SCAN_NEEDMORE
+    }
+    if i + 16 <= end {
+        let v: simd<u8, 16> = std.simd.u8x16.load(d, i)
+        let q: simd<u8, 16> = std.simd.u8x16.splat('"')
+        let b: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let m: simd<bool, 16> = (v == q) | (v == b)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+            | std.simd.u8x16.in_range(v, 0x7fu8, 0xffu8)
+        let bits = m.bitmask()
+        if bits != 0u32 {
+            let stop = i + bits.trailing_zeros().to_u64()
+            if d[stop] != '"' {
+                return SCAN_BAD
+            }
+            return stop + 1u64
+        }
+        i += 16
+    }
+    let q32: simd<u8, 32> = std.simd.u8x32.splat('"')
+    let b32: simd<u8, 32> = std.simd.u8x32.splat('\\')
+    while i + 32 <= end {
+        let v: simd<u8, 32> = std.simd.u8x32.load(d, i)
+        let m: simd<bool, 32> = (v == q32) | (v == b32)
+            | std.simd.u8x32.in_range(v, 0u8, 0x1fu8)
+            | std.simd.u8x32.in_range(v, 0x7fu8, 0xffu8)
+        if m.any() {
+            let stop = key_stop_in32(d, i)
+            if d[stop] != '"' {
+                return SCAN_BAD
+            }
+            return stop + 1u64
+        }
+        i += 32
+    }
+    if i + 16 <= end {
+        let v: simd<u8, 16> = std.simd.u8x16.load(d, i)
+        let q: simd<u8, 16> = std.simd.u8x16.splat('"')
+        let b: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let m: simd<bool, 16> = (v == q) | (v == b)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+            | std.simd.u8x16.in_range(v, 0x7fu8, 0xffu8)
+        let bits = m.bitmask()
+        if bits != 0u32 {
+            let stop = i + bits.trailing_zeros().to_u64()
+            if d[stop] != '"' {
+                return SCAN_BAD
+            }
+            return stop + 1u64
+        }
+        i += 16
+    }
+    if i < end {
+        let v: simd<u8, 16> = std.simd.u8x16.load_tail(d, i, 0x20u8)
+        let q: simd<u8, 16> = std.simd.u8x16.splat('"')
+        let b: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let m: simd<bool, 16> = (v == q) | (v == b)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+            | std.simd.u8x16.in_range(v, 0x7fu8, 0xffu8)
+        let bits = m.bitmask()
+        if bits != 0u32 {
+            let stop = i + bits.trailing_zeros().to_u64()
+            if d[stop] != '"' {
+                return SCAN_BAD
+            }
+            return stop + 1u64
+        }
+    }
+    SCAN_NEEDMORE
+}
