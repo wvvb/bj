@@ -912,6 +912,48 @@ priv fn scan_key_string(data: [u8], pos: u64) -> u64 {
 
 @inline(always)
 priv fn leaf_result(next: u64, non_ascii: bool) -> u64 {
+    if non_ascii {
+        next | SCAN_NONASCII
+    } else {
+        next
+    }
+}
+
+/// Fast leaf-string scan: finds a closing quote when there are no escapes or
+/// raw controls and packs whether any non-ASCII byte occurred above the next
+/// offset (so callers can skip UTF-8 validation for ASCII strings). Escapes
+/// and controls return SCAN_BAD and fall back to the cold canonical leaf.
+@inline(always)
+@overflow(wrap)
+priv fn scan_leaf_string(data: [u8], pos: u64) -> u64 {
+    let end = data.len()
+    if pos >= end {
+        return SCAN_NEEDMORE
+    }
+    let d = data
+    if d[pos] != '"' {
+        return SCAN_BAD
+    }
+    let i = pos + 1
+    let non_ascii = false
+    if i + 8u64 <= end {
+        let w = std.bytes.load_u64_le(d, i)
+        let markers = swar_eq_markers(w, SWAR_QUOTE)
+            | swar_eq_markers(w, SWAR_SLASH)
+            | swar_ctrl_markers(w)
+        let has_high = (w & SWAR_HIGHS) != 0u64
+        if markers != 0u64 {
+            let stop = i + swar_first_byte(markers)
+            let c = d[stop]
+            if c == '"' {
+                if has_high {
+                    non_ascii = true
+                }
+                return leaf_result(stop + 1u64, non_ascii)
+            }
+            if c < 0x20 || c == '\\' {
+                return SCAN_BAD
+            }
             } else {
                 i += 32
             }
