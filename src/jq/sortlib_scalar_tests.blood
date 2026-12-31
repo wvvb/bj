@@ -1,0 +1,119 @@
+namespace bj.jq.sortlib
+
+priv fn st_scalar_list(h: bj.value.Heap, arr: bj.value.Val) -> Vec<bj.value.Val> {
+    let out = Vec.new<bj.value.Val>()
+    let n = bj.value.array_len(h, arr) ?? 0
+    let i: u64 = 0
+    while i < n {
+        out.push(bj.value.array_get(h, arr, i) ?? bj.value.Val.Null)
+        i += 1
+    }
+    out
+}
+
+priv fn st_sort_by_scalar(input_json: str, keys_json: str) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let h = bj.value.Heap.new()
+    let input = st_parse(mut h, input_json)
+    let keys_arr = st_parse(mut h, keys_json)
+    let keys = st_scalar_list(h, keys_arr)
+    let r = sort_by_scalar_keys(mut h, input, keys.view_of())
+    st_result(r, h)
+}
+
+priv fn st_group_by_scalar(input_json: str, keys_json: str) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let h = bj.value.Heap.new()
+    let input = st_parse(mut h, input_json)
+    let keys_arr = st_parse(mut h, keys_json)
+    let keys = st_scalar_list(h, keys_arr)
+    let r = group_by_scalar_keys(mut h, input, keys.view_of())
+    st_result(r, h)
+}
+
+priv fn st_unique_by_scalar(input_json: str, keys_json: str) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let h = bj.value.Heap.new()
+    let input = st_parse(mut h, input_json)
+    let keys_arr = st_parse(mut h, keys_json)
+    let keys = st_scalar_list(h, keys_arr)
+    let r = unique_by_scalar_keys(mut h, input, keys.view_of())
+    st_result(r, h)
+}
+
+priv fn st_min_by_scalar(input_json: str, keys_json: str) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let h = bj.value.Heap.new()
+    let input = st_parse(mut h, input_json)
+    let keys_arr = st_parse(mut h, keys_json)
+    let keys = st_scalar_list(h, keys_arr)
+    let r = min_by_scalar_keys(mut h, input, keys.view_of())
+    st_result(r, h)
+}
+
+priv fn st_max_by_scalar(input_json: str, keys_json: str) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let h = bj.value.Heap.new()
+    let input = st_parse(mut h, input_json)
+    let keys_arr = st_parse(mut h, keys_json)
+    let keys = st_scalar_list(h, keys_arr)
+    let r = max_by_scalar_keys(mut h, input, keys.view_of())
+    st_result(r, h)
+}
+
+test "sortlib scalar-key APIs match wrapped jq semantics" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert st_sort_by_scalar("[{\"k\":2,\"i\":0},{\"k\":1,\"i\":1},{\"k\":2,\"i\":2},{\"k\":1,\"i\":3}]", "[2,1,2,1]")
+            == "[{\"k\":1,\"i\":1},{\"k\":1,\"i\":3},{\"k\":2,\"i\":0},{\"k\":2,\"i\":2}]"
+        assert st_sort_by_scalar("[1,2,3,4,5]", "[3,\"a\",null,true,2]") == "[3,4,5,1,2]"
+        assert st_group_by_scalar("[{\"k\":2,\"i\":0},{\"k\":1,\"i\":1},{\"k\":2,\"i\":2},{\"k\":1,\"i\":3}]", "[2,1,2,1]")
+            == "[[{\"k\":1,\"i\":1},{\"k\":1,\"i\":3}],[{\"k\":2,\"i\":0},{\"k\":2,\"i\":2}]]"
+        assert st_unique_by_scalar("[{\"i\":0},{\"i\":1},{\"i\":2},{\"i\":3}]", "[2,1,2,1]")
+            == "[{\"i\":1},{\"i\":0}]"
+        assert st_group_by_scalar("[0,1,2,3]", "[1,1,1,1]") == "[[0,1,2,3]]"
+        assert st_unique_by_scalar("[\"a\",\"b\",\"c\"]", "[1,1,1]") == "[\"a\"]"
+        assert st_min_by_scalar("[{\"k\":1,\"i\":0},{\"k\":1,\"i\":1}]", "[1,1]") == "{\"k\":1,\"i\":0}"
+        assert st_max_by_scalar("[{\"k\":1,\"i\":0},{\"k\":1,\"i\":1}]", "[1,1]") == "{\"k\":1,\"i\":1}"
+        assert st_min_by_scalar("[]", "[]") == "null"
+        assert st_max_by_scalar("[]", "[]") == "null"
+        assert st_sort_by_scalar("[]", "[]") == "[]"
+        assert st_group_by_scalar("[]", "[]") == "[]"
+        assert st_unique_by_scalar("[]", "[]") == "[]"
+        // Literal number comparison quirks survive unboxed keys.
+        assert st_sort_by_scalar("[0,1,2,3,4,5,6,7]", "[0,-0,0.0,-0.0,1,1.0,1E2,100.000]")
+            == "[0,1,2,3,4,5,6,7]"
+        assert st_unique_by_scalar("[1,2,3]", "[1,1.0,1]") == "[1]"
+        assert st_min_by_scalar("[1,2,3]", "[1,1.0,-0]") == "3"
+        assert st_max_by_scalar("[1,2,3]", "[1,1.0,-0]") == "2"
+
+        // Defensive validation errors match the jq wrapped `map([f])` shape.
+        assert st_sort_by_scalar("[1,2]", "[1]")
+            == "ERR:array ([1,2]) and array ([[1]]) cannot be sorted, as they are not both arrays"
+        assert st_sort_by_scalar("1", "[1]")
+            == "ERR:number (1) and array ([[1]]) cannot be sorted, as they are not both arrays"
+        assert st_group_by_scalar("[1,2]", "[1]")
+            == "ERR:array ([1,2]) and array ([[1]]) cannot be sorted, as they are not both arrays"
+        assert st_unique_by_scalar("1", "[]")
+            == "ERR:number (1) and array ([]) cannot be sorted, as they are not both arrays"
+        assert st_min_by_scalar("1", "[1]")
+            == "ERR:number (1) and array ([[1]]) cannot be iterated over"
+        assert st_max_by_scalar("[1,2]", "[1]")
+            == "ERR:array ([1,2]) and array ([[1]]) have wrong length"
+
+        // Scalar keys skip depth checks on input values entirely.
+        let h = bj.value.Heap.new()
+        let zero = st_parse(mut h, "0")
+        let deep = st_nest_arr(mut h, 10050, zero)
+        let a = bj.value.ArrayBuilder.new()
+        bj.value.ArrayBuilder.push(mut a, deep)
+        bj.value.ArrayBuilder.push(mut a, deep)
+        let arr = bj.value.array_finish(mut h, a)
+        let keys: [bj.value.Val; 2] = [zero, zero]
+        match sort_by_scalar_keys(mut h, arr, keys) {
+            .Ok(v) => {
+                assert bj.value.kind(v) == .Array
+                assert (bj.value.array_len(h, v) ?? 0) == 2
+                let e0 = bj.value.array_get(h, v, 0) ?? bj.value.Val.Null
+                let e1 = bj.value.array_get(h, v, 1) ?? bj.value.Val.Null
+                assert bj.value.kind(e0) == .Array
+                assert bj.value.kind(e1) == .Array
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
