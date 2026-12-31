@@ -460,3 +460,34 @@ int main(void) {
     fwrite(out, 1, out_n, stdout);
     fwrite(eval_err, 1, err_n, stderr);
     fprintf(stderr, "exit_code=%u\n", (unsigned)info.exit_code);
+
+    bj_program_free(program);
+    return 0;
+}
+```
+
+For streaming input, create a session with `bj_session_new`, feed input chunks
+with `bj_session_feed` (`eof` is `0` or `1`; pass `1` on the final chunk or a
+final empty feed), and repeatedly call `bj_session_pull_out` and
+`bj_session_pull_err`. `bj_session_pull_out` drives processing as needed;
+`bj_session_pull_err` only drains stderr already produced. Stop when
+`bj_session_done` is true and both pulls return `0`, then call
+`bj_session_free`. Foreign pthreads can call the API without registration;
+`blood_thread_enter()`/`blood_thread_leave()` are optional per-thread exit-hook
+cleanup.
+
+## Rust bindings
+
+The Rust workspace is under `bindings/rust/` (no external crates):
+
+- `libbj-sys` — raw C ABI declarations (`libbj_sys::ffi`), `#[repr(C)]`
+  layout assertions for `BjEvalOptions`/`BjEvalInfo`, and status/flag
+  constants. `build.rs` links the static archive.
+- `libbj` — safe wrapper: `Program`, `CompileOptions`, `EvalOptions`,
+  `EvalOutput`, `EvalInfo`, `Error`/`ErrorKind`, and `Session`.
+  `Program::eval`/`eval_str` use a streaming session internally so evaluation
+  runs once; `EvalOutput` exposes `stdout`, `stderr`, `exit_code`, `halted`,
+  `had_runtime_error`, `had_parse_error`, and `had_output_error`, plus
+  `stdout_lossy()`, `stderr_lossy()`, and `into_stdout()`. Runtime/parse
+  errors are returned in `EvalOutput`; `Err` is reserved for API failures.
+- `libbj/tests/` — integration tests linking the library, not the CLI or
