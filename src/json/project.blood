@@ -2736,14 +2736,17 @@ priv fn scan_object_node(
                             pairs[count] = bj.value.SmallPair { key: keyv, value }
                             slots[lu] = count.to_u8()
                             count += 1
-                        .Ok(_) => {}
-                        .Err(_) => return .Fallback,
+                        } else {
+                            pairs[slots[lu].to_u64()].value = value
+                        }
+                    } else {
+                        return .Fallback
                     }
                     i = next
                 }
             }
         } else {
-            let sk = skip_value(data, vpos, end, depth)
+            let sk = skip_value(d, vpos, depth)
             if sk.kind == .NeedMore {
                 return .NeedMore
             }
@@ -2752,11 +2755,11 @@ priv fn scan_object_node(
             }
             i = sk.next
         }
-        i = skip_ws(data, i, end)
+        skip_ws_pos(d, mut i)
         if i >= end {
             return .NeedMore
         }
-        let sep = data[i]
+        let sep = d[i]
         if sep == ',' {
             i += 1
             first = false
@@ -2764,7 +2767,13 @@ priv fn scan_object_node(
         }
         if sep == '}' {
             i += 1
-            let obj = bj.value.object_finish(mut heap, builder)
+            if count == 0u64 {
+                return .Ok { next: i, value: bj.value.object_new(mut heap) }
+            }
+            let obj = match (try bj.value.object_from_small_pairs(mut heap, pairs[0..count])) {
+                .Ok(v) => v,
+                .Err(_) => return .Fallback,
+            }
             return .Ok { next: i, value: obj }
         }
         return .Fallback
@@ -2779,22 +2788,27 @@ priv fn scan_array_root(
     mut heap: bj.value.Heap,
     pos: u64,
     end: u64,
+    filters: [NodeFilter],
+    root_keys: [bj.value.Val],
+    use_intern: bool,
+    mut parser: bj.json.Parser,
 ) -> ScanOutcome needs { bj.ffi.decnumber.DecNumber } {
     if pos >= end {
         return .NeedMore
     }
-    if data[pos] != '[' {
+    let d = data[0..end]
+    if d[pos] != '[' {
         return .Fallback
     }
     let builder = bj.value.ArrayBuilder.new()
     let i = pos + 1
     let first = true
     while true {
-        i = skip_ws(data, i, end)
+        skip_ws_pos(d, mut i)
         if i >= end {
             return .NeedMore
         }
-        if data[i] == ']' {
+        if d[i] == ']' {
             if !first {
                 return .Fallback
             }
@@ -2802,12 +2816,15 @@ priv fn scan_array_root(
             let arr = bj.value.array_finish(mut heap, builder)
             return .Value { consumed: i - start, value: arr }
         }
-        if data[i] != '{' {
+        if d[i] != '{' {
             // Non-object element (including null): bail to canonical so
             // field-access error/null/empty semantics are exact.
             return .Fallback
         }
-        let r = scan_object_node(plan, 0, data, i, end, mut heap, 2)
+        let r = scan_object_node(
+            plan, 0, filters, root_keys, use_intern,
+            d, i, end, mut heap, 2, mut parser,
+        )
         match r {
             .NeedMore => return .NeedMore,
             .Fallback => return .Fallback,
