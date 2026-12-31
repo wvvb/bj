@@ -1792,6 +1792,71 @@ priv fn feed_framer_bytes(
 ) -> bool {
     let aborted = false
     if st.mode == MODE_JSON {
+        spans.clear()
+        st.json_framer.feed(got, base, mut spans)
+        let sc = spans.len()
+        let xi: u64 = 0
+        while xi < sc {
+            st.add_json_span(spans[xi], false)
+            xi += 1
+        }
+        spans.clear()
+        let fl = bj.cli.framer.Framer.flags(st.json_framer)
+        if st.sent_batches == 0
+            && (fl.fallback || fl.malformed || fl.incomplete_tail || fl.single_doc_too_large) {
+            framer_send_fallback(mut st, result_sink)
+            aborted = true
+        }
+    } else if st.mode == MODE_RAW {
+        lspans.clear()
+        st.raw_framer.feed(got, base, mut lspans)
+        let sc = lspans.len()
+        let xi: u64 = 0
+        while xi < sc {
+            st.add_simple_span(lspans[xi].start, lspans[xi].end)
+            xi += 1
+        }
+        lspans.clear()
+        let fl = bj.cli.framer.LineFramer.flags(st.raw_framer)
+        if st.sent_batches == 0 && fl.single_line_too_large {
+            framer_send_fallback(mut st, result_sink)
+            aborted = true
+        }
+    } else {
+        sspans.clear()
+        st.seq_framer.feed(got, base, mut sspans)
+        let sc = sspans.len()
+        let xi: u64 = 0
+        while xi < sc {
+            st.add_simple_span(sspans[xi].start, sspans[xi].end)
+            xi += 1
+        }
+        sspans.clear()
+        let fl = bj.cli.framer.SeqFramer.flags(st.seq_framer)
+        if st.sent_batches == 0 && (fl.fallback || fl.single_doc_too_large) {
+            framer_send_fallback(mut st, result_sink)
+            aborted = true
+        }
+    }
+    if aborted {
+        return true
+    }
+    if stop.load(std.sync.Ordering.Relaxed) {
+        return true
+    }
+    !st.flush(work_sink, credit_rx, stop, false)
+}
+
+priv fn flush_ready_framer(
+    mut st: FramerState,
+    result_sink: std.sync.Sink<WorkResult>,
+    work_sink: std.sync.Sink<WorkBatch>,
+    credit_rx: std.sync.Receiver<BufferToken>,
+    stop: std.sync.Atomic<bool>,
+    mut spans: Vec<bj.cli.framer.FrameSpan>,
+    mut lspans: Vec<bj.cli.framer.LineSpan>,
+    mut sspans: Vec<bj.cli.framer.SeqSpan>,
+) -> bool {
 // ---------------------------------------------------------------------------
 // Worker
 // ---------------------------------------------------------------------------
