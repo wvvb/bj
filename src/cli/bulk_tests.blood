@@ -70,3 +70,43 @@ priv fn bt_compare(paths: [str], prefix: [str]) -> BtRun needs {
     }
     let inp = bt_run(input_args.view_of())
     assert inp.rc == bulk.rc
+    assert inp.out == bulk.out
+    assert inp.err == bulk.err
+    bulk
+}
+
+priv fn bt_text(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+test "bulk lazy line positions errors and multi-file parity" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        bt_write("/bt_pos", std.bytes.of_str("{\n \"a\": 1\n}\n{\n \"a\": 2\n}\n"))?
+        bt_write("/bt_bad", std.bytes.of_str("{\"a\":1}\n{\n \"a\":\n"))?
+        // Build the long-line file explicitly (5000 spaces between docs).
+        let long = std.bytes.Bytes.with_capacity(5200)
+        long.push_bytes(b"{\"a\":1}\n")
+        let si: u64 = 0
+        while si < 5000u64 {
+            long.push_byte(' ')
+            si += 1
+        }
+        long.push_bytes(b"{\"a\":\"x\"}\n{\"a\":{\"b\":2}}\n")
+        bt_write("/bt_long", long.view_of())?
+        bt_write("/bt_crlf", std.bytes.of_str("{\r\n \"a\": 1\r\n}\r\n{\"a\":2}\r\n"))?
+        bt_write("/bt_m1", std.bytes.of_str("{\n \"a\": 1\n}\n"))?
+        bt_write("/bt_m2", std.bytes.of_str("{\n \"a\":\n"))?
+        bt_write("/bt_m3", std.bytes.of_str("{\n \"a\": 2\n}\n"))?
+
+        // Exact multiline runtime-error lines (lazy per-file position).
+        let rp = bt_compare(["/bt_pos"], ["-c", ".a | .b"])
+        assert rp.rc == 5u8
