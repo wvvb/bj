@@ -1425,6 +1425,46 @@ test "framer long in-string runs: raw newlines, unicode and chunk invariance" {
         ft_push_repeat(mut b, 'z', 71u64)
         i += 1u64
     }
+    b.push_byte('"')
+    let end_nl = b.len()
+    b.push_byte('\n')
+    expected_nls += 1u64
+    expected_last = end_nl
+
+    let f = Framer.new(def)
+    let spans = Vec.new<FrameSpan>()
+    f.feed(b.view_of(), 0u64, mut spans)
+    let fl = f.finish(mut spans)
+    assert !fl.malformed
+    assert !fl.fallback
+    assert !fl.incomplete_tail
+    assert !fl.single_doc_too_large
+    assert !fl.whitespace_only
+    assert spans.len() == 1u64
+    assert spans[0].start == 0u64
+    assert spans[0].end == b.len()
+    assert spans[0].docs == 1u64
+    assert spans[0].nl_count == expected_nls
+    assert spans[0].last_nl_abs == expected_last
+    assert spans[0].has_nl
+    let st = Framer.line_stats(f)
+    assert st.nl_count == expected_nls
+    assert st.last_nl_abs == expected_last
+    assert st.has_nl
+
+    ft_assert_chunk_invariant(b.view_of(), def)
+    ft_assert_stats_chunked(b.view_of(), def)
+    ft_assert_stats_chunked(b.view_of(), ft_cfg(17u64, 100000u64))
+    ft_assert_differential(b.view_of(), def)?
+    ft_assert_differential(b.view_of(), ft_cfg(64u64, 100000u64))?
+    }
+}
+
+test "framer long in-string runs: escapes, parity and block-edge quotes" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let def = FramerConfig.new()
+    let b = std.bytes.Bytes.with_capacity(1200u64)
+    b.push_byte('"')
 /// Micro-benchmark: scan ~30 MB of synthetic NDJSON (similar line shape to
 /// bench/data/ndjson.jsonl) through the SIMD framer.
 pub fn bench_framer_scan_ndjson(mut b: std.perf.Bencher) -> u64 {
