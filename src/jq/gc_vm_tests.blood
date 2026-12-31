@@ -32,3 +32,37 @@ priv fn gcv_dump(h: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi.decnum
 test "gc vm state roots all fields with identity and pinned prefix" {
     provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
         let h = bj.value.Heap.new()
+        let pinned = bj.value.string_from_str(mut h, "pinned-const")
+        let pinned_obj = bj.value.object_set(
+            mut h,
+            bj.value.object_new(mut h),
+            bj.value.string_from_str(mut h, "pk"),
+            bj.value.num(9.0),
+        )?
+        let pin = bj.value.Heap.pin(mut h)
+        let pinned_bytes = bj.value.Heap.byte_len(h)
+
+        let s1 = bj.value.string_from_str(mut h, "shared-live")
+        let s1b = bj.value.string_from_str(mut h, "shared-live")
+        let dec = bj.value.num_literal(mut h, b"1.5e100")?
+        let arr_flat = bj.value.array_from_slice(mut h, [bj.value.num(1.0), s1, s1b, bj.value.num(2.0)])
+        let arr_slice = bj.value.array_slice(mut h, arr_flat, 1, 3)?
+        let obj = bj.value.object_set(
+            mut h,
+            bj.value.object_new(mut h),
+            bj.value.string_from_str(mut h, "k"),
+            arr_slice,
+        )?
+        let grow0 = bj.value.array_from_slice(mut h, [bj.value.num(1.0), bj.value.num(2.0)])
+        let grow = bj.value.array_push(mut h, grow0, bj.value.num(3.0))?
+        let big0 = bj.value.array_from_slice(mut h, [bj.value.num(0.0)])
+        let chunk = bj.value.array_set(mut h, big0, 5, bj.value.num(55.0))?
+        let chunk2 = bj.value.array_set(mut h, chunk, 30, bj.value.num(330.0))?
+        let chunk_slice = bj.value.array_slice(mut h, chunk2, 5, 31)?
+
+        // Garbage after live values.
+        let gi: u64 = 0
+        while gi < 1500 {
+            let gs = bj.value.string_from_str(mut h, "unreachable-garbage-payload-0123456789")
+            let _ga = bj.value.array_from_slice(mut h, [gs, bj.value.num(gi.to_f64())])
+            gi += 1
