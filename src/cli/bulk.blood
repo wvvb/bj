@@ -432,28 +432,28 @@ priv fn file_count_nl(path: str, from: u64, to: u64) -> (u64, u64) needs { std.s
     while running && pos < to {
         let rem = to - pos
         let want = if rem < 65536u64 { rem } else { 65536u64 }
-        if n > 0u64 {
-            match std.bytes.rfind_byte(added, '\n') {
-                .Some(idx) => r.gs_last_nl_local = r.gs_local_pos + idx,
-                .None => {}
-            }
-            r.gs_nl += n
+        buf.clear()
+        let got = match (try std.sys.Fs.read_at(fd, pos, want, mut buf)) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
         }
-        r.gs_local_pos = i
+        if got == 0u64 {
+            running = false
+        } else {
+            let view = buf.view_of()[0..got]
+            let n = std.bytes.count_byte(view, '\n')
+            if n > 0u64 {
+                nl += n
+                match std.bytes.rfind_byte(view, '\n') {
+                    .Some(idx) => last = pos + idx,
+                    .None => {}
+                }
+            }
+            pos += got
+        }
     }
-    let line = 1u64 + r.stream_nl_discarded + r.gs_nl
-    let stream_abs = r.buf_stream_abs + i
-    let line_start: u64 = if r.gs_last_nl_local != u64.MAX {
-        r.buf_stream_abs + r.gs_last_nl_local + 1u64
-    } else {
-        r.stream_line_start_discarded
-    }
-    let column: u64 = if stream_abs >= line_start {
-        stream_abs - line_start
-    } else {
-        0
-    }
-    (line, column, stream_abs)
+    std.sys.Fs.close_quiet(move fd)
+    (nl, last)
 }
 
 priv fn file_at(r: BulkReader, p_local: u64) -> u64 {
