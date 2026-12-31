@@ -2500,23 +2500,41 @@ priv fn parse_exact_value(
 /// the reusable canonical parser (escaped strings, exotic numbers, containers).
 priv fn parse_leaf_cold(
     mut heap: bj.value.Heap,
-        .Eof => .Some(v),
-        _ => .None,
+    mut parser: bj.json.Parser,
+    data: [u8],
+    at: u64,
+    end: u64,
+    depth: u64,
+) -> ValueOut needs { bj.ffi.decnumber.DecNumber } {
+    let sk = skip_value(data, at, depth)
+    if sk.kind == .NeedMore {
+        return .NeedMore
+    }
+    if sk.kind == .Bad {
+        return .Fallback
+    }
+    match parse_exact_value(mut heap, mut parser, data, at, sk.next) {
+        .Some(v) => .Ok { next: sk.next, value: v },
+        .None => .Fallback,
     }
 }
 
 /// Scans one schema value edge. Child schema objects recurse into sparse
 /// object materialization (source must be object or null; null yields null);
-/// leaves skip/validate the complete value span then materialize it exactly
-/// with the canonical parser so strings/numbers/containers keep jq semantics.
+/// leaves parse common scalars inline (literals, fast numbers, unescaped
+/// strings) and use the reusable canonical parser only for cold leaves.
 priv fn scan_schema_value(
     plan: ProjectionPlan,
     child: i32,
+    filters: [NodeFilter],
+    root_keys: [bj.value.Val],
+    use_intern: bool,
     data: [u8],
     at: u64,
     end: u64,
     mut heap: bj.value.Heap,
     depth: u64,
+    mut parser: bj.json.Parser,
 ) -> ValueOut needs { bj.ffi.decnumber.DecNumber } {
     if at >= end {
         return .NeedMore
@@ -2524,9 +2542,10 @@ priv fn scan_schema_value(
     let c = data[at]
     if child >= 0 {
         if c == '{' {
-            let r = scan_object_node(plan, child.to_u32(), data, at, end, mut heap, depth + 1)
-            match r {
-                .Ok { next, value } => return .Ok { next, value },
+            return match scan_object_node(
+                plan, child.to_u32(), filters, root_keys, use_intern,
+                data, at, end, mut heap, depth + 1, mut parser,
+            ) {
                 .NeedMore => return .NeedMore,
                 .Fallback => return .Fallback,
             }
