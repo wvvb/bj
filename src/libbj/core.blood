@@ -781,3 +781,41 @@ pub fn free_program(program: u64) -> i32 {
 // ---------------------------------------------------------------------------
 // Engine (shared by one-shot evaluation and sessions)
 // ---------------------------------------------------------------------------
+
+priv struct Engine {
+    opts: ResolvedOptions
+    vm: bj.jq.vm.VmState
+    heap: bj.value.Heap
+    mark: bj.value.HeapMark
+    io: bj.jq.native.IoState
+    input: bj.libbj.input.InputSource
+    out: std.bytes.Bytes
+    scratch: bj.json.DumpScratch
+    err: std.bytes.Bytes
+    total_out: u64
+    total_err: u64
+    ret: i32
+    last_result: i32
+    halted: bool
+    had_runtime_error: bool
+    had_parse_error: bool
+    had_output_error: bool
+    done: bool
+}
+
+priv fn engine_new(ps: ProgramState, opts: ResolvedOptions) -> Engine needs { std.sys.Env } {
+    let vm = bj.jq.vm.VmState.new_for_worker()
+    let heap = bj.value.Heap.new()
+    let mark = bj.jq.vm.VmState.pin_constants(mut vm, ps.compiled, mut heap)
+    let io = bj.jq.native.IoState.none()
+    io.has_debug = true
+    io.has_stderr = true
+    io.has_input = false
+    io.search_list = clone_strs(ps.search_list.view_of())
+    let jq_o = ps.jq_origin.clone()
+    match jq_o {
+        .Some(o) => {
+            io.has_jq_origin = true
+            io.jq_origin = o
+        }
+        .None => {}
