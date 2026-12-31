@@ -1,0 +1,144 @@
+namespace bj.jq.vops
+
+test "delpaths sorted deletion and errors" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert vt_delpaths("{\"a\":1}", "[[]]") == "null"
+        assert vt_delpaths("{\"a\":1}", "[]") == "{\"a\":1}"
+        assert vt_delpaths("[1,2,3]", "[[1],[1]]") == "[1,3]"
+        assert vt_delpaths("{\"a\":1,\"b\":2}", "[[\"a\"],[\"a\",\"b\"]]") == "{\"b\":2}"
+        assert vt_delpaths("[1,2,3]", "[[-200]]") == "[1,2,3]"
+        assert vt_delpaths("[1,2,3]", "[[-1]]") == "[1,2]"
+        assert vt_delpaths("[1,2,3]", "[[1.5]]") == "[1,3]"
+        assert vt_delpaths("[1,2,3]", "[[3]]") == "[1,2,3]"
+        assert vt_delpaths("[1,2,3]", "[[{\"start\":0,\"end\":2}]]") == "[3]"
+        assert vt_delpaths("{\"a\":1}", "[[\"a\"],[\"b\"]]") == "{}"
+        assert vt_delpaths("{\"a\":1}", "[[\"b\",\"c\"]]") == "{\"a\":1}"
+        assert vt_delpaths("null", "[[\"a\"]]") == "null"
+        assert vt_delpaths("null", "0") == "ERR:Paths must be specified as an array"
+        assert vt_delpaths("[1,2,3]", "[[true]]") == "ERR:Cannot delete boolean element of array"
+        assert vt_delpaths("{\"a\":1}", "[[\"a\"],[1]]") == "ERR:Cannot delete number field of object"
+        assert vt_delpaths("{\"a\":1}", "[[1]]") == "ERR:Cannot delete number field of object"
+        assert vt_delpaths("[1]", "[[\"a\"]]") == "ERR:Cannot delete string element of array"
+        assert vt_delpaths("1", "[[\"a\"]]") == "ERR:Cannot delete fields from number"
+        assert vt_delpaths("{\"a\":1,\"b\":2}", "[[\"a\",\"x\"]]") == "ERR:Cannot delete fields from number"
+        assert vt_delpaths("[1,2]", "[[\"a\"], true]") == "ERR:Path must be specified as array, not boolean"
+        assert vt_delpaths("[1,2]", "[[\"a\"], 1]") == "ERR:Path must be specified as array, not number"
+        assert vt_delpaths("[1,2,3]", "[\"x\"]") == "ERR:Path must be specified as array, not string"
+    }
+}
+
+test "delpaths NaN keys and array slices with numbers" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let t = vt_parse(mut h, "[1,2,3]")
+        let nan = bj.value.Val.Num(std.f64.NAN)
+        let keys = bj.value.array_from_slice(mut h, [nan])
+        let paths = bj.value.array_from_slice(mut h, [keys])
+        assert vt_result(jv_delpaths(mut h, t, paths), h) == "[1,2,3]"
+        let neg_half = bj.value.num(-0.5)
+        let keys2 = bj.value.array_from_slice(mut h, [neg_half])
+        let paths2 = bj.value.array_from_slice(mut h, [keys2])
+        assert vt_result(jv_delpaths(mut h, t, paths2), h) == "[1,2,3]"
+    }
+}
+
+test "jv_dels batch deletion, identity, duplicates and reinsert order" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let empty_obj = vt_parse(mut h, "{}")
+        let no_keys = Vec.new<bj.value.Val>()
+        let r0 = match jv_dels(mut h, empty_obj, no_keys.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert bj.value.identical(h, r0, empty_obj)
+        assert vt_dump(h, r0) == "{}"
+
+        let obj = vt_parse(mut h, vt_obj_json_n(24))
+        let old_dump = vt_dump(h, obj)
+        let k0 = bj.value.string_from_str(mut h, "k0")
+        let k5 = bj.value.string_from_str(mut h, "k5")
+        let k23 = bj.value.string_from_str(mut h, "k23")
+        let missing = bj.value.string_from_str(mut h, "missing")
+        let deleted = match jv_dels(mut h, obj, [k0, k5, k5, k23, missing]) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert vt_dump(h, obj) == old_dump
+        let exp = "{"
+        let first = true
+        let i: u64 = 0
+        while i < 24 {
+            if i != 0 && i != 5 && i != 23 {
+                if !first {
+                    exp.push(",")
+                }
+                first = false
+                exp.push("\"k")
+                std.text.push_u64(mut exp, i)
+                exp.push("\":")
+                std.text.push_u64(mut exp, i)
+            }
+            i += 1
+        }
+        exp.push("}")
+        assert vt_dump(h, deleted) == exp
+
+        let miss = match jv_dels(mut h, obj, [missing, missing]) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert bj.value.identical(h, miss, obj)
+        let miss_empty = match jv_dels(mut h, empty_obj, [missing]) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert bj.value.identical(h, miss_empty, empty_obj)
+
+        let num1 = bj.value.num(1.0)
+        assert vt_result(jv_dels(mut h, obj, [k0, num1, bj.value.Val.True]), h) ==
+            "ERR:Cannot delete number field of object"
+        assert vt_result(jv_dels(mut h, obj, [bj.value.Val.True, num1]), h) ==
+            "ERR:Cannot delete boolean field of object"
+        assert vt_dump(h, obj) == old_dump
+
+        let reinserted = match jv_set(mut h, deleted, k0, bj.value.num(999.0)) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        let exp_re = "{"
+        i = 0
+        while i < 24 {
+            if i != 0 && i != 5 && i != 23 {
+                exp_re.push("\"k")
+                std.text.push_u64(mut exp_re, i)
+                exp_re.push("\":")
+                std.text.push_u64(mut exp_re, i)
+                exp_re.push(",")
+            }
+            i += 1
+        }
+        exp_re.push("\"k0\":999}")
+        assert vt_dump(h, reinserted) == exp_re
+
+        let json24 = vt_obj_json_n(24)
+        let delpaths_exp = "{"
+        first = true
+        i = 0
+        while i < 24 {
+            if i != 0 && i != 5 && i != 23 {
+                if !first {
+                    delpaths_exp.push(",")
+                }
+                first = false
+                delpaths_exp.push("\"k")
+                std.text.push_u64(mut delpaths_exp, i)
+                delpaths_exp.push("\":")
+                std.text.push_u64(mut delpaths_exp, i)
+            }
+            i += 1
+        }
+        delpaths_exp.push("}")
+        assert vt_delpaths(json24, "[[\"k0\"],[\"k5\"],[\"k23\"],[\"k5\"],[\"missing\"]]") == delpaths_exp
+    }
+}
