@@ -94,3 +94,23 @@ fn exit_status_option() {
 fn debug_writes_to_stderr() {
     let program = Program::compile("debug").unwrap();
     let out = program.eval(b"1", &compact()).unwrap();
+    assert_eq!(out.stdout, b"1\n");
+    assert_eq!(out.stderr, b"[\"DEBUG:\",1]\n");
+    assert_eq!(out.exit_code, 0);
+    assert!(!out.had_runtime_error);
+}
+
+#[test]
+fn raw_output0_rejects_nul() {
+    let program = Program::compile(r#""a\u0000b""#).unwrap();
+    let opts = EvalOptions::default().compact().raw_output0();
+    let out = program.eval(b"1", &opts).unwrap();
+    assert_eq!(out.exit_code, 5);
+    assert!(out.stdout.is_empty());
+    let stderr = out.stderr_lossy();
+    assert!(
+        stderr.contains("NUL") || stderr.contains("raw-output0"),
+        "stderr: {stderr:?}"
+    );
+    assert!(out.had_output_error || out.had_runtime_error);
+}
