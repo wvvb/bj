@@ -199,3 +199,32 @@ priv fn escape_mask(bs: u32, carry_in: bool, width: u32) -> EscResult {
         let esc: u32 = if carry_in { 1u32 } else { 0u32 }
         return EscResult { escaped: esc, carry: false }
     }
+    let full: u32 = if width == 32u32 { 0xFFFF_FFFFu32 } else { 0xFFFFu32 }
+    let esc: u32 = 0u32
+    let par = carry_in
+    let rem = bs
+    let carry_out = false
+    // A carried escape only applies to the next byte; if that byte is not a
+    // backslash it ends the run, while a leading backslash continues it.
+    if (rem & 1u32) == 0u32 && par {
+        esc = 1u32
+        par = false
+    }
+    while rem != 0u32 {
+        let p: u32 = rem.trailing_zeros()
+        let shifted: u32 = rem >> p
+        let l: u32 = if shifted == full {
+            width
+        } else {
+            (~shifted).trailing_zeros()
+        }
+        let avail: u32 = width - p
+        let take: u32 = if l + 1u32 < avail { l + 1u32 } else { avail }
+        let pattern: u32 = if par { 0x5555_5555u32 } else { 0xAAAA_AAAAu32 }
+        let low: u32 = if take >= 32u32 { 0xFFFF_FFFFu32 } else { (1u32 << take) - 1u32 }
+        esc = esc | ((pattern & low) << p)
+        let end: u32 = p + l
+        if end == width {
+            carry_out = par != ((l & 1u32) != 0u32)
+            rem = 0u32
+        } else {
