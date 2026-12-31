@@ -910,3 +910,40 @@ priv fn run_core(
                 stop,
             )
         }
+        tasks.push_linear(ft)
+        let wi: u64 = 0
+        while wi < workers {
+            let wt = fork {
+                worker_main(
+                    sh.share(),
+                    move work_rx.share(),
+                    move result_sink.share(),
+                    cfg,
+                    filename,
+                    stop,
+                )
+            }
+            tasks.push_linear(wt)
+            wi += 1
+        }
+        // Main thread is the ordered writer.
+        let out = bj.cli.app.OutputBuffer.new()
+        let pending = std.Map.new<u64, WorkResult>()
+        let next_seq: u64 = 0
+        let done_workers: u64 = 0
+        let ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+        let last_result: i32 = -1
+        let wrote_prefix = false
+        let writer_running = true
+        let fatal = false
+        let fallback = false
+        while writer_running {
+            match (try result_ch.recv()) {
+                .Err(_) => {
+                    writer_running = false
+                }
+                .Ok(msg) => {
+                    if msg.kind == RESULT_FALLBACK {
+                        fallback = true
+                        writer_running = false
+                    } else if msg.kind == RESULT_DONE {
