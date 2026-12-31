@@ -300,10 +300,73 @@ priv fn preflight_impl(
         let st = match (try std.sys.Fs.stat(path)) {
             .Ok(s) => s,
             .Err(_) => return .None,
+        }
+        if st.kind != .File {
+            return .None
+        }
+        if do_open {
+            match (try std.sys.Fs.open(path, .Read)) {
+                .Ok(fd) => {
+                    match (try std.sys.Fs.close(move fd)) {
+                        .Ok(_) => {}
+                        .Err(_) => return .None,
+                    }
+                }
+                .Err(_) => return .None,
+            }
+        }
+        names.push(path.clone())
+        kinds.push(SRC_FILE)
+        sizes.push(st.len)
+        total = total + st.len
+        i += 1
+    }
+    let total_with_stdin = if saw_stdin { total + stdin_size_hint } else { total }
+    .Some(ParallelFiles {
+        names: names,
+        kinds: kinds,
+        sizes: sizes,
+        total_size: total_with_stdin,
+        batch_target: batch_target_for_size(total_with_stdin),
+    })
+}
+
+/// Preflights every input file before any task is spawned: `Fs.stat` must see
+/// a regular file; with at most 256 files each is also opened and closed so a
+/// later open failure cannot change observable lazy-open behavior. Returns
+/// `None` on any failure (caller falls back to the unchanged sequential CLI).
+pub fn preflight_files(files: [str]) -> Option<ParallelFiles> needs { std.sys.Fs } {
+    preflight_impl(files, false, 0u64)
+}
+
+/// Preflights an input list that may be empty (implicit stdin) or contain
+/// `-` entries. Regular files are stat/open-checked as in `preflight_files`;
+/// stdin entries are accepted without touching descriptor 0 here.
+pub fn preflight_inputs(
+    files: [str],
+    stdin_size_hint: u64,
+) -> Option<ParallelFiles> needs { std.sys.Fs } {
+    preflight_impl(files, true, stdin_size_hint)
+}
+
 // ---------------------------------------------------------------------------
-// Messages
+// Messages and pooled buffers
 // ---------------------------------------------------------------------------
 
+/// One file's intersection with a framed batch. Empty files produce no
+/// segments. `nl_before`/`line_start_before` are per-file cumulative counters
+/// for the bytes before this segment; `next_nl_dist` is the distance from the
+/// segment's batch end to the next newline in the same file (capped at
+/// `LOOKAHEAD_BYTES`, sentinel when none/file ends).
+@derive(Copy, Eq, Show)
+pub struct FileSegment {
+    pub file_idx: u64,
+    pub batch_off: u64,
+    pub batch_end: u64,
+    pub file_abs_start: u64,
+    pub file_abs_end: u64,
+    pub nl_before: u64,
+    pub line_start_before: u64,
 /// One framed input batch. `payload` is the exact contiguous byte interval
 /// `[start_abs, start_abs + payload.len())` of the input file.
 pub struct WorkBatch {
