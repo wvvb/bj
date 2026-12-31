@@ -1071,3 +1071,23 @@ test "parallel multi-file large second doc and large output recycling" {
         let ci: u64 = 0
         while ci < 1024 {
             chunk.push_str("1,")
+            ci += 1
+        }
+        let bi: u64 = 0
+        while bi < 8200 {
+            big.push_bytes(chunk.view_of())
+            bi += 1
+        }
+        big.push_str("1]\n")
+        pt_write_bytes("/mf_big.json", std.bytes.Bytes.into_vec(move big))?
+        let rbig = pt_compare([
+            "-c", "if type == \"object\" then .a else length end",
+            "/mf_small.json", "/mf_big.json",
+        ], 4)
+        assert rbig.rc == 0
+        assert rbig.out.len() > 1000
+
+        // A batch whose output exceeds the pooled buffer cap is recycled
+        // safely for the following batch/document.
+        let arr = std.bytes.Bytes.with_capacity(1000000)
+        arr.push_byte('[')
