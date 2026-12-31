@@ -1416,3 +1416,30 @@ priv fn canon_reader_main(
                                     kind: 0,
                                     last: false,
                                     payload: payload,
+                                }
+                                match work_sink.send(batch) {
+                                    .Ok(_) => seq += 1,
+                                    .Err(_) => aborted = true,
+                                }
+                            }
+                        }
+                        .Err(_) => aborted = true,
+                    }
+                }
+                .None => aborted = true,
+            }
+        } else {
+            let before = pending.len()
+            let want = CANON_BATCH_TARGET - before
+            match (try std.sys.Fs.read_some_max(fd, mut pending, want)) {
+                .Ok(n) => {
+                    if n == 0 {
+                        eof = true
+                    }
+                }
+                .Err(_) => aborted = true,
+            }
+        }
+    }
+    if !aborted && eof && pending.len() > 0 {
+        match (try credit_rx.recv()) {
