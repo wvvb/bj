@@ -1378,3 +1378,38 @@ priv fn canon_finish(mut cs: CanonState) -> CanonicalCheck {
     }
     if state == CS_START {
         return CanonicalCheck { status: CANON_OK, needs_final_newline: false }
+    }
+    CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+}
+
+/// Validates the whole file as a canonical compact JSON stream whose `-c .`
+/// output equals the file bytes plus an optional trailing newline.
+pub fn validate_canonical_file(path: str) -> CanonicalCheck needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return CanonicalCheck { status: CANON_IO, needs_final_newline: false },
+    }
+    let cs = canon_state_new()
+    let buf = std.bytes.Bytes.with_capacity(READ_BUF_SIZE)
+    let eof = false
+    let ok = true
+    while ok && !eof {
+        buf.clear()
+        match (try std.sys.Fs.read_some_max(fd, mut buf, READ_BUF_SIZE)) {
+            .Ok(n) => {
+                if n == 0 {
+                    eof = true
+                } else if !canon_feed(mut cs, buf.view_of()) {
+                    ok = false
+                }
+            }
+            .Err(_) => {
+                std.sys.Fs.close_quiet(move fd)
+                return CanonicalCheck { status: CANON_IO, needs_final_newline: false }
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
