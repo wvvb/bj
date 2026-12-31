@@ -992,3 +992,44 @@ static void test_runtime_errors_and_exit_status(void) {
         const char *in = "null\n";
         int rc = eval_once(p, in, strlen(in), &compact);
         CHECK_INT(rc, BJ_OK);
+        CHECK_INT(eval_info.out_len, 0);
+        CHECK_INT(eval_info.err_len, 0);
+        CHECK_INT(eval_info.exit_code, 0);
+        CHECK_INT(eval_info.halted, 1);
+        CHECK_INT(eval_info.had_runtime_error, 0);
+        CHECK_INT(bj_program_free(p), BJ_OK);
+    }
+    {
+        bj_program_t p = COMPILE_OK("\"msg\" | halt_error", NULL);
+        const char *in = "null\n";
+        int rc = eval_once(p, in, strlen(in), &compact);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_INT(eval_info.out_len, 0);
+        CHECK_ERR_STR("msg");
+        CHECK_INT(eval_info.exit_code, 5);
+        CHECK_INT(eval_info.halted, 1);
+        CHECK_INT(bj_program_free(p), BJ_OK);
+    }
+    {
+        bj_program_t p = COMPILE_OK("\"bye\\n\" | halt_error(7)", NULL);
+        const char *in = "null\n";
+        int rc = eval_once(p, in, strlen(in), &compact);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_INT(eval_info.out_len, 0);
+        CHECK_ERR_STR("bye\n");
+        CHECK_INT(eval_info.exit_code, 7);
+        CHECK_INT(eval_info.halted, 1);
+        CHECK_INT(bj_program_free(p), BJ_OK);
+    }
+    {
+        bj_program_t p = COMPILE_OK("{\"a\":1} | halt_error(9)", NULL);
+        const char *in = "null\n";
+        int rc = eval_once(p, in, strlen(in), &compact);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_INT(eval_info.out_len, 0);
+        CHECK_ERR_STR("{\"a\":1}\n");
+        CHECK_INT(eval_info.exit_code, 9);
+        CHECK_INT(eval_info.halted, 1);
+        CHECK_INT(eval_info.had_runtime_error, 0);
+        CHECK_INT(bj_program_free(p), BJ_OK);
+    }
