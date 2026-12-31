@@ -582,3 +582,38 @@ test "gc vm preserves path identity, errors, halt, constants and deep layouts" {
 
         // Halt payload/message after a garbage loop.
         let h_src = r#"reduce range(30000) as $i (0; {v: .} | .v) | halt_error({why: "stop"})"#
+        let h_off = gcv_run_doc(h_src, "null", false, 8192, true, false)
+        let h_gc = gcv_run_doc(h_src, "null", true, 8192, true, false)
+        assert h_off.out == h_gc.out
+        assert h_gc.collections > 0u64
+
+        // Const cache unpinned: materialized constants are ephemeral handles
+        // and must be rooted and remapped across collections.
+        let c_src = r#"reduce range(30000) as $i (0; {v: "a-constant-string-0123456789", i: $i} | .v | length)"#
+        let c_unp_off = gcv_run_doc(c_src, "null", false, 8192, false, false)
+        let c_unp_gc = gcv_run_doc(c_src, "null", true, 8192, false, false)
+        assert c_unp_off.out == "28"
+        assert c_unp_gc.out == c_unp_off.out
+        assert c_unp_gc.collections > 0u64
+        let c_pin_off = gcv_run_doc(c_src, "null", false, 8192, true, false)
+        let c_pin_gc = gcv_run_doc(c_src, "null", true, 8192, true, false)
+        assert c_pin_off.out == "28"
+        assert c_pin_gc.out == c_pin_off.out
+        assert c_pin_gc.collections > 0u64
+
+        // Decimal/string/object/array garbage layouts.
+        let m_src = r#"reduce range(30000) as $i (0; {s: "str-0123456789", d: 1.234567890123456789, a: [1, 2, 3], o: {k: $i}} | .a[0])"#
+        let m_off = gcv_run_doc(m_src, "null", false, 16384, true, false)
+        let m_gc = gcv_run_doc(m_src, "null", true, 16384, true, false)
+        assert m_off.out == "1"
+        assert m_gc.out == m_off.out
+        assert m_gc.collections > 0u64
+        assert m_gc.final_ep < 131072u64
+
+        // Nested frames/closures and backtracking with garbage allocation.
+        let r_src = r#"def rec(n): if n <= 0 then 0 else ({k: n} | .k) as $x | $x + rec(n - 1) end; reduce range(5000) as $i (0; rec(20))"#
+        let r_off = gcv_run_doc(r_src, "null", false, 8192, true, false)
+        let r_gc = gcv_run_doc(r_src, "null", true, 8192, true, false)
+        assert r_off.out == "210"
+        assert r_gc.out == r_off.out
+        assert r_gc.collections > 5u64
