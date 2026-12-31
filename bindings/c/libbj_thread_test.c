@@ -134,3 +134,37 @@ static int session_roundtrip(int tid, int iter, int a, int b) {
         bj_session_pull_err(s, err, sizeof err) != 0 ||
         bj_session_done(s) != 1 ||
         bj_session_status(s) != BJ_OK) {
+        thread_fail(tid, iter, "session final state mismatch");
+        bj_session_free(s);
+        return 0;
+    }
+    bj_eval_info info;
+    memset(&info, 0xA5, sizeof info);
+    if (bj_session_info(s, &info) != BJ_OK ||
+        info.out_len != (uint64_t)want_len || info.err_len != 0 ||
+        info.exit_code != 0 || info.halted != 0 ||
+        info.had_runtime_error != 0 || info.had_parse_error != 0 ||
+        info.had_output_error != 0) {
+        thread_fail(tid, iter, "session info mismatch");
+        bj_session_free(s);
+        return 0;
+    }
+    if (bj_session_free(s) != BJ_OK ||
+        bj_session_free(s) != BJ_ERR_INVALID_HANDLE) {
+        thread_fail(tid, iter, "session free failed");
+        return 0;
+    }
+    return 1;
+}
+
+struct WorkerArg {
+    int tid;
+    int use_enter;
+    int iterations;
+};
+
+static void *worker(void *arg) {
+    struct WorkerArg *a = (struct WorkerArg *)arg;
+    if (a->use_enter) {
+        int rc = blood_thread_enter();
+        if (rc != 0) {
