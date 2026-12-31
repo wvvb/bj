@@ -36,3 +36,23 @@ fn parse_error_stops_and_sets_exit_code() {
     let out = program.eval(b"1\nnot json\n2\n", &compact()).unwrap();
     assert_eq!(out.stdout, b"1\n");
     assert_eq!(out.exit_code, 5);
+    assert!(out.had_parse_error);
+    assert!(!out.had_runtime_error);
+    assert!(!out.halted);
+    assert!(out.stderr_lossy().contains("jq: parse error:"));
+}
+
+#[test]
+fn halt_and_halt_error() {
+    let program = Program::compile("halt").unwrap();
+    let out = program.eval(b"1", &compact()).unwrap();
+    assert!(out.halted);
+    assert_eq!(out.exit_code, 0);
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+    assert!(!out.had_runtime_error);
+
+    let program = Program::compile("halt_error(7)").unwrap();
+    let out = program.eval(b"1", &compact()).unwrap();
+    assert!(out.halted);
+    assert_eq!(out.exit_code, 7);
