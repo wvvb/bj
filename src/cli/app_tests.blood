@@ -625,3 +625,21 @@ test "app CLI sequential bulk projection, fallbacks and flags" {
         std.sys.Stdio.Capture.clear_stderr()
         assert bj.cli.app.run(["-c", ".a", "/bulk_bad"]) == 5
         assert std.sys.Stdio.Capture.stdout_text()? == "1\n"
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "jq: parse error: Unfinished JSON term at EOF at line 3, column 0\n"
+
+        // Multiline runtime-error line numbers stay exact with lazy lookup.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert bj.cli.app.run(["-c", ".a | .b", "/bulk_pos"]) == 5
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "jq: error (at /bulk_pos:3): Cannot index number with string (\"b\")\njq: error (at /bulk_pos:6): Cannot index number with string (\"b\")\n"
+
+        // Valid BOM is stripped; multi-file documents splice continuously.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert bj.cli.app.run(["-c", ".a", "/bulk_bom"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n2\n"
+        std.sys.Fs.write("/bulk_m1", std.bytes.of_str("{\"a\":1}\n{\"a\":")) ?
+        std.sys.Fs.write("/bulk_m2", std.bytes.of_str("2}\n")) ?
