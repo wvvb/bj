@@ -1093,3 +1093,44 @@ test "framer differential against Parser on generated and mutated streams" {
             let cuts: Vec<u64> = [0u64, 1u64, 2u64, n / 3u64, n / 2u64, n - 1u64, n]
             let ci: u64 = 0
             while ci < cuts.len() {
+                let cut = cuts[ci]
+                let slice = base.view_of()[0..cut]
+                ft_assert_differential(slice, def)?
+                ft_assert_differential(slice, ft_cfg(3u64, 100000u64))?
+                ci += 1
+            }
+
+            let bommed = std.bytes.Bytes.new()
+            bommed.push_bytes(b"\xEF\xBB\xBF")
+            bommed.push_bytes(base.view_of())
+            ft_assert_differential(bommed.view_of(), def)?
+            ft_assert_differential(bommed.view_of(), ft_cfg(11u64, 100000u64))?
+        }
+    }
+}
+
+/// Micro-benchmark: scan ~30 MB of synthetic NDJSON (similar line shape to
+/// bench/data/ndjson.jsonl) through the SIMD framer.
+pub fn bench_framer_scan_ndjson(mut b: std.perf.Bencher) -> u64 {
+    let data = std.bytes.Bytes.with_capacity(33u64 * 1024u64 * 1024u64)
+    let line = b"{\"id\":12345,\"name\":\"abcdefghijklmnop\",\"ok\":true,\"v\":null}\n"
+    let chunk = std.bytes.Bytes.with_capacity(58u64 * 1000u64)
+    let li: u64 = 0
+    while li < 1000u64 {
+        chunk.push_bytes(line)
+        li += 1u64
+    }
+    let i: u64 = 0
+    while i < 520u64 {
+        data.push_bytes(chunk.view_of())
+        i += 1u64
+    }
+    b.set_bytes_per_iter(data.len())
+    let opts = FramerConfig.new()
+    let acc: u64 = 0u64
+    while b.step() {
+        let r = scan_all(data.view_of(), opts)
+        acc = acc.wrapping_add(r.spans.len())
+    }
+    acc
+}
