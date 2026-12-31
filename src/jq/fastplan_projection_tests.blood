@@ -210,3 +210,57 @@ test "projection analyzer rejects leaks unsupported and limits" {
 
         let p_arrroot = fptp_proj("[.]")
         assert !p_arrroot.is_eligible()
+        assert p_arrroot.reject == .IdentityLeak
+
+        let p_each_id = fptp_proj(".[]")
+        assert !p_each_id.is_eligible()
+        assert p_each_id.reject == .IdentityLeak
+
+        let p_map_id = fptp_proj("map(.)")
+        assert !p_map_id.is_eligible()
+        assert p_map_id.reject == .IdentityLeak
+
+        let p_map_sel = fptp_proj("map(select(.active))")
+        assert !p_map_sel.is_eligible()
+
+        let p_idx = fptp_proj(".a[0]")
+        assert !p_idx.is_eligible()
+        let p_idx2 = fptp_proj(".[0]")
+        assert !p_idx2.is_eligible()
+        assert p_idx2.reject == .FieldIndexUnsupported
+
+        let p_keyed = fptp_proj("sort_by(.a)")
+        assert !p_keyed.is_eligible()
+        assert p_keyed.reject == .UnsupportedPlanKind
+
+        let p_none = fptp_proj("try . catch 1")
+        assert !p_none.is_eligible()
+        assert p_none.reject == .PlanNone
+
+        let p_uni = fptp_proj(".[\"é\"]")
+        assert !p_uni.is_eligible()
+        assert p_uni.reject == .BadKey
+
+        let p_shadow_map = fptp_proj("def map(f): f; map(.a)")
+        assert !p_shadow_map.is_eligible()
+
+        let p_bs = fptp_proj(".[\"a\\\\b\"]")
+        assert !p_bs.is_eligible()
+        assert p_bs.reject == .BadKey
+
+        let p_deep = fptp_proj(".a.b.c.d.e.f.g.h.i")
+        assert !p_deep.is_eligible()
+        assert p_deep.reject == .TooDeep
+
+        let p_17 = fptp_proj("[.a0,.a1,.a2,.a3,.a4,.a5,.a6,.a7,.a8,.a9,.a10,.a11,.a12,.a13,.a14,.a15,.a16]")
+        assert !p_17.is_eligible()
+        assert p_17.reject == .TooManyKeys
+
+        // Deep schema (8 field edges) is accepted.
+        let p_8 = fptp_proj(".a.b.c.d.e.f.g.h")
+        assert p_8.is_eligible()
+        assert p_8.kind == .FieldChain
+        assert p_8.chain_len == 8
+        assert p_8.max_schema_depth == 7
+    }
+}
