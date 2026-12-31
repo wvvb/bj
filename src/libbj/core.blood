@@ -1378,3 +1378,41 @@ priv fn drain_bytes(mut src: std.bytes.Bytes, mut buf: [u8]) -> i64 {
     let n = if avail < want { avail } else { want }
     if n > 0 {
         let data = src.view_of()
+        let i: u64 = 0
+        while i < n {
+            buf[i] = data[i]
+            i += 1
+        }
+        src.consume(n)
+    }
+    n.to_i64()
+}
+
+pub fn session_pull_err(session: u64, mut buf: [u8]) -> i64 {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return neg_status(STATUS_INVALID_HANDLE),
+        .Busy => return neg_status(STATUS_BUSY),
+    }
+    let live = program_live(program)
+    if live != STATUS_OK {
+        return neg_status(live)
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => neg_status(STATUS_INVALID_HANDLE),
+        .Busy => neg_status(STATUS_BUSY),
+        .Claimed { value } => {
+            let s = value
+            let n = drain_bytes(mut s.engine.err, mut buf)
+            std.hot.box_put<Session>(session, move s)
+            n
+        }
+    }
+}
+
+@derive(Copy)
+priv enum DrainOutcome {
+    Invalid
+    Busy
+    Drained { copied: u64, done: bool, program: u64 }
+}
