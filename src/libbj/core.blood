@@ -968,3 +968,40 @@ priv fn append_result_scratch(
     mut out: std.bytes.Bytes,
     mut scratch: bj.json.DumpScratch,
     h: bj.value.Heap,
+    v: bj.value.Val,
+    cfg: bj.cli.output.OutputConfig,
+) -> Result<bool, bj.cli.output.OutputError> needs { bj.ffi.decnumber.DecNumber } {
+    let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
+    let no_lf = cfg.join_output || cfg.raw_output0
+    let falsy = false
+    if raw && bj.value.kind(v) == .String {
+        if cfg.print.ascii_only {
+            let ascii_opts = bj.json.PrintOptions {
+                pretty: false,
+                indent: 2,
+                tab: false,
+                sort_keys: false,
+                ascii_only: true,
+            }
+            dump_scratch_quiet(h, v, ascii_opts, false, cfg.palette, mut scratch, mut out)
+        } else {
+            match bj.value.string_bytes(h, v) {
+                .Some(bytes) => {
+                    if cfg.raw_output0 && has_nul_byte(bytes) {
+                        return .Err(bj.cli.output.OutputError.NulInRawOutput0)
+                    }
+                    out.push_bytes(bytes)
+                }
+                .None => {}
+            }
+        }
+    } else {
+        match v {
+            .Null | .False => {
+                falsy = true
+            }
+            _ => {}
+        }
+        if cfg.seq {
+            out.push_byte(0x1e)
+        }
