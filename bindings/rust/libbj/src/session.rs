@@ -220,3 +220,28 @@ pub(crate) fn drain_session(
         }
     }
     loop {
+        let out_n = session.pull_out(&mut out_buf)?;
+        let err_n = session.pull_err(&mut err_buf)?;
+        if out_n > 0 {
+            stdout.extend_from_slice(&out_buf[..out_n]);
+        }
+        if err_n > 0 {
+            stderr.extend_from_slice(&err_buf[..err_n]);
+        }
+        if out_n == 0 && err_n == 0 {
+            break;
+        }
+    }
+    session.info()
+}
+
+fn pull_result(raw: i64, context: &str) -> Result<usize, Error> {
+    if raw >= 0 {
+        return usize::try_from(raw).map_err(|_| {
+            Error::new(
+                ErrorKind::Internal,
+                format!("{context}: byte count does not fit in usize"),
+            )
+        });
+    }
+    let status = if raw >= i64::from(i32::MIN) && raw <= i64::from(i32::MAX) {
