@@ -180,3 +180,40 @@ priv fn FramerState.new() -> FramerState {
     }
 }
 
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn FramerState.enqueue(mut st: FramerState, end_abs: u64) {
+    if end_abs <= st.open_start {
+        return
+    }
+    st.queue.push_back(BatchSlot { start: st.open_start, end: end_abs })
+    st.open_start = end_abs
+}
+
+/// Incorporates one raw framer span. Batches only end at complete top-level
+/// document boundaries. A span whose last byte ends a primitive token needs
+/// its delimiter in the same parser buffer so a fresh `Parser` reports the
+/// same errors/positions as the sequential stream: whitespace delimiters are
+/// moved into this batch, and quote/container delimiters merge with the next
+/// span (the sequential parser consumes those opening delimiters while
+/// finishing the primitive).
+priv fn FramerState.add_span(mut st: FramerState, span: bj.cli.framer.FrameSpan, eof: bool) {
+    if span.end <= st.open_start {
+        return
+    }
+    if eof || span.docs == 0 {
+        st.enqueue(span.end)
+        return
+    }
+    let last_idx = span.end - 1 - st.pending_abs
+    let pv = st.pending.view_of()
+    if last_idx >= pv.len() {
+        return
+    }
+    let last_byte = pv[last_idx]
+    let primitive = last_byte != '"' && last_byte != ']' && last_byte != '}'
+    if !primitive {
+        st.enqueue(span.end)
+        return
