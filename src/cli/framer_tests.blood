@@ -282,3 +282,44 @@ test "framer defaults, empty and whitespace-only streams" {
     let def = FramerConfig.new()
     assert def.target_batch_bytes == 192u64 * 1024u64
     assert def.max_single_doc_bytes == 16u64 * 1024u64 * 1024u64
+    let def2 = FramerConfig {}
+    assert def2.target_batch_bytes == def.target_batch_bytes
+    assert def2.max_single_doc_bytes == def.max_single_doc_bytes
+
+    let empty = ft_scan(b"", def)
+    assert empty.spans.len() == 0
+    assert empty.flags.whitespace_only
+    assert !empty.flags.fallback
+    assert !empty.flags.malformed
+    assert !empty.flags.incomplete_tail
+    assert !empty.flags.single_doc_too_large
+
+    let ws_cases: Vec<[u8]> = [b" ", b"\t\r\n", b"   \n\t  \r\n"]
+    for ws in ws_cases {
+        let r = ft_scan(ws, def)
+        assert r.spans.len() == 1
+        ft_assert_span(r, 0, 0, ws.len(), 0)
+        assert r.flags.whitespace_only
+        assert !r.flags.fallback
+        assert !r.flags.malformed
+        assert !r.flags.incomplete_tail
+        assert !r.flags.single_doc_too_large
+    }
+
+    // Empty feed chunks are ignored; finish is idempotent.
+    let spans = Vec.new<FrameSpan>()
+    let f = Framer.new(def)
+    f.feed(b"", 0u64, mut spans)
+    f.feed(b"", 5u64, mut spans)
+    let fl1 = f.finish(mut spans)
+    let fl2 = f.finish(mut spans)
+    assert spans.len() == 0
+    assert fl1.whitespace_only
+    assert ft_flags_equal(fl1, fl2)
+}
+
+test "framer documents, adjacent values and batching" {
+    let def = FramerConfig.new()
+    let one = ft_scan(b"1", def)
+    assert one.spans.len() == 1
+    ft_assert_span(one, 0, 0, 1, 1)
