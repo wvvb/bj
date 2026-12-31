@@ -1267,3 +1267,32 @@ test "fastplan pre-body select plans truthiness and error order" {
         assert c.is_ok()
         let pt = recognize(c.program)
         let h = bj.value.Heap.new()
+        let inp = fpt_json(mut h, "[{\"active\":0,\"id\":1,\"name\":\"a\",\"score\":2},{\"active\":\"\",\"id\":2,\"name\":\"b\",\"score\":3},{\"active\":[],\"id\":3,\"name\":\"c\",\"score\":4},{\"active\":{},\"id\":4,\"name\":\"d\",\"score\":5},{\"active\":false,\"id\":5,\"name\":\"e\",\"score\":6},{\"active\":null,\"id\":6,\"name\":\"f\",\"score\":7}]")
+        let got = fpt_fast_collect(pt, mut h, c.program.consts, inp)
+        assert got == "V:\"1,\\\"a\\\",2\";\"2,\\\"b\\\",3\";\"3,\\\"c\\\",4\";\"4,\\\"d\\\",5\"|DONE"
+        // Short-circuit and error order: predicate error wins over body
+        // error; falsy predicate skips body errors; truthy runs body.
+        fpt_check_same(".[] | select(.flag.foo) | (.x | length)", [
+            "[{\"flag\":{\"foo\":true},\"x\":false}]",
+            "[{\"flag\":{\"foo\":false},\"x\":true}]",
+            "[{\"flag\":1,\"x\":true}]",
+            "[{\"flag\":null,\"x\":true}]",
+            "[{\"flag\":[],\"x\":true}]",
+            "[{\"flag\":{\"foo\":true},\"x\":true}]",
+        ])
+        fpt_check_same(".[] | select(.active) | .name | length", [
+            "[{\"active\":false,\"name\":true},{\"active\":true,\"name\":\"ok\"}]",
+            "[{\"active\":true,\"name\":true}]",
+            "[{\"active\":false,\"name\":true}]",
+        ])
+        fpt_check_same("map(select(.active) | .name)", [
+            "[{\"active\":true,\"name\":\"a\"},{\"active\":false,\"name\":1}]",
+            "[{\"active\":true,\"name\":1}]",
+            "[1]",
+        ])
+        fpt_check_same(".[] | select(.a) | .b | select(.c)", [
+            "[{\"a\":true,\"b\":2,\"c\":true},{\"a\":true,\"b\":2,\"c\":false},{\"a\":false,\"b\":1,\"c\":true}]",
+            "[{\"a\":true,\"b\":\"x\",\"c\":null}]",
+        ])
+    }
+}
