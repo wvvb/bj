@@ -2878,19 +2878,30 @@ priv fn process_batch(
                                     ev_running = false
                                 }
                                 .Halted => {
-                                    .Some(msg) => {
-                                        let eb = std.bytes.Bytes.new()
-                                        bj.cli.output.append_halt_error(mut eb, heap, msg)
-                                        if eb.len() > 0 {
-                                            batch_err.push_bytes(eb.view_of())
+                                    match bj.jq.vm.VmState.exit_code(vmst) {
+                                        .None => doc_ret = bj.cli.app.JQ_OK,
+                                        .Some(code) => {
+                                            if bj.value.kind(code) == .Number {
+                                                doc_ret = bj.cli.app.halt_number_to_i32(heap, code)
+                                            } else {
+                                                doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                                            }
                                         }
                                     }
-                                    .None => {}
+                                    match bj.jq.vm.VmState.error_message(vmst) {
+                                        .Some(msg) => {
+                                            let eb = std.bytes.Bytes.new()
+                                            bj.cli.output.append_halt_error(mut eb, heap, msg)
+                                            if eb.len() > 0 {
+                                                batch_err.push_bytes(eb.view_of())
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                    doc_halted = true
+                                    ev_running = false
                                 }
-                                doc_halted = true
-                                ev_running = false
                             }
-                        }
                         }
                     }
                     set_ret = true
@@ -2912,14 +2923,21 @@ priv fn process_batch(
     }
     WorkResult {
         kind: RESULT_BATCH,
-        seq: batch.seq,
+        seq: seq,
         set_ret: set_ret,
         ret: ret_val,
         set_last: set_last,
         last_result: last_val,
         fatal: fatal,
-        out: batch_out,
-        err: batch_err,
+        replay_eof: false,
+        replay_err: .None,
+        flush_out: flush_out,
+        token: BufferToken {
+            payload: bj.json.Parser.take_input_buf(mut parser),
+            out: batch_out,
+            err: batch_err,
+            segments: segments,
+        },
     }
 }
 
@@ -2928,7 +2946,11 @@ priv fn worker_main(
     move rx: std.sync.Receiver<WorkBatch>,
     move result_sink: std.sync.Sink<WorkResult>,
     cfg: bj.cli.output.OutputConfig,
-    filename: str,
+    mode: u8,
+    move names_sh: std.sync.Shared<Vec<str>>,
+    move io_sh: std.sync.Shared<bj.jq.native.IoState>,
+    move proj_sh: std.sync.Shared<bj.json.project.ProjectionPlan>,
+    needs_pos: bool,
     stop: std.sync.Atomic<bool>,
 ) needs {
     bj.ffi.decnumber.DecNumber,
@@ -2940,10 +2962,15 @@ priv fn worker_main(
     let mark: bj.value.HeapMark = std.sync.Shared.with(cp_sh) { cp =>
         bj.jq.vm.VmState.pin_constants(mut vmst, cp, mut heap)
     }
-    // Each worker owns its VmState/Heap and opts into lazy compacting GC.
     bj.jq.vm.VmState.set_gc_enabled(mut vmst, true)
     let scratch = bj.json.DumpScratch.new()
-    let io = bj.jq.native.IoState.none()
+    let names = std.sync.Shared.with(names_sh) { n => clone_strs(n.view_of()) }
+    std.sync.Shared.release(move names_sh)
+    let io = std.sync.Shared.with(io_sh) { src => clone_io(src) }
+    std.sync.Shared.release(move io_sh)
+    let plan = std.sync.Shared.with(proj_sh) { p => clone_projection_plan(p) }
+    std.sync.Shared.release(move proj_sh)
+    let parser = bj.json.Parser.new()
     let running = true
     while running {
         if stop.load(std.sync.Ordering.Relaxed) {
@@ -2959,10 +2986,14 @@ priv fn worker_main(
                             mark,
                             mut scratch,
                             mut io,
-                            batch,
+                            mut batch,
                             cfg,
-                            filename,
+                            mode,
+                            names.view_of(),
+                            needs_pos,
                             stop,
+                            plan,
+                            mut parser,
                         )
                     }
                     let sent = match result_sink.send(res) {
