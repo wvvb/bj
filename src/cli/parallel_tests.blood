@@ -2410,3 +2410,35 @@ test "parallel stripe reader pipeline many stripes, fallback and stop" {
         let canon = pt_canon_lines(600, "")
         pt_write("/rd_canon.json", canon)?
         let c1 = pt_compare_stripes(["-c", ".", "/rd_canon.json"], 8, cfg)
+        assert c1.rc == 0
+        assert c1.out.len() == canon.len()
+        // Missing final newline across many stripes: one newline appended.
+        let canon_nonl = pt_canon_lines(600, "{\"a\":999}")
+        pt_write("/rd_canon_nonl.json", canon_nonl)?
+        let c2 = pt_compare_stripes(["-c", ".", "/rd_canon_nonl.json"], 8, cfg)
+        assert c2.rc == 0
+        assert c2.out.len() == canon_nonl.len() + 1u64
+        // Multiline doc after a long clean prefix -> canonical
+        // FallbackAfter(prefix docs) with stripes queued past the window.
+        let canon_mixed = pt_canon_lines(400, "{\n  \"a\": 7,\n  \"b\": [1, 2]\n}\n")
+        pt_write("/rd_canon_mixed.json", canon_mixed)?
+        let c3 = pt_compare_stripes(["-c", ".a", "/rd_canon_mixed.json"], 8, cfg)
+        assert c3.rc == 0
+    }
+}
+
+test "parallel canonical stripe valid, strict rejects and app parity" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = pt_stripe_cfg()
+        // Clean canonical stream spanning many stripes, with trailing newline.
+        let canon = pt_canon_lines(120, "")
+        pt_write("/cs_ok.json", canon)?
