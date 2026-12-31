@@ -3488,59 +3488,48 @@ priv fn match_root_collector_stream(
     mut b: Build,
 ) -> Option<PlanKind> {
     if code_at(p, fid, start) != OP_DUP {
-    if code_at(p, fid, pc1) != OP_LOADK {
         return .None
     }
-    let init_slot = match const_slot_at(p, fid, code_at(p, fid, pc1 + 1).to_u64()) {
+    let cl = match collector_layout(p, fid, start) {
         .Some(x) => x,
         .None => return .None,
     }
-    let pc2 = pc1 + 2
-    if code_at(p, fid, pc2) != OP_STOREV || code_at(p, fid, pc2 + 1) != 0 {
+    let has_len = false
+    if cl.after_pc == ret {
+        has_len = false
+    } else if cl.after_pc + 3 == ret && code_at(p, fid, cl.after_pc) == OP_CALL_BUILTIN {
+        let info = match call_builtin_info(p, fid, cl.after_pc) {
+            .Some(x) => x,
+            .None => return .None,
+        };
+        if info.0 != 1 || info.1 != .Length {
+            return .None
+        }
+        has_len = true
+    } else {
         return .None
     }
-    let rvar = code_at(p, fid, pc2 + 2).to_u64()
-    let pc3 = pc2 + 3
-    if code_at(p, fid, pc3) != OP_FORK {
+    let elen = b.exprs.len()
+    let olen = b.optional.len()
+    let alen = b.args.len()
+    let opts = ScanOpts { allow_each: true, x_var: .None }
+    let out = match scan_range(p, fid, mut b, cl.body_start, cl.body_end, opts) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if !out.each_seen {
+        // Tuple array literal; generic expression scanner owns it.
+        b.exprs.truncate(elen)
+        b.optional.truncate(olen)
+        b.args.truncate(alen)
         return .None
     }
-    let exit_pc = pc3 + 2 + code_at(p, fid, pc3 + 1).to_u64()
-    let pc4 = pc3 + 2
-    if code_at(p, fid, pc4) != OP_DUPN {
-        return .None
-    }
-    let pc5 = pc4 + 1
-    let sop = code_at(p, fid, pc5)
-    if sop != OP_EACH && sop != OP_EACH_OPT {
-        return .None
-    }
-    let opt = sop == OP_EACH_OPT
-    let pc6 = pc5 + 1
-    if code_at(p, fid, pc6) != OP_STOREV || code_at(p, fid, pc6 + 1) != 0 {
-        return .None
-    }
-    let xvar = code_at(p, fid, pc6 + 2).to_u64()
-    if xvar == rvar {
-        return .None
-    }
-    let pc7 = pc6 + 3
-    if code_at(p, fid, pc7) != OP_LOADVN || code_at(p, fid, pc7 + 1) != 0 || code_at(p, fid, pc7 + 2).to_u64() != rvar {
-        return .None
-    }
-    let update_start = pc7 + 3
-    if ret < 4 {
-        return .None
-    }
-    let exit_loadvn = ret - 3
-    if code_at(p, fid, exit_loadvn) != OP_LOADVN || code_at(p, fid, exit_loadvn + 1) != 0 || code_at(p, fid, exit_loadvn + 2).to_u64() != rvar {
-        return .None
-    }
-    if exit_pc != exit_loadvn {
-        return .None
-    }
-    let bt_pc = exit_loadvn - 1
-    if code_at(p, fid, bt_pc) != OP_BACKTRACK {
-        return .None
+    let sp = split_select(b, out.expr)
+    if has_len {
+        if !sp.has || !expr_is_identity(b, sp.body) {
+            return .None
+        }
+        return .Some(PlanKind.CountWhere { opt: out.each_opt, pred: sp.pred })
     }
     if bt_pc < 3 {
         return .None
