@@ -37,3 +37,24 @@
  *   hook (recommended when a long-lived process repeatedly creates and joins
  *   threads), but is not required for API calls to work.
  */
+#ifndef LIBBJ_H
+#define LIBBJ_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef uint64_t bj_program_t;
+typedef uint64_t bj_session_t;
+
+#define BJ_ABI_VERSION 1
+
+#define BJ_OK 0
+#define BJ_ERR_INVALID_ARGUMENT 1
+#define BJ_ERR_INVALID_HANDLE 2
+#define BJ_ERR_COMPILE 3
+#define BJ_ERR_INTERNAL 4
+#define BJ_ERR_BUFFER_TOO_SMALL 5
+#define BJ_ERR_BUSY 6
+
+#define BJ_EVAL_OPTIONS_SIZE 16u
