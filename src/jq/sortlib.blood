@@ -872,7 +872,9 @@ pub fn sort(
     }
     let sorted = match sorted_order(h, input, n) {
         .Ok(s) => s,
+        .Err(e) => return .Err(e),
     }
+    .Ok(array_of_order(mut h, input, sorted.order))
 }
 
 pub fn sort_by_impl(
@@ -881,13 +883,18 @@ pub fn sort_by_impl(
     keys: bj.value.Val,
 ) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
     match validate_pair(h, input, keys) {
-        .Err(e) => return .Err(e),
         .Ok(_) => {}
+        .Err(e) => return .Err(e),
     }
-    match sorted_entries(h, input, keys) {
-        .Ok(s) => .Ok(array_of_vec(mut h, s.objs)),
-        .Err(e) => .Err(e),
+    let n = bj.value.array_len(h, input) ?? 0
+    if n == 0 {
+        return .Ok(bj.value.array_new(mut h))
     }
+    let sorted = match sorted_order(h, keys, n) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(array_of_order(mut h, input, sorted.order))
 }
 
 pub fn unique(
@@ -910,8 +917,8 @@ pub fn unique_by_impl(
     keys: bj.value.Val,
 ) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
     match validate_pair(h, input, keys) {
-        .Err(e) => return .Err(e),
         .Ok(_) => {}
+        .Err(e) => return .Err(e),
     }
     unique_from(mut h, input, keys)
 }
@@ -921,29 +928,29 @@ priv fn unique_from(
     input: bj.value.Val,
     keys: bj.value.Val,
 ) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
-    let sorted = match sorted_entries(h, input, keys) {
+    let n = bj.value.array_len(h, input) ?? 0
+    if n == 0 {
+        return .Ok(bj.value.array_new(mut h))
+    }
+    let sorted = match sorted_order(h, keys, n) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
     let ob = bj.value.ArrayBuilder.new()
-    let n = sorted.objs.len()
-    let have_cur = false
-    let cur = bj.value.Val.Null
-    let i: u64 = 0
+    let first_idx = sorted.order.get_cloned(0) ?? 0
+    let cur = sorted.keys.get_cloned(first_idx) ?? KeySlot.Other(bj.value.Val.Null)
+    bj.value.ArrayBuilder.push(mut ob, bj.value.array_get(h, input, first_idx) ?? bj.value.Val.Null)
+    let i: u64 = 1
     while i < n {
-        let key = sorted.keys.get_cloned(i) ?? bj.value.Val.Null
-        let eq = if have_cur {
-            match (try bj.value.equal(h, cur, key)) {
-                .Ok(v) => v,
-                .Err(_) => return .Err("Equality check too deep"),
-            }
-        } else {
-            false
+        let idx = sorted.order.get_cloned(i) ?? 0
+        let key = sorted.keys.get_cloned(idx) ?? KeySlot.Other(bj.value.Val.Null)
+        let eq = match slots_equal(h, cur, key) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
         }
         if !eq {
             cur = key
-            have_cur = true
-            bj.value.ArrayBuilder.push(mut ob, sorted.objs.get_cloned(i) ?? bj.value.Val.Null)
+            bj.value.ArrayBuilder.push(mut ob, bj.value.array_get(h, input, idx) ?? bj.value.Val.Null)
         }
         i += 1
     }
@@ -956,18 +963,20 @@ pub fn group_by_impl(
     keys: bj.value.Val,
 ) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
     match validate_pair(h, input, keys) {
-        .Err(e) => return .Err(e),
         .Ok(_) => {}
+        .Err(e) => return .Err(e),
     }
-    let sorted = match sorted_entries(h, input, keys) {
+    let n = bj.value.array_len(h, input) ?? 0
+    if n == 0 {
+        return .Ok(bj.value.array_new(mut h))
+    }
+    let sorted = match sorted_order(h, keys, n) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
     let outer = bj.value.ArrayBuilder.new()
-    let n = sorted.objs.len()
-    if n > 0 {
-        let cur = sorted.keys.get_cloned(0) ?? bj.value.Val.Null
-        let group = bj.value.ArrayBuilder.new()
+    let group = Vec.new<bj.value.Val>()
+    let first_idx = sorted.order.get_cloned(0) ?? 0
         bj.value.ArrayBuilder.push(mut group, sorted.objs.get_cloned(0) ?? bj.value.Val.Null)
         let i: u64 = 1
         while i < n {
