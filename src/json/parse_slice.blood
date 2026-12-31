@@ -14,6 +14,43 @@ pub enum SliceParse {
     Error(ParseError),
 }
 
+priv const SCRATCH_BYTE_CAP_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+priv const SCRATCH_VEC_CAP_LIMIT: u64 = 1024u64 * 1024u64
+
+/// Slice steps are stateless across calls, so retaining multi-megabyte
+/// scratch capacities only pins memory during output or the next document's
+/// parse. Normal streaming capacities stay below these limits and are reused.
+priv fn release_oversized_scratch(mut p: Parser) {
+    if p.input.cap() > SCRATCH_BYTE_CAP_LIMIT {
+        let _ = std.mem.replace(mut p.input, std.bytes.Bytes.new())
+        p.head = 0
+    }
+    if p.token.cap() > SCRATCH_BYTE_CAP_LIMIT {
+        let _ = std.mem.replace(mut p.token, std.bytes.Bytes.new())
+    }
+    if p.arr_stage.cap() > SCRATCH_VEC_CAP_LIMIT {
+        let _ = std.mem.replace(mut p.arr_stage, Vec.new<bj.value.Val>())
+    }
+    if p.arr_starts.cap() > SCRATCH_VEC_CAP_LIMIT {
+        let _ = std.mem.replace(mut p.arr_starts, Vec.new<u64>())
+    }
+    if p.obj_stage.cap() > SCRATCH_VEC_CAP_LIMIT {
+        let _ = std.mem.replace(mut p.obj_stage, Vec.new<bj.value.SmallPair>())
+    }
+    if p.obj_stage_lens.cap() > SCRATCH_VEC_CAP_LIMIT {
+        let _ = std.mem.replace(mut p.obj_stage_lens, Vec.new<u64>())
+    }
+    if p.obj_starts.cap() > SCRATCH_VEC_CAP_LIMIT {
+        let _ = std.mem.replace(mut p.obj_starts, Vec.new<u64>())
+    }
+    if p.obj_builders.cap() > 256u64 {
+        let _ = std.mem.replace(mut p.obj_builders, Vec.new<bj.value.ObjectBuilder>())
+    }
+    if p.fast_stack.cap() > 1024u64 {
+        let _ = std.mem.replace(mut p.fast_stack, Vec.new<FastFrame>())
+    }
+}
+
 /// Parses one top-level JSON value from `input` on a clean default-mode
 /// parser state seeded at `(line, column, offset)`. Heap is reset to its
 /// pre-call mark on NeedMore/anomaly before the canonical retry.
@@ -60,10 +97,12 @@ pub fn Parser.parse_slice_step(
     let fr = fast_parse_plain(mut p, mut h, input, 0, line, line_start_abs, offset, eof, false)
     if fr.kind == 1 {
         fast_cleanup_scratch(mut p)
+        release_oversized_scratch(mut p)
         return .Value { value: fr.val, consumed: fr.end }
     }
     if !eof && (fr.kind == 2 || fr.kind == 3 || fr.kind == 4) {
         fast_cleanup_scratch(mut p)
+        release_oversized_scratch(mut p)
         let now = bj.value.Heap.mark(h)
         if now != mark {
             bj.value.Heap.reset_to(mut h, mark)
@@ -159,6 +198,7 @@ pub fn Parser.parse_slice_step(
             }
         }
     }
+    release_oversized_scratch(mut p)
     result
 }
 

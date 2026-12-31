@@ -1,0 +1,39 @@
+namespace bj.json
+
+test "parser slice step releases oversized scratch and retains small buffers" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let p = Parser.new()
+        let big_byte = 17u64 * 1024u64 * 1024u64
+        p.token = std.bytes.Bytes.with_capacity(big_byte)
+        p.input = std.bytes.Bytes.with_capacity(big_byte)
+        p.arr_stage = Vec.with_capacity<bj.value.Val>(1048577u64)
+        p.fast_stack = Vec.with_capacity<FastFrame>(2048u64)
+        match Parser.parse_slice_step(mut p, mut h, b"0", true, 1, 0, 0) {
+            .Value { value, consumed } => {
+                assert consumed == 1u64
+                assert dump_compact(h, value) == "0"
+            }
+            _ => assert false,
+        }
+        assert p.token.cap() < big_byte
+        assert p.input.cap() < big_byte
+        assert p.arr_stage.cap() < 1048577u64
+        assert p.fast_stack.cap() < 2048u64
+        assert Parser.is_clean(p)
+
+        // Ordinary streaming capacities stay available for reuse.
+        let p2 = Parser.new()
+        p2.token = std.bytes.Bytes.with_capacity(1024u64)
+        p2.arr_stage = Vec.with_capacity<bj.value.Val>(64u64)
+        match Parser.parse_slice_step(mut p2, mut h, b"{\"a\":1}", true, 1, 0, 0) {
+            .Value { value, consumed } => {
+                assert consumed == 7u64
+                assert dump_compact(h, value) == "{\"a\":1}"
+            }
+            _ => assert false,
+        }
+        assert p2.token.cap() >= 1024u64
+        assert p2.arr_stage.cap() >= 64u64
+    }
+}
