@@ -2047,6 +2047,70 @@ priv struct FastResult {
     end: u64,
     line: u64,
     line_start: u64,
+    depth: u64,
+    need_key: bool,
+    pending: bool,
+}
+
+@overflow(wrap)
+@inline
+priv fn fast_skip_ws(data: [u8], cur: FastWs, len: u64, abs_delta: u64) -> FastWs {
+    let i = cur.pos
+    let line = cur.line
+    let line_start = cur.line_start
+    while i < len {
+        let b = data[i]
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+        } else if b == '\n' {
+            i += 1
+            line += 1
+            line_start = i + abs_delta
+        } else {
+            break
+        }
+    }
+    FastWs { pos: i, line, line_start }
+}
+
+priv const FAST_INCOMPLETE_NEXT: u64 = 0xFFFFFFFFFFFFFFFF
+
+@derive(Copy)
+priv struct FastStr {
+    val: bj.value.Val,
+    next: u64, // 0 = anomaly, FAST_INCOMPLETE_NEXT = needs more, else next index
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn fast_parse_string(mut h: bj.value.Heap, data: [u8], start: u64, end: u64) -> FastStr {
+    let content = start + 1
+    if content > end {
+        return FastStr { val: bj.value.Val.Null, next: FAST_INCOMPLETE_NEXT }
+    }
+    let scan = scan_str_stop(data, content, end)
+    let hit = scan.stop
+    if hit >= end {
+        return FastStr { val: bj.value.Val.Null, next: FAST_INCOMPLETE_NEXT }
+    }
+    if data[hit] != '"' {
+        return FastStr { val: bj.value.Val.Null, next: 0 }
+    }
+    let v = if !scan.non_ascii {
+        bj.value.string_from_valid_utf8(mut h, data[content..hit])
+    } else {
+        bj.value.string_from_bytes(mut h, data[content..hit])
+    }
+    FastStr { val: v, next: hit + 1 }
+}
+
+// Promotes a full 16-entry staged object to a fresh wide builder. Kept out of
+// the fast attach hot path; returns false on an impossible key failure.
+@inline(never)
+priv fn fast_promote_object(
+    mut p: Parser,
+    h: bj.value.Heap,
+    fi: u64,
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
