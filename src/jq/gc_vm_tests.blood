@@ -410,3 +410,38 @@ priv fn gcv_err_text(h: bj.value.Heap, e: VmError) -> str needs { bj.ffi.decnumb
     if bj.value.kind(e.payload) == .String {
         match (try bj.value.string_to_str(h, e.payload)) {
             .Ok(s) => s,
+            .Err(_) => "",
+        }
+    } else {
+        bj.jq.ops.dump_compact(h, e.payload)
+    }
+}
+
+priv fn gcv_run_doc(
+    src: str,
+    input_json: str,
+    use_gc: bool,
+    threshold: u64,
+    pin_consts: bool,
+    allow_fast: bool,
+) -> GcvRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let c = gcv_compile(src)
+    if !c.is_ok() {
+        return GcvRun { out: "COMPILE_ERR", collections: 0, final_ep: 0, final_len: 0, max_ep: 0 }
+    }
+    let heap = bj.value.Heap.new()
+    let vm = Vm.new(move c.program)
+    if !allow_fast {
+        vm.set_fast_plan_enabled(false)
+    }
+    if pin_consts {
+        let _m = vm.pin_constants(mut heap)
+    }
+    if use_gc {
