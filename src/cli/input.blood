@@ -481,6 +481,20 @@ priv fn src_compact(mut s: InputState) {
 /// appended. On I/O error sets `src_error`/`src_err_msg` and returns 0.
 priv fn source_read_underlying(mut s: InputState) -> u64 needs { std.sys.Stdio, std.sys.Fs } {
     if s.src_kind == SRC_STDIN {
+        if s.preload_active {
+            if s.preload_pos < s.preload.len() {
+                let rem = s.preload.len() - s.preload_pos
+                let take = if rem < READ_BUF_SIZE { rem } else { READ_BUF_SIZE }
+                s.src_buf.push_bytes(s.preload.view_of()[s.preload_pos..s.preload_pos + take])
+                s.preload_pos += take
+                return take
+            }
+            let had_err = false
+            match s.preload_err {
+                .Some(msg) => {
+                    let m = msg.clone()
+                    s.preload_err = .None
+                    s.src_error = true
         s.src_buf.reserve(READ_BUF_SIZE)
         let res = try std.sys.Stdio.read_in_max(mut s.src_buf, READ_BUF_SIZE)
         match res {
