@@ -413,6 +413,78 @@ priv fn fuse_fast_at(
                                         let tag = if next2 == OP_INDEX { FOP_PUSH_NUM_INDEX } else { FOP_PUSH_NUM_INDEX_OPT }
                                         fast[base + pc] = FastInsn { tag, len: 3, native: .Length, ext: slot.to_u32() }
                                         return 3
+                                    }
+                                }
+                                _ => {}
+                            },
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    // SUBEXP_BEGIN + LOADV + SUBEXP_END [+ INDEX[_OPT]] (local value under
+    // top or as the key of a dynamic index).
+    if raw == OP_SUBEXP_BEGIN && pc + 5 <= clen {
+        if starts[pc + 1] && src_word(code, pc + 1) == OP_LOADV
+            && starts[pc + 4] && src_word(code, pc + 4) == OP_SUBEXP_END {
+            if pc + 6 <= clen && starts[pc + 5]
+                && (src_word(code, pc + 5) == OP_INDEX || src_word(code, pc + 5) == OP_INDEX_OPT)
+                && span_no_target(targets, pc, 6) {
+                let tag = if src_word(code, pc + 5) == OP_INDEX { FOP_SUBEXP_LOADV_INDEX } else { FOP_SUBEXP_LOADV_INDEX_OPT }
+                fast[base + pc] = FastInsn { tag, len: 6, native: .Length, ext: 0 }
+                return 6
+            }
+            if span_no_target(targets, pc, 5) {
+                fast[base + pc] = FastInsn { tag: FOP_SUBEXP_LOADV_UNDER, len: 5, native: .Length, ext: 0 }
+                return 5
+            }
+        }
+    }
+    // DUP + PUSHK_UNDER const + CALL_BUILTIN(_binary) (const op input).
+    if raw == OP_DUP && pc + 6 <= clen {
+        if starts[pc + 1] && src_word(code, pc + 1) == OP_PUSHK_UNDER
+            && starts[pc + 3] && src_word(code, pc + 3) == OP_CALL_BUILTIN
+            && src_word(code, pc + 4).to_u64() == 3
+            && span_no_target(targets, pc, 6) {
+            let imm = src_word(code, pc + 2).to_u64()
+            let cidx = src_word(code, pc + 5).to_u64()
+            match f.constants.get_cloned(imm) {
+                .Some(slot) => {
+                    if slot <= 4294967295 {
+                        let hot: Option<bj.jq.builtins.NativeBuiltin> = match p.cfuncs.get_view(cidx) {
+                            .Some(cf) => match cf.native {
+                                .Some(id) => match id {
+                                    .Plus | .Minus | .Multiply | .Divide | .Mod | .Equal
+                                    | .Notequal | .Less | .Lesseq | .Greater | .Greatereq => Option.Some(id),
+                                    _ => Option.None,
+                                },
+                                .None => Option.None,
+                            },
+                            .None => Option.None,
+                        }
+                        match hot {
+                            .Some(id) => {
+                                let ok = match p.consts.const_val(slot) {
+                                    .Some(v) => match v {
+                                        .Null | .False | .True | .Num(_) | .Dec(_) | .Str(_) => true,
+                                        _ => false,
+                                    },
+                                    .None => false,
+                                }
+                                if ok {
+                                    fast[base + pc] = FastInsn { tag: FOP_DUP_PUSH_CONST_CALL, len: 6, native: id, ext: slot.to_u32() }
+                                    return 6
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
 }
 
 priv fn build_program_cache(p: bj.jq.bytecode.Program) -> ProgramCache {
