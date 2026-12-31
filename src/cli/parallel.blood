@@ -3863,6 +3863,38 @@ priv fn probe_stripe_chunk(
             while i < k_end {
                 out.push(u64.MAX)
                 i += 1u64
+            }
+            return out
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let k = k_lo
+    let stopped = false
+    while k < k_end && !stopped {
+        let s = k * stripe_bytes
+        let rem_to_file = size - s
+        let end = if max_search >= rem_to_file {
+            size
+        } else {
+            s + max_search
+        }
+        let pos = s
+        let hit = false
+        let boundary: u64 = 0
+        let io_err = false
+        while pos < end && !hit && !io_err {
+            let rem = end - pos
+            let want = if rem < 4096u64 { rem } else { 4096u64 }
+            buf.clear()
+            match (try std.sys.Fs.read_at(fd, pos, want, mut buf)) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        io_err = true
+                    } else {
+                        let view = buf.view_of()
+                        let idx = std.bytes.find_byte(view, 0, view.len(), '\n')
+                        if idx < view.len() {
+                            boundary = pos + idx + 1u64
     }
 }
 
