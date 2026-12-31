@@ -1120,11 +1120,18 @@ priv fn process_masks(
                 width
             } else {
                 first_bit_ge(delim, cursor, width)
-            let dp = first_bit_ge(delim, cursor, width)
-            let mp = first_bit_ge(outside_bs, cursor, width)
+            }
+            let mp = if outside_bs == 0u32 {
+                width
+            } else {
+                first_bit_ge(outside_bs, cursor, width)
+            }
             if mp < dp {
-                check_active_size(mut f, abs_base + mp.to_u64() + 1u64)
+                check_active_size_state(
+                    mut f, depth, in_string, primitive, abs_base + mp.to_u64() + 1u64,
+                )
                 mark_malformed(mut f)
+                stopped = true
                 break
             }
             if dp == width {
@@ -1133,25 +1140,35 @@ priv fn process_masks(
             }
             let bit = 1u32 << dp
             if (bad_struct & bit) != 0u32 {
-                check_active_size(mut f, abs_base + dp.to_u64() + 1u64)
+                check_active_size_state(
+                    mut f, depth, in_string, primitive, abs_base + dp.to_u64() + 1u64,
+                )
                 mark_malformed(mut f)
+                stopped = true
                 break
             }
-            f.primitive = false
+            primitive = false
             complete_top_doc(mut f, abs_base + dp.to_u64())
+            after_doc = true
             cursor = dp
             continue
         }
         // depth == 0, outside string, no pending primitive/after-doc.
-        let p = first_bit_ge(non_ws, cursor, width)
+        let p = if non_ws == 0u32 {
+            width
+        } else {
+            first_bit_ge(non_ws, cursor, width)
+        }
         if p == width {
             cursor = width
             break
         }
         let bit = 1u32 << p
         if (outside_bs & bit) != 0u32 {
-            f.any_content = true
-            check_active_size(mut f, abs_base + p.to_u64() + 1u64)
+            any_content = true
+            check_active_size_state(
+                mut f, depth, in_string, primitive, abs_base + p.to_u64() + 1u64,
+            )
             mark_malformed(mut f)
             break
         }
