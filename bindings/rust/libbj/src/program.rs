@@ -69,3 +69,26 @@ impl Program {
     ///
     /// Compile errors carry the full jq error text in [`Error::message`]. If
     /// the error text exceeds the initial 8 KiB buffer, the filter is compiled
+    /// again with an exact-sized buffer to retrieve the full message.
+    pub fn compile_with(filter: &str, opts: &CompileOptions) -> Result<Self, Error> {
+        let config = opts.config_json();
+        let filter_bytes = filter.as_bytes();
+        let filename_bytes = opts.filename.as_bytes();
+        let config_bytes = config.as_bytes();
+
+        let mut err_cap = COMPILE_ERR_CAP;
+        let mut err_buf = vec![0u8; err_cap];
+        let mut retried = false;
+
+        loop {
+            let mut out_program = 0u64;
+            let mut err_len = 0u64;
+            // SAFETY: all slice pointers are valid for their lengths (empty
+            // slices pass NULL/0); output pointers point to live locals; the
+            // error buffer is valid for `err_cap` bytes.
+            let status = unsafe {
+                ffi::bj_program_compile(
+                    slice_ptr(filter_bytes),
+                    filter_bytes.len(),
+                    slice_ptr(filename_bytes),
+                    filename_bytes.len(),
