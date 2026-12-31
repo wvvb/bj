@@ -1539,8 +1539,70 @@ priv fn framer_main(
                             let w = poll_wait_ready(move st.poll, stop, false)
                             st.poll = w.0
                             let status = w.1
-                                framer_send_fallback(result_sink)
+                            if status == 0u8 || status == 3u8 {
+                                if status == 3u8 {
+                                    if st.sent_batches == 0 {
+                                        framer_send_fallback(mut st, result_sink)
+                                    } else {
+                                        framer_send_io_error(
+                                            result_sink, credit_rx, stop, st.seq,
+                                            "jq: error: Input/output error",
+                                        )
+                                    }
+                                }
+                                aborted = true
                                 running = false
+                            } else if status == 1u8 {
+                                let before = st.pending.len()
+                                let max_read = if read_chunk > 0 { read_chunk } else { READ_CHUNK_BYTES }
+                                match (try std.sys.Stdio.read_in_max(mut st.pending, max_read)) {
+                                    .Ok(n) => {
+                                        if n == 0 {
+                                            st.stdin_consumed_eof = true
+                                            st.stdin_eof = true
+                                            running = false
+                                        } else {
+                                            let base = st.total_read
+                                            st.note_stdin_read(n)
+                                            let chunk = std.bytes.Bytes.with_capacity(n)
+                                            {
+                                                let view = st.pending.view_of()
+                                                chunk.push_bytes(view[before..before + n])
+                                            }
+                                            let got = chunk.view_of()
+                                            aborted = feed_framer_bytes(
+                                                mut st,
+                                                got,
+                                                base,
+                                                result_sink,
+                                                work_sink,
+                                                credit_rx,
+                                                stop,
+                                                mut spans,
+                                                mut lspans,
+                                                mut sspans,
+                                            )
+                                            if !aborted {
+                                                // Zero-timeout poll: if the pipe is
+                                                // drained (producer paused), flush
+                                                // completed newline-terminated docs.
+                                                let z = poll_wait_ready(move st.poll, stop, true)
+                                                st.poll = z.0
+                                                let zs = z.1
+                                                if zs == 0u8 || zs == 3u8 {
+                                                    aborted = true
+                                                    running = false
+                                                } else if zs == 2u8 {
+                                                    aborted = flush_ready_framer(
+                                                        mut st,
+                                                        result_sink,
+                                                        work_sink,
+                                                        credit_rx,
+                                                        stop,
+                                                        mut spans,
+                                                        mut lspans,
+                                                        mut sspans,
+                                                    )
                             } else {
                                 // Mid-file read failure after batches were sent
                                 // cannot replay output; stop with the bytes read.
