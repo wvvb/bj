@@ -367,27 +367,40 @@ pub struct FileSegment {
     pub file_abs_end: u64,
     pub nl_before: u64,
     pub line_start_before: u64,
+    pub next_nl_dist: u64,
+}
+
+/// Recyclable buffers flowing credit -> framer -> worker -> writer -> credit.
+pub struct BufferToken {
+    pub payload: std.bytes.Bytes,
+    pub out: std.bytes.Bytes,
+    pub err: std.bytes.Bytes,
+    pub segments: Vec<FileSegment>,
+}
+
 /// One framed input batch. `payload` is the exact contiguous byte interval
-/// `[start_abs, start_abs + payload.len())` of the input file.
+/// `[start_abs, start_abs + payload.len())` of the concatenated input stream.
 pub struct WorkBatch {
     pub seq: u64,
     pub start_abs: u64,
-    /// Parser line/column at `start_abs` (sequential stream coordinates,
-    /// matching `Parser`'s 1-based line and 0-based byte column, BOM excluded).
+    /// Parser line/column at `start_abs` (global stream coordinates, matching
+    /// `Parser`'s 1-based line and 0-based byte column, BOM excluded).
     pub base_line: u64,
     pub base_col: u64,
-    /// Newlines in the stream before `start_abs` and the raw byte offset just
-    /// after the last newline before `start_abs` (0 if none), used to
-    /// reproduce `InputState`'s 4091-byte logical chunk line counting.
+    /// Legacy/global stream newline counters (per-file data lives in
+    /// `segments`).
     pub nl_before: u64,
     pub line_start_before: u64,
-    /// Distance from the end of this batch to the next `\n` at/after it,
-    /// capped at 4091 (sentinel 4091 when no newline in the lookahead).
     pub next_nl_dist: u64,
     pub payload: std.bytes.Bytes,
+    pub out_buf: std.bytes.Bytes,
+    pub err_buf: std.bytes.Bytes,
+    pub segments: Vec<FileSegment>,
+    pub is_final: bool,
+    pub flush_out: bool,
 }
 
-/// One ordered worker result (or framer fallback / worker-done sentinel).
+/// One ordered worker result (or framer fallback/done/IO-error sentinel).
 pub struct WorkResult {
     pub kind: u8,
     pub seq: u64,
@@ -395,10 +408,21 @@ pub struct WorkResult {
     pub ret: i32,
     pub set_last: bool,
     pub last_result: i32,
-    /// Parse error or halt: stop the stream after this result.
+    /// Parse error, halt, or I/O error: stop the stream after this result.
     pub fatal: bool,
-    pub out: std.bytes.Bytes,
-    pub err: std.bytes.Bytes,
+    pub replay_eof: bool,
+    pub replay_err: Option<str>,
+    pub flush_out: bool,
+    pub token: BufferToken,
+}
+
+priv fn empty_token() -> BufferToken {
+    BufferToken {
+        payload: std.bytes.Bytes.new(),
+        out: std.bytes.Bytes.new(),
+        err: std.bytes.Bytes.new(),
+        segments: Vec.new<FileSegment>(),
+    }
 }
 
 priv fn empty_result(kind: u8) -> WorkResult {
@@ -410,6 +434,23 @@ priv fn empty_result(kind: u8) -> WorkResult {
         set_last: false,
         last_result: 0,
         fatal: false,
+        replay_eof: false,
+        replay_err: .None,
+        flush_out: false,
+        token: empty_token(),
+    }
+}
+
+priv fn payload_prealloc(target: u64) -> u64 {
+    target + LOOKAHEAD_BYTES * 2u64 + 8192u64
+}
+
+priv fn read_chunk_for(target: u64) -> u64 {
+    if target < READ_CHUNK_BYTES { target } else { READ_CHUNK_BYTES }
+}
+
+priv fn payload_cap_limit(target: u64) -> u64 {
+    let want = target * 4u64
         out: std.bytes.Bytes.new(),
         err: std.bytes.Bytes.new(),
     }
