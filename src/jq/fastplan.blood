@@ -3576,32 +3576,67 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> FastPlan {
     let coll = match_root_collector_stream(program, root, start, ret, mut b)
     match coll {
         .Some(kind) => return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args },
+        .None => {}
     }
-    let out = match parse_lambda_expr(p, lam, mut b) {
+    // Restore builder after collector stream probe if it added expressions.
+    b.exprs.truncate(elen)
+    b.optional.truncate(olen)
+    b.args.truncate(alen)
+
+    let opts = ScanOpts { allow_each: true, x_var: .None }
+    let out = match scan_range(program, root, mut b, start, ret, opts) {
         .Some(x) => x,
-        .None => return .None,
+        .None => return FastPlan.none(),
     }
-    if out.optional || out.each_seen {
-        return .None
+    if out.each_seen {
+        let sp = split_select(b, out.expr)
+        // Streaming evaluation can emit earlier values before a runtime
+        // RegexReplace fallback; keep those plans on the canonical VM.
+        let has_regex = false
+        let ei: u64 = 0
+        while ei < b.exprs.len() {
+            match b.exprs.get_cloned(ei) {
+                .Some(.RegexReplace { .. }) => {
+                    has_regex = true
+                }
+                _ => {}
+            }
+            ei += 1
+        }
+        if has_regex {
+            return FastPlan.none()
+        }
+        let kind = PlanKind.EachStream {
+            opt: out.each_opt,
+            has_select: sp.has,
+            pred: sp.pred,
+            body: sp.body,
+        }
+        return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args }
     }
-    if !is_scalar_key_expr(p, b, out.expr) {
-        return .None
-    }
-    .Some(PlanKind.KeyedArrayOp { kind, key_expr: out.expr })
+    let kind = PlanKind.Single { expr: out.expr }
+    FastPlan { kind, exprs: b.exprs, arg_exprs: b.args }
 }
 
-priv fn match_map_call_root(
-    p: bj.jq.bytecode.Program,
-    call: CallDecoded,
-    mut b: Build,
-) -> Option<PlanKind> {
-    if call.nargs != 1 {
-        return .None
-    }
-    match call.callee {
-        .Func(f) => {
-            if !validate_map_func(p, f) {
-                return .None
+// ---------------------------------------------------------------------------
+// Standalone evaluator
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum Out {
+    One(bj.value.Val),
+    Zero,
+    Err(bj.value.Val),
+    Fallback,
+}
+
+
+priv fn materialize_const(
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    slot: u64,
+) -> Option<bj.value.Val> {
             }
         }
         .Param { .. } => return .None,
