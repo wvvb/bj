@@ -1420,26 +1420,52 @@ priv fn scan_emit_number(data: [u8], start: u64) -> u64 {
     start + i
 }
 
-priv fn scan_literal_token(data: [u8], start: u64, end: u64, lit: [u8]) -> TokScan {
+/// Prefix-tolerant literal matcher used only when fewer than the full literal
+/// bytes are present in the slice.
+@cold
+@overflow(wrap)
+priv fn scan_literal_prefix(data: [u8], start: u64, lit: [u8]) -> u64 {
+    let end = data.len()
     let n = lit.len()
     let k: u64 = 0
     while k < n {
         if start + k >= end {
-            return TokScan { kind: .NeedMore, next: end }
+            return SCAN_NEEDMORE
         }
         if data[start + k] != lit[k] {
-            return TokScan { kind: .Bad, next: start + k }
+            return SCAN_BAD
         }
         k += 1
     }
     let i = start + n
     if i >= end {
-        return TokScan { kind: .NeedMore, next: i }
+        return SCAN_NEEDMORE
     }
     if !is_token_delim(data[i]) {
-        return TokScan { kind: .Bad, next: i }
+        return SCAN_BAD
     }
-    TokScan { kind: .Ok, next: i }
+    i
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan_true(data: [u8], start: u64) -> u64 {
+    let end = data.len()
+    if start + 4 > end {
+        return scan_literal_prefix(data, start, b"true")
+    }
+    let d = data[0..end]
+    if std.bytes.load_u32_le(d, start) != 0x65757274u32 {
+        return SCAN_BAD
+    }
+    let i = start + 4
+    if i >= end {
+        return SCAN_NEEDMORE
+    }
+    if !is_token_delim(d[i]) {
+        return SCAN_BAD
+    }
+    i
 }
 
 // ---------------------------------------------------------------------------
