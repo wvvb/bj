@@ -4270,44 +4270,49 @@ priv fn eval_map_collect(
     body: u32,
 ) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
     let container = s.input
-        .None => {}
-    }
-
-    let elen = b.exprs.len()
-    let olen = b.optional.len()
-    let alen = b.args.len()
-    let coll = match_root_collector_stream(program, root, start, ret, mut b)
-    match coll {
-        .Some(kind) => return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args },
-        .None => {}
-    }
-    // Restore builder after collector stream probe if it added expressions.
-    b.exprs.truncate(elen)
-    b.optional.truncate(olen)
-    b.args.truncate(alen)
-
-    let opts = ScanOpts { allow_each: true, x_var: .None }
-    let out = match scan_range(program, root, mut b, start, ret, opts) {
-        .Some(x) => x,
-        .None => return FastPlan.none(),
-    }
-    if out.each_seen {
-        let sp = split_select(b, out.expr)
-        let kind = PlanKind.EachStream {
-            opt: out.each_opt,
-            has_select: sp.has,
-            pred: sp.pred,
-            body: sp.body,
+    let ck = bj.value.kind(container)
+    let ob = bj.value.ArrayBuilder.new()
+    if ck != .Array && ck != .Object {
+        if opt {
+            return .One(bj.value.array_finish(mut heap, ob))
         }
-        return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args }
+        return .Err(cannot_iterate_val(mut heap, container))
     }
-    let kind = PlanKind.Single { expr: out.expr }
-    FastPlan { kind, exprs: b.exprs, arg_exprs: b.args }
-}
-
-// ---------------------------------------------------------------------------
-// Standalone evaluator
-// ---------------------------------------------------------------------------
+    let idx: u64 = 0
+    let looping = true
+    while looping {
+        let len = container_len(heap, container, ck)
+        if idx >= len {
+            looping = false
+        } else {
+            let elem = container_value(heap, container, ck, idx)
+            idx += 1
+            let bout = eval_expr(plan, mut s, mut heap, consts, body, elem)
+            match bout {
+                .Fallback => return .Fallback,
+                .Err(x) => return .Err(x),
+                .Zero => {}
+                .One(bv) => {
+                    if has_select {
+                        let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
+                        match pout {
+                            .Fallback => return .Fallback,
+                            .Err(x) => return .Err(x),
+                            .Zero => {}
+                            .One(pv) => {
+                                if bj.value.is_truthy(pv) {
+                                    bj.value.ArrayBuilder.push(mut ob, bv)
+                                }
+                            }
+                        }
+                    } else {
+                        bj.value.ArrayBuilder.push(mut ob, bv)
+                    }
+                }
+            }
+        }
+    }
+    .One(bj.value.array_finish(mut heap, ob))
 
 @derive(Copy)
 priv enum Out {
