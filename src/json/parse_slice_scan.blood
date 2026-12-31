@@ -1,0 +1,307 @@
+namespace bj.json
+
+/// Borrowed-slice version of the canonical plain scanner used by
+/// `parse_slice_step` after fast-state handoff. It never copies input into
+/// `p.input`; `p.head` starts at the handoff index in `data`.
+@overflow(wrap)
+@inline(never)
+priv fn next_plain_slice(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let len = data.len()
+    // Pending literal parsed straight from the input slice; accepted at the
+    // exact point the delimiter branch would flush `p.token`.
+    let lit_pending = false
+    let lit_val = bj.value.Val.Null
+    while true {
+        if p.head >= len {
+            if p.finished {
+                return eof_step(mut p, mut h)
+            }
+            return .NeedMore
+        }
+        if p.in_string {
+            if !p.escaped {
+                let stop = find_str_stop(data, p.head, len)
+                if stop > p.head {
+                    token_push_bytes(mut p, data[p.head..stop])
+                    advance_flat(mut p, stop - p.head)
+                    p.last_ch_was_ws = false
+                    continue
+                }
+            }
+            let ch = data[p.head]
+            p.last_ch_was_ws = false
+            advance_char(mut p, ch)
+            if ch == '"' && !p.escaped {
+                match found_string(mut p, mut h) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+                p.in_string = false
+                p.escaped = false
+                match check_done_plain(mut p) {
+                    .Some(v) => return .Value(v),
+                    .None => {}
+                }
+            } else {
+                token_push_byte(mut p, ch)
+                if ch == '\\' && !p.escaped {
+                    p.escaped = true
+                } else {
+                    p.escaped = false
+                }
+            }
+            continue
+        }
+        let ch = data[p.head]
+        if is_json_ws(ch) {
+            advance_char(mut p, ch)
+            p.last_ch_was_ws = true
+            if lit_pending {
+                match accept_value(mut p, lit_val, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+                lit_pending = false
+            } else if p.token.len() > 0 {
+                match check_literal(mut p, mut h, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+            }
+            let captured = false
+            let cap_val = bj.value.Val.Null
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            if captured {
+                return .Value(cap_val)
+            }
+            // After one whitespace byte the token is flushed and no value can
+            // become ready, so the rest of the whitespace run skips directly.
+            let start = p.head
+            let i = start
+            let saw_nl = false
+            while i < len {
+                let b = data[i]
+                if !is_json_ws(b) {
+                    break
+                }
+                if b == '\n' {
+                    saw_nl = true
+                }
+                i += 1
+            }
+            if i > start {
+                if !saw_nl {
+                    p.column += i - start
+                } else {
+                    let j = start
+                    while j < i {
+                        if data[j] == '\n' {
+                            p.line += 1
+                            p.column = 0
+                        } else {
+                            p.column += 1
+                        }
+                        j += 1
+                    }
+                }
+                p.head = i
+                p.offset += i - start
+            }
+            continue
+        }
+        if ch == '"' {
+            advance_char(mut p, ch)
+            p.last_ch_was_ws = false
+            if lit_pending {
+                match accept_value(mut p, lit_val, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+                lit_pending = false
+            } else if p.token.len() > 0 {
+                match check_literal(mut p, mut h, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+            }
+            let captured = false
+            let cap_val = bj.value.Val.Null
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            p.in_string = true
+            p.escaped = false
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            if captured {
+                return .Value(cap_val)
+            }
+            let content_start = p.head
+            let scan = scan_str_stop(data, content_start, len)
+            let hit = scan.stop
+            if hit < len {
+                let stop_ch = data[hit]
+                if stop_ch == '"' {
+                    // Contiguous close-quote with no escapes/controls: the
+                    // scan also proved ASCII, so skip UTF-8 validation.
+                    let sv = if !scan.non_ascii {
+                        bj.value.string_from_valid_utf8(mut h, data[content_start..hit])
+                    } else {
+                        bj.value.string_from_bytes(mut h, data[content_start..hit])
+                    }
+                    advance_flat(mut p, hit - content_start + 1)
+                    p.in_string = false
+                    p.escaped = false
+                    if p.have_next {
+                        return finish_scan_error(
+                            mut p,
+                            mut h,
+                            move parse_error(p, "Expected separator between values", false),
+                            false,
+                        )
+                    }
+                    p.have_next = true
+                    p.next_val = sv
+                    match check_done_plain(mut p) {
+                        .Some(v) => return .Value(v),
+                        .None => {}
+                    }
+                    continue
+                }
+                // Escape or control byte: hand the preserved prefix to the
+                // byte-wise string path so escape/control diagnostics match.
+                token_push_bytes(mut p, data[content_start..hit + 1])
+                advance_flat(mut p, hit - content_start)
+                advance_char(mut p, stop_ch)
+                p.in_string = true
+                if stop_ch == '\\' {
+                    p.escaped = true
+                } else {
+                    p.escaped = false
+                }
+                continue
+            }
+            // String continues past this buffer: keep its bytes in token and
+            // let the input buffer be compacted before the next feed.
+            token_push_bytes(mut p, data[content_start..len])
+            advance_flat(mut p, len - content_start)
+            p.in_string = true
+            p.escaped = false
+            continue
+        }
+        if is_json_struct(ch) {
+            advance_char(mut p, ch)
+            p.last_ch_was_ws = false
+            if lit_pending {
+                match accept_value(mut p, lit_val, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+                lit_pending = false
+            } else if p.token.len() > 0 {
+                match check_literal(mut p, mut h, false) {
+                    .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                    .None => {}
+                }
+            }
+            let captured = false
+            let cap_val = bj.value.Val.Null
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            match parse_token(mut p, mut h, ch) {
+                .Some(e) => return finish_scan_error(mut p, mut h, move e, false),
+                .None => {}
+            }
+            match check_done_plain(mut p) {
+                .Some(v) => {
+                    cap_val = v
+                    captured = true
+                }
+                .None => {}
+            }
+            if captured {
+                return .Value(cap_val)
+            }
+            continue
+        }
+        // Literal run (number/literal token bytes) up to the next delimiter.
+        let start = p.head
+        let i = start
+        let scanning = true
+        while i < len && scanning {
+            let b = data[i]
+            if is_json_ws(b) || b == '"' || is_json_struct(b) {
+                scanning = false
+            } else {
+                i += 1
+            }
+        }
+        if i < len && p.token.len() == 0 {
+            // Literal ends at a delimiter in this slice and there is no
+            // chunk-spanning token: short tokens try the inline fast parser;
+            // long/exotic/error tokens go straight to the canonical path so
+            // diagnostics and FFI literal handling keep exact positions.
+            let fast_done = false
+            if i - start <= 18u64 {
+                let ft = fast_parse_literal(mut h, data, start, i)
+                if ft.end != 0 {
+                    lit_pending = true
+                    lit_val = ft.val
+                    fast_done = true
+                }
+            }
+            if !fast_done {
+                match literal_parse(mut h, data[start..i]) {
+                    .Value(v) => {
+                        lit_pending = true
+                        lit_val = v
+                    }
+                    .Empty => {}
+                    .Err(_) => {
+                        token_push_bytes(mut p, data[start..i])
+                    }
+                }
+            }
+        } else {
+            token_push_bytes(mut p, data[start..i])
+        }
+        let n = i - start
+        p.head = i
+        p.offset += n
+        p.column += n
+        p.last_ch_was_ws = false
+    }
+    .Eof
+}
+

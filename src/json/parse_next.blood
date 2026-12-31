@@ -159,29 +159,18 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 p.finished, active,
             )
             if fr.kind == 1 {
-                p.fast_active = false
-                p.fast_depth = 0
-                p.fast_key_entries = 0
-                p.fast_need_key = false
-                p.fast_pending = false
-                p.fast_pending_val = bj.value.Val.Null
-                p.fast_stack.clear()
+                reset_fast_state(mut p)
                 let consumed = fr.end - start
                 p.head = fr.end
                 p.offset = p.offset + consumed
                 p.line = fr.line
                 p.column = p.offset - fr.line_start
                 p.last_ch_was_ws = false
+                release_idle_scratch(mut p)
                 return .Value(fr.val)
             }
             if fr.kind == 2 {
-                p.fast_active = false
-                p.fast_depth = 0
-                p.fast_key_entries = 0
-                p.fast_need_key = false
-                p.fast_pending = false
-                p.fast_pending_val = bj.value.Val.Null
-                p.fast_stack.clear()
+                reset_fast_state(mut p)
                 let consumed = fr.end - start
                 p.head = fr.end
                 p.offset = p.offset + consumed
@@ -189,12 +178,19 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 p.column = p.offset - fr.line_start
                 p.last_ch_was_ws = true
                 compact_buf(mut p)
+                release_idle_scratch(mut p)
                 return .NeedMore
             }
-            if fr.kind == 0 {
-                // Hand the partially built value/staging state to the
+            if fr.kind == 0 || fr.kind == 5 {
+                // Hand staging/frames (and optional in-string prefix) to the
                 // canonical slow parser at the anomaly position.
                 fast_state_to_slow(mut p, fr)
+                p.in_string = fr.kind == 5
+                p.escaped = false
+                if fr.kind == 0 {
+                    p.token.clear()
+                }
+                p.last_ch_was_ws = false
                 let keep = fr.end
                 if p.retain_input {
                     p.head = keep
@@ -208,8 +204,11 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 p.offset = abs_end
                 p.line = fr.line
                 p.column = abs_end - fr.line_start
-                p.last_ch_was_ws = false
-                return next_plain(mut p, mut h)
+                let out = next_plain(mut p, mut h)
+                if out is .Value(_) {
+                    release_idle_scratch(mut p)
+                }
+                return out
             }
             // kinds 3 (rewind to incomplete token start) and 4 (pause at end)
             if fr.kind == 3 {
@@ -241,10 +240,15 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
             p.fast_need_key = fr.need_key
             p.fast_pending = fr.pending
             p.fast_pending_val = fr.val
+            release_idle_scratch(mut p)
             return .NeedMore
         }
         p.fast_active = false
-        return next_plain(mut p, mut h)
+        let out = next_plain(mut p, mut h)
+        if out is .Value(_) {
+            release_idle_scratch(mut p)
+        }
+        return out
     }
     let scanning = true
     while scanning {
@@ -319,7 +323,7 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 }
             }
             if cls == CharClass.Literal {
-                p.token.push_byte(ch)
+                token_push_byte(mut p, ch)
             } else if cls == CharClass.Quote {
                 p.in_string = true
                 p.escaped = false
@@ -361,7 +365,7 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                     .None => {}
                 }
             } else {
-                p.token.push_byte(ch)
+                token_push_byte(mut p, ch)
                 if ch == '\\' && !p.escaped {
                     p.escaped = true
                 } else {
@@ -374,7 +378,7 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                     let data = p.input.view_of()
                     let stop = find_str_stop(data, p.head, data.len())
                     if stop > p.head {
-                        p.token.push_bytes(data[p.head..stop])
+                        token_push_bytes(mut p, data[p.head..stop])
                         let n = stop - p.head
                         p.head = stop
                         p.offset += n

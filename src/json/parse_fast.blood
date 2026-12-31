@@ -32,6 +32,48 @@ priv fn fast_parse_plain(
     let pending = if resume { p.fast_pending } else { false }
     let val = if resume && p.fast_pending { p.fast_pending_val } else { bj.value.Val.Null }
     while true {
+        if p.fast_in_str {
+            let r = fast_resume_string(
+                mut p, mut h, data, pos, len, line, line_start, depth, eof, abs_delta,
+            )
+            pos = r.pos
+            line = r.line
+            line_start = r.line_start
+            if r.kind == 0 {
+                return fast_rewind(pos, line, line_start, depth, r.need_key)
+            }
+            if r.kind == 2 {
+                return fast_str_handoff(pos, line, line_start, depth, r.need_key)
+            }
+            if r.kind == 4 {
+                return fast_anomaly(pos, line, line_start, depth, r.need_key, r.pending, r.val)
+            }
+            if r.kind == 1 {
+                if depth == 0 {
+                    return fast_value(r.val, pos, line, line_start)
+                }
+                val = r.val
+                pending = true
+                need_key = false
+                continue
+            }
+            need_key = false
+        }
+        if p.fast_need_colon {
+            let r = fast_resume_colon(
+                mut p, data, pos, line, line_start, depth, len, eof, abs_delta,
+            )
+            pos = r.pos
+            line = r.line
+            line_start = r.line_start
+            if r.kind == 0 {
+                return fast_rewind(pos, line, line_start, depth, true)
+            }
+            if r.kind == 4 {
+                return fast_anomaly(pos, line, line_start, depth, true, true, r.val)
+            }
+            need_key = false
+        }
         if !pending {
             if need_key {
                 if pos < len {
@@ -70,46 +112,37 @@ priv fn fast_parse_plain(
                 if ch != '"' {
                     return fast_anomaly(pos, line, line_start, depth, true, false, bj.value.Val.Null)
                 }
-                let key_start = pos
-                let key_line = line
-                let key_line_start = line_start
                 let fs = fast_parse_string(mut h, data, pos, len)
                 if fs.next == FAST_INCOMPLETE_NEXT {
                     if eof {
-                        return fast_anomaly(key_start, key_line, key_line_start, depth, true, false, bj.value.Val.Null)
+                        p.token.clear()
+                        return fast_str_handoff(len, line, line_start, depth, true)
                     }
-                    return fast_rewind(key_start, key_line, key_line_start, depth, true)
+                    fast_str_begin(
+                        mut p, mut h, data, pos + 1u64, len, true, fs.non_ascii,
+                    )
+                    return fast_rewind(len, line, line_start, depth, true)
                 }
                 if fs.next == 0 {
-                    return fast_anomaly(key_start, key_line, key_line_start, depth, true, false, bj.value.Val.Null)
+                    fast_str_stage_prefix(mut p, data, pos + 1u64, fs.hit)
+                    return fast_str_handoff(fs.hit, line, line_start, depth, true)
                 }
                 let kidx = match fs.val {
                     .Str(x) => x,
                     _ => 0,
                 }
-                pos = fs.next
-                let colon_ok = false
-                if pos < len && data[pos] == ':' {
-                    colon_ok = true
-                } else if pos < len && is_json_ws(data[pos]) {
-                    let ws = fast_skip_ws(data, FastWs { pos, line, line_start }, len, abs_delta)
-                    pos = ws.pos
-                    line = ws.line
-                    line_start = ws.line_start
-                    if pos < len && data[pos] == ':' {
-                        colon_ok = true
-                    } else if pos >= len && !eof {
-                        return fast_rewind(key_start, key_line, key_line_start, depth, true)
-                    }
-                } else if pos >= len && !eof {
-                    return fast_rewind(key_start, key_line, key_line_start, depth, true)
+                let r = fast_after_key(
+                    mut p, data, fs.next, kidx, line, line_start, depth, len, eof, abs_delta,
+                )
+                pos = r.pos
+                line = r.line
+                line_start = r.line_start
+                if r.kind == 0 {
+                    return fast_rewind(pos, line, line_start, depth, true)
                 }
-                if !colon_ok {
-                    return fast_anomaly(key_start, key_line, key_line_start, depth, true, false, bj.value.Val.Null)
+                if r.kind == 4 {
+                    return fast_anomaly(pos, line, line_start, depth, true, true, r.val)
                 }
-                pos += 1
-                p.fast_stack[fi].key_idx = kidx
-                p.fast_key_entries += 1
                 need_key = false
             }
             // Parse a value (after any object key/colon above).
@@ -172,16 +205,20 @@ priv fn fast_parse_plain(
                 continue
             }
             if ch == '"' {
-                let token_start = pos
                 let fs = fast_parse_string(mut h, data, pos, len)
                 if fs.next == FAST_INCOMPLETE_NEXT {
                     if eof {
-                        return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                        p.token.clear()
+                        return fast_str_handoff(len, line, line_start, depth, false)
                     }
-                    return fast_rewind(token_start, line, line_start, depth, false)
+                    fast_str_begin(
+                        mut p, mut h, data, pos + 1u64, len, false, fs.non_ascii,
+                    )
+                    return fast_rewind(len, line, line_start, depth, false)
                 }
                 if fs.next == 0 {
-                    return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                    fast_str_stage_prefix(mut p, data, pos + 1u64, fs.hit)
+                    return fast_str_handoff(fs.hit, line, line_start, depth, false)
                 }
                 pos = fs.next
                 if depth == 0 {

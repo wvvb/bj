@@ -8,7 +8,7 @@ priv fn fast_state_clean(p: Parser) -> bool {
         p.obj_starts.len() == 0 && p.obj_builders.len() == 0 &&
         p.path.len() == 0 && p.out_kind == 0 && !p.waiting_rs &&
         !p.fast_active && p.fast_stack.len() == 0 && p.fast_depth == 0 &&
-        p.fast_key_entries == 0
+        p.fast_key_entries == 0 && !p.fast_in_str && !p.fast_need_colon
 }
 
 @inline
@@ -69,7 +69,7 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
             if !p.escaped {
                 let stop = find_str_stop(data, p.head, len)
                 if stop > p.head {
-                    p.token.push_bytes(data[p.head..stop])
+                    token_push_bytes(mut p, data[p.head..stop])
                     advance_flat(mut p, stop - p.head)
                     p.last_ch_was_ws = false
                     continue
@@ -90,7 +90,7 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                     .None => {}
                 }
             } else {
-                p.token.push_byte(ch)
+                token_push_byte(mut p, ch)
                 if ch == '\\' && !p.escaped {
                     p.escaped = true
                 } else {
@@ -239,7 +239,7 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 }
                 // Escape or control byte: hand the preserved prefix to the
                 // byte-wise string path so escape/control diagnostics match.
-                p.token.push_bytes(data[content_start..hit + 1])
+                token_push_bytes(mut p, data[content_start..hit + 1])
                 advance_flat(mut p, hit - content_start)
                 advance_char(mut p, stop_ch)
                 p.in_string = true
@@ -252,7 +252,7 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
             }
             // String continues past this buffer: keep its bytes in token and
             // let the input buffer be compacted before the next feed.
-            p.token.push_bytes(data[content_start..len])
+            token_push_bytes(mut p, data[content_start..len])
             advance_flat(mut p, len - content_start)
             p.in_string = true
             p.escaped = false
@@ -332,12 +332,12 @@ priv fn next_plain(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                     }
                     .Empty => {}
                     .Err(_) => {
-                        p.token.push_bytes(data[start..i])
+                        token_push_bytes(mut p, data[start..i])
                     }
                 }
             }
         } else {
-            p.token.push_bytes(data[start..i])
+            token_push_bytes(mut p, data[start..i])
         }
         let n = i - start
         p.head = i
@@ -382,15 +382,5 @@ priv fn fast_state_to_slow(mut p: Parser, fr: FastResult) {
     }
     p.have_next = fr.pending
     p.next_val = if fr.pending { fr.val } else { bj.value.Val.Null }
-    p.in_string = false
-    p.escaped = false
-    p.token.clear()
-    p.last_ch_was_ws = false
-    p.fast_active = false
-    p.fast_depth = 0
-    p.fast_key_entries = 0
-    p.fast_need_key = false
-    p.fast_pending = false
-    p.fast_pending_val = bj.value.Val.Null
-    p.fast_stack.clear()
+    reset_fast_state(mut p)
 }

@@ -1,0 +1,322 @@
+namespace bj.json
+
+// Resumable fast-string accumulation and key/colon handoff state.
+
+@derive(Copy)
+priv struct FastResume {
+    kind: u8, // 0 suspend, 1 value closed, 2 in-string slow handoff,
+              // 3 colon consumed, 4 anomaly slow handoff
+    val: bj.value.Val,
+    pos: u64,
+    line: u64,
+    line_start: u64,
+    need_key: bool,
+    pending: bool,
+}
+
+@derive(Copy)
+priv struct FastStrCont {
+    kind: u8, // 0 suspend, 1 closed, 2 slow handoff (escape/control or EOF)
+    val: bj.value.Val,
+    next: u64,
+}
+
+priv const TOKEN_SLACK_MIN: u64 = 64u64 * 1024u64
+priv const TOKEN_SLACK_MAX: u64 = 4u64 * 1024u64 * 1024u64
+
+// Avoid the exact-fit + tiny-append capacity cliff on large token buffers.
+@cold
+@overflow(wrap)
+priv fn token_make_room(mut p: Parser, extra: u64) {
+    let len = p.token.len()
+    let cap = p.token.cap()
+    let need = len + extra
+    let doubled = cap * 2u64
+    if cap > len && need <= doubled {
+        return
+    }
+    let slack = need / 16u64
+    if slack < TOKEN_SLACK_MIN {
+        slack = TOKEN_SLACK_MIN
+    } else if slack > TOKEN_SLACK_MAX {
+        slack = TOKEN_SLACK_MAX
+    }
+    let target = need + slack
+    if len == 0 {
+        p.token.reserve(target)
+        return
+    }
+    if cap == len && cap > TOKEN_SLACK_MIN && extra <= cap / 2048u64 {
+        let want = target + 1u64
+        let bigger = std.bytes.Bytes.with_capacity(want)
+        bigger.push_bytes(p.token.view_of())
+        p.token = bigger
+        return
+    }
+    if cap == len && need <= doubled {
+        return
+    }
+    let bigger = std.bytes.Bytes.with_capacity(target)
+    bigger.push_bytes(p.token.view_of())
+    p.token = bigger
+}
+
+@inline
+@overflow(wrap)
+priv fn token_push_byte(mut p: Parser, b: u8) {
+    if p.token.len() == p.token.cap() && p.token.len() > 65536u64 {
+        token_make_room(mut p, 1u64)
+    }
+    p.token.push_byte(b)
+}
+
+@inline
+@overflow(wrap)
+priv fn token_push_bytes(mut p: Parser, bytes: [u8]) {
+    let len = p.token.len()
+    if bytes.len() > p.token.cap() - len && len + bytes.len() > 65536u64 {
+        token_make_room(mut p, bytes.len())
+    }
+    p.token.push_bytes(bytes)
+}
+
+/// Starts accumulating an unfinished string's content directly in the heap
+/// string arena (no input-buffer retention or rescanning).
+priv fn fast_str_begin(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    content_start: u64,
+    len: u64,
+    is_key: bool,
+    non_ascii: bool,
+) {
+    let off = bj.value.string_raw_start(h)
+    if content_start < len {
+        bj.value.string_raw_append(mut h, data[content_start..len])
+    }
+    p.fast_in_str = true
+    p.fast_str_is_key = is_key
+    p.fast_str_off = off
+    p.fast_str_non_ascii = non_ascii
+    p.fast_need_colon = false
+    p.fast_colon_key = 0
+}
+
+/// Hands a completed raw string prefix (up to an escape/control stop) to the
+/// slow in-string scanner without rescanning the prefix.
+priv fn fast_str_stage_prefix(
+    mut p: Parser,
+    data: [u8],
+    content_start: u64,
+    hit: u64,
+) {
+    p.token.clear()
+    if hit > content_start {
+        token_push_bytes(mut p, data[content_start..hit])
+    }
+    p.fast_in_str = false
+    p.fast_str_is_key = false
+    p.fast_str_off = 0
+    p.fast_str_non_ascii = false
+}
+
+priv fn fast_str_continue(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos: u64,
+    len: u64,
+    eof: bool,
+) -> FastStrCont {
+    let off = p.fast_str_off
+    let non_ascii = p.fast_str_non_ascii
+    let scan = scan_str_stop(data, pos, len)
+    if scan.non_ascii {
+        non_ascii = true
+    }
+    let hit = scan.stop
+    if hit > pos {
+        bj.value.string_raw_append(mut h, data[pos..hit])
+    }
+    if hit >= len {
+        if eof {
+            bj.value.string_raw_truncate(mut h, off)
+            p.token.clear()
+            p.fast_in_str = false
+            p.fast_str_is_key = false
+            p.fast_str_off = 0
+            p.fast_str_non_ascii = false
+            return FastStrCont { kind: 2, val: bj.value.Val.Null, next: len }
+        }
+        p.fast_str_non_ascii = non_ascii
+        return FastStrCont { kind: 0, val: bj.value.Val.Null, next: len }
+    }
+    if data[hit] == '"' {
+        let sv = bj.value.string_raw_finish(mut h, off, !non_ascii)
+        p.fast_in_str = false
+        p.fast_str_is_key = false
+        p.fast_str_off = 0
+        p.fast_str_non_ascii = false
+        return FastStrCont { kind: 1, val: sv, next: hit + 1u64 }
+    }
+    // Backslash or control byte: give the raw prefix to the slow parser at
+    // the exact stop position so escape/control diagnostics stay identical.
+    let raw = bj.value.string_raw_view(h, off)
+    p.token.clear()
+    token_push_bytes(mut p, raw)
+    bj.value.string_raw_truncate(mut h, off)
+    p.fast_in_str = false
+    p.fast_str_is_key = false
+    p.fast_str_off = 0
+    p.fast_str_non_ascii = false
+    FastStrCont { kind: 2, val: bj.value.Val.Null, next: hit }
+}
+
+@overflow(wrap)
+priv fn fast_after_key(
+    mut p: Parser,
+    data: [u8],
+    pos: u64,
+    kidx: u64,
+    line: u64,
+    line_start: u64,
+    depth: u64,
+    len: u64,
+    eof: bool,
+    abs_delta: u64,
+) -> FastResume {
+    let cpos = pos
+    let cl = line
+    let cls = line_start
+    if cpos < len && data[cpos] != ':' && is_json_ws(data[cpos]) {
+        let ws = fast_skip_ws(
+            data, FastWs { pos: cpos, line: cl, line_start: cls }, len, abs_delta,
+        )
+        cpos = ws.pos
+        cl = ws.line
+        cls = ws.line_start
+    }
+    if cpos >= len {
+        if eof {
+            return FastResume {
+                kind: 4, val: bj.value.Val.Str(kidx), pos: cpos, line: cl,
+                line_start: cls, need_key: true, pending: true,
+            }
+        }
+        p.fast_need_colon = true
+        p.fast_colon_key = kidx
+        return FastResume {
+            kind: 0, val: bj.value.Val.Null, pos: cpos, line: cl,
+            line_start: cls, need_key: true, pending: false,
+        }
+    }
+    if data[cpos] != ':' {
+        return FastResume {
+            kind: 4, val: bj.value.Val.Str(kidx), pos: cpos, line: cl,
+            line_start: cls, need_key: true, pending: true,
+        }
+    }
+    cpos += 1u64
+    p.fast_stack[depth - 1u64].key_idx = kidx
+    p.fast_key_entries += 1u64
+    p.fast_need_colon = false
+    p.fast_colon_key = 0
+    FastResume {
+        kind: 3, val: bj.value.Val.Null, pos: cpos, line: cl,
+        line_start: cls, need_key: false, pending: false,
+    }
+}
+
+priv fn fast_resume_colon(
+    mut p: Parser,
+    data: [u8],
+    pos: u64,
+    line: u64,
+    line_start: u64,
+    depth: u64,
+    len: u64,
+    eof: bool,
+    abs_delta: u64,
+) -> FastResume {
+    let cpos = pos
+    let cl = line
+    let cls = line_start
+    if cpos < len && data[cpos] != ':' && is_json_ws(data[cpos]) {
+        let ws = fast_skip_ws(
+            data, FastWs { pos: cpos, line: cl, line_start: cls }, len, abs_delta,
+        )
+        cpos = ws.pos
+        cl = ws.line
+        cls = ws.line_start
+    }
+    if cpos >= len {
+        if eof {
+            return FastResume {
+                kind: 4, val: bj.value.Val.Str(p.fast_colon_key), pos: cpos,
+                line: cl, line_start: cls, need_key: true, pending: true,
+            }
+        }
+        return FastResume {
+            kind: 0, val: bj.value.Val.Null, pos: cpos, line: cl,
+            line_start: cls, need_key: true, pending: false,
+        }
+    }
+    if data[cpos] != ':' {
+        return FastResume {
+            kind: 4, val: bj.value.Val.Str(p.fast_colon_key), pos: cpos,
+            line: cl, line_start: cls, need_key: true, pending: true,
+        }
+    }
+    let kidx = p.fast_colon_key
+    cpos += 1u64
+    p.fast_stack[depth - 1u64].key_idx = kidx
+    p.fast_key_entries += 1u64
+    p.fast_need_colon = false
+    p.fast_colon_key = 0
+    FastResume {
+        kind: 3, val: bj.value.Val.Null, pos: cpos, line: cl,
+        line_start: cls, need_key: false, pending: false,
+    }
+}
+
+priv fn fast_resume_string(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos: u64,
+    len: u64,
+    line: u64,
+    line_start: u64,
+    depth: u64,
+    eof: bool,
+    abs_delta: u64,
+) -> FastResume {
+    let is_key = p.fast_str_is_key
+    let c = fast_str_continue(mut p, mut h, data, pos, len, eof)
+    if c.kind == 0 {
+        return FastResume {
+            kind: 0, val: bj.value.Val.Null, pos: c.next, line: line,
+            line_start: line_start, need_key: is_key, pending: false,
+        }
+    }
+    if c.kind == 2 {
+        return FastResume {
+            kind: 2, val: bj.value.Val.Null, pos: c.next, line: line,
+            line_start: line_start, need_key: is_key, pending: false,
+        }
+    }
+    if is_key {
+        let kidx = match c.val {
+            .Str(x) => x,
+            _ => 0u64,
+        }
+        return fast_after_key(
+            mut p, data, c.next, kidx, line, line_start, depth, len, eof, abs_delta,
+        )
+    }
+    FastResume {
+        kind: 1, val: c.val, pos: c.next, line: line,
+        line_start: line_start, need_key: false, pending: false,
+    }
+}

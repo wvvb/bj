@@ -100,6 +100,12 @@ pub struct Parser {
     fast_need_key: bool,
     fast_pending: bool,
     fast_pending_val: bj.value.Val,
+    fast_in_str: bool,
+    fast_str_is_key: bool,
+    fast_str_off: u64,
+    fast_str_non_ascii: bool,
+    fast_need_colon: bool,
+    fast_colon_key: u64,
     /// Number of object frames currently holding a pending `key:` entry;
     /// jq's parse stack counts these in addition to container frames.
     key_entries: u64,
@@ -156,6 +162,12 @@ pub fn Parser.new_with_flags(flags: u64) -> Parser {
         fast_need_key: false,
         fast_pending: false,
         fast_pending_val: bj.value.Val.Null,
+        fast_in_str: false,
+        fast_str_is_key: false,
+        fast_str_off: 0,
+        fast_str_non_ascii: false,
+        fast_need_colon: false,
+        fast_colon_key: 0,
         key_entries: 0,
         have_next: false,
         next_val: bj.value.Val.Null,
@@ -249,13 +261,7 @@ pub fn Parser.reset_with_owned_input(
     p.out_kind = 0
     p.out_path.clear()
     p.out_val = bj.value.Val.Null
-    p.fast_active = false
-    p.fast_depth = 0
-    p.fast_key_entries = 0
-    p.fast_need_key = false
-    p.fast_pending = false
-    p.fast_pending_val = bj.value.Val.Null
-    p.fast_stack.clear()
+    reset_fast_state(mut p)
 }
 
 /// Moves the parser's input buffer out (for buffer recycling). Callers must
@@ -397,13 +403,7 @@ priv fn reset_runtime(mut p: Parser) {
     p.out_path.clear()
     p.out_val = bj.value.Val.Null
     p.waiting_rs = false
-    p.fast_active = false
-    p.fast_depth = 0
-    p.fast_key_entries = 0
-    p.fast_need_key = false
-    p.fast_pending = false
-    p.fast_pending_val = bj.value.Val.Null
-    p.fast_stack.clear()
+    reset_fast_state(mut p)
 }
 
 /// Mirrors `parse_check_done`/`stream_check_done`: removes one completed value
