@@ -70,3 +70,76 @@ priv fn pjt_eval_all(
                 running = false
             }
             .Error(e) => {
+                out.push("|E:")
+                out.push(bj.jq.ops.dump_compact(heap, e))
+                running = false
+            }
+            .Fallback => {
+                out.push("|FB")
+                running = false
+            }
+        }
+    }
+    out
+}
+
+priv fn pjt_parse_ok(mut heap: bj.value.Heap, doc: [u8]) -> Option<bj.value.Val> needs { bj.ffi.decnumber.DecNumber } {
+    let p = bj.json.Parser.new()
+    p.feed(doc)
+    p.finish()
+    match p.next(mut heap) {
+        .Value(v) => {
+            match p.next(mut heap) {
+                .Eof => .Some(v),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Parses a document that must be exactly one top-level JSON value (possibly
+/// with surrounding whitespace) and returns its compact JSON dump / error.
+priv fn pjt_parse_tag(doc: [u8]) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let h = bj.value.Heap.new()
+    let p = bj.json.Parser.new()
+    p.feed(doc)
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => {
+            let d = bj.jq.ops.dump_compact(h, v)
+            match p.next(mut h) {
+                .Eof => "V:${d}",
+                .Value(_) => "MULTI:${d}",
+                .NeedMore => "NEEDMORE:${d}",
+                .Error(e) => "TRAILERR:${e.jq_message()}",
+            }
+        }
+        .NeedMore => "NEEDMORE",
+        .Error(e) => "ERR:${e.jq_message()}",
+        .Eof => "EOF",
+    }
+}
+
+priv fn pjt_expected_emit(mut heap: bj.value.Heap, v: bj.value.Val, opts: EmitOptions) -> std.bytes.Bytes needs { bj.ffi.decnumber.DecNumber } {
+    let out = std.bytes.Bytes.new()
+    let is_str = bj.value.kind(v) == .String
+    if is_str && opts.effective_raw() && !opts.ascii_only {
+        let s = bj.value.string_bytes(heap, v) ?? b""
+        out.push_bytes(s)
+        return out
+    }
+    let po = bj.json.PrintOptions {
+        pretty: false,
+        indent: 2,
+        tab: false,
+        sort_keys: false,
+        ascii_only: opts.ascii_only,
+    }
+    match (try bj.json.dump(heap, v, po, mut out)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    out
+}
+
