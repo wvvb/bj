@@ -1,0 +1,37 @@
+/// Plain-Blood libbj core: compile, one-shot evaluation, incremental sessions.
+///
+/// Public API (namespace `bj.libbj`):
+/// * `compile_program(filter, filename, config_json) -> CompileOutcome`:
+///   UTF-8-lossy filter + NUL rejection, optional JSON compile config
+///   (`args`, `positional`, `library_paths`, `jq_origin`, `prog_origin`),
+///   `bj.jq.linker.load_program` and `bj.jq.compile.jq_compile_linked` with
+///   the same `$ARGS` / `$JQ_BUILD_CONFIGURATION` injection as the CLI.
+///   Compile errors are returned as `STATUS_COMPILE` with the exact CLI
+///   stderr text; invalid filters/configs return `STATUS_INVALID_ARGUMENT`.
+/// * `free_program(program)` / `eval_program(program, input, opts)`.
+/// * Incremental sessions: `session_new`, `session_feed`, `session_pull_out`,
+///   `session_pull_err`, `session_info`, `session_status`, `session_exit_code`,
+///   `session_done`, `session_free`.
+///
+/// Handles and concurrency:
+/// * Program handles are `std.hot` shared boxes holding
+///   `std.sync.Shared<ProgramState>`. Every operation claims the box, takes a
+///   `Shared.share()` clone, puts the original back, and runs under
+///   `Shared.with(clone)`, so concurrent evaluations and a concurrent
+///   `free_program` are safe without copying compiled bytecode.
+/// * Session handles are `std.hot` shared boxes holding `Session`. Session
+///   calls are single-call serialized (mutating calls borrow the box with
+///   `try_with_box_mut`, so simultaneous calls or a simultaneous free see no
+///   slot and report `STATUS_INVALID_HANDLE`). Sessions keep the program
+///   handle, not a `Shared` clone: each processing call acquires a program
+///   clone, and a freed program makes later session calls return
+///   `STATUS_INVALID_HANDLE` without trapping.
+///
+/// Evaluation semantics:
+/// * One-shot and sessions share the worker-safe VM path
+///   (`VmState.new_for_worker`, `pin_constants`, `VmState.start`,
+///   `exec_next`), needing only DecNumber/Onig/Time during execution and
+///   Env for the one-time process-env snapshot and `JQ_COLORS`.
+/// * `IoState` uses `has_input = false` (library has no CLI input cursor):
+///   the v1 limitations are that jq's `input` builtin raises `"break"` and
+///   `inputs` therefore yields empty, and `modulemeta` (which needs Fs) hits
