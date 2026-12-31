@@ -125,3 +125,28 @@ impl CompileOptions {
             write_json_string(&mut out, origin);
         }
         if let Some(origin) = &self.prog_origin {
+            if out.len() > 1 {
+                out.push(',');
+            }
+            out.push_str("\"prog_origin\":");
+            write_json_string(&mut out, origin);
+        }
+        out.push('}');
+        out
+    }
+
+    fn set_arg(&mut self, name: String, value: String) {
+        if let Some(slot) = self.args.iter_mut().find(|(existing, _)| *existing == name) {
+            slot.1 = value;
+        } else {
+            self.args.push((name, value));
+        }
+    }
+}
+
+fn encode_json_string(value: &str) -> String {
+    let mut out = String::new();
+    write_json_string(&mut out, value);
+    out
+}
+
