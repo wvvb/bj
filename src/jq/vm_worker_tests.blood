@@ -645,3 +645,22 @@ test "vm faststart pinned reuse toggles fallbacks and side effects" {
             assert VmState.fast_plan_active(sts)
             assert vwt_drain_current(cps, mut sts, mut hs, mut ios) == docs[di]
             assert !VmState.fast_plan_active(sts)
+            bj.value.Heap.reset_to(mut hs, ms)
+            di += 1
+        }
+        VmState.clear_regex_cache(mut sts)
+
+        // Trace toggles use canonical state lazily and resume fast afterwards.
+        let ct = vwt_compile(".a + 1")
+        assert ct.is_ok()
+        let cpt = CompiledProgram.new(move ct.program)
+        let stt = VmState.new_for_worker()
+        let ht = bj.value.Heap.new()
+        let mt = VmState.pin_constants(mut stt, cpt, mut ht)
+        let iot = bj.jq.native.IoState.none()
+        VmState.set_debug_trace(mut stt, cpt, true)
+        let it1 = vwt_parse(mut ht, "{\"a\":2}")
+        VmState.start(mut stt, cpt, it1)
+        assert !VmState.fast_plan_active(stt)
+        assert vwt_drain_current(cpt, mut stt, mut ht, mut iot) == "3"
+        assert VmState.take_trace(mut stt).len() > 0
