@@ -2023,7 +2023,7 @@ priv fn scan_chain_object_k(
                 }
             }
         } else {
-            let sk = skip_value(data, vpos, end, depth)
+            let sk = skip_value(d, vpos, depth)
             if sk.kind == .NeedMore {
                 return .NeedMore
             }
@@ -2031,12 +2031,28 @@ priv fn scan_chain_object_k(
                 return .Fallback
             }
             i = sk.next
+            if sk.nl > 0u64 {
+                nl += sk.nl
+                match std.bytes.rfind_byte(d[vpos..i], '\n') {
+                    .Some(idx) => last_nl = vpos + idx,
+                    .None => {}
+                }
+            }
         }
-        i = skip_ws(data, i, end)
         if i >= end {
             return .NeedMore
         }
-        let sep = data[i]
+        let sep = d[i]
+        if sep != ',' && sep != '}' {
+            if sep > 0x20u8 {
+                return .Fallback
+            }
+            skip_ws_acc(d, mut i, mut nl, mut last_nl)
+            if i >= end {
+                return .NeedMore
+            }
+            sep = d[i]
+        }
         if sep == ',' {
             i += 1
             first = false
@@ -2045,13 +2061,21 @@ priv fn scan_chain_object_k(
         if sep == '}' {
             i += 1
             if !found {
-                return .Ok { next: i, kind: .Missing, start: 0, end: 0 }
+                return .Ok { next: i, kind: .Missing, start: 0, end: 0, nl, last_nl }
             }
-            return .Ok { next: i, kind: res_kind, start: res_start, end: res_end }
+            return .Ok { next: i, kind: res_kind, start: res_start, end: res_end, nl, last_nl }
         }
         return .Fallback
     }
     .Fallback
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn chain_kind_falsy(kind: ChainKind) -> bool {
+    kind == .Missing || kind == .Null || kind == .False
+}
+
 }
 
 /// Tier 1A entry point: direct scalar emit for a `FieldChain` projection.
