@@ -859,6 +859,23 @@ pub fn run(args: [str]) -> u8 needs {
     std.sys.Poll,
     std.tasks.Tasks,
 } {
+    run_with_stripe_config(args, bj.cli.parallel.StripeConfig.default())
+}
+
+/// Test entry point: same CLI with an injected stripe configuration.
+pub fn run_with_stripe_config(
+    args: [str],
+    stripe_cfg: bj.cli.parallel.StripeConfig,
+) -> u8 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
     let opts = match bj.cli.options.parse_options(args) {
         .Error(e) => {
             write_stderr_text(e.message)
@@ -1072,7 +1089,9 @@ pub fn run(args: [str]) -> u8 needs {
         if all_explicit && bj.cli.parallel.preflight_files(opts.files.view_of()).is_some() {
             let pw = bj.cli.parallel.effective_workers(opts.parallel)
             if opts.parallel != 0 && pw > 1 {
-                match bj.cli.parallel.run_canonical_identity_files(opts.files.view_of(), pw) {
+                match bj.cli.parallel.run_canonical_identity_files_with_config(
+                    opts.files.view_of(), pw, stripe_cfg
+                ) {
                     .Done(rc) => return rc,
                     .Fallback => {}
                     .FallbackAfter(k) => {
@@ -1149,13 +1168,20 @@ pub fn run(args: [str]) -> u8 needs {
     let replay_eof = false
     let replay_err: Option<str> = .None
     let have_replay = false
+    let resume_active = false
+    let resume_offset: u64 = 0
+    let resume_parser_line: u64 = 0
+    let resume_parser_col: u64 = 0
+    let resume_current_line: u64 = 0
+    let resume_ret: i32 = JQ_OK_NO_OUTPUT
+    let resume_last_result: i32 = -1
     let cp_seq = if parallel_workers > 1 {
         let preflight_res = bj.cli.parallel.preflight_inputs(opts.files.view_of(), stdin_size_hint)
         match preflight_res {
             .Some(table) => {
                 let io_tpl = bj.cli.parallel.clone_io(io)
                 io_tpl.attach_process_env()
-                match bj.cli.parallel.run_files_projected(
+                match bj.cli.parallel.run_files_projected_with_stripe_config(
                     move cp,
                     table,
                     parallel_workers,
@@ -1168,6 +1194,7 @@ pub fn run(args: [str]) -> u8 needs {
                     },
                     io_tpl,
                     program_projection,
+                    stripe_cfg,
                 ) {
                     .Done(rc) => return rc,
                     .Fallback { cp: cp_back, replay: replay, replay_eof: reeof, replay_err: rerr } => {
@@ -1175,6 +1202,12 @@ pub fn run(args: [str]) -> u8 needs {
                         replay_eof = reeof
                         replay_err = rerr
                         have_replay = true
+                        cp_back
+                    }
+                    .Resume {
+                        cp: cp_back,
+                        offset,
+                        parser_line,
                         cp_back
                     }
                 }
