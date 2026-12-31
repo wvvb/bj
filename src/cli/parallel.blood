@@ -3951,7 +3951,7 @@ priv fn run_canonical_core(
     let ci: u64 = 0
     while ci < window {
         let tok = make_canon_token(CANON_BATCH_TARGET)
-        match credit_sink.try_send(0) {
+        match credit_sink.try_send(tok) {
             .Ok(_) => {}
             .Err(_) => {}
         }
@@ -3972,7 +3972,12 @@ priv fn run_canonical_core(
             wi += 1
         }
         let out = bj.cli.app.OutputBuffer.new()
-        let pending = std.Map.new<u64, CanonResult>()
+        let slots = Vec.with_capacity<Option<CanonResult>>(window)
+        let zi: u64 = 0
+        while zi < window {
+            slots.push(.None)
+            zi += 1
+        }
         let next_seq: u64 = 0
         let done_workers: u64 = 0
         let written_docs: u64 = 0
@@ -3988,38 +3993,48 @@ priv fn run_canonical_core(
                         if done_workers == workers {
                             writer_running = false
                         }
-                    } else {
-                        pending.insert(msg.seq, msg)
-                    }
-                    let draining = true
-                    while draining && writer_running && !failed && !write_failed {
-                        match pending.remove(next_seq) {
-                            .Some(r) => {
-                                let (wf, rf, wd) = canon_write_result(mut out, r, written_docs)
-                                write_failed = wf
-                                failed = rf
-                                written_docs = wd
-                                if !failed && !write_failed {
-                                    next_seq += 1
-                                    match credit_sink.try_send(0) {
-                                        .Ok(_) => {}
-                                        .Err(_) => {}
+                    } else if msg.seq == next_seq {
+                        let (wf, rf, wd) = canon_emit(mut out, move msg, written_docs, credit_sink)
+                        write_failed = wf
+                        failed = rf
+                        written_docs = wd
+                        if failed || write_failed {
+                            writer_running = false
+                        } else {
+                            next_seq += 1
+                            let draining = true
+                            while draining && !failed && !write_failed {
+                                let idx = next_seq % window
+                                match canon_ring_take(mut slots, idx) {
+                                    .Some(r) => {
+                                        let (wf2, rf2, wd2) = canon_emit(mut out, move r, written_docs, credit_sink)
+                                        write_failed = wf2
+                                        failed = rf2
+                                        written_docs = wd2
+                                        if failed || write_failed {
+                                            draining = false
+                                        } else {
+                                            next_seq += 1
+                                        }
                                     }
-                                } else {
-                                    writer_running = false
-                                    draining = false
+                                    .None => draining = false,
                                 }
                             }
-                            .None => draining = false,
+                            if failed || write_failed {
+                                writer_running = false
+                            }
                         }
+                    } else if msg.seq > next_seq && msg.seq < next_seq + window {
+                        canon_ring_store(mut slots, msg.seq % window, move msg)
                     }
                 }
             }
         }
-        if !failed && !write_failed {
+        if !failed && !write_failed && done_workers == workers {
             let draining = true
-            while draining {
-                match pending.remove(next_seq) {
+            while draining && !failed && !write_failed {
+                let idx = next_seq % window
+                match canon_ring_take(mut slots, idx) {
                     .Some(r) => {
                         let (wf, rf, wd) = canon_write_result(mut out, r, written_docs)
                         write_failed = wf
