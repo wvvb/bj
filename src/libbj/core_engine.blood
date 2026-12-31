@@ -1,0 +1,394 @@
+/// libbj evaluation engine shared by one-shot evaluation and sessions.
+namespace bj.libbj
+
+// ---------------------------------------------------------------------------
+// Engine (shared by one-shot evaluation and sessions)
+// ---------------------------------------------------------------------------
+
+priv struct Engine {
+    opts: ResolvedOptions
+    vm: bj.jq.vm.VmState
+    heap: bj.value.Heap
+    mark: bj.value.HeapMark
+    io: bj.jq.native.IoState
+    input: bj.libbj.input.InputSource
+    out: std.bytes.Bytes
+    scratch: bj.json.DumpScratch
+    err: std.bytes.Bytes
+    total_out: u64
+    total_err: u64
+    ret: i32
+    last_result: i32
+    halted: bool
+    had_runtime_error: bool
+    had_parse_error: bool
+    had_output_error: bool
+    done: bool
+}
+
+priv fn engine_new(ps: ProgramState, opts: ResolvedOptions) -> Engine needs { std.sys.Env } {
+    let vm = bj.jq.vm.VmState.new_for_worker()
+    let heap = bj.value.Heap.new()
+    let mark = bj.jq.vm.VmState.pin_constants(mut vm, ps.compiled, mut heap)
+    let io = bj.jq.native.IoState.none()
+    io.has_debug = true
+    io.has_stderr = true
+    io.has_input = false
+    io.search_list = clone_strs(ps.search_list.view_of())
+    let jq_o = ps.jq_origin.clone()
+    match jq_o {
+        .Some(o) => {
+            io.has_jq_origin = true
+            io.jq_origin = o
+        }
+        .None => {}
+    }
+    let prog_o = ps.prog_origin.clone()
+    match prog_o {
+        .Some(o) => {
+            io.has_prog_origin = true
+            io.prog_origin = o
+        }
+        .None => {}
+    }
+    io.attach_process_env()
+    let input = bj.libbj.input.InputSource.new(opts.input_cfg)
+    let stored_opts = opts.clone()
+    let e = Engine {
+        opts: stored_opts,
+        vm: vm,
+        heap: heap,
+        mark: mark,
+        io: io,
+        input: input,
+        out: std.bytes.Bytes.new(),
+        scratch: bj.json.DumpScratch.new(),
+        err: std.bytes.Bytes.new(),
+        total_out: 0,
+        total_err: 0,
+        ret: JQ_OK_NO_OUTPUT,
+        last_result: -1,
+        halted: false,
+        had_runtime_error: false,
+        had_parse_error: false,
+        had_output_error: false,
+        done: false,
+    }
+    if opts.jq_colors_failed {
+        e.err.push_str("Failed to set $$JQ_COLORS\n")
+        e.total_err = e.err.len()
+    }
+    e
+}
+
+priv fn engine_info(e: Engine) -> bj_eval_info {
+    let rc: u8 = final_exit_code(e.ret, e.opts.exit_status, e.last_result)
+    bj_eval_info {
+        out_len: e.total_out,
+        err_len: e.total_err,
+        exit_code: rc.to_i32(),
+        halted: if e.halted { 1 } else { 0 },
+        had_runtime_error: if e.had_runtime_error { 1 } else { 0 },
+        had_parse_error: if e.had_parse_error { 1 } else { 0 },
+        had_output_error: if e.had_output_error { 1 } else { 0 },
+        reserved: 0,
+    }
+}
+
+priv fn append_err_bytes(mut e: Engine, data: [u8]) {
+    if data.len() > 0 {
+        e.err.push_bytes(data)
+        e.total_err += data.len()
+    }
+}
+
+priv fn append_err_str(mut e: Engine, s: str) {
+    if s.len() > 0 {
+        e.err.push_str(s)
+        e.total_err += s.len()
+    }
+}
+
+priv fn append_err_byte(mut e: Engine, b: u8) {
+    e.err.push_byte(b)
+    e.total_err += 1
+}
+
+priv fn update_io_input(mut e: Engine) {
+    if e.opts.null_input {
+        e.io.has_input_filename = false
+        e.io.input_filename = ""
+        e.io.has_input_line_number = true
+        e.io.input_line_number = 0
+    } else {
+        if e.input.input_started() {
+            e.io.has_input_filename = true
+            e.io.input_filename = "<stdin>"
+        } else {
+            e.io.has_input_filename = false
+            e.io.input_filename = ""
+        }
+        e.io.has_input_line_number = true
+        e.io.input_line_number = e.input.current_line_value()
+    }
+}
+
+priv fn drain_side_effects(mut e: Engine) needs { bj.ffi.decnumber.DecNumber } {
+    let running = true
+    while running {
+        match bj.jq.vm.VmState.take_side_effect(mut e.vm) {
+            .Some(se) => {
+                let buf = std.bytes.Bytes.new()
+                if se.kind == 0 {
+                    bj.cli.output.append_debug(
+                        mut buf,
+                        e.heap,
+                        se.value,
+                        e.opts.out_cfg.print,
+                        e.opts.out_cfg.color,
+                        e.opts.out_cfg.palette,
+                    )
+                } else if se.kind == 1 {
+                    bj.cli.output.append_stderr_value(mut buf, e.heap, se.value)
+                } else {
+                    match bj.value.string_bytes(e.heap, se.value) {
+                        .Some(bytes) => buf.push_bytes(bytes),
+                        .None => {}
+                    }
+                    buf.push_byte('\n')
+                }
+                if buf.len() > 0 {
+                    append_err_bytes(mut e, buf.view_of())
+                }
+            }
+            .None => running = false,
+        }
+    }
+}
+
+priv fn has_nul_byte(bytes: [u8]) -> bool {
+    std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len()
+}
+
+priv fn dump_scratch_quiet(
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    opts: bj.json.PrintOptions,
+    color: bool,
+    palette: bj.json.ColorPalette,
+    mut scratch: bj.json.DumpScratch,
+    mut out: std.bytes.Bytes,
+) needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.json.dump_colored_with_scratch(h, v, opts, color, palette, mut scratch, mut out)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Exact byte-for-byte counterpart of `bj.cli.output.append_result` using a
+/// reusable `DumpScratch` so per-result formatting avoids allocating one.
+priv fn append_result_scratch(
+    mut out: std.bytes.Bytes,
+    mut scratch: bj.json.DumpScratch,
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    cfg: bj.cli.output.OutputConfig,
+) -> Result<bool, bj.cli.output.OutputError> needs { bj.ffi.decnumber.DecNumber } {
+    let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
+    let no_lf = cfg.join_output || cfg.raw_output0
+    let falsy = false
+    if raw && bj.value.kind(v) == .String {
+        if cfg.print.ascii_only {
+            let ascii_opts = bj.json.PrintOptions {
+                pretty: false,
+                indent: 2,
+                tab: false,
+                sort_keys: false,
+                ascii_only: true,
+            }
+            dump_scratch_quiet(h, v, ascii_opts, false, cfg.palette, mut scratch, mut out)
+        } else {
+            match bj.value.string_bytes(h, v) {
+                .Some(bytes) => {
+                    if cfg.raw_output0 && has_nul_byte(bytes) {
+                        return .Err(bj.cli.output.OutputError.NulInRawOutput0)
+                    }
+                    out.push_bytes(bytes)
+                }
+                .None => {}
+            }
+        }
+    } else {
+        match v {
+            .Null | .False => {
+                falsy = true
+            }
+            _ => {}
+        }
+        if cfg.seq {
+            out.push_byte(0x1e)
+        }
+        dump_scratch_quiet(h, v, cfg.print, cfg.color, cfg.palette, mut scratch, mut out)
+    }
+    if !no_lf {
+        out.push_byte('\n')
+    }
+    if cfg.raw_output0 {
+        out.push_byte(0)
+    }
+    .Ok(falsy)
+}
+
+priv fn process_document(
+    mut e: Engine,
+    compiled: bj.jq.vm.CompiledProgram,
+    value: bj.value.Val,
+) -> i32 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let raw = e.opts.out_cfg.raw_output
+        || e.opts.out_cfg.join_output
+        || e.opts.out_cfg.raw_output0
+    bj.jq.vm.VmState.start(mut e.vm, compiled, value)
+    let ret: i32 = JQ_OK_NO_OUTPUT
+    let running = true
+    while running {
+        let next = bj.jq.vm.exec_next(compiled, mut e.vm, mut e.heap, mut e.io)
+        if bj.jq.vm.VmState.side_effect_pending(e.vm) {
+            drain_side_effects(mut e)
+        }
+        match next {
+            .Value(v) => {
+                let before = e.out.len()
+                match append_result_scratch(mut e.out, mut e.scratch, e.heap, v, e.opts.out_cfg) {
+                    .Ok(falsy) => {
+                        let added = e.out.len() - before
+                        e.total_out += added
+                        if raw && bj.value.kind(v) == .String {
+                            ret = JQ_OK
+                        } else if falsy {
+                            ret = JQ_OK_NULL_KIND
+                        } else {
+                            ret = JQ_OK
+                        }
+                    }
+                    .Err(_) => {
+                        let pos = e.input.position()
+                        let msg = bj.value.string_from_str(
+                            mut e.heap,
+                            "Cannot dump a string containing NUL with --raw-output0 option",
+                        )
+                        let line = format_runtime_error(e.heap, pos, msg)
+                        append_err_bytes(mut e, line.view_of())
+                        ret = JQ_ERROR_UNKNOWN
+                        e.had_output_error = true
+                        running = false
+                    }
+                }
+            }
+            .Done => {
+                running = false
+            }
+            .Error(ve) => {
+                let pos = e.input.position()
+                let line = format_runtime_error(e.heap, pos, ve.payload)
+                append_err_bytes(mut e, line.view_of())
+                ret = JQ_ERROR_UNKNOWN
+                e.had_runtime_error = true
+                running = false
+            }
+            .Halted => {
+                e.halted = true
+                match bj.jq.vm.VmState.exit_code(e.vm) {
+                    .None => ret = JQ_OK,
+                    .Some(code) => {
+                        if bj.value.kind(code) == .Number {
+                            ret = halt_number_to_i32(e.heap, code)
+                        } else {
+                            ret = JQ_ERROR_UNKNOWN
+                        }
+                    }
+                }
+                match bj.jq.vm.VmState.error_message(e.vm) {
+                    .Some(msg) => {
+                        let ebuf = std.bytes.Bytes.new()
+                        bj.cli.output.append_halt_error(mut ebuf, e.heap, msg)
+                        if ebuf.len() > 0 {
+                            append_err_bytes(mut e, ebuf.view_of())
+                        }
+                    }
+                    .None => {}
+                }
+                running = false
+            }
+        }
+    }
+    ret
+}
+
+@derive(Copy)
+priv enum PumpResult {
+    NeedMore
+    Done
+    Budget
+}
+
+priv fn pump(
+    mut e: Engine,
+    compiled: bj.jq.vm.CompiledProgram,
+    budget: u64,
+) -> PumpResult needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    while true {
+        if e.done {
+            return .Done
+        }
+        if budget > 0 && e.out.len() >= budget {
+            return .Budget
+        }
+        let pull = bj.libbj.input.InputSource.next(mut e.input, mut e.heap)
+        match pull {
+            .Value(v) => {
+                update_io_input(mut e)
+                let pr = process_document(mut e, compiled, v)
+                e.ret = pr
+                if pr <= 0 && pr != JQ_OK_NO_OUTPUT {
+                    e.last_result = if pr != JQ_OK_NULL_KIND { 1 } else { 0 }
+                }
+                if e.halted {
+                    e.done = true
+                    return .Done
+                }
+                bj.value.Heap.reset_to(mut e.heap, e.mark)
+            }
+            .ParseError(msg) => {
+                append_err_str(mut e, "jq: parse error: ")
+                append_err_str(mut e, msg)
+                append_err_byte(mut e, '\n')
+                e.ret = JQ_ERROR_UNKNOWN
+                e.had_parse_error = true
+                e.done = true
+                return .Done
+            }
+            .IgnoredParseError(msg) => {
+                append_err_str(mut e, "jq: ignoring parse error: ")
+                append_err_str(mut e, msg)
+                append_err_byte(mut e, '\n')
+            }
+            .Eof => {
+                e.done = true
+                return .Done
+            }
+            .NeedMore => {
+                return .NeedMore
+            }
+        }
+    }
+    .NeedMore
+}
+
