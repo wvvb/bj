@@ -18,6 +18,11 @@
 ///   used for `-e`; raw strings are always truthy). `Err(NulInRawOutput0)`
 ///   is returned without appending anything when `--raw-output0` sees a
 ///   string containing NUL (jq aborts output with that error).
+/// * `append_result_fields(scratch, bytes, h, v, cfg)` and
+///   `append_result_with_scratch(out, scratch, h, v, cfg)` are the same
+///   exact framing with a caller-owned `DumpScratch`/byte buffer; they let
+///   the CLI reuse traversal storage across results without duplicating the
+///   raw/seq/raw-output0/falsiness rules.
 /// * `append_debug(out, h, v, print_opts_for_stderr, color, palette)`:
 ///   appends `["DEBUG:", v]\n` compact (`JV_PRINT_PRETTY` cleared, other
 ///   dump flags preserved: sort/ascii/color).
@@ -118,16 +123,23 @@ priv fn push_reset(mut out: std.bytes.Bytes) {
     out.push_bytes(b"\x1b[0m")
 }
 
-/// Dumps via `bj.json.dump_colored`, ignoring the unreachable `ValueError`
-/// for malformed internal numeric handles (valid jq values always format).
-priv fn dump_quiet(
+/// Dumps via `dump_colored_with_scratch`, ignoring the unreachable
+/// `ValueError` for malformed internal numeric handles (valid jq values
+/// always format).
+priv fn dump_quiet_scratch(
     h: bj.value.Heap,
     v: bj.value.Val,
     opts: bj.json.PrintOptions,
     color: bool,
     palette: bj.json.ColorPalette,
+    mut scratch: bj.json.DumpScratch,
     mut out: std.bytes.Bytes,
 ) needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.json.dump_colored_with_scratch(
+        h,
+        v,
+        opts,
+        color,
     match (try bj.json.dump_colored(h, v, opts, color, palette, mut out)) {
         .Ok(_) => {}
         .Err(_) => {}
