@@ -1383,3 +1383,43 @@ test "compact_ephemeral preserves distinct empty containers" {
     roots.push(a4)
     roots.push(o1)
     roots.push(o2)
+    let out = Heap.compact_ephemeral(mut h, move roots)
+    assert (array_len(h, out[0]) ?? 1u64) == 0u64
+    assert (array_len(h, out[1]) ?? 1u64) == 0u64
+    assert !identical(h, out[0], out[1])
+    assert !identical(h, out[0], out[2])
+    assert !identical(h, out[2], out[3])
+    assert (object_len(h, out[4]) ?? 1u64) == 0u64
+    assert (object_len(h, out[5]) ?? 1u64) == 0u64
+    assert !identical(h, out[4], out[5])
+    // Distinct empty containers coexist with later non-empty mutations.
+    let k = string_from_str(mut h, "k")
+    let filled = object_set(mut h, out[4], k, num(1.0))?
+    assert (object_len(h, out[4]) ?? 1u64) == 0u64
+    assert (object_len(h, filled) ?? 0u64) == 1u64
+    let pushed = array_push(mut h, out[0], num(2.0))?
+    assert (array_len(h, out[0]) ?? 1u64) == 0u64
+    assert (array_len(h, pushed) ?? 0u64) == 1u64
+}
+
+test "compact_ephemeral handles large chunked arrays and objects" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x13579BDF2468ACE0, 0x0ECA8642FDB97531)
+        // 3000-element chunked array (94 chunks -> level-2 directory).
+        let flat = gc_arr_nums(mut h, 3000)
+        let chunked = array_set(mut h, flat, 7, num(7777.0))?
+        let chunked2 = array_set(mut h, chunked, 2999, num(9999.0))?
+        let cslice = array_slice(mut h, chunked2, 100, 2900)?
+        let cslice_full = array_slice(mut h, chunked2, 0, 3000)?
+        assert array_offset(h, cslice) == 100u64
+        assert identical(h, chunked2, cslice_full)
+        assert gc_arr_get_num(h, chunked2, 7) == 7777.0
+        assert gc_arr_get_num(h, chunked2, 2999) == 9999.0
+        assert gc_arr_get_num(h, chunked2, 1500) == 1500.0
+
+        // 2100-entry chunked object (66 chunks -> level-2 directory).
+        let pair = gc_build_obj(mut h, 2100, "H")?
+        let base_obj = pair.0
+        let keys = pair.1
+        let chunk_obj = object_set(mut h, base_obj, keys[0], num(1111.0))?
+        let chunk_obj2 = object_set(mut h, chunk_obj, keys[2099], num(2222.0))?
