@@ -552,3 +552,42 @@ priv fn gc_keys_names(h: Heap, obj: Val) -> Vec<str> {
     let i: u64 = 0
     while i < n {
         match object_key_at(h, obj, i) {
+            .Some(k) => out.push(gc_str(h, k)),
+            .None => out.push(""),
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn gc_same_names(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a.get_cloned(i) ?? ""
+        let y = b.get_cloned(i) ?? ""
+        if x != y {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "compact_ephemeral canonicalizes objects preserving order hashes equality and contains" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0xCAFEBABE12345678, 0xDEADBEEF87654321)
+        let small = object_set(mut h, object_new(mut h), string_from_str(mut h, "a"), num(1.0))?
+        let small = object_set(mut h, small, string_from_str(mut h, "b"), num(2.0))?
+        let small_eq = object_set(mut h, object_new(mut h), string_from_str(mut h, "a"), num(1.0))?
+        let small_eq = object_set(mut h, small_eq, string_from_str(mut h, "b"), num(2.0))?
+        let small_sub = object_set(mut h, object_new(mut h), string_from_str(mut h, "a"), num(1.0))?
+
+        let pair = gc_build_obj(mut h, 40, "k")?
+        let big = pair.0
+        let keys = pair.1
+        let big_upd = object_set(mut h, big, keys[3], num(333.0))?
+        let big_del = object_delete(mut h, big_upd, keys[5])?
+        let big_re = object_set(mut h, big_del, keys[5], num(555.0))?
