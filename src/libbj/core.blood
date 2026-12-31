@@ -1341,3 +1341,40 @@ priv fn feed_session_box(session: u64, ps: ProgramState, data: [u8], eof: bool) 
     bj.ffi.time.Time,
 } {
     match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Busy => STATUS_BUSY,
+        .Claimed { value } => {
+            let s = value
+            let status = feed_session_inner(mut s, ps, data, eof)
+            std.hot.box_put<Session>(session, move s)
+            status
+        }
+    }
+}
+
+pub fn session_feed(session: u64, data: [u8], eof: bool) -> i32 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    if session == 0 {
+        return STATUS_INVALID_HANDLE
+    }
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return STATUS_INVALID_HANDLE,
+        .Busy => return STATUS_BUSY,
+    }
+    match (with_program_shared(program, { ps => feed_session_box(session, ps, data, eof) })) {
+        .Done(status) => status,
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Busy => STATUS_BUSY,
+    }
+}
+
+priv fn drain_bytes(mut src: std.bytes.Bytes, mut buf: [u8]) -> i64 {
+    let avail = src.len()
+    let want = buf.len()
+    let n = if avail < want { avail } else { want }
+    if n > 0 {
+        let data = src.view_of()
