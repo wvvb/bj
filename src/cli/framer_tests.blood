@@ -1416,3 +1416,23 @@ test "seq framer RS batching, BOM and fallbacks" {
     }
     let (_, bigfl) = sft_collect(small, big.view_of())
     assert bigfl.single_doc_too_large
+
+    // flush_ready only splits before a real RS whose predecessor is newline.
+    let f = SeqFramer.new(SeqFramerConfig { target_batch_bytes: 100u64, max_single_record_bytes: 100u64 })
+    let out = Vec.new<SeqSpan>()
+    f.feed(b"\x1e1\n\x1e2", 0u64, mut out)
+    assert out.len() == 0
+    assert f.flush_ready(mut out)
+    assert out.len() == 1
+    assert out[0] == SeqSpan { start: 0, end: 3, seq_terminated_by_rs: true }
+    assert !f.flush_ready(mut out)
+    let fl3 = f.finish(mut out)
+    assert !fl3.empty
+    assert out.len() == 2
+    assert out[1] == SeqSpan { start: 3, end: 5, seq_terminated_by_rs: false }
+
+    let g = SeqFramer.new(SeqFramerConfig { target_batch_bytes: 100u64, max_single_record_bytes: 100u64 })
+    let out2 = Vec.new<SeqSpan>()
+    g.feed(b"\x1e1 \x1e", 0u64, mut out2)
+    assert !g.flush_ready(mut out2)
+}
