@@ -1,0 +1,72 @@
+/// Tests for the selective projection parser core (Tier 1A direct emit and
+/// Tier 1B sparse materialization) plus differential checks against the
+/// canonical parser and canonical FastPlan evaluation.
+namespace bj.json.project
+
+priv fn pjt_compile(src: str) -> bj.jq.compile.CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let parsed = bj.jq.parse.parse_str(src, "<top-level>")
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(move parsed, args)
+}
+
+priv fn pjt_json(src: str) -> bj.json.Parser {
+    let p = bj.json.Parser.new()
+    p.feed(std.bytes.of_str(src).view_of())
+    p.finish()
+    p
+}
+
+priv fn pjt_bytes(src: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(src)
+    b
+}
+
+@overflow(wrap)
+priv fn pjt_lcg(x: u64) -> u64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+@derive(Copy)
+priv struct EvalOne {
+    status: u8,
+    val: bj.value.Val,
+}
+
+priv fn pjt_eval_one(
+    plan: bj.jq.fastplan.FastPlan,
+    consts: bj.jq.ops.ConstPool,
+    input: bj.value.Val,
+    mut heap: bj.value.Heap,
+) -> EvalOne needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let state = bj.jq.fastplan.FastState.start(input)
+    match state.next(plan, mut heap, consts) {
+        .Value(v) => EvalOne { status: 1, val: v },
+        .Error(e) => EvalOne { status: 2, val: e },
+        .Done => EvalOne { status: 3, val: bj.value.Val.Null },
+        .Fallback => EvalOne { status: 4, val: bj.value.Val.Null },
+    }
+}
+
+priv fn pjt_eval_all(
+    plan: bj.jq.fastplan.FastPlan,
+    consts: bj.jq.ops.ConstPool,
+    input: bj.value.Val,
+    mut heap: bj.value.Heap,
+) -> str needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let state = bj.jq.fastplan.FastState.start(input)
+    let out = ""
+    let running = true
+    while running {
+        match state.next(plan, mut heap, consts) {
+            .Value(v) => {
+                if out.len() > 0 {
+                    out.push(";")
+                }
+                out.push(bj.jq.ops.dump_compact(heap, v))
+            }
+            .Done => {
+                running = false
+            }
+            .Error(e) => {
