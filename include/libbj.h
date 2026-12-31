@@ -133,3 +133,18 @@ _Static_assert(sizeof(bj_eval_info) == 32, "bj_eval_info size mismatch");
 _Static_assert(_Alignof(bj_eval_info) == 8, "bj_eval_info alignment mismatch");
 #endif
 
+extern uint32_t bj_abi_version(void);
+extern int32_t bj_eval_options_init(bj_eval_options *opts);
+extern int32_t bj_program_compile(const uint8_t *filter_ptr, size_t filter_len, const uint8_t *filename_ptr, size_t filename_len, const uint8_t *config_ptr, size_t config_len, uint64_t *out_program, uint8_t *err_buf_ptr, size_t err_buf_len, uint64_t *err_len);
+extern int32_t bj_program_eval(uint64_t program, const uint8_t *input_ptr, size_t input_len, const bj_eval_options *opts, uint8_t *out_buf_ptr, size_t out_buf_len, uint8_t *err_buf_ptr, size_t err_buf_len, bj_eval_info *info);
+extern int32_t bj_program_free(uint64_t program);
+extern uint8_t bj_session_done(uint64_t session);
+extern int32_t bj_session_exit_code(uint64_t session);
+extern int32_t bj_session_feed(uint64_t session, const uint8_t *data_ptr, size_t data_len, uint8_t eof);
+extern int32_t bj_session_free(uint64_t session);
+extern int32_t bj_session_info(uint64_t session, bj_eval_info *info);
+extern int32_t bj_session_new(uint64_t program, const bj_eval_options *opts, uint64_t *out_session);
+extern int64_t bj_session_pull_err(uint64_t session, uint8_t *buf_ptr, size_t buf_len);
+extern int64_t bj_session_pull_out(uint64_t session, uint8_t *buf_ptr, size_t buf_len);
+extern int32_t bj_session_status(uint64_t session);
+
