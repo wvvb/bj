@@ -2444,7 +2444,69 @@ priv fn process_seq_batch(
                         cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
                         names[fi_safe], lineval,
                         mut batch_out, mut batch_err, needs_pos, stop, mut exec,
-        has_position: e.has_position,
+                    )
+                    if exec.stop_now {
+                        running = false
+                    }
+                }
+            }
+        }
+    }
+    WorkResult {
+        kind: RESULT_BATCH,
+        seq: seq,
+        set_ret: exec.set_ret,
+        ret: exec.ret,
+        set_last: exec.set_last,
+        last_result: exec.last_result,
+        fatal: exec.fatal,
+        replay_eof: false,
+        replay_err: .None,
+        flush_out: flush_out,
+        token: BufferToken {
+            payload: bj.json.Parser.take_input_buf(mut parser),
+            out: batch_out,
+            err: batch_err,
+            segments: segments,
+        },
+    }
+}
+
+priv fn process_json_projected_batch(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    mark: bj.value.HeapMark,
+    mut scratch: bj.json.DumpScratch,
+    mut io: bj.jq.native.IoState,
+    mut batch: WorkBatch,
+    cfg: bj.cli.output.OutputConfig,
+    names: [str],
+    needs_pos: bool,
+    stop: std.sync.Atomic<bool>,
+    plan: bj.json.project.ProjectionPlan,
+    mut parser: bj.json.Parser,
+) -> WorkResult needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let seq = batch.seq
+    let start_abs = batch.start_abs
+    let base_line = batch.base_line
+    let base_col = batch.base_col
+    let flush_out = batch.flush_out
+    let payload = std.mem.replace(mut batch.payload, std.bytes.Bytes.new())
+    let batch_out = std.mem.replace(mut batch.out_buf, std.bytes.Bytes.new())
+    let batch_err = std.mem.replace(mut batch.err_buf, std.bytes.Bytes.new())
+    let segments = std.mem.replace(mut batch.segments, Vec.new<FileSegment>())
+    batch_out.clear()
+    batch_err.clear()
+    let pv = payload.view_of()
+    let emit_opts = bj.json.project.EmitOptions {
+        raw_output: cfg.raw_output,
+        ascii_only: cfg.print.ascii_only,
+        join_output: cfg.join_output,
         resync: e.resync,
     }
 }
