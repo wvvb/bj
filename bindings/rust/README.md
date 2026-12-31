@@ -67,3 +67,27 @@ LIBBJ_LIB_DIR=/path/to/libdir cargo test
 - **Dynamic:** if a shared `libbj.so` / `libbj.dylib` is available in the
   directory, C/C++ consumers can link against it instead:
 
+  ```sh
+  cc app.c -Iinclude -L<dir> -lbj -Wl,-rpath,<dir> -o app
+  ```
+
+  The Rust wrapper's default `build.rs` emits `static:+whole-archive=bj`; to
+  use a dynamic library for a Rust build, adapt `libbj-sys/build.rs`
+  (`dylib=bj` instead of `static:+whole-archive=bj`) and provide the
+  library/rpath for the target platform.
+
+## Usage
+
+```rust
+use libbj::{CompileOptions, EvalOptions, Program};
+
+fn main() -> Result<(), libbj::Error> {
+    let program = Program::compile("map(.id)")?;
+    let out = program.eval(
+        br#"[{"id":1},{"id":2}]"#,
+        &EvalOptions::default().compact(),
+    )?;
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.stdout, b"[1,2]\n");
+    Ok(())
+}
