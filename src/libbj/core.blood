@@ -1005,3 +1005,40 @@ priv fn append_result_scratch(
         if cfg.seq {
             out.push_byte(0x1e)
         }
+        dump_scratch_quiet(h, v, cfg.print, cfg.color, cfg.palette, mut scratch, mut out)
+    }
+    if !no_lf {
+        out.push_byte('\n')
+    }
+    if cfg.raw_output0 {
+        out.push_byte(0)
+    }
+    .Ok(falsy)
+}
+
+priv fn process_document(
+    mut e: Engine,
+    compiled: bj.jq.vm.CompiledProgram,
+    value: bj.value.Val,
+) -> i32 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let raw = e.opts.out_cfg.raw_output
+        || e.opts.out_cfg.join_output
+        || e.opts.out_cfg.raw_output0
+    bj.jq.vm.VmState.start(mut e.vm, compiled, value)
+    let ret: i32 = JQ_OK_NO_OUTPUT
+    let running = true
+    while running {
+        let next = bj.jq.vm.exec_next(compiled, mut e.vm, mut e.heap, mut e.io)
+        if bj.jq.vm.VmState.side_effect_pending(e.vm) {
+            drain_side_effects(mut e)
+        }
+        match next {
+            .Value(v) => {
+                let before = e.out.len()
+                match append_result_scratch(mut e.out, mut e.scratch, e.heap, v, e.opts.out_cfg) {
+                    .Ok(falsy) => {
+                        let added = e.out.len() - before
