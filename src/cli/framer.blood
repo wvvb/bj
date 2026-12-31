@@ -27,3 +27,31 @@
 ///   documents such as `1[2]`, `{}{}`, and `"a""b"` are split at the exact
 ///   byte where jq starts the next value. Primitive runs are never split by
 ///   keyword/number characters (`truefalse` stays one token).
+/// * A leading UTF-8 BOM (`EF BB BF`) is recognized only at stream start and
+///   remains part of the first span, so feeding that span to `bj.json.Parser`
+///   strips it exactly like sequential parsing. A malformed BOM sets
+///   `fallback` and `malformed` and stops framing; a partial BOM at EOF sets
+///   `fallback` and `incomplete_tail`. The original bytes are still emitted
+///   in the final span so `Parser` produces jq's exact `Malformed BOM` / Eof
+///   behavior.
+/// * Top-level malformed bytes (`}`, `]`, `,`, `:` with no container, or a
+///   backslash outside a string) set `malformed` and stop normal framing.
+///   Pending complete documents and all remaining bytes stay in the final
+///   span, so parsing that span preserves jq's value suppression and exact
+///   parse error (for example `1,2` yields only the parse error, not `1`).
+///   Unterminated strings/containers at EOF set `incomplete_tail`; their
+///   bytes remain in the final span and `Parser` reports jq's exact EOF error.
+/// * If an unfinished top-level document grows past `max_single_doc_bytes`
+///   before its boundary, `single_doc_too_large` is latched so the caller can
+///   fall back to sequential parsing for the stream. Framing continues.
+/// * `whitespace_only` is true when no non-whitespace, non-BOM value byte was
+///   seen (empty stream, whitespace-only, full BOM-only, or a partial BOM at
+///   EOF).
+///
+/// For parallel execution (PAR-C): for valid streams, parse each span with a
+/// fresh `bj.json.Parser` and concatenate results in span order. If a parser
+/// reports an error or `malformed`/`fallback`/`incomplete_tail` is set, fall
+/// back to sequential parsing (or adjust error positions by span offsets) so
+/// jq's exact diagnostics are preserved. If `single_doc_too_large` is set,
+/// parse the whole stream sequentially.
+///
