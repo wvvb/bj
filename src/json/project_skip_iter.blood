@@ -29,31 +29,17 @@ priv fn SkipFrames.push(mut f: SkipFrames, state: u8) {
 
 @inline(always)
 @overflow(wrap)
-priv fn SkipFrames.pop(mut f: SkipFrames) {
-    f.depth -= 1
-    if f.depth >= SK_INLINE_FRAMES {
-        f.spill.truncate(f.depth - SK_INLINE_FRAMES)
-    }
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn SkipFrames.top(f: SkipFrames) -> u8 {
-    if f.depth <= SK_INLINE_FRAMES {
+priv fn SkipFrames.pop(mut f: SkipFrames) -> u8 {
+    let state = if f.depth <= SK_INLINE_FRAMES {
         f.small[f.depth - 1]
     } else {
         f.spill[f.depth - SK_INLINE_FRAMES - 1]
     }
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn SkipFrames.set_top(mut f: SkipFrames, state: u8) {
-    if f.depth <= SK_INLINE_FRAMES {
-        f.small[f.depth - 1] = state
-    } else {
-        f.spill[f.depth - SK_INLINE_FRAMES - 1] = state
+    f.depth -= 1
+    if f.depth >= SK_INLINE_FRAMES {
+        f.spill.truncate(f.depth - SK_INLINE_FRAMES)
     }
+    state
 }
 
 /// Iterative container skipper for arrays/objects of arbitrary depth. Uses an
@@ -84,34 +70,33 @@ priv fn skip_container(
         spill: Vec.new<u8>(),
         depth: 0,
     }
-    frames.push(if c0 == '[' { SK_A_START } else { SK_O_START })
+    let state = if c0 == '[' { SK_A_START } else { SK_O_START }
     while true {
-        let top = frames.top()
-        if top == SK_A_START || top == SK_A_VALUE {
+        if state == SK_A_START || state == SK_A_VALUE {
             skip_ws_count(d, mut i, mut nl)
             if i >= end {
                 return SkipScan { kind: .NeedMore, next: end, nl }
             }
             if d[i] == ']' {
-                if top != SK_A_START {
+                if state != SK_A_START {
                     return SkipScan { kind: .Bad, next: i, nl }
                 }
                 i += 1
-                frames.pop()
                 entries -= 1u64
                 if frames.depth == 0u64 {
                     return SkipScan { kind: .Ok, next: i, nl }
                 }
+                state = frames.pop()
                 continue
             }
             let c = d[i]
             if c == '{' || c == '[' {
-                frames.set_top(SK_A_AFTER)
                 if entries >= SKIP_MAX_DEPTH {
                     return SkipScan { kind: .Bad, next: i, nl }
                 }
-                frames.push(if c == '[' { SK_A_START } else { SK_O_START })
+                frames.push(SK_A_AFTER)
                 entries += if c == '[' { 1u64 } else { 2u64 }
+                state = if c == '[' { SK_A_START } else { SK_O_START }
                 i += 1
                 continue
             }
@@ -123,64 +108,22 @@ priv fn skip_container(
                 return SkipScan { kind: .Bad, next: i, nl }
             }
             i = tk
-            frames.set_top(SK_A_AFTER)
-        } else if top == SK_A_AFTER {
-            if i >= end {
-                return SkipScan { kind: .NeedMore, next: end, nl }
-            }
-            let sep = d[i]
-            if sep == ',' {
-                i += 1
-                frames.set_top(SK_A_VALUE)
-                continue
-            }
-            if sep == ']' {
-                i += 1
-                frames.pop()
-                entries -= 1u64
-                if frames.depth == 0u64 {
-                    return SkipScan { kind: .Ok, next: i, nl }
-                }
-                continue
-            }
-            if sep > 0x20u8 {
-                return SkipScan { kind: .Bad, next: i, nl }
-            }
-            skip_ws_count(d, mut i, mut nl)
-            if i >= end {
-                return SkipScan { kind: .NeedMore, next: end, nl }
-            }
-            let sep2 = d[i]
-            if sep2 == ',' {
-                i += 1
-                frames.set_top(SK_A_VALUE)
-                continue
-            }
-            if sep2 == ']' {
-                i += 1
-                frames.pop()
-                entries -= 1u64
-                if frames.depth == 0u64 {
-                    return SkipScan { kind: .Ok, next: i, nl }
-                }
-                continue
-            }
-            return SkipScan { kind: .Bad, next: i, nl }
-        } else if top == SK_O_START || top == SK_O_KEY {
+            state = SK_A_AFTER
+        } else if state == SK_O_START || state == SK_O_KEY {
             skip_ws_count(d, mut i, mut nl)
             if i >= end {
                 return SkipScan { kind: .NeedMore, next: end, nl }
             }
             if d[i] == '}' {
-                if top != SK_O_START {
+                if state != SK_O_START {
                     return SkipScan { kind: .Bad, next: i, nl }
                 }
                 i += 1
-                frames.pop()
                 entries -= 2u64
                 if frames.depth == 0u64 {
                     return SkipScan { kind: .Ok, next: i, nl }
                 }
+                state = frames.pop()
                 continue
             }
             if d[i] != '"' {
@@ -221,12 +164,12 @@ priv fn skip_container(
             }
             let cv = d[i]
             if cv == '{' || cv == '[' {
-                frames.set_top(SK_O_AFTER)
                 if entries >= SKIP_MAX_DEPTH {
                     return SkipScan { kind: .Bad, next: i, nl }
                 }
-                frames.push(if cv == '[' { SK_A_START } else { SK_O_START })
+                frames.push(SK_O_AFTER)
                 entries += if cv == '[' { 1u64 } else { 2u64 }
+                state = if cv == '[' { SK_A_START } else { SK_O_START }
                 i += 1
                 continue
             }
@@ -238,24 +181,27 @@ priv fn skip_container(
                 return SkipScan { kind: .Bad, next: i, nl }
             }
             i = tk
-            frames.set_top(SK_O_AFTER)
-        } else {
+            state = SK_O_AFTER
+        }
+        // Scalar values fall through here to consume the following separator
+        // in the same iteration; nested containers resume with state AFTER.
+        if state == SK_A_AFTER {
             if i >= end {
                 return SkipScan { kind: .NeedMore, next: end, nl }
             }
             let sep = d[i]
             if sep == ',' {
                 i += 1
-                frames.set_top(SK_O_KEY)
+                state = SK_A_VALUE
                 continue
             }
-            if sep == '}' {
+            if sep == ']' {
                 i += 1
-                frames.pop()
-                entries -= 2u64
+                entries -= 1u64
                 if frames.depth == 0u64 {
                     return SkipScan { kind: .Ok, next: i, nl }
                 }
+                state = frames.pop()
                 continue
             }
             if sep > 0x20u8 {
@@ -268,16 +214,59 @@ priv fn skip_container(
             let sep2 = d[i]
             if sep2 == ',' {
                 i += 1
-                frames.set_top(SK_O_KEY)
+                state = SK_A_VALUE
                 continue
             }
-            if sep2 == '}' {
+            if sep2 == ']' {
                 i += 1
-                frames.pop()
+                entries -= 1u64
+                if frames.depth == 0u64 {
+                    return SkipScan { kind: .Ok, next: i, nl }
+                }
+                state = frames.pop()
+                continue
+            }
+            return SkipScan { kind: .Bad, next: i, nl }
+        }
+        if state == SK_O_AFTER {
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
+            }
+            let sep = d[i]
+            if sep == ',' {
+                i += 1
+                state = SK_O_KEY
+                continue
+            }
+            if sep == '}' {
+                i += 1
                 entries -= 2u64
                 if frames.depth == 0u64 {
                     return SkipScan { kind: .Ok, next: i, nl }
                 }
+                state = frames.pop()
+                continue
+            }
+            if sep > 0x20u8 {
+                return SkipScan { kind: .Bad, next: i, nl }
+            }
+            skip_ws_count(d, mut i, mut nl)
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
+            }
+            let sep2 = d[i]
+            if sep2 == ',' {
+                i += 1
+                state = SK_O_KEY
+                continue
+            }
+            if sep2 == '}' {
+                i += 1
+                entries -= 2u64
+                if frames.depth == 0u64 {
+                    return SkipScan { kind: .Ok, next: i, nl }
+                }
+                state = frames.pop()
                 continue
             }
             return SkipScan { kind: .Bad, next: i, nl }
