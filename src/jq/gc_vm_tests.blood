@@ -725,3 +725,22 @@ test "gc vm backedge safepoints bound generator, recursion and while loops" {
 
         // repeat generator loop.
         let repeat_src = r#"last(limit(20000; repeat({v: .} | .v)))"#
+        let repeat_off = gcv_run_doc(repeat_src, "0", false, 4096, true, false)
+        let repeat_gc = gcv_run_doc(repeat_src, "0", true, 4096, true, false)
+        assert repeat_off.out == "0"
+        assert repeat_gc.out == repeat_off.out
+        assert repeat_gc.collections > 5u64
+        assert repeat_gc.max_ep < 131072u64
+
+        // while loop compiles to TAIL_CALL_JQ, exercising call-entry checks.
+        let while_src = r#"last(while(. < 20000; {v: (. + 1)} | .v))"#
+        let while_off = gcv_run_doc(while_src, "0", false, 4096, true, false)
+        let while_gc = gcv_run_doc(while_src, "0", true, 4096, true, false)
+        assert while_off.out == "19999"
+        assert while_gc.out == while_off.out
+        assert while_gc.collections > 5u64
+        assert while_gc.max_ep < 131072u64
+
+        // Direct recursion exercises OP_CALL_JQ with live caller frames.
+        let rec_src = r#"def rec(n): if n <= 0 then 0 else ({v: n} | .v) + rec(n - 1) end; rec(2000)"#
+        let rec_off = gcv_run_doc(rec_src, "null", false, 4096, true, false)
