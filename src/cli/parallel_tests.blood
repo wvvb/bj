@@ -2906,3 +2906,43 @@ test "parallel stripe default window long line planned fallback" {
         let k: u64 = 0
         while k < 300000 {
             data.push_byte('x')
+            k += 1
+        }
+        data.push_str("\"}\n")
+        data.push_str("{\"id\":999}\n")
+        let size = data.len()
+        pt_write_bytes("/st_dwin.json", data.into_vec())?
+        let plan = plan_stripes("/st_dwin.json", size, cfg, 4)
+        assert plan.status == 0
+        assert plan.planned_fallback
+        assert plan.stripe_count == 1u64
+        let r1 = pt_compare_stripes(["-c", ".id", "/st_dwin.json"], 4, cfg)
+        assert r1.rc == 0
+        // Canonical identity falls back after one clean stripe, then exact
+        // sequential continuation emits the raw canonical file + newline.
+        let r2 = pt_compare_stripes(["-c", ".", "/st_dwin.json"], 4, cfg)
+        assert r2.rc == 0
+        assert r2.out.len() == size
+    }
+}
+
+test "parallel stripe planner chunked probing matches sequential" {
+    provide {
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = StripeConfig { stripe_bytes: 64, max_search: 16, min_bytes: 1 }
+        // >64 fixed boundaries; every 9-byte line starts a newline in window.
+        let normal = std.bytes.Bytes.with_capacity(5000)
+        let i: u64 = 0
+        while i < 500 {
+            normal.push_str("{\"id\":1}\n")
+            i += 1
+        }
+        let nsize = normal.len()
+        std.sys.Fs.write("/pl_normal.json", std.bytes.Bytes.into_vec(move normal))?
+        let n1 = plan_stripes("/pl_normal.json", nsize, cfg, 1)
+        let n4 = plan_stripes("/pl_normal.json", nsize, cfg, 4)
+        assert n1.status == STRIPE_PLAN_OK && n4.status == STRIPE_PLAN_OK
+        assert !n1.planned_fallback && !n4.planned_fallback
+        assert n4.stripe_count >= 64u64
