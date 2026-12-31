@@ -1661,26 +1661,63 @@ priv fn flags_valid(flags: [u8]) -> bool {
 }
 
 priv fn flags_has_global(flags: [u8]) -> bool {
-            }
-            nxt - 2
-        } else {
-            body_end
+    let i: u64 = 0
+    while i < flags.len() {
+        if flags[i] == 'g' {
+            return true
         }
-        if en < st || en > body_end {
-            return .None
-        }
-        if ei + 1 < n {
-            let jpc = en
-            if jpc + 2 > body_end || code_at(p, fid, jpc) != OP_JUMP {
-                return .None
-            }
-            let jt = jpc + 2 + code_at(p, fid, jpc + 1).to_u64()
-            let want = if ei + 2 < n {
-                let n2 = starts.get_cloned(ei + 2) ?? return .None
-                if n2 < 2 {
-                    return .None
-                }
-                n2 - 2
+        i += 1
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv struct RegexCall {
+    pat_slot: u64,
+    rep_slot: u64,
+    flags_slot: u64,
+    flags_present: bool,
+    global: bool,
+    literal: bool,
+}
+
+priv fn decode_regex_call(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    callee_fid: u64,
+    nargs: u64,
+    pc: u64,
+) -> Option<RegexCall> {
+    let entry = match validate_regex_entry(p, callee_fid, nargs) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let pat_slot = match constant_arg_slot(
+        p,
+        fid,
+        code_at(p, fid, pc + 4),
+        code_at(p, fid, pc + 5),
+    ) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let rep_slot = match constant_arg_slot(
+        p,
+        fid,
+        code_at(p, fid, pc + 6),
+        code_at(p, fid, pc + 7),
+    ) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let pv = match p.consts.const_val(pat_slot) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let rv = match p.consts.const_val(rep_slot) {
+        .Some(x) => x,
+        .None => return .None,
+    }
             } else {
                 body_end
             }
