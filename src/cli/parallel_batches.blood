@@ -1,0 +1,479 @@
+namespace bj.cli.parallel
+
+priv fn raw_append_sanitized(mut acc: std.bytes.Bytes, bytes: [u8]) {
+    if bj.value.utf8.is_valid(bytes) {
+        acc.push_bytes(bytes)
+    } else {
+        let tmp = Vec.new<u8>()
+        bj.value.utf8.sanitize_into(bytes, mut tmp)
+        acc.push_bytes(tmp.view_of())
+    }
+}
+
+priv fn process_raw_batch(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    mark: bj.value.HeapMark,
+    mut scratch: bj.json.DumpScratch,
+    mut io: bj.jq.native.IoState,
+    mut batch: WorkBatch,
+    cfg: bj.cli.output.OutputConfig,
+    names: [str],
+    needs_pos: bool,
+    stop: std.sync.Atomic<bool>,
+) -> WorkResult needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let seq = batch.seq
+    let is_final = batch.is_final
+    let flush_out = batch.flush_out
+    let payload = std.mem.replace(mut batch.payload, std.bytes.Bytes.new())
+    let batch_out = std.mem.replace(mut batch.out_buf, std.bytes.Bytes.new())
+    let batch_err = std.mem.replace(mut batch.err_buf, std.bytes.Bytes.new())
+    let segments = std.mem.replace(mut batch.segments, Vec.new<FileSegment>())
+    batch_out.clear()
+    batch_err.clear()
+    let pv = payload.view_of()
+    let acc_bytes = std.bytes.Bytes.with_capacity(4096)
+    let have_acc = false
+    let exec = exec_acc_new()
+    let last_seg_fi: u64 = 0
+    let last_seg_line: u64 = 0
+    let seg_i: u64 = 0
+    while seg_i < segments.len() && !exec.stop_now {
+        let seg = segments[seg_i]
+        let seg_end = seg.batch_end
+        let cur_line = seg.nl_before
+        let i = seg.batch_off
+        while i < seg_end && !exec.stop_now {
+            let rem = seg_end - i
+            let lim = if rem < 4091u64 { rem } else { 4091u64 }
+            let nl = std.bytes.find_byte(pv, i, i + lim, '\n')
+            if nl < i + lim {
+                cur_line += 1u64
+                bj.value.Heap.reset_to(mut heap, mark)
+                if have_acc {
+                    raw_append_sanitized(mut acc_bytes, pv[i..nl])
+                    let v = bj.value.string_from_bytes(mut heap, acc_bytes.view_of())
+                    acc_bytes.clear()
+                    have_acc = false
+                    exec_doc(
+                        cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+                        names[seg.file_idx], cur_line,
+                        mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+                    )
+                } else {
+                    let v = bj.value.string_from_bytes(mut heap, pv[i..nl])
+                    exec_doc(
+                        cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+                        names[seg.file_idx], cur_line,
+                        mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+                    )
+                }
+                i = nl + 1u64
+            } else if rem < 4091u64 {
+                raw_append_sanitized(mut acc_bytes, pv[i..seg_end])
+                have_acc = true
+                i = seg_end
+            } else {
+                let base_end = i + 4091u64
+                let miss = pv_missing_at_end(pv, i, base_end)
+                let avail = seg_end - base_end
+                let pull = if miss < avail { miss } else { avail }
+                let chunk_end = base_end + pull
+                let last_byte = pv[chunk_end - 1u64]
+                if last_byte == '\n' {
+                    // Backtrack-pulled newline terminates the raw value but
+                    // does not increment current_line (fill_chunk saw_nl=false).
+                    bj.value.Heap.reset_to(mut heap, mark)
+                    if have_acc {
+                        raw_append_sanitized(mut acc_bytes, pv[i..chunk_end - 1u64])
+                        let v = bj.value.string_from_bytes(mut heap, acc_bytes.view_of())
+                        acc_bytes.clear()
+                        have_acc = false
+                        exec_doc(
+                            cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+                            names[seg.file_idx], cur_line,
+                            mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+                        )
+                    } else {
+                        let v = bj.value.string_from_bytes(mut heap, pv[i..chunk_end - 1u64])
+                        exec_doc(
+                            cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+                            names[seg.file_idx], cur_line,
+                            mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+                        )
+                    }
+                } else {
+                    raw_append_sanitized(mut acc_bytes, pv[i..chunk_end])
+                    have_acc = true
+                }
+                i = chunk_end
+            }
+        }
+        last_seg_fi = seg.file_idx
+        last_seg_line = cur_line
+        seg_i += 1
+    }
+    if is_final && !exec.stop_now && have_acc {
+        bj.value.Heap.reset_to(mut heap, mark)
+        let last_idx = names.len() - 1u64
+        let pos_fi = last_idx
+        let pos_line = if last_seg_fi == last_idx { last_seg_line } else { 0u64 }
+        let v = bj.value.string_from_bytes(mut heap, acc_bytes.view_of())
+        acc_bytes.clear()
+        exec_doc(
+            cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+            names[pos_fi], pos_line,
+            mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+        )
+    }
+    WorkResult {
+        kind: RESULT_BATCH,
+        seq: seq,
+        set_ret: exec.set_ret,
+        ret: exec.ret,
+        set_last: exec.set_last,
+        last_result: exec.last_result,
+        fatal: exec.fatal,
+        clean_end: false,
+        nl_count: 0,
+        replay_eof: false,
+        replay_err: .None,
+        flush_out: flush_out,
+        token: BufferToken {
+            payload: payload,
+            out: batch_out,
+            err: batch_err,
+            segments: segments,
+        },
+    }
+}
+
+priv fn process_seq_batch(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    mark: bj.value.HeapMark,
+    mut scratch: bj.json.DumpScratch,
+    mut io: bj.jq.native.IoState,
+    mut batch: WorkBatch,
+    cfg: bj.cli.output.OutputConfig,
+    names: [str],
+    needs_pos: bool,
+    stop: std.sync.Atomic<bool>,
+    mut parser: bj.json.Parser,
+) -> WorkResult needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let seq = batch.seq
+    let start_abs = batch.start_abs
+    let base_line = batch.base_line
+    let base_col = batch.base_col
+    let is_final = batch.is_final
+    let flush_out = batch.flush_out
+    let payload = std.mem.replace(mut batch.payload, std.bytes.Bytes.new())
+    let batch_out = std.mem.replace(mut batch.out_buf, std.bytes.Bytes.new())
+    let batch_err = std.mem.replace(mut batch.err_buf, std.bytes.Bytes.new())
+    let segments = std.mem.replace(mut batch.segments, Vec.new<FileSegment>())
+    batch_out.clear()
+    batch_err.clear()
+    let payload_len = payload.len()
+    parser.reset_with_owned_input(bj.json.PARSE_SEQ, move payload)
+    bj.json.Parser.set_retain_input(mut parser, true)
+    if !is_final {
+        parser.feed(b"\x1e")
+    }
+    parser.finish()
+    let total_fed = payload_len + if is_final { 0u64 } else { 1u64 }
+    let lc = line_cache_new()
+    let exec = exec_acc_new()
+    let running = true
+    let docs_checked: u64 = 0
+    while running {
+        docs_checked += 1
+        if (docs_checked & 63u64) == 0u64 && stop.load(std.sync.Ordering.Relaxed) {
+            running = false
+        } else {
+            bj.value.Heap.reset_to(mut heap, mark)
+            match parser.next(mut heap) {
+                .Eof => {
+                    running = false
+                }
+                .NeedMore => {
+                    running = false
+                }
+                .Error(e) => {
+                    let adj = adjust_parse_error(move e, start_abs, base_line, base_col, 0)
+                    batch_err.push_str("jq: ignoring parse error: ")
+                    batch_err.push_str(adj.jq_message())
+                    batch_err.push_byte('\n')
+                }
+                .Value(v) => {
+                    let rem = bj.json.Parser.remaining(parser)
+                    let consumed_fed = if total_fed >= rem { total_fed - rem } else { 0u64 }
+                    let value_p_abs: u64 = if consumed_fed > 0u64 {
+                        start_abs + consumed_fed - 1u64
+                    } else {
+                        start_abs
+                    }
+                    let (fi, lineval) = line_cache_position(
+                        mut lc,
+                        start_abs,
+                        bj.json.Parser.buffered_bytes(parser)[0..payload_len],
+                        segments,
+                        value_p_abs,
+                    )
+                    let fi_safe = if fi < names.len() { fi } else { names.len() - 1u64 }
+                    exec_doc(
+                        cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+                        names[fi_safe], lineval,
+                        mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+                    )
+                    if exec.stop_now {
+                        running = false
+                    }
+                }
+            }
+        }
+    }
+    WorkResult {
+        kind: RESULT_BATCH,
+        seq: seq,
+        set_ret: exec.set_ret,
+        ret: exec.ret,
+        set_last: exec.set_last,
+        last_result: exec.last_result,
+        fatal: exec.fatal,
+        clean_end: false,
+        nl_count: 0,
+        replay_eof: false,
+        replay_err: .None,
+        flush_out: flush_out,
+        token: BufferToken {
+            payload: bj.json.Parser.take_input_buf(mut parser),
+            out: batch_out,
+            err: batch_err,
+            segments: segments,
+        },
+    }
+}
+
+priv fn process_json_projected_batch(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    mark: bj.value.HeapMark,
+    mut scratch: bj.json.DumpScratch,
+    mut io: bj.jq.native.IoState,
+    mut batch: WorkBatch,
+    cfg: bj.cli.output.OutputConfig,
+    names: [str],
+    needs_pos: bool,
+    stop: std.sync.Atomic<bool>,
+    plan: bj.json.project.ProjectionPlan,
+    mut parser: bj.json.Parser,
+) -> WorkResult needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let seq = batch.seq
+    let start_abs = batch.start_abs
+    let base_line = batch.base_line
+    let base_col = batch.base_col
+    let flush_out = batch.flush_out
+    let payload = std.mem.replace(mut batch.payload, std.bytes.Bytes.new())
+    let batch_out = std.mem.replace(mut batch.out_buf, std.bytes.Bytes.new())
+    let batch_err = std.mem.replace(mut batch.err_buf, std.bytes.Bytes.new())
+    let segments = std.mem.replace(mut batch.segments, Vec.new<FileSegment>())
+    batch_out.clear()
+    batch_err.clear()
+    let pv = payload.view_of()
+    let emit_opts = bj.json.project.EmitOptions {
+        raw_output: cfg.raw_output,
+        ascii_only: cfg.print.ascii_only,
+        join_output: cfg.join_output,
+        raw_output0: cfg.raw_output0,
+        color: cfg.color,
+    }
+    let no_lf = cfg.join_output || cfg.raw_output0
+    let lc = line_cache_new()
+    let acc = exec_acc_new()
+    let clean_end = true
+    let off: u64 = 0
+    let line_rel: u64 = 1u64
+    let col_rel: u64 = 0u64
+    let n: u64 = pv.len()
+    let running = true
+    let docs_checked: u64 = 0
+    while running {
+        docs_checked += 1
+        if (docs_checked & 63u64) == 0u64 && stop.load(std.sync.Ordering.Relaxed) {
+            acc.stop_now = true
+            clean_end = false
+            running = false
+        } else {
+            // Skip inter-document JSON whitespace; the slice ends at a batch
+            // boundary after trailing whitespace.
+            while off < n && pj_is_ws(pv[off]) {
+                if pv[off] == '\n' {
+                    line_rel += 1u64
+                    col_rel = 0u64
+                } else {
+                    col_rel += 1u64
+                }
+                off += 1u64
+            }
+            if off >= n {
+                running = false
+            } else {
+                bj.value.Heap.reset_to(mut heap, mark)
+                let doc_done = false
+                if plan.kind == bj.json.project.ProjRootKind.FieldChain {
+                    match bj.json.project.scan_field_chain(plan, pv, off, mut batch_out, emit_opts) {
+                        .Emitted { consumed, written, falsy } => {
+                            let _ = written
+                            if !no_lf {
+                                batch_out.push_byte('\n')
+                            }
+                            if cfg.raw_output0 {
+                                batch_out.push_byte(0)
+                            }
+                            let doc_ret: i32 = if falsy {
+                                bj.cli.app.JQ_OK_NULL_KIND
+                            } else {
+                                bj.cli.app.JQ_OK
+                            }
+                            acc.set_ret = true
+                            acc.ret = doc_ret
+                            if doc_ret <= 0 && doc_ret != bj.cli.app.JQ_OK_NO_OUTPUT {
+                                acc.set_last = true
+                                acc.last_result = if doc_ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
+                            }
+                            let old_off = off
+                            let new_off = old_off + consumed
+                            let cursor = advance_line_col(pv, old_off, new_off, line_rel, col_rel)
+                            line_rel = cursor.0
+                            col_rel = cursor.1
+                            off = new_off
+                            doc_done = true
+                        }
+                        .Fallback | .NeedMore | .Value { .. } => {
+                            doc_done = false
+                        }
+                    }
+                } else {
+                    match bj.json.project.materialize(plan, pv, off, mut heap) {
+                        .Value { consumed, value } => {
+                            let old_off = off
+                            let new_off = old_off + consumed
+                            let p_abs = start_abs + new_off - 1
+                            let (fi, lineval) = line_cache_position(mut lc, start_abs, pv, segments, p_abs)
+                            let fi_safe = if fi < names.len() { fi } else { names.len() - 1 }
+                            exec_doc(
+                                cp, mut vmst, mut heap, mut io, mut scratch, cfg, value,
+                                names[fi_safe], lineval,
+                                mut batch_out, mut batch_err, needs_pos, stop, mut acc,
+                            )
+                            let cursor = advance_line_col(pv, old_off, new_off, line_rel, col_rel)
+                            line_rel = cursor.0
+                            col_rel = cursor.1
+                            off = new_off
+                            doc_done = true
+                            if acc.stop_now {
+                                running = false
+                            }
+                        }
+                        .NeedMore | .Fallback | .Emitted { .. } => {
+                            doc_done = false
+                        }
+                    }
+                }
+                if !doc_done && running {
+                    // Projection rejected this document: restore the heap and
+                    // parse exactly this document from the borrowed tail slice
+                    // with the canonical parser, seeded at the batch-relative
+                    // cursor tracked incrementally above (no tail copy and no
+                    // prefix rescan per fallback document).
+                    bj.value.Heap.reset_to(mut heap, mark)
+                    match bj.json.Parser.parse_slice_step(
+                        mut parser,
+                        mut heap,
+                        pv[off..n],
+                        true,
+                        line_rel,
+                        col_rel,
+                        off,
+                    ) {
+                        .Value { value, consumed } => {
+                            let old_off = off
+                            let new_off = old_off + consumed
+                            let p_abs = start_abs + new_off - 1
+                            let (fi, lineval) = line_cache_position(mut lc, start_abs, pv, segments, p_abs)
+                            let fi_safe = if fi < names.len() { fi } else { names.len() - 1 }
+                            exec_doc(
+                                cp, mut vmst, mut heap, mut io, mut scratch, cfg, value,
+                                names[fi_safe], lineval,
+                                mut batch_out, mut batch_err, needs_pos, stop, mut acc,
+                            )
+                            let cursor = advance_line_col(pv, old_off, new_off, line_rel, col_rel)
+                            line_rel = cursor.0
+                            col_rel = cursor.1
+                            off = new_off
+                            if acc.stop_now {
+                                running = false
+                            }
+                        }
+                        .Error(e) => {
+                            let adj = adjust_parse_error(move e, start_abs, base_line, base_col, 0)
+                            batch_err.push_str("jq: parse error: ")
+                            batch_err.push_str(adj.jq_message())
+                            batch_err.push_byte('\n')
+                            acc.set_ret = true
+                            acc.ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                            acc.fatal = true
+                            clean_end = false
+                            running = false
+                        }
+                        .NeedMore => {
+                            clean_end = false
+                            running = false
+                        }
+                        .Eof => {
+                            clean_end = false
+                            running = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    WorkResult {
+        kind: RESULT_BATCH,
+        seq: seq,
+        set_ret: acc.set_ret,
+        ret: acc.ret,
+        set_last: acc.set_last,
+        last_result: acc.last_result,
+        fatal: acc.fatal,
+        clean_end: clean_end && !acc.stop_now && !acc.fatal && batch_err.len() == 0
+            && !stop.load(std.sync.Ordering.Relaxed),
+        nl_count: 0,
+        replay_eof: false,
+        replay_err: .None,
+        flush_out: flush_out,
+        token: BufferToken {
+            payload: payload,
+            out: batch_out,
+            err: batch_err,
+            segments: segments,
+        },
+    }
+}
+
