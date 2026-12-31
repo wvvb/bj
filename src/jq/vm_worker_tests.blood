@@ -702,3 +702,22 @@ test "vm faststart pinned reuse toggles fallbacks and side effects" {
         assert VmState.exit_code(sth) is .None
         assert VmState.error_message(sth) is .None
         assert vwt_drain_current(cpf, mut sth, mut hh, mut ioh) == "5"
+        VmState.clear_regex_cache(mut sth)
+
+        // Canonical debug/stderr doc after a fast doc queues side effects
+        // without stale FastPlan/canonical state.
+        let cds = vwt_compile("debug | stderr | .")
+        assert cds.is_ok()
+        let cpds = CompiledProgram.new(move cds.program)
+        let sf = VmState.new_for_worker()
+        let hf = bj.value.Heap.new()
+        let iof = bj.jq.native.IoState.none()
+        iof.has_debug = true
+        iof.has_stderr = true
+        let if1 = vwt_parse(mut hf, "{\"id\":9}")
+        VmState.start(mut sf, cp, if1)
+        assert VmState.fast_plan_active(sf)
+        assert vwt_drain_current(cp, mut sf, mut hf, mut iof) == "9"
+        bj.value.Heap.reset(mut hf)
+        let if2 = vwt_parse(mut hf, "7")
+        VmState.start(mut sf, cpds, if2)
