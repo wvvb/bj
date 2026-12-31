@@ -1453,3 +1453,40 @@ priv enum PumpOutcome {
     Busy
     NeedMore
     Done
+    Budget
+}
+
+priv fn pump_session_box(session: u64, ps: ProgramState) -> PumpOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => .Invalid,
+        .Busy => .Busy,
+        .Claimed { value } => {
+            let s = value
+            let pr = pump(mut s.engine, ps.compiled, SESSION_OUTPUT_BUDGET)
+            std.hot.box_put<Session>(session, move s)
+            match pr {
+                .NeedMore => .NeedMore,
+                .Done => .Done,
+                .Budget => .Budget,
+            }
+        }
+    }
+}
+
+pub fn session_pull_out(session: u64, mut buf: [u8]) -> i64 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let program = match (session_program(session)) {
+        .Ok(p) => p,
+        .Invalid => return neg_status(STATUS_INVALID_HANDLE),
+        .Busy => return neg_status(STATUS_BUSY),
+    }
+    let live = program_live(program)
+    if live != STATUS_OK {
+        return neg_status(live)
