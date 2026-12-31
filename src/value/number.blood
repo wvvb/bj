@@ -901,6 +901,26 @@ priv fn cmp_fast_int_raw(ma: DecMeta, raw: [u8]) -> Ordering {
 // Returns None when only blob-backed decNumber comparison can decide.
 priv fn cmp_plain_literals(h: Heap, ma: DecMeta, mb: DecMeta) -> Option<Ordering> {
     let ai = (ma.flags & DF_FAST_INT) != 0
+    let bi = (mb.flags & DF_FAST_INT) != 0
+    if ai && bi {
+        return .Some(cmp_fast_int(ma, mb))
+    }
+    let ar = (ma.flags & DF_RAW) != 0
+    let br = (mb.flags & DF_RAW) != 0
+    if ai && br {
+        let rb = h.dec_raw.view_of()[mb.raw_off..mb.raw_off + mb.raw_len.to_u64()]
+        return .Some(cmp_fast_int_raw(ma, rb))
+    }
+    if bi && ar {
+        let ra = h.dec_raw.view_of()[ma.raw_off..ma.raw_off + ma.raw_len.to_u64()]
+        return .Some(reverse_ordering(cmp_fast_int_raw(mb, ra)))
+    }
+    if ar && br {
+        let ra = h.dec_raw.view_of()[ma.raw_off..ma.raw_off + ma.raw_len.to_u64()]
+        let rb = h.dec_raw.view_of()[mb.raw_off..mb.raw_off + mb.raw_len.to_u64()]
+        return .Some(raw_decimal_cmp(ra, rb))
+    }
+    .None
 /// Fast exact numeric comparison without decNumber FFI when possible.
 /// Mirrors `num_cmp` semantics: native/native and mixed native/literal compare
 /// via f64; literal/literal compares exactly (fast ints directly, fast
