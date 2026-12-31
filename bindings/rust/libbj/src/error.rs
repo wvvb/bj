@@ -82,3 +82,24 @@ impl Error {
     }
 
     pub(crate) fn from_status(status: i32, context: &str) -> Self {
+        match ErrorKind::from_status(status) {
+            Some(kind) => Self::new(kind, format!("{context}: {kind}")),
+            None => Self::new(
+                ErrorKind::Abi,
+                format!("{context}: unexpected status {status}"),
+            ),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.message.is_empty() {
+            write!(f, "{}", self.kind)
+        } else {
+            f.write_str(&self.message)
+        }
+    }
+}
+
+impl std::error::Error for Error {}
