@@ -1323,3 +1323,45 @@ static void test_sessions(void) {
         CHECK_INT(bj_program_free(prog), BJ_OK);
     }
 
+    /* Session parse error: done, exit 5, stderr, had_parse_error. */
+    {
+        bj_program_t prog = COMPILE_OK(".", NULL);
+        bj_session_t s = 0;
+        CHECK_INT(bj_session_new(prog, &compact, &s), BJ_OK);
+        CHECK_INT(bj_session_feed(s, (const uint8_t *)"bogus\n", 6, 1), BJ_OK);
+        CHECK_INT(bj_session_done(s), 1);
+        Buf out, err;
+        buf_init(&out);
+        buf_init(&err);
+        uint8_t tmp[32];
+        CHECK_INT(drain_out(s, &out, tmp, sizeof tmp), 0);
+        CHECK_INT(drain_err(s, &err, tmp, sizeof tmp), 0);
+        CHECK_INT(out.len, 0);
+        const char *want_err =
+            "jq: parse error: Invalid numeric literal at line 2, column 0\n";
+        check_bytes(__FILE__, __LINE__, "session parse err", err.data, err.len,
+                    want_err, strlen(want_err));
+        bj_eval_info info;
+        memset(&info, 0xA5, sizeof info);
+        CHECK_INT(bj_session_info(s, &info), BJ_OK);
+        CHECK_INT(info.out_len, 0);
+        CHECK_INT(info.err_len, strlen(want_err));
+        CHECK_INT(info.exit_code, 5);
+        CHECK_INT(info.had_parse_error, 1);
+        CHECK_INT(info.had_runtime_error, 0);
+        CHECK_INT(info.had_output_error, 0);
+        CHECK_INT(info.halted, 0);
+        CHECK_INT(bj_session_status(s), BJ_OK);
+        CHECK_INT(bj_session_exit_code(s), 5);
+        CHECK_INT(bj_session_feed(s, (const uint8_t *)"1\n", 2, 0),
+                  BJ_ERR_INVALID_ARGUMENT);
+        CHECK_INT(bj_session_pull_out(s, tmp, sizeof tmp), 0);
+        CHECK_INT(bj_session_pull_err(s, tmp, sizeof tmp), 0);
+        buf_free(&out);
+        buf_free(&err);
+        CHECK_INT(bj_session_free(s), BJ_OK);
+        CHECK_INT(bj_program_free(prog), BJ_OK);
+    }
+
+    /* Session runtime error continues with the next document. */
+    {
