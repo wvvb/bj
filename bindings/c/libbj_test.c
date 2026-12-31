@@ -1282,3 +1282,44 @@ static void test_sessions(void) {
         CHECK_INT(bj_program_free(prog), BJ_OK);
     }
 
+    /* Null input session: done immediately after new; feed rejected. */
+    {
+        bj_program_t prog = COMPILE_OK(".", NULL);
+        bj_eval_options null_in =
+            opts_with_flags(BJ_EVAL_NULL_INPUT | BJ_EVAL_COMPACT);
+        bj_session_t s = 0;
+        CHECK_INT(bj_session_new(prog, &null_in, &s), BJ_OK);
+        CHECK(s != 0);
+        CHECK_INT(bj_session_done(s), 1);
+        uint8_t tmp[32];
+        CHECK_INT(bj_session_pull_out(s, NULL, 0), 0);
+        Buf out, err;
+        buf_init(&out);
+        buf_init(&err);
+        CHECK_INT(drain_out(s, &out, tmp, sizeof tmp), 0);
+        CHECK_INT(drain_err(s, &err, tmp, sizeof tmp), 0);
+        check_bytes(__FILE__, __LINE__, "null session out", out.data, out.len,
+                    "null\n", 5);
+        CHECK_INT(err.len, 0);
+        CHECK_INT(bj_session_feed(s, (const uint8_t *)"1\n", 2, 0),
+                  BJ_ERR_INVALID_ARGUMENT);
+        CHECK_INT(bj_session_feed(s, NULL, 0, 0), BJ_ERR_INVALID_ARGUMENT);
+        bj_eval_info info;
+        memset(&info, 0xA5, sizeof info);
+        CHECK_INT(bj_session_info(s, &info), BJ_OK);
+        CHECK_INT(info.out_len, 5);
+        CHECK_INT(info.err_len, 0);
+        CHECK_INT(info.exit_code, 0);
+        CHECK_INT(info.halted, 0);
+        CHECK_INT(info.had_runtime_error, 0);
+        CHECK_INT(info.had_parse_error, 0);
+        CHECK_INT(info.had_output_error, 0);
+        CHECK_INT(info.reserved, 0);
+        CHECK_INT(bj_session_status(s), BJ_OK);
+        CHECK_INT(bj_session_exit_code(s), 0);
+        buf_free(&out);
+        buf_free(&err);
+        CHECK_INT(bj_session_free(s), BJ_OK);
+        CHECK_INT(bj_program_free(prog), BJ_OK);
+    }
+
