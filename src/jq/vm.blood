@@ -2992,10 +2992,83 @@ priv fn fast_dup_insn(
                     .Some((Flow.Continue, next_pc))
                 }
                 .None => .None,
+            }
+        }
+        FOP_DUP_LOADK_STOREV => {
+            if stack_peek(st) is .None {
+                return .None
+            }
+            let v = match materialize_slot(cp, mut st, mut heap, fi.ext.to_u64()) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            let lraw = code_at(cp.cache, base, flen, op_index + 4).to_u32()
+            let vraw = code_at(cp.cache, base, flen, op_index + 5).to_u32()
+            if !stack_top_physical(st) {
+                let old = stack_pop(mut st)
+                stack_push(mut st, old)
+            }
+            set_local(mut st, lraw, vraw, v)
+            .Some((Flow.Continue, next_pc))
+        }
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn fast_subexp_insn(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    base: u64,
+    flen: u64,
+    op_index: u64,
+    fi: FastInsn,
+) -> Option<(Flow, u64)> needs { bj.ffi.decnumber.DecNumber } {
+    let next_pc = op_index + fi.len.to_u64()
+    match fi.tag {
+        FOP_SUBEXP_LOADV_UNDER => {
+            if stack_peek(st) is .None {
+                return .None
+            }
+            let v = get_local(
+                st,
+                code_at(cp.cache, base, flen, op_index + 2).to_u32(),
+                code_at(cp.cache, base, flen, op_index + 3).to_u32(),
+            )
+            stack_push_under(mut st, v)
+            .Some((Flow.Continue, next_pc))
+        }
+        FOP_SUBEXP_LOADV_INDEX | FOP_SUBEXP_LOADV_INDEX_OPT => {
+            if st.subexp_nest == 0 && st.path_is_array {
+                return .None
+            }
+            let container = match stack_peek(st) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let key = get_local(
+                st,
+                code_at(cp.cache, base, flen, op_index + 2).to_u32(),
+                code_at(cp.cache, base, flen, op_index + 3).to_u32(),
+            )
+            match fast_dynamic_get(heap, container, key) {
+                .Some(v) => {
+                    stack_replace_top(mut st, v)
+                    .Some((Flow.Continue, next_pc))
+                }
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lazy compacting GC (M4-GC-B)
 // ---------------------------------------------------------------------------
 //
+// Safepoints run only at natural backedge/call boundaries in the canonical
 // Safepoints run only at the top of the canonical dispatch loop, between
 // instructions (never inside FastPlan evaluation, native dispatch, or an
 // in-progress opcode). Every Val reachable from VmState is rooted; physical
