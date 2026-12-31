@@ -71,8 +71,16 @@ priv fn compact_remap(pin: HeapMark, maps: CompactMaps, v: Val) -> Val {
 /// kept as-is). Objects are canonicalized to flat insertion-ordered storage;
 /// objects with <= HASH_THRESHOLD entries stay hashless (hash 0, no index),
 /// larger objects get valid hashes and rebuilt open-addressing indexes.
+/// Large pinned prefixes (> 1 MiB) are kept in place and only the compacted
+/// ephemeral tail is merged after them, avoiding a full prefix copy.
 /// Iterative: safe on deep values and no Blood recursion.
 pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
+    // Avoid copying a large pinned prefix (e.g. a pinned input document) on
+    // every collection; small prefixes keep the tight copy-prefix path.
+    let pinned_bytes = std.u64.saturating_sub(Heap.byte_len(h), Heap.ephemeral_bytes(h))
+    if pinned_bytes > COMPACT_KEEP_PREFIX_MAX_BYTES {
+        return compact_keep_prefix(mut h, move roots)
+    }
     let old_str_len = h.str_meta.len()
     let old_dec_len = h.dec_meta.len()
     let old_arr_nodes_len = h.array_nodes.len()
