@@ -16,6 +16,7 @@ priv fn pt_run(args: [str]) -> PtRun needs {
     std.sys.Stdio.CaptureControl,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Poll,
     std.tasks.Tasks,
 } {
     std.sys.Stdio.Capture.clear_stdout()
@@ -40,6 +41,7 @@ priv fn pt_compare(args: [str], workers: u64) -> PtRun needs {
     std.sys.Stdio.CaptureControl,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Poll,
     std.tasks.Tasks,
 } {
     let seq = pt_run(args)
@@ -65,6 +67,7 @@ priv fn pt_run_input(args: [str], input: str) -> PtRun needs {
     std.sys.Stdio.CaptureControl,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Poll,
     std.tasks.Tasks,
 } {
     std.sys.Stdio.Capture.feed_text(input)
@@ -139,6 +142,7 @@ test "parallel direct runner Done and giant single-doc fallback" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
         std.sys.Env.Snapshot,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -154,7 +158,7 @@ test "parallel direct runner Done and giant single-doc fallback" {
         std.sys.Stdio.Capture.clear_stderr()
         match run(move cp, "/small.json", 4, cfg, opts) {
             .Done(rc) => assert rc == 0,
-            .Fallback(_) => assert false,
+            .Fallback { cp: _, replay: _, replay_eof: _, replay_err: _ } => assert false,
         }
         assert std.sys.Stdio.Capture.stdout_text()? == "1\n2\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
@@ -168,7 +172,7 @@ test "parallel direct runner Done and giant single-doc fallback" {
         let optsb = ParallelOptions { exit_status: false, debug_dump_disasm: false }
         match run(move cpb, "/badbom.json", 4, cfg, optsb) {
             .Done(_) => assert false,
-            .Fallback(cp_back) => assert bj.jq.vm.CompiledProgram.is_valid(cp_back),
+            .Fallback { cp: cp_back, replay: _, replay_eof: _, replay_err: _ } => assert bj.jq.vm.CompiledProgram.is_valid(cp_back),
         }
         assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
 
@@ -195,7 +199,7 @@ test "parallel direct runner Done and giant single-doc fallback" {
         let opts2 = ParallelOptions { exit_status: false, debug_dump_disasm: false }
         match run(move cp2, "/big.json", 4, cfg, opts2) {
             .Done(_) => assert false,
-            .Fallback(cp_back) => {
+            .Fallback { cp: cp_back, replay: _, replay_eof: _, replay_err: _ } => {
                 assert bj.jq.vm.CompiledProgram.is_valid(cp_back)
             }
         }
@@ -245,6 +249,7 @@ test "parallel NDJSON filters, output flags and colors" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
         std.sys.Env.Test,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -311,6 +316,7 @@ test "parallel exit status, runtime errors, halt and multiline positions" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
         std.sys.Env.Snapshot,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -384,6 +390,7 @@ test "parallel long-line runtime line semantics" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
         std.sys.Env.Snapshot,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -439,6 +446,7 @@ test "parallel parse errors across batches and boundary tokens" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
         std.sys.Env.Snapshot,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -511,6 +519,7 @@ test "parallel fallback modes, stdin, multi-file and disallowed builtins" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
         std.sys.Env.Test,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -616,6 +625,7 @@ test "parallel scheduling bounds, ordering and early stop" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
         std.sys.Env.Snapshot,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -690,6 +700,7 @@ test "parallel broken pipe stops cleanly" {
         bj.ffi.onig.Onig,
         bj.ffi.time.Time,
         std.sys.Stdio.BrokenPipe,
+        std.sys.Poll.Live,
         std.sys.Env.Snapshot,
         std.sys.MemFs,
         std.tasks.PoolTasks,
@@ -718,7 +729,7 @@ test "parallel canonical identity streaming fast path and fallback" {
         let line = "{\"a\":1}\n"
         let canon = ""
         let i: u64 = 0
-        while i < 32768 {
+        while i < 65536 {
             canon.push(line)
             i += 1
         }
