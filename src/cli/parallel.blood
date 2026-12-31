@@ -4210,3 +4210,68 @@ pub fn run_canonical_identity_files(
     while ii < n && ok {
         let add_nl = ii + 1 == n && needs_nl
         if !bj.cli.app.copy_file_canonical(files[ii].clone(), add_nl, mut out) {
+            return CanonicalParallelRun.Fallback
+        }
+        ii += 1
+    }
+    out.flush()
+    if out.failed {
+        write_stderr_text("jq: error: writing output failed: ")
+        write_stderr_text(out.error)
+        write_stderr_text("\n")
+        return CanonicalParallelRun.Done(2)
+    }
+    CanonicalParallelRun.Done(0)
+}
+
+
+/// Sequential canonical identity fast path (single or multi-file): validates
+/// every file before writing anything, rejects unless all non-final non-empty
+/// files end with `\n`, then copies files in order with at most one final
+/// newline added.
+pub fn run_canonical_identity_files_sequential(
+    files: [str],
+) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio } {
+    let n = files.len()
+    if n == 0 {
+        return CanonicalParallelRun.Fallback
+    }
+    let checks = Vec.with_capacity<bj.cli.input.CanonicalCheck>(n)
+    let rejected = false
+    let needs_nl = false
+    let i: u64 = 0
+    while i < n {
+        let c = bj.cli.input.validate_canonical_file(files[i].clone())
+        checks.push(c)
+        if c.status != bj.cli.input.CANON_OK {
+            rejected = true
+        }
+        if i + 1 < n && c.needs_final_newline {
+            rejected = true
+        }
+        if i + 1 == n {
+            needs_nl = c.needs_final_newline
+        }
+        i += 1
+    }
+    if rejected {
+        return CanonicalParallelRun.Fallback
+    }
+    let out = bj.cli.app.OutputBuffer.new()
+    let ii: u64 = 0
+    while ii < n {
+        let add_nl = ii + 1 == n && needs_nl
+        if !bj.cli.app.copy_file_canonical(files[ii].clone(), add_nl, mut out) {
+            return CanonicalParallelRun.Fallback
+        }
+        ii += 1
+    }
+    out.flush()
+    if out.failed {
+        write_stderr_text("jq: error: writing output failed: ")
+        write_stderr_text(out.error)
+        write_stderr_text("\n")
+        return CanonicalParallelRun.Done(2)
+    }
+    CanonicalParallelRun.Done(0)
+}
