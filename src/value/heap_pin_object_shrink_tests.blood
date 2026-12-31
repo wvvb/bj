@@ -1,0 +1,396 @@
+namespace bj.value
+
+test "pinned flat and chunked objects keep index and chunk writes copy-on-write" {
+    let h = Heap.with_hash_keys(0x1122334455667788, 0x8877665544332211)
+    // Small flat object.
+    let sk = string_from_str(mut h, "s")
+    let small = object_set(mut h, object_new(mut h), sk, num(1.0))?
+    // Large flat object with a hash index (20 entries).
+    let flat_pair = hp_build_object(mut h, 20, "f")?
+    let flat = flat_pair.0
+    let fkeys = flat_pair.1
+    // Chunked object (40 entries) created by updating a flat 40-key object.
+    let base_pair = hp_build_object(mut h, 40, "c")?
+    let base40 = base_pair.0
+    let ckeys = base_pair.1
+    let chunked = object_set(mut h, base40, ckeys[0], num(400.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+
+    // Small flat object copy path.
+    let sk2 = string_from_str(mut h, "s2")
+    let small2 = object_set(mut h, small, sk, num(2.0))?
+    let small3 = object_set(mut h, small2, sk2, num(3.0))?
+    assert hp_get_num(h, small, sk) == 1.0
+    assert hp_get_num(h, small2, sk) == 2.0
+    assert object_get(h, small2, sk2).is_none()
+    assert hp_get_num(h, small3, sk2) == 3.0
+    assert hp_get_num(h, small3, sk) == 2.0
+
+    // Flat indexed object: append and update promote to chunked with fresh
+    // chunks/directories/index; pinned index slots must stay untouched.
+    let fresh = string_from_str(mut h, "fresh")
+    let flat2 = object_set(mut h, flat, fresh, num(77.0))?
+    assert (object_len(h, flat) ?? 0u64) == 20u64
+    assert object_get(h, flat, fresh).is_none()
+    assert (object_len(h, flat2) ?? 0u64) == 21u64
+    assert hp_get_num(h, flat2, fresh) == 77.0
+    assert hp_get_num(h, flat2, fkeys[0]) == 0.0
+    assert hp_get_num(h, flat2, fkeys[19]) == 19.0
+    let flat_up = object_set(mut h, flat, fkeys[3], num(333.0))?
+    assert hp_get_num(h, flat, fkeys[3]) == 3.0
+    assert hp_get_num(h, flat_up, fkeys[3]) == 333.0
+    // Chunked snapshot whose index still points at the pinned flat index.
+    let flat_up2 = object_set(mut h, flat_up, fresh, num(78.0))?
+    assert object_get(h, flat_up, fresh).is_none()
+    assert hp_get_num(h, flat_up2, fresh) == 78.0
+    assert hp_get_num(h, flat_up2, fkeys[3]) == 333.0
+
+    // Chunked object: appending at slot 8 must copy the chunk and dir.
+    let cnew = string_from_str(mut h, "cnew")
+    let ch1 = object_set(mut h, chunked, cnew, num(88.0))?
+    assert (object_len(h, chunked) ?? 0u64) == 40u64
+    assert object_get(h, chunked, cnew).is_none()
+    assert (object_len(h, ch1) ?? 0u64) == 41u64
+    assert hp_get_num(h, ch1, cnew) == 88.0
+    assert hp_get_num(h, ch1, ckeys[0]) == 400.0
+    assert hp_get_num(h, ch1, ckeys[39]) == 39.0
+    let cnew2 = string_from_str(mut h, "cnew2")
+    let ch2 = object_set(mut h, ch1, cnew2, num(89.0))?
+    assert object_get(h, ch1, cnew2).is_none()
+    assert (object_len(h, ch2) ?? 0u64) == 42u64
+    assert hp_get_num(h, ch2, cnew2) == 89.0
+    let ch_up = object_set(mut h, chunked, ckeys[5], num(555.0))?
+    assert hp_get_num(h, chunked, ckeys[5]) == 5.0
+    assert hp_get_num(h, ch_up, ckeys[5]) == 555.0
+    assert hp_get_num(h, ch_up, ckeys[0]) == 400.0
+
+    // Deletes (delpaths-style) copy pinned objects without mutation.
+    let flat_del = object_delete(mut h, flat, fkeys[3])?
+    assert (object_len(h, flat) ?? 0u64) == 20u64
+    assert hp_get_num(h, flat, fkeys[3]) == 3.0
+    assert (object_len(h, flat_del) ?? 0u64) == 19u64
+    assert object_get(h, flat_del, fkeys[3]).is_none()
+    let del_keys: [Val; 2] = [fkeys[4], fkeys[6]]
+    let flat_del2 = object_delete_keys(mut h, flat, del_keys)?
+    assert (object_len(h, flat) ?? 0u64) == 20u64
+    assert hp_get_num(h, flat, fkeys[4]) == 4.0
+    assert object_get(h, flat_del2, fkeys[4]).is_none()
+    assert object_get(h, flat_del2, fkeys[6]).is_none()
+    assert hp_get_num(h, flat_del2, fkeys[5]) == 5.0
+    let chunk_del = object_delete(mut h, chunked, ckeys[5])?
+    assert (object_len(h, chunked) ?? 0u64) == 40u64
+    assert hp_get_num(h, chunked, ckeys[5]) == 5.0
+    assert (object_len(h, chunk_del) ?? 0u64) == 39u64
+    assert object_get(h, chunk_del, ckeys[5]).is_none()
+    let cdel_keys: [Val; 2] = [ckeys[1], ckeys[38]]
+    let chunk_del2 = object_delete_keys(mut h, chunked, cdel_keys)?
+    assert (object_len(h, chunked) ?? 0u64) == 40u64
+    assert hp_get_num(h, chunked, ckeys[1]) == 1.0
+    assert object_get(h, chunk_del2, ckeys[1]).is_none()
+    assert object_get(h, chunk_del2, ckeys[38]).is_none()
+    assert hp_get_num(h, chunk_del2, ckeys[39]) == 39.0
+
+    // Repeated document cycles (like `$ENV + {..}` / setpath) never corrupt
+    // pinned indexes, chunks, or directories.
+    let cycle: u64 = 0
+    while cycle < 10 {
+        let zname = "z"
+        std.text.push_u64(mut zname, cycle)
+        let zk = string_from_str(mut h, zname)
+        let ze = object_set(mut h, chunked, zk, num(900.0 + cycle.to_f64()))?
+        assert (object_len(h, ze) ?? 0u64) == 41u64
+        assert hp_get_num(h, ze, zk) == 900.0 + cycle.to_f64()
+        assert hp_get_num(h, ze, ckeys[0]) == 400.0
+        let zname2 = "w"
+        std.text.push_u64(mut zname2, cycle)
+        let wk = string_from_str(mut h, zname2)
+        let ze2 = object_set(mut h, ze, wk, num(700.0 + cycle.to_f64()))?
+        assert (object_len(h, ze2) ?? 0u64) == 42u64
+        assert hp_get_num(h, ze2, wk) == 700.0 + cycle.to_f64()
+        let fe = object_set(mut h, flat, zk, num(600.0 + cycle.to_f64()))?
+        assert hp_get_num(h, fe, zk) == 600.0 + cycle.to_f64()
+        assert hp_get_num(h, fe, fkeys[19]) == 19.0
+        let se = object_set(mut h, small, zk, num(500.0 + cycle.to_f64()))?
+        assert hp_get_num(h, se, zk) == 500.0 + cycle.to_f64()
+        assert hp_get_num(h, se, sk) == 1.0
+        Heap.reset_to(mut h, pin)
+        assert Heap.mark(h) == pin
+        assert (object_len(h, small) ?? 0u64) == 1u64
+        assert hp_get_num(h, small, sk) == 1.0
+        assert (object_len(h, flat) ?? 0u64) == 20u64
+        assert hp_get_num(h, flat, fkeys[0]) == 0.0
+        assert hp_get_num(h, flat, fkeys[19]) == 19.0
+        assert (object_len(h, chunked) ?? 0u64) == 40u64
+        assert hp_get_num(h, chunked, ckeys[0]) == 400.0
+        assert hp_get_num(h, chunked, ckeys[39]) == 39.0
+        assert object_get(h, chunked, zk).is_none()
+        cycle += 1
+    }
+    assert Heap.byte_len(h) == base_len
+}
+
+test "pinned chunked objects at chunk and 64-chunk directory boundaries" {
+    let h = Heap.with_hash_keys(0x1234, 0x5678)
+    // 32 entries promotes to chunked; appending triggers directory growth
+    // from 1 to 2 chunks (existing root directory slot).
+    let pair32 = hp_build_object(mut h, 32, "b")?
+    let base32 = pair32.0
+    let k32 = pair32.1
+    let chunk32 = object_set(mut h, base32, k32[0], num(1000.0))?
+    // 2080 entries (65 chunks) puts the append exactly on a chunk boundary
+    // whose level-2 leaf directory slot is an empty pinned slot.
+    let pair2080 = hp_build_object(mut h, 2080, "l")?
+    let base2080 = pair2080.0
+    let k2080 = pair2080.1
+    let chunk2080 = object_set(mut h, base2080, k2080[0], num(2000.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+
+    let x32 = string_from_str(mut h, "x32")
+    let c33 = object_set(mut h, chunk32, x32, num(33.0))?
+    assert (object_len(h, chunk32) ?? 0u64) == 32u64
+    assert object_get(h, chunk32, x32).is_none()
+    assert (object_len(h, c33) ?? 0u64) == 33u64
+    assert hp_get_num(h, c33, x32) == 33.0
+    assert hp_get_num(h, c33, k32[31]) == 31.0
+    let x33 = string_from_str(mut h, "x33")
+    let c34 = object_set(mut h, c33, x33, num(34.0))?
+    assert (object_len(h, c34) ?? 0u64) == 34u64
+    assert hp_get_num(h, c34, x33) == 34.0
+
+    let xl = string_from_str(mut h, "xl")
+    let l2081 = object_set(mut h, chunk2080, xl, num(2080.0))?
+    assert (object_len(h, chunk2080) ?? 0u64) == 2080u64
+    assert object_get(h, chunk2080, xl).is_none()
+    assert (object_len(h, l2081) ?? 0u64) == 2081u64
+    assert hp_get_num(h, l2081, xl) == 2080.0
+    assert hp_get_num(h, l2081, k2080[0]) == 2000.0
+    assert hp_get_num(h, l2081, k2080[2079]) == 2079.0
+    let xl2 = string_from_str(mut h, "xl2")
+    let l2082 = object_set(mut h, l2081, xl2, num(2082.0))?
+    assert (object_len(h, l2081) ?? 0u64) == 2081u64
+    assert (object_len(h, l2082) ?? 0u64) == 2082u64
+    assert hp_get_num(h, l2082, xl2) == 2082.0
+    assert hp_get_num(h, l2082, xl) == 2080.0
+
+    let cycle: u64 = 0
+    while cycle < 6 {
+        let s = "q"
+        std.text.push_u64(mut s, cycle)
+        let kq = string_from_str(mut h, s)
+        let ce = object_set(mut h, chunk32, kq, num(cycle.to_f64()))?
+        assert (object_len(h, ce) ?? 0u64) == 33u64
+        assert hp_get_num(h, ce, kq) == cycle.to_f64()
+        let le = object_set(mut h, chunk2080, kq, num(3000.0 + cycle.to_f64()))?
+        assert (object_len(h, le) ?? 0u64) == 2081u64
+        assert hp_get_num(h, le, kq) == 3000.0 + cycle.to_f64()
+        Heap.reset_to(mut h, pin)
+        assert Heap.mark(h) == pin
+        assert (object_len(h, chunk32) ?? 0u64) == 32u64
+        assert hp_get_num(h, chunk32, k32[0]) == 1000.0
+        assert (object_len(h, chunk2080) ?? 0u64) == 2080u64
+        assert hp_get_num(h, chunk2080, k2080[0]) == 2000.0
+        assert hp_get_num(h, chunk2080, k2080[2079]) == 2079.0
+        cycle += 1
+    }
+    assert Heap.byte_len(h) == base_len
+}
+
+test "pinned chunked object level-2 directory new group append is copy-on-write" {
+    let h = Heap.with_hash_keys(0xAAAA, 0xBBBB)
+    let pair = hp_build_object(mut h, 4096, "g")?
+    let base = pair.0
+    let keys = pair.1
+    let chunked = object_set(mut h, base, keys[0], num(4000.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+
+    let cycle: u64 = 0
+    while cycle < 4 {
+        let s = "n"
+        std.text.push_u64(mut s, cycle)
+        let nk = string_from_str(mut h, s)
+        let e1 = object_set(mut h, chunked, nk, num(4100.0 + cycle.to_f64()))?
+        assert (object_len(h, chunked) ?? 0u64) == 4096u64
+        assert object_get(h, chunked, nk).is_none()
+        assert (object_len(h, e1) ?? 0u64) == 4097u64
+        assert hp_get_num(h, e1, nk) == 4100.0 + cycle.to_f64()
+        assert hp_get_num(h, e1, keys[0]) == 4000.0
+        assert hp_get_num(h, e1, keys[4095]) == 4095.0
+        let nk2 = "m"
+        std.text.push_u64(mut nk2, cycle)
+        let nk2v = string_from_str(mut h, nk2)
+        let e2 = object_set(mut h, e1, nk2v, num(4200.0 + cycle.to_f64()))?
+        assert (object_len(h, e2) ?? 0u64) == 4098u64
+        assert hp_get_num(h, e2, nk2v) == 4200.0 + cycle.to_f64()
+        Heap.reset_to(mut h, pin)
+        assert Heap.mark(h) == pin
+        assert (object_len(h, chunked) ?? 0u64) == 4096u64
+        assert hp_get_num(h, chunked, keys[0]) == 4000.0
+        assert hp_get_num(h, chunked, keys[4095]) == 4095.0
+        cycle += 1
+    }
+    assert Heap.byte_len(h) == base_len
+}
+
+test "shrink hysteresis decisions match the default thresholds" {
+    let pol = default_shrink_policy()
+    // Immediate: cap > 64 MiB and live < 4 MiB.
+    let imm = shrink_decision(64u64 * 1024u64 * 1024u64 + 1u64, 4u64 * 1024u64 * 1024u64 - 1u64, 5u32, pol)
+    assert imm.0
+    assert imm.1 == 0u32
+    // At 4 MiB live it is not immediate; it falls to the gradual branch.
+    let not_imm = shrink_decision(64u64 * 1024u64 * 1024u64 + 1u64, 4u64 * 1024u64 * 1024u64, 5u32, pol)
+    assert !not_imm.0
+    assert not_imm.1 == 6u32
+    // Immediate cap must be strictly greater than 64 MiB; 64 MiB with small
+    // doc goes through the gradual branch and resets the streak at limit.
+    let at_cap = shrink_decision(64u64 * 1024u64 * 1024u64, 0u64, 7u32, pol)
+    assert at_cap.0
+    assert at_cap.1 == 0u32
+    // Gradual: cap > 16 MiB, live < cap/4; 7th consecutive step is not yet 8.
+    let g7 = shrink_decision(20u64 * 1024u64 * 1024u64, 1u64, 6u32, pol)
+    assert !g7.0
+    assert g7.1 == 7u32
+    let g8 = shrink_decision(20u64 * 1024u64 * 1024u64, 1u64, 7u32, pol)
+    assert g8.0
+    assert g8.1 == 0u32
+    // live >= cap/4 resets the streak; cap <= 16 MiB resets it too.
+    let big_doc = shrink_decision(20u64 * 1024u64 * 1024u64, 5u64 * 1024u64 * 1024u64, 4u32, pol)
+    assert !big_doc.0
+    assert big_doc.1 == 0u32
+    let small_cap = shrink_decision(16u64 * 1024u64 * 1024u64, 0u64, 4u32, pol)
+    assert !small_cap.0
+    assert small_cap.1 == 0u32
+}
+
+test "heap reset_to immediate shrink preserves pinned and kept values" {
+    let h = Heap.new()
+    let s0 = string_from_str(mut h, "prefix")
+    let a0 = array_from_slice(mut h, [num(1.0), num(2.0)])
+    let k0 = string_from_str(mut h, "p")
+    let o0 = object_set(mut h, object_new(mut h), k0, num(9.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+    let pol = ShrinkPolicy {
+        immediate_cap: 8192,
+        immediate_doc: 2048,
+        gradual_cap: 4096,
+        streak_limit: 3,
+        min_container_bytes: 512,
+        min_capacity: 128,
+    }
+    assert base_len < pol.immediate_doc
+
+    // Huge ephemeral document (many strings) grows arena capacities.
+    let body = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let i: u64 = 0
+    while i < 1000 {
+        let _s = string_from_str(mut h, body)
+        i += 1
+    }
+    let big_doc_len = Heap.byte_len(h)
+    let big_cap = Heap.byte_cap(h)
+    assert big_doc_len > pol.immediate_doc
+    assert big_cap > pol.immediate_cap
+    // Large document itself does not trigger immediate shrink (doc too big).
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    assert Heap.byte_len(h) == base_len
+
+    // Shrink copies through a checkpoint mark above the pin (kept values
+    // survive the immediate shrink; only later ephemeral data is dropped).
+    let kept_s = string_from_str(mut h, "kept")
+    let kept_k = string_from_str(mut h, "kk")
+    let kept_o = object_set(mut h, o0, kept_k, num(44.0))?
+    let kept_mark = Heap.mark(h)
+    let kept_len = Heap.byte_len(h)
+    assert kept_len < pol.immediate_doc
+    reset_to_with_policy(mut h, kept_mark, pol)
+    let small_cap = Heap.byte_cap(h)
+    assert small_cap < big_cap
+    assert Heap.mark(h) == kept_mark
+    assert Heap.byte_len(h) == kept_len
+    assert hp_str(h, s0) == "prefix"
+    assert hp_str(h, kept_s) == "kept"
+    assert hp_arr_num(h, a0, 0) == 1.0
+    assert hp_arr_num(h, a0, 1) == 2.0
+    assert hp_get_num(h, o0, k0) == 9.0
+    assert hp_get_num(h, kept_o, kept_k) == 44.0
+    assert hp_get_num(h, kept_o, k0) == 9.0
+
+    // Resetting to the pin drops the kept checkpoint data and keeps pinned
+    // constants intact.
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.mark(h) == pin
+    assert Heap.byte_len(h) == base_len
+    assert string_len(h, kept_s).is_none()
+    assert object_get(h, kept_o, kept_k).is_none()
+    assert hp_str(h, s0) == "prefix"
+    assert hp_get_num(h, o0, k0) == 9.0
+}
+
+test "heap reset_to gradual shrink streak and reset behavior" {
+    let h = Heap.new()
+    let s0 = string_from_str(mut h, "prefix")
+    let a0 = array_from_slice(mut h, [num(1.0), num(2.0)])
+    let k0 = string_from_str(mut h, "p")
+    let o0 = object_set(mut h, object_new(mut h), k0, num(9.0))?
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+    let pol = ShrinkPolicy {
+        immediate_cap: 1000000,
+        immediate_doc: 1,
+        gradual_cap: 1000,
+        streak_limit: 3,
+        min_container_bytes: 512,
+        min_capacity: 128,
+    }
+    let body = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let i: u64 = 0
+    while i < 1000 {
+        let _s = string_from_str(mut h, body)
+        i += 1
+    }
+    let big_cap = Heap.byte_cap(h)
+    assert big_cap > pol.gradual_cap
+    // Large doc: gradual condition fails, so no shrink and streak resets.
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    assert Heap.byte_len(h) == base_len
+
+    // Small docs increment the streak; exactly two resets do not shrink yet.
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+
+    // A medium document resets the streak before it can trigger shrink.
+    i = 0
+    while i < 600 {
+        let _s = string_from_str(mut h, body)
+        i += 1
+    }
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    assert Heap.byte_len(h) == base_len
+
+    // Now the streak restarts: two small resets still no shrink, third shrinks.
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == big_cap
+    reset_to_with_policy(mut h, pin, pol)
+    let shrunk_cap = Heap.byte_cap(h)
+    assert shrunk_cap < big_cap
+    assert Heap.byte_cap(h) < big_cap / 2u64
+    assert Heap.byte_len(h) == base_len
+    assert hp_str(h, s0) == "prefix"
+    assert hp_arr_num(h, a0, 1) == 2.0
+    assert hp_get_num(h, o0, k0) == 9.0
+
+    // Repeated small resets after shrink do not thrash capacities.
+    reset_to_with_policy(mut h, pin, pol)
+    assert Heap.byte_cap(h) == shrunk_cap
+}
