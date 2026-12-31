@@ -150,3 +150,79 @@ pub fn ProjectionPlan.empty(kind: ProjRootKind) -> ProjectionPlan {
         has_unary: false,
         has_array_lit: false,
         has_format: false,
+    }
+}
+
+pub fn ProjectionPlan.rejected(reason: ProjReject) -> ProjectionPlan {
+    let p = ProjectionPlan.none()
+    ProjectionPlan {
+        kind: .None,
+        eligible: false,
+        reject: reason,
+        nodes: p.nodes,
+        key_names: p.key_names,
+        key_slots: p.key_slots,
+        key_children: p.key_children,
+        chain_len: 0,
+        max_schema_depth: 0,
+        total_keys: 0,
+        optional_fields: false,
+        has_select: false,
+        has_if: false,
+        has_binary: false,
+        has_unary: false,
+        has_array_lit: false,
+        has_format: false,
+    }
+}
+
+pub fn ProjectionPlan.is_eligible(p: ProjectionPlan) -> bool {
+    p.eligible && p.kind != .None
+}
+
+/// A projection key must be representable as a raw unescaped JSON key:
+/// printable ASCII except `"` and `\` (0x20..=0x7E). Anything needing escapes
+/// or non-ASCII is conservatively ineligible so input key matching is exact
+/// byte comparison and escaped-key input can fall back safely.
+pub fn key_is_eligible_str(name: str) -> bool {
+    let n = name.len()
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b < 0x20 || b > 0x7E || b == '"' || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn key_bytes_eligible(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b < 0x20 || b > 0x7E || b == '"' || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn key_bytes_eq_str(bytes: [u8], name: view str) -> bool {
+    let n = bytes.len()
+    if n != name.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] != name.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Finds the schema edge for raw key bytes in `node_id`; returns the global
