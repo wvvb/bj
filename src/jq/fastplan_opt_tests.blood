@@ -355,3 +355,62 @@ test "fastplan opt general gsub/sub diff matches canonical with fallbacks" {
 }
 
 test "fastplan opt general regex cache reuse and fallbacks" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let c = fpo_compile("gsub(\"[a-z]+\"; \"X\")")
+        assert c.is_ok()
+        let plan = recognize(c.program)
+        assert !plan.is_none()
+        let heap = bj.value.Heap.new()
+        let st = FastState.start(bj.value.Val.Null)
+        let in1 = fpo_json(mut heap, "\"banana\"")
+        st.reset(in1)
+        match plan.eval_single(mut st, mut heap, c.program.consts, in1) {
+            .Value(v) => assert fpo_payload(heap, v) == "\"X\"",
+            _ => assert false,
+        }
+        bj.value.Heap.reset(mut heap)
+        let in2 = fpo_json(mut heap, "\"abc123def\"")
+        st.reset(in2)
+        match plan.eval_single(mut st, mut heap, c.program.consts, in2) {
+            .Value(v) => assert fpo_payload(heap, v) == "\"X123X\"",
+            _ => assert false,
+        }
+        st.clear_cache()
+        match plan.eval_single(mut st, mut heap, c.program.consts, in2) {
+            .Value(v) => assert fpo_payload(heap, v) == "\"X123X\"",
+            _ => assert false,
+        }
+        st.clear_cache()
+
+        // Expanding zero-width matches fall back to the canonical VM.
+        let cz = fpo_compile("gsub(\"a*\"; \"X\")")
+        assert cz.is_ok()
+        let pz = recognize(cz.program)
+        assert fpo_has_regex_node(pz)
+        let stz = FastState.start(in2)
+        match pz.eval_single(mut stz, mut heap, cz.program.consts, in2) {
+            .Fallback => assert true,
+            _ => assert false,
+        }
+        stz.clear_cache()
+
+        // Invalid regex, invalid flags and non-string input also fall back.
+        let ci = fpo_compile("gsub(\"(\"; \"X\")")
+        assert ci.is_ok()
+        let pi = recognize(ci.program)
+        assert fpo_has_regex_node(pi)
+        let sti = FastState.start(in2)
+        match pi.eval_single(mut sti, mut heap, ci.program.consts, in2) {
+            .Fallback => assert true,
+            _ => assert false,
+        }
+        sti.clear_cache()
+        let stn = FastState.start(fpo_json(mut heap, "1"))
+        let inn = fpo_json(mut heap, "1")
