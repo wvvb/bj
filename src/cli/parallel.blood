@@ -4935,6 +4935,46 @@ priv fn run_general_stripe(
                 job_ch,
                 credit_rx,
                 job_rx,
+            )
+        }
+    }
+    std.sync.Channel.release(move result_ch)
+    std.sync.Channel.release(move credit_ch)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Shared.release(move io_sh)
+    std.sync.Shared.release(move proj_sh)
+    match end {
+        .Done(rc) => {
+            std.sync.Shared.release(move cp_sh)
+            StripeGeneralOutcome.Done(rc)
+        }
+        .FallbackStart => {
+            match std.sync.Shared.try_unwrap(move cp_sh) {
+                .Ok(cp_back) => StripeGeneralOutcome.FallbackStart(cp_back),
+                .Err(sh_left) => {
+                    std.sync.Shared.release(move sh_left)
+                    write_stderr_text("jq: error: parallel fallback failed\n")
+                    StripeGeneralOutcome.Done(2)
+                }
+            }
+        }
+        .Resume {
+            offset,
+            parser_line,
+            parser_col,
+            current_line,
+            ret,
+            last_result,
+        } => {
+            match std.sync.Shared.try_unwrap(move cp_sh) {
+                .Ok(cp_back) => StripeGeneralOutcome.Resume {
+                    cp: cp_back,
+                    offset: offset,
+                    parser_line: parser_line,
+                    parser_col: parser_col,
+                    current_line: current_line,
+                    ret: ret,
+                    last_result: last_result,
     }
 }
 
