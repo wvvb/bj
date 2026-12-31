@@ -775,6 +775,13 @@ priv fn fallback_parse_doc(
                         .Error(e2) => item = BulkItem.ParseError(e2.jq_message()),
                         .Value { value, consumed } => {
                             let end_pos = doc_pos + consumed
+                            let fi = file_at(r, end_pos - 1u64)
+                            r.pos = end_pos
+                            item = BulkItem.Value { value: value, file_idx: fi }
+                        }
+                        .NeedMore => {}
+                        .Eof => {}
+                    }
                     running = false
                 }
                 .Eof => {
@@ -816,37 +823,26 @@ priv fn pull_fieldchain(
     mut heap: bj.value.Heap,
     mut out: std.bytes.Bytes,
 ) -> BulkItem needs { std.sys.Fs, bj.ffi.decnumber.DecNumber } {
-    let agg_count: u64 = 0
-    let agg_ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
-    let agg_last: i32 = -1
     let running = true
     let result: BulkItem = BulkItem.Eof
     while running {
         match r.io_err {
             .Some(msg) => {
-                if agg_count > 0 {
-                    result = BulkItem.Emitted {
-                        ret: agg_ret,
-                        last_result: agg_last,
-                        count: agg_count,
-                    }
-                } else {
-                    let m = msg.clone()
-                    r.io_err = .None
-                    result = BulkItem.IoError(m)
-                }
+                let m = msg.clone()
+                r.io_err = .None
+                result = BulkItem.IoError(m)
                 running = false
             }
             .None => {}
         }
         if running {
-            match bj.json.project.scan_field_chain(
-                r.plan, r.buf.view_of(), r.pos, mut out, r.emit_opts,
+            let start = r.pos
+            match bj.json.project.scan_field_chain_batch(
+                r.plan, r.buf.view_of(), start, mut out, r.emit_opts,
+                BULK_FLUSH_CHARS, u64.MAX, true,
             ) {
-                .Emitted { consumed, falsy } => {
-                    if !r.no_lf {
-                        out.push_byte('\n')
-                    }
+                .Emitted { count, consumed, newlines, last_nl, last_falsy } => {
+                    checkpoint_from_batch(mut r, start, consumed, newlines, last_nl)
                     if r.raw_output0 {
                         out.push_byte(0)
                     }
