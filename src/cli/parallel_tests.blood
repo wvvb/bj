@@ -450,3 +450,35 @@ test "parallel parse errors across batches and boundary tokens" {
             i += 1
         }
         let tails: [str; 12] = [
+            "1234\n5\n",
+            "tru\n5\n",
+            "tru\"x\"\n",
+            "tru[1]\n",
+            "1e\n5\n",
+            "1e\"x\"\n",
+            "}\n",
+            "1,2\n",
+            "{\"a\":\n",
+            "\"abc\n",
+            "\"a\\q\"\n",
+            "1 2 ]\n",
+        ]
+        let ti: u64 = 0
+        while ti < 12 {
+            let path = "/b"
+            pt_write_with_tail(path, prefix, std.bytes.of_str(tails[ti]))?
+            let r = pt_compare(["-c", ".", path], 4)
+            assert r.rc == 5 || ti == 0
+            ti += 1
+        }
+        pt_write_with_tail("/bef.json", prefix, b"\xef\xbb\xbf\n")?
+        let rbef = pt_compare(["-c", ".", "/bef.json"], 4)
+        assert rbef.rc == 5
+        pt_write_with_tail("/befbad.json", prefix, b"\xef\xbbx\n")?
+        let rbefbad = pt_compare(["-c", ".", "/befbad.json"], 4)
+        assert rbefbad.rc == 5
+
+        // Small edge cases: BOM, malformed/partial BOM, empty, whitespace,
+        // CRLF, adjacent docs and missing trailing newline.
+        pt_write_bytes("/bom.json", b"\xef\xbb\xbf{\"a\":1}\n{\"a\":2}\n")?
+        assert pt_compare(["-c", ".", "/bom.json"], 4).rc == 0
