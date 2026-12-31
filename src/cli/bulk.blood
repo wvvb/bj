@@ -498,27 +498,30 @@ priv fn file_line_at(mut r: BulkReader, p_local: u64) -> u64 needs { std.sys.Fs 
     let chunk_start = p_abs - (offset_in_line % BULK_LOOKAHEAD)
     let window_end = chunk_start + BULK_LOOKAHEAD
     let has_nl = false
+    if window_end > p_abs {
+        let path = r.files[fi]
+        let ahead = file_count_nl(path, p_abs, window_end)
+        if ahead.0 > 0u64 {
+            has_nl = true
+        }
+    }
+    r.line_nl + if has_nl { 1u64 } else { 0u64 }
+}
+
+/// Line number of the document most recently returned by `pull` (lazily read
+/// from the file only on runtime-error/raw0-error paths).
 pub fn BulkReader.current_line(mut r: BulkReader) -> u64 needs { std.sys.Fs } {
     if r.pos == 0 {
         return 0
     }
-    let (fi, lineval) = position_at(mut r, r.pos - 1u64)
-    let _ = fi
-    lineval
+    file_line_at(mut r, r.pos - 1u64)
 }
 
-priv fn position_at(mut r: BulkReader, p_local: u64) -> (u64, u64) needs { std.sys.Fs } {
-    let running = true
-    let out_file: u64 = 0
-    let out_line: u64 = 0
-    while running {
-        let si_i = seg_find(r, p_local)
-        if si_i < 0 {
-            running = false
-        } else {
-            let si = si_i.to_u64()
-            let seg = r.segs[si]
-            let rel_end = if p_local >= seg.buf_off { p_local - seg.buf_off } else { 0u64 }
+priv fn seg_for_seed(r: BulkReader, p_local: u64) -> i64 {
+    let i: u64 = 0
+    while i < r.segs.len() {
+        let s = r.segs[i]
+        if p_local >= s.buf_off && p_local < s.buf_off + s.len {
             let pv = r.buf.view_of()
             if r.lc_seg != si || p_local < r.lc_local_pos {
                 r.lc_seg = si
