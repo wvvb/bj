@@ -400,3 +400,32 @@ priv fn process_masks(
     let raw_bs = bs_raw & width_mask
     let esc = escape_mask(raw_bs, f.escape_parity, width)
     let unesc_quotes = (quote_raw & width_mask) & ~esc.escaped
+    let pfx = prefix_xor32(unesc_quotes)
+    let inside_after: u32 = if f.in_string {
+        (pfx ^ width_mask) & width_mask
+    } else {
+        pfx & width_mask
+    }
+    let outside = (~inside_after) & width_mask
+    let open_active = (open_raw & width_mask) & outside
+    let close_active = (close_raw & width_mask) & outside
+    let colon_active = (colon_raw & width_mask) & outside
+    let comma_active = (comma_raw & width_mask) & outside
+    let outside_bs = raw_bs & outside
+    let ws_bits = ws_raw & width_mask
+    let struct_raw = (open_raw | close_raw | colon_raw | comma_raw) & width_mask
+    let bad_struct = (close_active | colon_active | comma_active) & outside
+
+    let cursor: u32 = 0u32
+    while cursor < width && !f.stopped {
+        if f.depth > 0u32 {
+            let brackets = open_active | close_active
+            let bp = first_bit_ge(brackets, cursor, width)
+            let mp = first_bit_ge(outside_bs, cursor, width)
+            if mp < bp {
+                check_active_size(mut f, abs_base + mp.to_u64() + 1u64)
+                mark_malformed(mut f)
+                break
+            }
+            if bp == width {
+                cursor = width
