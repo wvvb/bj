@@ -1,0 +1,192 @@
+namespace bj.cli.app
+
+priv struct GipResult {
+    stdout: str,
+    stderr: str,
+    ret: i32,
+    cols: u64,
+    pin_ok: bool,
+    reset_ok: bool,
+    after_bytes: u64,
+    pinned_bytes: u64,
+    live_before_reset: u64,
+}
+
+priv fn gip_compile(src: str) -> bj.jq.compile.CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+priv fn gip_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let bytes = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(bytes.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn gip_input_json() -> str {
+    let s = "{\"pad\":\""
+    let unit = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let p: u64 = 0
+    while p < 17000 {
+        s.push(unit)
+        p += 1
+    }
+    s.push("\",\"records\":[")
+    let i: u64 = 0
+    while i < 48 {
+        if i > 0 {
+            s.push(",")
+        }
+        s.push("{\"id\":")
+        std.text.push_u64(mut s, i)
+        s.push(",\"name\":\"r")
+        std.text.push_u64(mut s, i)
+        s.push("\",\"tags\":[\"a\",\"b\"]}")
+        i += 1
+    }
+    s.push("]}")
+    s
+}
+
+priv fn gip_run(
+    src: str,
+    doc_json: str,
+    use_gc: bool,
+    threshold: u64,
+    parse_doc: bool,
+) -> GipResult needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let c = gip_compile(src)
+    assert c.is_ok()
+    let heap = bj.value.Heap.new()
+    let vm = bj.jq.vm.Vm.new(move c.program)
+    let mark = vm.pin_constants(mut heap)
+    let pinned_bytes = bj.value.Heap.byte_len(heap)
+    if use_gc {
+        vm.set_gc_threshold(threshold)
+        vm.set_gc_enabled(true)
+    }
+    let input = if parse_doc {
+        gip_parse(mut heap, doc_json)
+    } else {
+        bj.value.Val.Null
+    }
+    let io = bj.jq.native.IoState.none()
+    let out = OutputBuffer.new()
+    let cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+    let ret = process_value(mut vm, mut heap, mut io, input, cfg, false, false, mut out)
+    out.flush()
+    let stdout = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let stderr = std.sys.Stdio.Capture.stderr_text() ?? ""
+    let pin_ok = bj.value.Heap.pin_mark(heap) == mark
+    let live_before_reset = bj.value.Heap.byte_len(heap)
+    bj.value.Heap.reset_to(mut heap, mark)
+    let reset_ok = bj.value.Heap.mark(heap) == mark
+        && bj.value.Heap.byte_len(heap) == pinned_bytes
+    let after_bytes = bj.value.Heap.byte_len(heap)
+    let cols = vm.gc_collection_count()
+    vm.clear_regex_cache()
+    GipResult {
+        stdout,
+        stderr,
+        ret,
+        cols,
+        pin_ok,
+        reset_ok,
+        after_bytes,
+        pinned_bytes,
+        live_before_reset,
+    }
+}
+
+test "gc CLI process_value pins large input document across collections and restores mark" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let doc = gip_input_json()
+        let src = r#".records[] | .id, (reduce range(200) as $i (0; {v: .} | .v))"#
+        let off = gip_run(src, doc.clone(), false, 4096, true)
+        assert off.ret == 0
+        assert off.cols == 0u64
+        assert off.stdout.len() > 0u64
+        assert off.stderr == ""
+        assert off.pin_ok
+        assert off.reset_ok
+        assert off.after_bytes == off.pinned_bytes
+
+        let on = gip_run(src, doc.clone(), true, 4096, true)
+        assert on.ret == 0
+        assert on.cols > 0u64
+        assert on.stdout == off.stdout
+        assert on.stderr == ""
+        assert on.pin_ok
+        assert on.reset_ok
+        assert on.after_bytes == on.pinned_bytes
+        assert on.live_before_reset > on.pinned_bytes + 1024u64 * 1024u64
+    }
+}
+
+test "gc CLI process_value restores input pin on error halt and null input" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let doc = gip_input_json()
+        let err_src = r#"(reduce range(3000) as $i (0; {v: .} | .v)) | 1, error("boom")"#
+        let re = gip_run(err_src, doc.clone(), true, 4096, true)
+        assert re.ret == JQ_ERROR_UNKNOWN
+        assert re.cols > 0u64
+        assert re.pin_ok
+        assert re.reset_ok
+        assert re.after_bytes == re.pinned_bytes
+        assert re.live_before_reset > re.pinned_bytes + 1024u64 * 1024u64
+        assert re.stderr.len() > 0u64
+
+        let halt_src = r#"(reduce range(3000) as $i (0; {v: .} | .v)) | 1, halt_error(7)"#
+        let rh = gip_run(halt_src, doc.clone(), true, 4096, true)
+        assert rh.ret == 7
+        assert rh.cols > 0u64
+        assert rh.pin_ok
+        assert rh.reset_ok
+        assert rh.after_bytes == rh.pinned_bytes
+        assert rh.live_before_reset > rh.pinned_bytes + 1024u64 * 1024u64
+
+        // -n equivalent: process_value receives Val.Null directly.
+        let null_src = r#"reduce range(3000) as $i (0; {v: .} | .v)"#
+        let rn = gip_run(null_src, "", true, 4096, false)
+        assert rn.ret == 0
+        assert rn.cols > 0u64
+        assert rn.stdout == "0\n"
+        assert rn.pin_ok
+        assert rn.reset_ok
+        assert rn.after_bytes == rn.pinned_bytes
+    }
+}

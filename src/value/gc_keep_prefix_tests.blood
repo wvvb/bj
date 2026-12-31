@@ -1,0 +1,348 @@
+namespace bj.value
+
+priv fn gkp_str(h: Heap, v: Val) -> str {
+    match (try string_to_str(h, v)) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn gkp_fmt(h: Heap, v: Val) -> str needs { bj.ffi.decnumber.DecNumber } fails { ValueError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    format_number(h, v, mut out)?
+    out.to_str()?
+}
+
+priv fn gkp_dump(h: Heap, v: Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    bj.jq.ops.dump_compact(h, v)
+}
+
+priv fn gkp_lit(mut h: Heap, b: [u8]) -> Val needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    num_literal(mut h, b)?
+}
+
+priv fn gkp_str_hash(h: Heap, v: Val) -> u64 {
+    match string_bytes(h, v) {
+        .Some(b) => hash_bytes(h, b),
+        .None => 0,
+    }
+}
+
+priv fn gkp_arr_get_num(h: Heap, v: Val, i: u64) -> f64 {
+    match (array_get(h, v, i) ?? Val.Null) {
+        .Num(x) => x,
+        _ => -999999.0,
+    }
+}
+
+priv fn gkp_big_str() -> str {
+    let s = ""
+    let unit = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let i: u64 = 0
+    while i < 20000 {
+        s.push(unit)
+        i += 1
+    }
+    s
+}
+
+priv fn gkp_arr_nums(mut h: Heap, n: u64) -> Val {
+    let ab = ArrayBuilder.new()
+    let i: u64 = 0
+    while i < n {
+        ArrayBuilder.push(mut ab, num(i.to_f64()))
+        i += 1
+    }
+    array_finish(mut h, ab)
+}
+
+priv fn gkp_build_obj(mut h: Heap, n: u64, prefix: str) -> (Val, Vec<Val>) fails { ValueError } {
+    let ob = ObjectBuilder.new()
+    let keys = Vec.with_capacity<Val>(n)
+    let i: u64 = 0
+    while i < n {
+        let s = prefix.clone()
+        std.text.push_u64(mut s, i)
+        let k = string_from_str(mut h, s)
+        keys.push(k)
+        object_builder_set(mut ob, h, k, num(i.to_f64()))?
+        i += 1
+    }
+    (object_finish(mut h, ob), keys)
+}
+
+test "push_pin and restore_pin preserve previous pin and reset boundaries" {
+    let h = Heap.new()
+    assert Heap.pin_mark(h) == zero_mark()
+    let c = string_from_str(mut h, "constant")
+    let const_pin = Heap.pin(mut h)
+    let const_mark = Heap.mark(h)
+    let const_bytes = Heap.byte_len(h)
+
+    let doc = string_from_str(mut h, "temporary-document")
+    let doc_mark = Heap.mark(h)
+    let prev = Heap.push_pin(mut h)
+    assert prev == const_pin
+    assert Heap.pin_mark(h) == doc_mark
+    let ephem = string_from_str(mut h, "ephemeral-after-pin")
+    assert Heap.ephemeral_bytes(h) > 0u64
+    let prev2 = Heap.push_pin(mut h)
+    assert prev2 == doc_mark
+    assert Heap.pin_mark(h) == Heap.mark(h)
+    Heap.restore_pin(mut h, prev2)
+    assert Heap.pin_mark(h) == doc_mark
+    Heap.restore_pin(mut h, prev)
+    assert Heap.pin_mark(h) == const_pin
+    Heap.reset_to(mut h, const_mark)
+    assert Heap.mark(h) == const_mark
+    assert Heap.byte_len(h) == const_bytes
+    assert Heap.ephemeral_bytes(h) == 0u64
+    assert gkp_str(h, c) == "constant"
+    assert string_len(h, doc).is_none()
+    assert string_len(h, ephem).is_none()
+}
+
+test "compact_ephemeral large pinned prefix uses keep-prefix path and stays stable" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0xA1B2C3D4E5F60718, 0x1928374655647382)
+        // Persistent constants before the temporary document pin.
+        let cs = string_from_str(mut h, "const-root")
+        let co = object_set(mut h, object_new(mut h), string_from_str(mut h, "const-k"), num(11.0))?
+        let const_pin = Heap.pin(mut h)
+        let const_mark = Heap.mark(h)
+        let const_bytes = Heap.byte_len(h)
+
+        // Pinned document prefix larger than 1 MiB, mixing every arena kind.
+        let big_text = gkp_big_str()
+        let big = string_from_str(mut h, big_text)
+        let pd_fast = gkp_lit(mut h, b"12345")?
+        let pd_raw = gkp_lit(mut h, b"1.5")?
+        let pd_blob = gkp_lit(mut h, b"1.5e1000")?
+        let pd_rawblob = gkp_lit(mut h, b"1234567890123456789012345678901234567890")?
+        let pflat_base = array_from_slice(mut h, [num(1.0), num(2.0), num(3.0), num(4.0), num(5.0)])
+        let pflat_slice = array_slice(mut h, pflat_base, 1, 4)?
+        let pgrow = array_new(mut h)
+        let pgi: u64 = 0
+        while pgi < 12 {
+            pgrow = array_push(mut h, pgrow, num(pgi.to_f64()))?
+            pgi += 1
+        }
+        let pgrow_slice = array_slice(mut h, pgrow, 3, 8)?
+        let pchunk_base = gkp_arr_nums(mut h, 40)
+        let pchunk = array_set(mut h, pchunk_base, 5, num(500.0))?
+        pchunk = array_set(mut h, pchunk, 39, num(3999.0))?
+        let pchunk_slice = array_slice(mut h, pchunk, 5, 30)?
+        let pobj_pair = gkp_build_obj(mut h, 40, "pk")?
+        let pobj_flat = pobj_pair.0
+        let pkeys = pobj_pair.1
+        let pobj_upd = object_set(mut h, pobj_flat, pkeys[3], num(333.0))?
+        let pobj_chunk = object_set(mut h, pobj_upd, pkeys[5], num(555.0))?
+        let pobj_small = object_set(mut h, object_new(mut h), string_from_str(mut h, "s"), num(9.0))?
+
+        let p_fast_dump = gkp_fmt(h, pd_fast)?
+        let p_raw_dump = gkp_fmt(h, pd_raw)?
+        let p_blob_dump = gkp_fmt(h, pd_blob)?
+        let p_rawblob_dump = gkp_fmt(h, pd_rawblob)?
+        let pobj_chunk_dump = gkp_dump(h, pobj_chunk)
+        let pobj_flat_dump = gkp_dump(h, pobj_flat)
+        let pinned_big_hash = gkp_str_hash(h, big)
+
+        let doc_mark = Heap.mark(h)
+        let prev_pin = Heap.push_pin(mut h)
+        assert prev_pin == const_pin
+        assert Heap.pin_mark(h) == doc_mark
+        let doc_prefix_bytes = Heap.byte_len(h) - Heap.ephemeral_bytes(h)
+        assert doc_prefix_bytes > 1024u64 * 1024u64
+        assert Heap.ephemeral_bytes(h) == 0u64
+        let prefix_str_hash = hash_bytes(h, h.str_bytes.view_of()[0..doc_mark.str_bytes])
+        let prefix_raw_hash = hash_bytes(h, h.dec_raw.view_of()[0..doc_mark.dec_raw])
+
+        // Ephemeral values beyond the document pin, sharing and referencing
+        // pinned values, plus unreachable garbage.
+        let es1 = string_from_str(mut h, "ephemeral-alpha")
+        let es1b = string_from_str(mut h, "ephemeral-alpha")
+        let es2 = string_from_str(mut h, "beta\x00gamma")
+        let ed_raw = gkp_lit(mut h, b"1.5")?
+        let ed_blob = gkp_lit(mut h, b"1.5e1000")?
+        let ed_rawblob = gkp_lit(mut h, b"1234567890123456789012345678901234567890")?
+        let ed_fast = gkp_lit(mut h, b"777")?
+        let ed_raw_s = gkp_fmt(h, ed_raw)?
+        let ed_blob_s = gkp_fmt(h, ed_blob)?
+        let ed_rawblob_s = gkp_fmt(h, ed_rawblob)?
+        let ed_fast_s = gkp_fmt(h, ed_fast)?
+        let eflat = array_from_slice(mut h, [es1, ed_blob, num(2.0), big, pobj_chunk, es1b])
+        let eflat_slice = array_slice(mut h, eflat, 1, 5)?
+        let eflat_slice_same = array_slice(mut h, eflat_slice, 0, 4)?
+        let egrow = array_push(mut h, array_from_slice(mut h, [num(10.0)]), num(11.0))?
+        egrow = array_push(mut h, egrow, ed_raw)?
+        egrow = array_push(mut h, egrow, es2)?
+        let egrow_slice = array_slice(mut h, egrow, 1, 3)?
+        let echunk_base = gkp_arr_nums(mut h, 40)
+        let echunk = array_set(mut h, echunk_base, 5, num(55.0))?
+        echunk = array_set(mut h, echunk, 39, num(399.0))?
+        let echunk_slice = array_slice(mut h, echunk, 5, 30)?
+        let shared_child = array_from_slice(mut h, [es1, num(4.5)])
+        let k_shared = string_from_str(mut h, "shared")
+        let k_same = string_from_str(mut h, "shared")
+        let eo1 = object_set(mut h, object_set(mut h, object_new(mut h), k_shared, shared_child)?, string_from_str(mut h, "p"), big)?
+        let eo2 = object_set(mut h, object_set(mut h, object_new(mut h), k_same, shared_child)?, string_from_str(mut h, "d"), ed_rawblob)?
+        let eobj_pair = gkp_build_obj(mut h, 40, "ek")?
+        let eobj_flat = eobj_pair.0
+        let ekeys = eobj_pair.1
+        let eobj_big = object_set(mut h, eobj_flat, ekeys[4], shared_child)?
+        let eobj_big2 = object_set(mut h, eobj_big, ekeys[7], ed_blob)?
+        let eflat_dump = gkp_dump(h, eflat)
+        let eobj_flat_dump = gkp_dump(h, eobj_flat)
+        let eobj_big2_dump = gkp_dump(h, eobj_big2)
+        let eo1_dump = gkp_dump(h, eo1)
+        let eo2_dump = gkp_dump(h, eo2)
+
+        let gi: u64 = 0
+        while gi < 80 {
+            let gs = string_from_str(mut h, "unreachable-garbage-payload-0123456789")
+            let _ga = array_from_slice(mut h, [gs, num(gi.to_f64())])
+            gi += 1
+        }
+        let before_ep = Heap.ephemeral_bytes(h)
+        assert before_ep > 0u64
+        assert Heap.byte_len(h) == doc_prefix_bytes + before_ep
+
+        let roots = Vec.new<Val>()
+        roots.push(es1)
+        roots.push(es1b)
+        roots.push(es2)
+        roots.push(ed_raw)
+        roots.push(ed_blob)
+        roots.push(ed_rawblob)
+        roots.push(ed_fast)
+        roots.push(eflat)
+        roots.push(eflat_slice)
+        roots.push(eflat_slice_same)
+        roots.push(egrow)
+        roots.push(egrow_slice)
+        roots.push(echunk)
+        roots.push(echunk_slice)
+        roots.push(eo1)
+        roots.push(eo2)
+        roots.push(eobj_flat)
+        roots.push(eobj_big2)
+        roots.push(shared_child)
+        roots.push(big)
+        roots.push(pobj_chunk)
+        roots.push(ed_blob)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+
+        // Pinned prefix stays in place, bit-exact, and out of ephemeral_bytes.
+        assert Heap.pin_mark(h) == doc_mark
+        assert Heap.byte_len(h) - Heap.ephemeral_bytes(h) == doc_prefix_bytes
+        assert hash_bytes(h, h.str_bytes.view_of()[0..doc_mark.str_bytes]) == prefix_str_hash
+        assert hash_bytes(h, h.dec_raw.view_of()[0..doc_mark.dec_raw]) == prefix_raw_hash
+        assert gkp_str_hash(h, big) == pinned_big_hash
+        assert gkp_str(h, big) == big_text
+        assert gkp_fmt(h, pd_fast)? == p_fast_dump
+        assert gkp_fmt(h, pd_raw)? == p_raw_dump
+        assert gkp_fmt(h, pd_blob)? == p_blob_dump
+        assert gkp_fmt(h, pd_rawblob)? == p_rawblob_dump
+        assert gkp_dump(h, pobj_chunk) == pobj_chunk_dump
+        assert gkp_dump(h, pobj_flat) == pobj_flat_dump
+        assert array_offset(h, pflat_slice) == 1u64
+        assert gkp_arr_get_num(h, pchunk_slice, 0) == 500.0
+        let after_ep = Heap.ephemeral_bytes(h)
+        assert after_ep > 0u64 && after_ep < before_ep
+        assert Heap.byte_len(h) == doc_prefix_bytes + after_ep
+
+        // Ephemeral values, sharing, offsets, objects and decimals survive.
+        let n_es1 = out[0]
+        let n_es1b = out[1]
+        let n_es2 = out[2]
+        assert gkp_str(h, n_es1) == "ephemeral-alpha"
+        assert gkp_str(h, n_es1b) == "ephemeral-alpha"
+        assert !identical(h, n_es1, n_es1b)
+        assert (string_len(h, n_es2) ?? 0u64) == 10u64
+        assert gkp_fmt(h, out[3])? == ed_raw_s
+        assert gkp_fmt(h, out[4])? == ed_blob_s
+        assert gkp_fmt(h, out[5])? == ed_rawblob_s
+        assert gkp_fmt(h, out[6])? == ed_fast_s
+        assert identical(h, out[4], out[21])
+        let nflat = out[7]
+        let nslice = out[8]
+        let nslice_same = out[9]
+        assert gkp_dump(h, nflat) == eflat_dump
+        assert identical(h, nslice, nslice_same)
+        assert array_offset(h, nslice) == 1u64
+        assert identical(h, array_get(h, nflat, 3) ?? Val.Null, big)
+        assert identical(h, array_get(h, nflat, 4) ?? Val.Null, pobj_chunk)
+        assert gkp_str(h, array_get(h, nflat, 0) ?? Val.Null) == "ephemeral-alpha"
+        assert gkp_arr_get_num(h, out[10], 1) == 11.0
+        assert gkp_fmt(h, array_get(h, out[10], 2) ?? Val.Null)? == ed_raw_s
+        assert gkp_str(h, array_get(h, out[10], 3) ?? Val.Null) == "beta\x00gamma"
+        assert gkp_arr_get_num(h, out[11], 0) == 11.0
+        assert array_offset(h, out[11]) == 1u64
+        assert (array_len(h, out[12]) ?? 0u64) == 40u64
+        assert gkp_arr_get_num(h, out[12], 5) == 55.0
+        assert gkp_arr_get_num(h, out[12], 39) == 399.0
+        assert array_offset(h, out[13]) == 5u64
+        assert gkp_dump(h, out[14]) == eo1_dump
+        assert gkp_dump(h, out[15]) == eo2_dump
+        let nshared = object_get_bytes(h, out[14], b"shared") ?? Val.Null
+        assert identical(h, nshared, out[18])
+        assert identical(h, object_get_bytes(h, out[15], b"shared") ?? Val.Null, out[18])
+        assert identical(h, object_get_bytes(h, out[14], b"p") ?? Val.Null, big)
+        assert gkp_dump(h, out[16]) == eobj_flat_dump
+        assert gkp_dump(h, out[17]) == eobj_big2_dump
+        assert identical(h, out[19], big)
+        assert identical(h, out[20], pobj_chunk)
+
+        // Repeated keep-prefix cycles remain stable and preserve prefix.
+        let root_live = out[14]
+        let root_arr = out[7]
+        let cycle: u64 = 0
+        while cycle < 3 {
+            let junk_i: u64 = 0
+            while junk_i < 30 {
+                let _js = string_from_str(mut h, "cycle-junk-unreachable-0123456789abcdef")
+                junk_i += 1
+            }
+            let name = "cycle-"
+            std.text.push_u64(mut name, cycle)
+            let ns = string_from_str(mut h, name)
+            let narr = array_from_slice(mut h, [ns, big, root_live, root_arr, num(cycle.to_f64())])
+            let before_cyc = Heap.ephemeral_bytes(h)
+            let croots = Vec.new<Val>()
+            croots.push(root_live)
+            croots.push(root_arr)
+            croots.push(ns)
+            croots.push(narr)
+            let cout = Heap.compact_ephemeral(mut h, move croots)
+            root_live = cout[0]
+            root_arr = cout[1]
+            let nns = cout[2]
+            let nnarr = cout[3]
+            assert gkp_str(h, nns) == name
+            assert identical(h, array_get(h, nnarr, 1) ?? Val.Null, big)
+            assert identical(h, array_get(h, nnarr, 2) ?? Val.Null, root_live)
+            assert identical(h, array_get(h, nnarr, 3) ?? Val.Null, root_arr)
+            assert gkp_arr_get_num(h, nnarr, 4) == cycle.to_f64()
+            assert gkp_dump(h, root_live) == eo1_dump
+            assert gkp_arr_get_num(h, root_arr, 2) == 2.0
+            assert Heap.pin_mark(h) == doc_mark
+            assert Heap.byte_len(h) - Heap.ephemeral_bytes(h) == doc_prefix_bytes
+            assert hash_bytes(h, h.str_bytes.view_of()[0..doc_mark.str_bytes]) == prefix_str_hash
+            assert Heap.ephemeral_bytes(h) <= before_cyc
+            cycle += 1
+        }
+
+        // Restoring the previous pin lets reset_to truncate the document prefix.
+        Heap.restore_pin(mut h, prev_pin)
+        assert Heap.pin_mark(h) == const_pin
+        Heap.reset_to(mut h, const_mark)
+        assert Heap.mark(h) == const_mark
+        assert Heap.byte_len(h) == const_bytes
+        assert Heap.ephemeral_bytes(h) == 0u64
+        assert string_len(h, big).is_none()
+        assert array_len(h, pchunk).is_none()
+        assert object_len(h, pobj_chunk).is_none()
+        assert gkp_str(h, cs) == "const-root"
+        assert gkp_dump(h, co) == "{\"const-k\":11}"
+    }
+}
