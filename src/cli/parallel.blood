@@ -290,3 +290,39 @@ priv fn FramerState.send_batch(
         start_abs - st.bom_len
     } else {
         start_abs - st.line_start_sent
+    }
+    let batch = WorkBatch {
+        seq: st.seq,
+        start_abs: start_abs,
+        base_line: base_line,
+        base_col: base_col,
+        nl_before: st.nl_sent,
+        line_start_before: st.line_start_sent,
+        next_nl_dist: next_nl_dist,
+        payload: payload,
+    }
+    match work_sink.send(batch) {
+        .Ok(_) => {
+            if is_first {
+                st.bom_len = bom
+            }
+            st.nl_sent = st.nl_sent + nls
+            if has_nl {
+                st.line_start_sent = start_abs + last_nl_off + 1
+            }
+            st.pending.consume(plen)
+            st.pending_abs = slot.end
+            st.sent_batches += 1
+            st.seq += 1
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn FramerState.flush(
+    mut st: FramerState,
+    work_sink: std.sync.Sink<WorkBatch>,
+    credit_rx: std.sync.Receiver<u64>,
+    stop: std.sync.Atomic<bool>,
+    eof: bool,
