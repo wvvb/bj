@@ -82,3 +82,24 @@ fn filename_option_compiles_and_runs() {
     assert_eq!(out.stdout, b"1\n");
 }
 
+#[test]
+fn compile_error_reports_jq_text() {
+    let err = Program::compile("1 +").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Compile);
+    let msg = err.message();
+    assert!(!msg.is_empty());
+    assert!(msg.contains("jq:"), "message: {msg}");
+    assert!(msg.contains("compile error"), "message: {msg}");
+    assert_eq!(err.to_string(), msg);
+    assert!(std::error::Error::source(&err).is_none());
+    let owned = err.clone().into_message();
+    assert_eq!(owned, msg);
+}
+
+#[test]
+fn compile_error_reads_full_message_past_initial_buffer() {
+    let filter = "a".repeat(10_000);
+    let err = Program::compile(&filter).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Compile);
+    assert!(
+        err.message().len() > 8192,
