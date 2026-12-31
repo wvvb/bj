@@ -90,3 +90,34 @@ stderr bytes.
 |---|---:|---|
 | `BJ_EVAL_COMPACT` | 1 | `-c` |
 | `BJ_EVAL_TAB` | 2 | `--tab` |
+| `BJ_EVAL_SORT_KEYS` | 4 | `-S` |
+| `BJ_EVAL_ASCII` | 8 | `-a` |
+| `BJ_EVAL_RAW` | 16 | `-r` |
+| `BJ_EVAL_JOIN` | 32 | `-j` |
+| `BJ_EVAL_RAW0` | 64 | `--raw-output0` |
+| `BJ_EVAL_SLURP` | 128 | `-s` |
+| `BJ_EVAL_RAW_INPUT` | 256 | `-R` |
+| `BJ_EVAL_NULL_INPUT` | 512 | `-n` |
+| `BJ_EVAL_SEQ` | 1024 | `--seq` |
+| `BJ_EVAL_COLOR` | 2048 | `-C` |
+| `BJ_EVAL_NO_COLOR` | 4096 | `-M` |
+| `BJ_EVAL_EXIT_STATUS` | 8192 | `-e` |
+| `BJ_EVAL_STREAM` | 16384 | `--stream` |
+| `BJ_EVAL_STREAM_ERRORS` | 32768 | `--stream-errors` (implies streaming) |
+
+Flag precedence and details:
+
+- `BJ_EVAL_COMPACT` wins over `BJ_EVAL_TAB`. Indent is used only for pretty
+  space-indented output; compact or tab output ignores it.
+- `BJ_EVAL_NO_COLOR` wins over `BJ_EVAL_COLOR`. There is no tty
+  auto-detection: color is enabled only when `BJ_EVAL_COLOR` is set and
+  `BJ_EVAL_NO_COLOR` is not.
+- When color is enabled, `JQ_COLORS` is parsed from the process environment.
+  An invalid value uses the default palette and emits
+  `Failed to set $JQ_COLORS\n` to the stderr byte stream.
+- `BJ_EVAL_JOIN` and `BJ_EVAL_RAW0` imply raw string output and suppress the
+  newline after each result; `BJ_EVAL_RAW0` appends NUL and reports jq's
+  output error (with `had_output_error`) if a raw string contains NUL.
+
+### Eval info
+
