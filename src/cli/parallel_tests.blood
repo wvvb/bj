@@ -1946,3 +1946,43 @@ test "parallel stripe pipeline smoke: general, canonical, fallback" {
 }
 
 priv fn pt_build_ndjson(
+    mut b: std.bytes.Bytes,
+    n: u64,
+) {
+    let i: u64 = 0
+    while i < n {
+        b.push_str("{\"id\":")
+        b.push_u64(i)
+        b.push_str(",\"name\":\"this is a somewhat longer payload value for stripes\"}\n")
+        i += 1
+    }
+}
+
+test "parallel stripe boundaries, flags, BOM, whitespace and no-newline" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = pt_stripe_cfg()
+        let data = std.bytes.Bytes.with_capacity(2000)
+        pt_build_ndjson(mut data, 40)
+        pt_write_bytes("/st_flags.json", data.into_vec())?
+
+        // Output flags/format combinations across clean stripes.
+        let _ = pt_compare_stripes(["-c", ".", "/st_flags.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".id", "/st_flags.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", "-S", ".", "/st_flags.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", "-a", ".name", "/st_flags.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", "-r", ".name", "/st_flags.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", "-C", ".", "/st_flags.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", "-j", ".id", "/st_flags.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", "-e", ".id", "/st_flags.json"], 4, cfg)
+        let _ = pt_compare_stripes([".", "/st_flags.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", "map(.id)", "/st_flags.json"], 4, cfg)
+        // Also compare map(.id) over array documents and pretty output.
