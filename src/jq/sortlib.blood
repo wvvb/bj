@@ -1214,6 +1214,62 @@ pub fn group_by_scalar_keys(
 
 priv fn minmax_scalar(
     h: bj.value.Heap,
+    values: bj.value.Val,
+    keys: [bj.value.Val],
+    is_min: bool,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let n = keys.len()
+    if n == 0 {
+        return .Ok(bj.value.Val.Null)
+    }
+    let ret = bj.value.array_get(h, values, 0) ?? bj.value.Val.Null
+    let ret_slot = KeySlot.Scalar(keys[0])
+    let scratch = new_cmp_scratch()
+    let i: u64 = 1
+    while i < n {
+        let slot = KeySlot.Scalar(keys[i])
+        let cmp = match cmp_slots(h, slot, ret_slot, mut scratch) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        let replace = match cmp {
+            .Less => is_min,
+            .Equal => !is_min,
+            .Greater => !is_min,
+        }
+        if replace {
+            ret = bj.value.array_get(h, values, i) ?? bj.value.Val.Null
+            ret_slot = slot
+        }
+        i += 1
+    }
+    .Ok(ret)
+}
+
+pub fn min_by_scalar_keys(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    keys: [bj.value.Val],
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    match validate_scalar_minmax(mut h, input, keys) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    minmax_scalar(h, input, keys, true)
+}
+
+pub fn max_by_scalar_keys(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    keys: [bj.value.Val],
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    match validate_scalar_minmax(mut h, input, keys) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    minmax_scalar(h, input, keys, false)
+}
+
 pub fn bsearch(
     h: bj.value.Heap,
     input: bj.value.Val,
@@ -1223,6 +1279,8 @@ pub fn bsearch(
         return .Err(bj.jq.native_util.type_error(h, input, "cannot be searched from"))
     }
     let n = (bj.value.array_len(h, input) ?? 0).to_i64()
+    let target_slot = key_slot(h, target)
+    let scratch = new_cmp_scratch()
     let start: i64 = 0
     let end = n
     let answer: i64 = 0
@@ -1230,7 +1288,8 @@ pub fn bsearch(
     while start < end && !found {
         let mid = start + (end - start) / 2
         let elem = bj.value.array_get(h, input, mid.to_u64()) ?? bj.value.Val.Null
-        let cmp = match (try bj.value.cmp(h, target, elem)) {
+        let elem_slot = key_slot(h, elem)
+        let cmp = match cmp_slots(h, target_slot, elem_slot, mut scratch) {
             .Ok(o) => o,
             .Err(_) => return .Err("Comparison too deep"),
         }
