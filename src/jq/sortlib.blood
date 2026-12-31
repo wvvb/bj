@@ -804,25 +804,55 @@ priv fn scalar_slots(keys: [bj.value.Val]) -> Vec<KeySlot> {
         slots.push(KeySlot.Scalar(keys[i]))
         i += 1
     }
-        let idx = order.get_cloned(j) ?? 0
-        sorted_objs.push(objs.get_cloned(idx) ?? bj.value.Val.Null)
-        sorted_keys.push(kvals.get_cloned(idx) ?? bj.value.Val.Null)
-        j += 1
-    }
-    .Ok(Sorted { objs: sorted_objs, keys: sorted_keys })
+    slots
 }
 
-priv fn array_of_vec(
-    mut h: bj.value.Heap,
-    vals: Vec<bj.value.Val>,
-) -> bj.value.Val {
-    let ob = bj.value.ArrayBuilder.new()
+/// Error-rendering helper: materializes the jq prelude `map([f])` key shape
+/// (`[[k], ...]`) for defensive validation failures in the scalar-key APIs.
+priv fn wrapped_keys_value(mut h: bj.value.Heap, keys: [bj.value.Val]) -> bj.value.Val {
+    let outer = bj.value.ArrayBuilder.new()
+    let n = keys.len()
     let i: u64 = 0
-    while i < vals.len() {
-        bj.value.ArrayBuilder.push(mut ob, vals.get_cloned(i) ?? bj.value.Val.Null)
+    while i < n {
+        let one = bj.value.ArrayBuilder.new()
+        bj.value.ArrayBuilder.push(mut one, keys[i])
+        bj.value.ArrayBuilder.push(mut outer, bj.value.array_finish(mut h, one))
         i += 1
     }
-    bj.value.array_finish(mut h, ob)
+    bj.value.array_finish(mut h, outer)
+}
+
+priv fn validate_scalar_array(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    keys: [bj.value.Val],
+    msg: str,
+) -> Result<(), str> needs { bj.ffi.decnumber.DecNumber } {
+    let n = keys.len()
+    if bj.value.kind(input) != .Array || (bj.value.array_len(h, input) ?? 0) != n {
+        let kv = wrapped_keys_value(mut h, keys)
+        return .Err(bj.jq.native_util.type_error2(h, input, kv, msg))
+    }
+    .Ok(())
+}
+
+priv fn array_of_order(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    order: Vec<u64>,
+) -> bj.value.Val {
+    let n = order.len()
+    if n == 0 {
+        return bj.value.array_new(mut h)
+    }
+    let vals = Vec.with_capacity<bj.value.Val>(n)
+    let i: u64 = 0
+    while i < n {
+        let idx = order.get_cloned(i) ?? 0
+        vals.push(bj.value.array_get(h, input, idx) ?? bj.value.Val.Null)
+        i += 1
+    }
+    bj.value.array_from_slice(mut h, vals.view_of())
 }
 
 pub fn sort(
@@ -836,9 +866,12 @@ pub fn sort(
             "cannot be sorted, as it is not an array",
         ))
     }
-    match sorted_entries(h, input, input) {
-        .Ok(s) => .Ok(array_of_vec(mut h, s.objs)),
-        .Err(e) => .Err(e),
+    let n = bj.value.array_len(h, input) ?? 0
+    if n == 0 {
+        return .Ok(bj.value.array_new(mut h))
+    }
+    let sorted = match sorted_order(h, input, n) {
+        .Ok(s) => s,
     }
 }
 
