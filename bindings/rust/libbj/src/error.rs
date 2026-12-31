@@ -61,3 +61,24 @@ impl Error {
     /// Creates an error with an explicit kind and message.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// Returns the error kind.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// Returns the error message (compile errors carry the full jq stderr text).
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Consumes the error and returns its message.
+    pub fn into_message(self) -> String {
+        self.message
+    }
+
+    pub(crate) fn from_status(status: i32, context: &str) -> Self {
