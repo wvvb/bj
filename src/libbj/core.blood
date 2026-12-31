@@ -1080,3 +1080,40 @@ priv fn process_document(
                 e.halted = true
                 match bj.jq.vm.VmState.exit_code(e.vm) {
                     .None => ret = JQ_OK,
+                    .Some(code) => {
+                        if bj.value.kind(code) == .Number {
+                            ret = halt_number_to_i32(e.heap, code)
+                        } else {
+                            ret = JQ_ERROR_UNKNOWN
+                        }
+                    }
+                }
+                match bj.jq.vm.VmState.error_message(e.vm) {
+                    .Some(msg) => {
+                        let ebuf = std.bytes.Bytes.new()
+                        bj.cli.output.append_halt_error(mut ebuf, e.heap, msg)
+                        if ebuf.len() > 0 {
+                            append_err_bytes(mut e, ebuf.view_of())
+                        }
+                    }
+                    .None => {}
+                }
+                running = false
+            }
+        }
+    }
+    ret
+}
+
+@derive(Copy)
+priv enum PumpResult {
+    NeedMore
+    Done
+    Budget
+}
+
+priv fn pump(
+    mut e: Engine,
+    compiled: bj.jq.vm.CompiledProgram,
+    budget: u64,
+) -> PumpResult needs {
