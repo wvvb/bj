@@ -563,7 +563,12 @@ priv fn source_read_underlying(mut s: InputState) -> u64 needs { std.sys.Stdio, 
         }
         s.src_fd = std.os.into_raw(move fd)
         match res {
-            .Ok(n) => n,
+            .Ok(n) => {
+                if s.src_at_mode {
+                    s.src_at_pos += n
+                }
+                n
+            }
             .Err(e) => {
                 s.src_error = true
                 s.src_err_msg = reason_of(e)
@@ -692,6 +697,12 @@ priv fn read_more(mut s: InputState) -> bool needs { std.sys.Stdio, std.sys.Fs }
                         s.src_kind = SRC_FILE
                         s.src_eof = false
                         s.src_error = false
+                        if s.resume_pending {
+                            s.resume_pending = false
+                            s.src_at_mode = true
+                            s.src_at_pos = s.resume_offset
+                            s.current_line_value = s.resume_current_line
+                        }
                     }
                     .Err(e) => {
                         s.src_kind = SRC_NONE
@@ -921,6 +932,8 @@ struct CanonState {
     key_ends_bases: Vec<u64>,
     keys_buf: Vec<u8>,
     key_ends: Vec<u64>,
+    key_lens: Vec<u64>,
+    key_hashes: Vec<u64>,
     in_key: bool,
     key_start: u64,
     key_limit: u64,
@@ -939,6 +952,8 @@ priv fn canon_state_new() -> CanonState {
         key_ends_bases: Vec.new<u64>(),
         keys_buf: Vec.new<u8>(),
         key_ends: Vec.new<u64>(),
+        key_lens: Vec.new<u64>(),
+        key_hashes: Vec.new<u64>(),
         in_key: false,
         key_start: 0,
         key_limit: 0,
@@ -950,28 +965,27 @@ priv fn canon_state_new() -> CanonState {
     }
 }
 
-@inline
+@inline(always)
 priv fn canon_is_delim(b: u8) -> bool {
     b == ',' || b == ']' || b == '}' || b == '\n'
 }
 
-@inline
+@inline(always)
 priv fn canon_is_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
-priv fn canon_after_value(mut cs: CanonState) {
+@inline(always)
+priv fn canon_after_state(cs: CanonState) -> u8 {
     let n = cs.stack.len()
     if n == 0 {
-        cs.state = CS_TOP_AFTER
-    } else {
-        let k = cs.stack.get_cloned(n - 1) ?? 1
-        if k == 1 {
-            cs.state = CS_ARR_AFTER
-        } else {
-            cs.state = CS_OBJ_AFTER
-        }
+        return CS_TOP_AFTER
     }
+    let sv = cs.stack.view_of()
+    if sv[n - 1] == 1 {
+        return CS_ARR_AFTER
+    }
+    CS_OBJ_AFTER
 }
 
 priv fn canon_pop(mut cs: CanonState) {
