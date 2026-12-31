@@ -4647,6 +4647,46 @@ priv fn run_general_stripe_core(
     io_sh: std.sync.Shared<bj.jq.native.IoState>,
     proj_sh: std.sync.Shared<bj.json.project.ProjectionPlan>,
     path: str,
+    size: u64,
+    stripe_count: u64,
+    planned_fallback: bool,
+    bounds: Vec<u64>,
+    workers: u64,
+    cfg: bj.cli.output.OutputConfig,
+    options: ParallelOptions,
+    stripe_cfg: StripeConfig,
+    result_ch: std.sync.Channel<WorkResult>,
+    credit_ch: std.sync.Channel<BufferToken>,
+    job_ch: std.sync.Channel<GeneralStripeJob>,
+    credit_rx: std.sync.Receiver<BufferToken>,
+    job_rx: std.sync.Receiver<GeneralStripeJob>,
+) -> StripeCoreEnd needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let active = if workers < stripe_count { workers } else { stripe_count }
+    let window = active * 2u64 + 4u64
+    let stop = std.sync.Atomic.new(false)
+    let next_idx = std.sync.Atomic.new(0u64)
+    let result_sink = result_ch.sink()
+    let credit_sink = credit_ch.sink()
+    let job_sink = job_ch.sink()
+    let bounds_sh = std.sync.Shared.new(clone_u64s(bounds.view_of()))
+    let ci: u64 = 0
+    while ci < window {
+        let tok = make_stripe_token(stripe_cfg)
+        match credit_sink.try_send(tok) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        ci += 1
+    }
+    let end = StripeCoreEnd.FallbackStart
+    let decoupled = std.tasks.Tasks.width() > 1u64
     }
 }
 
