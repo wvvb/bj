@@ -558,3 +558,38 @@ test "libbj input modes: slurp, raw, null, line numbering" {
 
         // fgets 4091-byte boundaries and UTF-8 completion.
         let plen = ct_compile_prog("length")
+        let l4091 = std.bytes.Bytes.new()
+        ct_push_raw_line(mut l4091, 4091, b"\n")
+        let r4091 = eval_program(plen, l4091.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_COMPACT))
+        assert ct_text(r4091.out) == "4091\n"
+        let l4092 = std.bytes.Bytes.new()
+        ct_push_raw_line(mut l4092, 4092, b"\n")
+        let r4092 = eval_program(plen, l4092.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_COMPACT))
+        assert ct_text(r4092.out) == "4092\n"
+
+        let lutf = std.bytes.Bytes.new()
+        ct_push_raw_line(mut lutf, 4090, b"\xc3\xa9\n")
+        let rutf = eval_program(pdot, lutf.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_RAW))
+        assert rutf.out.view_of() == lutf.view_of()
+        let rutf_len = eval_program(plen, lutf.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_COMPACT))
+        assert ct_text(rutf_len.out) == "4091\n"
+
+        // Null input ignores input bytes.
+        let nullin = std.bytes.of_str("{bad")
+        let rnull = eval_program(pdot, nullin.view_of(), ct_opts(FLAG_NULL_INPUT | FLAG_COMPACT))
+        assert ct_text(rnull.out) == "null\n"
+        assert rnull.err.len() == 0 && rnull.info.exit_code == 0
+        let pinfo = ct_compile_prog("[input_filename, input_line_number]")
+        let rninfo = eval_program(pinfo, nullin.view_of(), ct_opts(FLAG_NULL_INPUT | FLAG_COMPACT))
+        assert ct_text(rninfo.out) == "[null,0]\n"
+
+        // Input filename/line number update per document.
+        let pfields = ct_compile_prog("[., input_filename, input_line_number]")
+        let rline = eval_program(pfields, in12.view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(rline.out) == "[1,\"<stdin>\",1]\n[2,\"<stdin>\",2]\n"
+
+        // Raw mode ignores parser flags (stream has no effect).
+        let rstream_raw = eval_program(
+            pinfo,
+            std.bytes.of_str("1\n2\n").view_of(),
+            ct_opts(FLAG_RAW_INPUT | FLAG_STREAM | FLAG_COMPACT | FLAG_NULL_INPUT),
