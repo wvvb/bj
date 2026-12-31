@@ -1042,3 +1042,41 @@ priv fn process_document(
                 match append_result_scratch(mut e.out, mut e.scratch, e.heap, v, e.opts.out_cfg) {
                     .Ok(falsy) => {
                         let added = e.out.len() - before
+                        e.total_out += added
+                        if raw && bj.value.kind(v) == .String {
+                            ret = JQ_OK
+                        } else if falsy {
+                            ret = JQ_OK_NULL_KIND
+                        } else {
+                            ret = JQ_OK
+                        }
+                    }
+                    .Err(_) => {
+                        let pos = e.input.position()
+                        let msg = bj.value.string_from_str(
+                            mut e.heap,
+                            "Cannot dump a string containing NUL with --raw-output0 option",
+                        )
+                        let line = format_runtime_error(e.heap, pos, msg)
+                        append_err_bytes(mut e, line.view_of())
+                        ret = JQ_ERROR_UNKNOWN
+                        e.had_output_error = true
+                        running = false
+                    }
+                }
+            }
+            .Done => {
+                running = false
+            }
+            .Error(ve) => {
+                let pos = e.input.position()
+                let line = format_runtime_error(e.heap, pos, ve.payload)
+                append_err_bytes(mut e, line.view_of())
+                ret = JQ_ERROR_UNKNOWN
+                e.had_runtime_error = true
+                running = false
+            }
+            .Halted => {
+                e.halted = true
+                match bj.jq.vm.VmState.exit_code(e.vm) {
+                    .None => ret = JQ_OK,
