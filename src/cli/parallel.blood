@@ -1530,12 +1530,7 @@ priv fn framer_main(
                                                 mut spans,
                                                 mut lspans,
                                                 mut sspans,
-                                                    aborted = true
-                                                }
-                                            }
-                                            if !aborted && !st.flush(work_sink, credit_rx, stop, false) {
-                                                aborted = true
-                                            }
+                                            )
                                         }
                                     }
                                     .Err(e) => {
@@ -1596,15 +1591,9 @@ priv fn framer_main(
                                         } else {
                                             let base = st.total_read
                                             st.note_stdin_read(n)
-                                            let chunk = std.bytes.Bytes.with_capacity(n)
-                                            {
-                                                let view = st.pending.view_of()
-                                                chunk.push_bytes(view[before..before + n])
-                                            }
-                                            let got = chunk.view_of()
-                                            aborted = feed_framer_bytes(
-                                                mut st,
-                                                got,
+                                            aborted = st.feed_pending_bytes(
+                                                before,
+                                                n,
                                                 base,
                                                 result_sink,
                                                 work_sink,
@@ -1678,15 +1667,9 @@ priv fn framer_main(
                                     } else {
                                         let base = st.total_read
                                         st.note_stdin_read(n)
-                                        let chunk = std.bytes.Bytes.with_capacity(n)
-                                        {
-                                            let view = st.pending.view_of()
-                                            chunk.push_bytes(view[before..before + n])
-                                        }
-                                        let got = chunk.view_of()
-                                        aborted = feed_framer_bytes(
-                                            mut st,
-                                            got,
+                                        aborted = st.feed_pending_bytes(
+                                            before,
+                                            n,
                                             base,
                                             result_sink,
                                             work_sink,
@@ -1808,9 +1791,11 @@ priv fn framer_main(
     std.sync.Receiver.release(move credit_rx)
 }
 
-/// Feeds bytes into the mode framer and enqueues emitted spans; returns true
-/// when the pipeline must abort (fallback or stop).
-priv fn feed_framer_bytes(
+/// Feeds the just-read `pending[before..before+n]` bytes into the mode framer
+/// and enqueues emitted spans; returns true when the pipeline must abort
+/// (fallback or stop). The pending buffer is borrowed directly (no per-read
+/// allocation/copy) while only sibling framer fields are mutated.
+priv fn FramerState.feed_pending_bytes(
     mut st: FramerState,
     got: [u8],
     base: u64,
