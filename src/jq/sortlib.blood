@@ -512,6 +512,67 @@ priv fn generic_cmp(
                     let pa = scratch.list_a[ea_off]
                     let pb = scratch.list_b[eb_off]
                     scratch.frames.push(CmpFrame.Keys {
+                        ea: ea_off,
+                        eb: eb_off,
+                        len_a,
+                        len_b,
+                        i: 1,
+                        depth: cur_d,
+                    })
+                    cur_a = pa.key
+                    cur_b = pb.key
+                    cur_d = cur_d + 2
+                }
+            }
+        } else {
+            let nf = scratch.frames.len()
+            if nf == 0 {
+                return .Ok(result)
+            }
+            let fi = nf - 1
+            let frame = scratch.frames[fi]
+            scratch.frames.truncate(fi)
+            match frame {
+                .Arr { a: fa, b: fb, i: fi, depth } => {
+                    if result == .Equal {
+                        let na = bj.value.array_len(h, fa) ?? 0
+                        let nb = bj.value.array_len(h, fb) ?? 0
+                        if fi >= na || fi >= nb {
+                            if fi >= na && fi >= nb {
+                                result = .Equal
+                            } else if fi >= nb {
+                                result = .Greater
+                            } else {
+                                result = .Less
+                            }
+                        } else {
+                            let ea = bj.value.array_get(h, fa, fi) ?? bj.value.Val.Null
+                            let eb = bj.value.array_get(h, fb, fi) ?? bj.value.Val.Null
+                            scratch.frames.push(CmpFrame.Arr {
+                                a: fa,
+                                b: fb,
+                                i: fi + 1,
+                                depth,
+                            })
+                            cur_a = ea
+                            cur_b = eb
+                            cur_d = depth + 1
+                            have_result = false
+                        }
+                    }
+                }
+                .Keys { ea, eb, len_a, len_b, i: ki, depth } => {
+                    if result == .Equal {
+                        if ki >= len_a || ki >= len_b {
+                            if ki >= len_a && ki >= len_b {
+                                if len_a == 0 {
+                                    result = .Equal
+                                } else {
+                                    let pa = scratch.list_a[ea]
+                                    let pb = scratch.list_b[eb]
+                                    scratch.frames.push(CmpFrame.Vals {
+                                        ea,
+                                        eb,
     keys: bj.value.Val,
 ) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
     let n = bj.value.array_len(h, input) ?? 0
