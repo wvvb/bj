@@ -3151,7 +3151,80 @@ priv fn match_explicit_reduce_root(
     p: bj.jq.bytecode.Program,
     fid: u64,
     start: u64,
-    if stack.len() != 1 {
+    ret: u64,
+    mut b: Build,
+) -> Option<PlanKind> {
+    if start + 10 > ret {
+        return .None
+    }
+    let pc = start
+    if code_at(p, fid, pc) != OP_DUP {
+        return .None
+    }
+    let pc1 = pc + 1
+    if code_at(p, fid, pc1) != OP_LOADK {
+        return .None
+    }
+    let init_slot = match const_slot_at(p, fid, code_at(p, fid, pc1 + 1).to_u64()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let pc2 = pc1 + 2
+    if code_at(p, fid, pc2) != OP_STOREV || code_at(p, fid, pc2 + 1) != 0 {
+        return .None
+    }
+    let rvar = code_at(p, fid, pc2 + 2).to_u64()
+    let pc3 = pc2 + 3
+    if code_at(p, fid, pc3) != OP_FORK {
+        return .None
+    }
+    let exit_pc = pc3 + 2 + code_at(p, fid, pc3 + 1).to_u64()
+    let pc4 = pc3 + 2
+    if code_at(p, fid, pc4) != OP_DUPN {
+        return .None
+    }
+    let pc5 = pc4 + 1
+    let sop = code_at(p, fid, pc5)
+    if sop != OP_EACH && sop != OP_EACH_OPT {
+        return .None
+    }
+    let opt = sop == OP_EACH_OPT
+    let pc6 = pc5 + 1
+    if code_at(p, fid, pc6) != OP_STOREV || code_at(p, fid, pc6 + 1) != 0 {
+        return .None
+    }
+    let xvar = code_at(p, fid, pc6 + 2).to_u64()
+    if xvar == rvar {
+        return .None
+    }
+    let pc7 = pc6 + 3
+    if code_at(p, fid, pc7) != OP_LOADVN || code_at(p, fid, pc7 + 1) != 0 || code_at(p, fid, pc7 + 2).to_u64() != rvar {
+        return .None
+    }
+    let update_start = pc7 + 3
+    if ret < 4 {
+        return .None
+    }
+    let exit_loadvn = ret - 3
+    if code_at(p, fid, exit_loadvn) != OP_LOADVN || code_at(p, fid, exit_loadvn + 1) != 0 || code_at(p, fid, exit_loadvn + 2).to_u64() != rvar {
+        return .None
+    }
+    if exit_pc != exit_loadvn {
+        return .None
+    }
+    let bt_pc = exit_loadvn - 1
+    if code_at(p, fid, bt_pc) != OP_BACKTRACK {
+        return .None
+    }
+    if bt_pc < 3 {
+        return .None
+    }
+    let store_pc = bt_pc - 3
+    if code_at(p, fid, store_pc) != OP_STOREV || code_at(p, fid, store_pc + 1) != 0 || code_at(p, fid, store_pc + 2).to_u64() != rvar {
+        return .None
+    }
+    if store_pc <= update_start {
+        return .None
         return .None
     }
     let top = stack.get_cloned(0) ?? return .None
