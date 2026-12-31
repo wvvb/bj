@@ -1013,3 +1013,38 @@ test "libbj map(.id) eval" {
         assert free_program(p) == STATUS_OK
     }
 }
+
+test "libbj JQ_COLORS default and invalid paths" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Test,
+        std.sys.Fs.Empty,
+    } {
+        let p = ct_compile_prog(".")
+        let inb = std.bytes.of_str("null\n")
+        let emsg = "Failed to set $$JQ_COLORS\n"
+
+        std.sys.Env.Test.set("JQ_COLORS", "bad")
+        let bad_color = eval_program(p, inb.view_of(), ct_opts(FLAG_COMPACT | FLAG_COLOR))
+        assert bad_color.status == STATUS_OK
+        assert ct_text(bad_color.err) == emsg
+        assert bad_color.info.err_len == emsg.len()
+        assert bad_color.out.view_of() == b"\x1b[0;90mnull\x1b[0m\n"
+        // Without FLAG_COLOR the environment is not consulted.
+        let no_color = eval_program(p, inb.view_of(), ct_opts(FLAG_COMPACT))
+        assert no_color.err.len() == 0
+        assert ct_text(no_color.out) == "null\n"
+        // Session engine init reports the same message and palette.
+        let sn = session_new(p, ct_opts(FLAG_NULL_INPUT | FLAG_COMPACT | FLAG_COLOR))
+        assert sn.status == STATUS_OK
+        let ss = sn.session
+        assert ct_text(ct_pull_err_all(ss)) == emsg
+        assert ct_text(ct_pull_out_all(ss)) == "\x1b[0;90mnull\x1b[0m\n"
+        assert session_free(ss) == STATUS_OK
+        assert free_program(p) == STATUS_OK
+    }
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
