@@ -236,3 +236,37 @@ static void *worker(void *arg) {
     if (a->use_enter)
         blood_thread_leave();
     return NULL;
+}
+
+static int run_round(int use_enter, int nthreads, int iterations) {
+    pthread_t th[16];
+    struct WorkerArg args[16];
+    if (nthreads > 16)
+        nthreads = 16;
+    for (int i = 0; i < nthreads; i++) {
+        args[i].tid = i;
+        args[i].use_enter = use_enter;
+        args[i].iterations = iterations;
+        if (pthread_create(&th[i], NULL, worker, &args[i]) != 0) {
+            fprintf(stderr, "pthread_create failed\n");
+            return 0;
+        }
+    }
+    for (int i = 0; i < nthreads; i++)
+        pthread_join(th[i], NULL);
+    return 1;
+}
+
+int main(void) {
+    if (bj_abi_version() != BJ_ABI_VERSION) {
+        fprintf(stderr, "abi version mismatch\n");
+        return 1;
+    }
+    const char *map_filter = "map(. * 2)";
+    const char *regex_filter = "test(\"^a+$\")";
+    uint8_t err[512];
+    uint64_t elen = 0;
+    int rc = bj_program_compile((const uint8_t *)map_filter, strlen(map_filter),
+                                NULL, 0, NULL, 0, &shared_prog, err,
+                                sizeof err, &elen);
+    if (rc != BJ_OK || shared_prog == 0) {
