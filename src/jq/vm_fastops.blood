@@ -1,0 +1,443 @@
+/// jq VM fast value ordering, inline operators and builtin shortcuts (namespace `bj.jq.vm`).
+namespace bj.jq.vm
+
+@inline(always)
+priv fn fast_rank_val(v: bj.value.Val) -> i32 {
+    match v {
+        .Null => 1,
+        .False => 2,
+        .True => 3,
+        .Num(_) | .Dec(_) => 4,
+        .Str(_) => 5,
+        .Arr(_) => 6,
+        .Obj(_) => 7,
+    }
+}
+
+@inline(always)
+priv fn fast_num_pair(
+    heap: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Option<(f64, f64)> {
+    match (a, b) {
+        (.Num(x), .Num(y)) => return .Some((x, y)),
+        _ => {}
+    }
+    match (bj.value.fast_num_f64(heap, a), bj.value.fast_num_f64(heap, b)) {
+        (.Some(x), .Some(y)) => .Some((x, y)),
+        _ => .None,
+    }
+}
+
+/// Exact `jv_cmp` ordering for non-deep values (matches `bj.value.cmp`,
+/// including the NaN-left/NaN-right quirk); `None` falls back to native.
+@inline(always)
+priv fn fast_order_values(
+    heap: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Option<Ordering> {
+    match (a, b) {
+        (.Num(x), .Num(y)) => {
+            if std.f64.is_nan(x) {
+                return .Some(.Less)
+            }
+            if std.f64.is_nan(y) {
+                return .Some(.Greater)
+            }
+            if x < y {
+                return .Some(.Less)
+            }
+            if x == y {
+                return .Some(.Equal)
+            }
+            return .Some(.Greater)
+        }
+        (.Str(_), .Str(_)) => {
+            let ab = bj.value.string_bytes(heap, a) ?? b""
+            let bb = bj.value.string_bytes(heap, b) ?? b""
+            return .Some(std.bytes.cmp(ab, bb))
+        }
+        _ => {}
+    }
+    let ra = fast_rank_val(a)
+    let rb = fast_rank_val(b)
+    if ra != rb {
+        if ra < rb {
+            return .Some(.Less)
+        }
+        return .Some(.Greater)
+    }
+    if ra < 4 {
+        return .Some(.Equal)
+    }
+    if ra == 4 {
+        let fa = match bj.value.fast_num_f64(heap, a) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let fb = match bj.value.fast_num_f64(heap, b) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if std.f64.is_nan(fa) {
+            return .Some(.Less)
+        }
+        if std.f64.is_nan(fb) {
+            return .Some(.Greater)
+        }
+        return bj.value.fast_num_cmp_inline(heap, a, b)
+    }
+    if ra == 5 {
+        let ab = bj.value.string_bytes(heap, a) ?? b""
+        let bb = bj.value.string_bytes(heap, b) ?? b""
+        return .Some(std.bytes.cmp(ab, bb))
+    }
+    .None
+}
+
+/// Exact `jv_equal` for scalars/numbers/strings; `None` falls back for
+/// arrays/objects or blob-only literals.
+@inline(always)
+priv fn fast_equal_values(
+    heap: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> Option<bool> {
+    match (a, b) {
+        (.Num(x), .Num(y)) => return .Some(x == y),
+        (.Str(_), .Str(_)) => {
+            let ab = bj.value.string_bytes(heap, a) ?? b""
+            let bb = bj.value.string_bytes(heap, b) ?? b""
+            return .Some(std.bytes.cmp(ab, bb) == .Equal)
+        }
+        _ => {}
+    }
+    let ra = fast_rank_val(a)
+    let rb = fast_rank_val(b)
+    if ra != rb {
+        return .Some(false)
+    }
+    if ra < 4 {
+        return .Some(true)
+    }
+    if ra == 4 {
+        return match bj.value.fast_num_cmp_inline(heap, a, b) {
+            .Some(o) => .Some(o == .Equal),
+            .None => .None,
+        }
+    }
+    if ra == 5 {
+        let ab = bj.value.string_bytes(heap, a) ?? b""
+        let bb = bj.value.string_bytes(heap, b) ?? b""
+        return .Some(std.bytes.cmp(ab, bb) == .Equal)
+    }
+    .None
+}
+
+/// Inline scalar fast path for the common 3-value binary builtins (numbers
+/// and string comparisons); falls back to `fast_builtin_result` for all other
+/// shapes and errors.
+@inline(always)
+priv fn fast_binop3_inline(
+    heap: bj.value.Heap,
+    id: bj.jq.builtins.NativeBuiltin,
+    a0: bj.value.Val,
+    a1: bj.value.Val,
+) -> Option<bj.value.Val> {
+    match (a0, a1) {
+        (.Num(x), .Num(y)) => match id {
+            .Plus => .Some(bj.value.Val.Num(x + y)),
+            .Minus => .Some(bj.value.Val.Num(x - y)),
+            .Multiply => .Some(bj.value.Val.Num(x * y)),
+            .Divide => if y == 0.0 { .None } else { .Some(bj.value.Val.Num(x / y)) },
+            .Mod => {
+                if std.f64.is_nan(x) || std.f64.is_nan(y) {
+                    return .Some(bj.value.Val.Num(std.f64.NAN))
+                }
+                let bi = y.to_i64()
+                if bi == 0 {
+                    return .None
+                }
+                let ai = x.to_i64()
+                let r: i64 = if bi == -1 { 0 } else { ai % bi }
+                .Some(bj.value.Val.Num(r.to_f64()))
+            }
+            .Equal => .Some(fast_bool_val(x == y)),
+            .Notequal => .Some(fast_bool_val(x != y)),
+            .Less => {
+                if std.f64.is_nan(x) { return .Some(bj.value.Val.True) }
+                if std.f64.is_nan(y) { return .Some(bj.value.Val.False) }
+                .Some(fast_bool_val(x < y))
+            }
+            .Lesseq => {
+                if std.f64.is_nan(x) { return .Some(bj.value.Val.True) }
+                if std.f64.is_nan(y) { return .Some(bj.value.Val.False) }
+                .Some(fast_bool_val(x <= y))
+            }
+            .Greater => {
+                if std.f64.is_nan(x) { return .Some(bj.value.Val.False) }
+                if std.f64.is_nan(y) { return .Some(bj.value.Val.True) }
+                .Some(fast_bool_val(x > y))
+            }
+            .Greatereq => {
+                if std.f64.is_nan(x) { return .Some(bj.value.Val.False) }
+                if std.f64.is_nan(y) { return .Some(bj.value.Val.True) }
+                .Some(fast_bool_val(x >= y))
+            }
+            _ => .None,
+        },
+        (.Str(_), .Str(_)) => match id {
+            .Equal | .Notequal | .Less | .Lesseq | .Greater | .Greatereq => {
+                let ab = bj.value.string_bytes(heap, a0) ?? b""
+                let bb = bj.value.string_bytes(heap, a1) ?? b""
+                let o = std.bytes.cmp(ab, bb)
+                match id {
+                    .Equal => .Some(fast_bool_val(o == .Equal)),
+                    .Notequal => .Some(fast_bool_val(o != .Equal)),
+                    .Less => .Some(fast_bool_val(o == .Less)),
+                    .Lesseq => .Some(fast_bool_val(o != .Greater)),
+                    .Greater => .Some(fast_bool_val(o == .Greater)),
+                    .Greatereq => .Some(fast_bool_val(o != .Less)),
+                    _ => .None,
+                }
+            }
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn fast_bool_val(b: bool) -> bj.value.Val {
+    if b {
+        bj.value.Val.True
+    } else {
+        bj.value.Val.False
+    }
+}
+
+/// Pure result computation for the hottest CALL_BUILTIN targets. Returns
+/// None when exact semantics belong to full native dispatch (non-fast
+/// shapes, coercions, errors, deep comparisons, IO).
+@overflow(wrap)
+priv fn fast_builtin_result(
+    mut heap: bj.value.Heap,
+    id: bj.jq.builtins.NativeBuiltin,
+    nargs: u64,
+    input: bj.value.Val,
+    a0: bj.value.Val,
+    a1: bj.value.Val,
+) -> Option<bj.value.Val> needs { bj.ffi.decnumber.DecNumber } {
+    if nargs == 1 {
+        match id {
+            .Length => match input {
+                .Null => return .Some(bj.value.Val.Num(0.0)),
+                .Num(x) => return .Some(bj.value.Val.Num(std.f64.abs(x))),
+                .Dec(_) => {
+                    match bj.value.fast_num_abs_copy(mut heap, input) {
+                        .Some(v) => return .Some(v),
+                        .None => {}
+                    }
+                }
+                .Str(_) => {
+                    let bytes = bj.value.string_bytes(heap, input) ?? b""
+                    let n = bj.value.utf8.valid_utf8_codepoint_len(bytes)
+                    return .Some(bj.value.Val.Num(n.to_f64()))
+                }
+                .Arr(_) => {
+                    let n = bj.value.array_len(heap, input) ?? 0
+                    return .Some(bj.value.Val.Num(n.to_f64()))
+                }
+                .Obj(_) => {
+                    let n = bj.value.object_len(heap, input) ?? 0
+                    return .Some(bj.value.Val.Num(n.to_f64()))
+                }
+                _ => {}
+            }
+            .Utf8bytelength => match input {
+                .Str(_) => {
+                    let n = bj.value.string_len(heap, input) ?? 0
+                    return .Some(bj.value.Val.Num(n.to_f64()))
+                }
+                _ => {}
+            }
+            .Type => {
+                let s = bj.value.type_name(input)
+                return .Some(bj.value.string_from_str(mut heap, s))
+            }
+            .Negate => match input {
+                .Num(x) => return .Some(bj.value.Val.Num(-x)),
+                _ => {}
+            }
+            .Tostring => match input {
+                .Str(_) => return .Some(input),
+                _ => {
+                    let s = bj.jq.ops.dump_compact(heap, input)
+                    return .Some(bj.value.string_from_str(mut heap, s))
+                }
+            }
+            _ => {}
+        }
+        return .None
+    }
+    if nargs == 2 {
+        match id {
+            .Has => {
+                let tk = bj.value.kind(input)
+                if tk == .Null {
+                    return .Some(bj.value.Val.False)
+                }
+                if tk == .Object && bj.value.kind(a0) == .String {
+                    let present = match bj.value.object_get(heap, input, a0) {
+                        .Some(_) => true,
+                        .None => false,
+                    }
+                    return .Some(fast_bool_val(present))
+                }
+            }
+            .Delpaths => match bj.jq.vops.jv_delpaths(mut heap, input, a0) {
+                .Ok(v) => return .Some(v),
+                .Err(_) => {}
+            },
+            .Format => match a0 {
+                .Str(_) => {
+                    let fbuf = bj.jq.native_util.copy_string_bytes(heap, a0)
+                    match bj.jq.formats.format_value(mut heap, input, fbuf.view_of()) {
+                        .Ok(v) => return .Some(v),
+                        .Err(_) => {}
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        return .None
+    }
+    if nargs == 3 {
+        match id {
+            .Setpath => match bj.jq.vops.jv_setpath(mut heap, input, a0, a1) {
+                .Ok(v) => return .Some(v),
+                .Err(_) => {}
+            },
+            .Plus => {
+                if bj.value.kind(a0) == .Null {
+                    return .Some(a1)
+                }
+                if bj.value.kind(a1) == .Null {
+                    return .Some(a0)
+                }
+                match (a0, a1) {
+                    (.Str(_), .Str(_)) => {
+                        let ab = bj.value.string_bytes(heap, a0) ?? b""
+                        let bb = bj.value.string_bytes(heap, a1) ?? b""
+                        let alen = ab.len()
+                        let blen = bb.len()
+                        if alen <= FAST_STRING_LIMIT && blen <= FAST_STRING_LIMIT - alen {
+                            let out = std.bytes.Bytes.with_capacity(alen + blen)
+                            out.push_bytes(ab)
+                            out.push_bytes(bb)
+                            // Concatenating two valid UTF-8 heap strings is valid.
+                            let v = bj.value.string_from_valid_utf8(mut heap, out.view_of())
+                            return .Some(v)
+                        }
+                        return .None
+                    }
+                    _ => {}
+                }
+                match fast_num_pair(heap, a0, a1) {
+                    .Some(xy) => return .Some(bj.value.Val.Num(xy.0 + xy.1)),
+                    .None => {}
+                }
+            }
+            .Minus => match fast_num_pair(heap, a0, a1) {
+                .Some(xy) => return .Some(bj.value.Val.Num(xy.0 - xy.1)),
+                .None => {}
+            },
+            .Multiply => match fast_num_pair(heap, a0, a1) {
+                .Some(xy) => return .Some(bj.value.Val.Num(xy.0 * xy.1)),
+                .None => {}
+            },
+            .Divide => match fast_num_pair(heap, a0, a1) {
+                .Some(xy) => {
+                    if xy.1 == 0.0 {
+                        return .None
+                    }
+                    return .Some(bj.value.Val.Num(xy.0 / xy.1))
+                }
+                .None => {}
+            },
+            .Mod => match fast_num_pair(heap, a0, a1) {
+                .Some(xy) => {
+                    let x = xy.0
+                    let y = xy.1
+                    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+                        return .Some(bj.value.Val.Num(std.f64.NAN))
+                    }
+                    let bi = y.to_i64()
+                    if bi == 0 {
+                        return .None
+                    }
+                    let ai = x.to_i64()
+                    let r: i64 = if bi == -1 { 0 } else { ai % bi }
+                    return .Some(bj.value.Val.Num(r.to_f64()))
+                }
+                .None => {}
+            },
+            .Equal => match fast_equal_values(heap, a0, a1) {
+                .Some(eq) => return .Some(fast_bool_val(eq)),
+                .None => {}
+            },
+            .Notequal => match fast_equal_values(heap, a0, a1) {
+                .Some(eq) => return .Some(fast_bool_val(!eq)),
+                .None => {}
+            },
+            .Less => match fast_order_values(heap, a0, a1) {
+                .Some(o) => return .Some(fast_bool_val(o == .Less)),
+                .None => {}
+            },
+            .Lesseq => match fast_order_values(heap, a0, a1) {
+                .Some(o) => return .Some(fast_bool_val(o != .Greater)),
+                .None => {}
+            },
+            .Greater => match fast_order_values(heap, a0, a1) {
+                .Some(o) => return .Some(fast_bool_val(o == .Greater)),
+                .None => {}
+            },
+            .Greatereq => match fast_order_values(heap, a0, a1) {
+                .Some(o) => return .Some(fast_bool_val(o != .Less)),
+                .None => {}
+            },
+            _ => {}
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn try_fast_builtin(
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    id: bj.jq.builtins.NativeBuiltin,
+    nargs: u64,
+    input: bj.value.Val,
+    a0: bj.value.Val,
+    a1: bj.value.Val,
+) -> Option<Flow> needs { bj.ffi.decnumber.DecNumber } {
+    let fres: Option<bj.value.Val> = if nargs == 3 {
+        match fast_binop3_inline(heap, id, a0, a1) {
+            .Some(v) => Option.Some(v),
+            .None => fast_builtin_result(mut heap, id, nargs, input, a0, a1),
+        }
+    } else {
+        fast_builtin_result(mut heap, id, nargs, input, a0, a1)
+    }
+    match fres {
+        .Some(v) => {
+            stack_push(mut st, v)
+            .Some(Flow.Continue)
+        }
+        .None => .None,
+    }
+}
