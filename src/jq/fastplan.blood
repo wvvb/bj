@@ -2378,31 +2378,64 @@ priv fn subst_expr(
                     .None => return .None,
                 }
                 if ne != eid {
+                    changed = true
                 }
-                let n = stack.len()
-                if n == 0 {
-                    return .None
-                }
-                // $x replaces the current input with the element root (Identity).
-                stack.truncate(n - 1)
-                stack.push(.E(0))
-                x_seen = true
-                pc += 3
+                vals.push(ne)
+                i += 1
             }
-            .Loadvn => {
-                return .None
+            if !changed {
+                return .Some(id)
             }
-            .Storev => {
-                return .None
+            let nstart = b.args.len().to_u32()
+            let j: u64 = 0
+            while j < vals.len() {
+                b.args.push(vals.get_cloned(j) ?? return .None)
+                j += 1
             }
-            .Index => {
-                if pc + 1 > end || stack.len() < 2 {
-                    return .None
-                }
-                let target = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
-                let key = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
-                let base_id = match tok_expr(p, mut b, target) { .Some(x) => x, .None => return .None }
-                let base_opt = tok_opt(b, target)
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .ArrayLit { start: nstart, len }, no))
+        }
+        .Format { arg, fmt_slot, fmt } => {
+            let na = match subst_expr(p, mut b, arg, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if na == arg {
+                return .Some(id)
+            }
+            let no = old_opt || repl_opt
+            .Some(b_add(mut b, .Format { arg: na, fmt_slot, fmt }, no))
+        }
+        .RegexReplace { arg, pat_slot, rep_slot, flags_slot, flags_present, global, literal } => {
+            let na = match subst_expr(p, mut b, arg, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if na == arg {
+                return .Some(id)
+            }
+            let no = old_opt || repl_opt
+            .Some(b_add(
+                mut b,
+                .RegexReplace {
+                    arg: na,
+                    pat_slot,
+                    rep_slot,
+                    flags_slot,
+                    flags_present,
+                    global,
+                    literal,
+                },
+                no,
+            ))
+        }
+        .IfElse { cond, then, alt } => {
+            let nc = match subst_expr(p, mut b, cond, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            let nt = match subst_expr(p, mut b, then, repl) {
+                .Some(x) => x,
                 match key {
                     .Raw(slot) => {
                         let kv = match p.consts.const_val(slot) { .Some(v) => v, .None => return .None }
