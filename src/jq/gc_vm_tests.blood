@@ -744,3 +744,23 @@ test "gc vm backedge safepoints bound generator, recursion and while loops" {
         // Direct recursion exercises OP_CALL_JQ with live caller frames.
         let rec_src = r#"def rec(n): if n <= 0 then 0 else ({v: n} | .v) + rec(n - 1) end; rec(2000)"#
         let rec_off = gcv_run_doc(rec_src, "null", false, 4096, true, false)
+        let rec_gc = gcv_run_doc(rec_src, "null", true, 4096, true, false)
+        assert rec_off.out == "2001000"
+        assert rec_gc.out == rec_off.out
+        assert rec_gc.collections > 0u64
+        assert rec_gc.max_ep < 131072u64
+
+        // Call-heavy loop with helper calls, objects and backtracks per step.
+        let call_src = r#"def f: . + 1; def g: f | f; reduce range(10000) as $i (0; {v: (g | g)} | .v)"#
+        let call_off = gcv_run_doc(call_src, "null", false, 4096, true, false)
+        let call_gc = gcv_run_doc(call_src, "null", true, 4096, true, false)
+        assert call_off.out == "40000"
+        assert call_gc.out == call_off.out
+        assert call_gc.collections > 5u64
+        assert call_gc.max_ep < 131072u64
+
+        // Long straight-line slow-builtin chain: no loop, checks at builtin
+        // entry keep an allocation chain rooted while it runs.
+        let straight_src = "."
+        let si: u64 = 0
+        while si < 800 {
