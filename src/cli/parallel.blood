@@ -838,3 +838,39 @@ priv fn worker_main(
 @derive(Copy)
 struct WriterOutcome {
     exit_code: u8,
+    fallback: bool,
+}
+
+priv fn write_stderr_bytes(bytes: [u8]) needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_err_bytes(bytes)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn write_stderr_text(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    write_stderr_bytes(b.view_of())
+}
+
+priv fn finalize_writer(mut out: bj.cli.app.OutputBuffer, ret_in: i32) -> i32 needs { std.sys.Stdio } {
+    let ret = ret_in
+    out.flush()
+    if out.failed {
+        write_stderr_text("jq: error: writing output failed: ")
+        write_stderr_text(out.error)
+        write_stderr_text("\n")
+        ret = bj.cli.app.JQ_ERROR_SYSTEM
+    }
+    ret
+}
+
+priv fn run_core(
+    sh: std.sync.Shared<bj.jq.vm.CompiledProgram>,
+    workers: u64,
+    cfg: bj.cli.output.OutputConfig,
+    filename: str,
+    exit_status: bool,
+    prefix: std.bytes.Bytes,
+    stop: std.sync.Atomic<bool>,
+    work_ch: std.sync.Channel<WorkBatch>,
