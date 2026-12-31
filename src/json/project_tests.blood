@@ -1383,3 +1383,35 @@ test "projection differential exotic boundaries" {
         let bad: [str; 10] = [
             "{\"a\":1,}",
             "{\"a\":1,\"b\":}",
+            "{\"a\":1,\"b\":[1,]}",
+            "{\"a\":1,\"b\":{\"x\":}}",
+            "{\"a\":1,\"b\":01}",
+            "{\"a\":1,\"b\":tru}",
+            "{\"a\":1,\"b\":\"\\q\"}",
+            "{\"a\":1,\"b\":\"\\ud800\"}",
+            "{\"a\":1 \"b\":2}",
+            "{\"a\":1,\"b\":1 2}",
+        ]
+        for bd in bad {
+            let bb = pjt_bytes(bd)
+            pjt_check_emit(".a", bb.view_of(), c, false)
+            pjt_check_emit(".a.b", bb.view_of(), c, false)
+        }
+
+        // Trailing whitespace/newlines/CRLF and adjacent docs.
+        pjt_check_emit(".a", b" {\"a\":1} \r\n\t", c, true)
+
+        // Tier 1B exotic leaves and cold parser paths.
+        let obj_doc = pjt_bytes("{\"id\":1e5,\"name\":\"a\\\"b\",\"x\":[1,{\"y\":true}]}")
+        assert pjt_check_materialize(pobj, cobj, obj_doc.view_of(), true)
+        let obj_doc2 = pjt_bytes("{\"id\":-0.0,\"name\":\"\\ud83d\\udca9\",\"x\":null}")
+        assert pjt_check_materialize(pobj, cobj, obj_doc2.view_of(), true)
+        let obj_doc3 = pjt_bytes("{\"\\u0069d\":1,\"name\":\"x\"}")
+        assert !pjt_check_materialize(pobj, cobj, obj_doc3.view_of(), false)
+        let arr_doc = pjt_bytes("[{\"id\":1e5},{\"id\":1234567890123456789012345},{\"id\":-0.0},{\"id\":0.0000001}]")
+        assert pjt_check_materialize(pmap, cmap, arr_doc.view_of(), true)
+    }
+}
+
+
+test "projection differential byte fuzz" {
