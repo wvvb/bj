@@ -1,0 +1,299 @@
+/// Parallel projection plans, framer segments and projected fallback tests.
+namespace bj.cli.parallel
+
+test "parallel projection plans, fallback categories and parser reuse" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pt_write("/proj_mix", "{\"a\":1}\n{\"\\u0061\":2}\n{\"a\":1e2}\n[1,2]\n{\"a\":2}\n")?
+        pt_write("/proj_span1", "{\"a\":1}\n{\"a\":")?
+        pt_write("/proj_span2", "2}\n")?
+        pt_write("/proj_m1", "{\"a\":{\"b\":1}}\n{\"a\":{\"b\":2}}\n")?
+        pt_write("/proj_m2", "{\"a\":{\"b\":4}}\n")?
+        pt_write_bytes("/proj_bom", b"\xef\xbb\xbf{\"a\":1}\n{\"a\":{\"b\":2}}\n")?
+        pt_write("/proj_arr_fb", "[{\"id\":1},2,false]")?
+
+        let r1 = pt_compare(["-c", ".a", "/proj_mix"], 4)
+        assert r1.rc == 0
+        assert r1.err.len() > 0
+        pt_compare(["-c", ".a", "/proj_span1", "/proj_span2"], 4)
+        pt_compare(["-c", ".a | .b", "/proj_m1", "/proj_m2"], 4)
+        pt_compare(["-c", ".a", "/proj_bom"], 4)
+        pt_compare(["-c", "map(.id)", "/proj_arr_fb"], 4)
+        pt_compare(["-c", "-a", ".a", "/proj_m1"], 4)
+        pt_compare(["-c", "-r", ".a", "/proj_m1"], 4)
+        pt_compare(["-c", "-j", ".a", "/proj_m1"], 4)
+        pt_compare(["--raw-output0", ".a", "/proj_mix"], 4)
+
+        // Long-line runtime error positions across projected fallback docs.
+        let geo = std.bytes.Bytes.with_capacity(6000)
+        geo.push_bytes(b"{\"a\":1}\n")
+        let gi: u64 = 0
+        while gi < 5000u64 {
+            geo.push_byte(' ')
+            gi += 1
+        }
+        geo.push_bytes(b"{\"a\":\"x\"}\n{\"a\":{\"b\":2}}\n")
+        pt_write_bytes("/proj_geo", std.bytes.Bytes.into_vec(move geo))?
+        pt_compare(["-c", ".a | .b", "/proj_geo"], 4)
+
+        // Parser reuse across batches: fast-path anomaly near the end must
+        // produce the same values/errors as the sequential bulk reader.
+        let pref = std.bytes.Bytes.with_capacity(400000)
+        let pi: u64 = 0
+        while pi < 30000u64 {
+            pref.push_bytes(b"{\"a\":1}\n")
+            pi += 1
+        }
+        pref.push_bytes(b"1\"y\"\n1[2]\n{\"a\":2}\n")
+        pt_write_bytes("/proj_reuse", std.bytes.Bytes.into_vec(move pref))?
+        let rr = pt_compare(["-c", ".a", "/proj_reuse"], 4)
+        assert rr.rc == 0
+        assert rr.err.len() > 0
+    }
+}
+
+test "parallel framer single-segment batches, BOM and mixed segments" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // > batch target single file: mixed multiline objects, CRLF, escaped
+        // newlines and a trailing document without a final newline.
+        let data = std.bytes.Bytes.with_capacity(180000)
+        let i: u64 = 0
+        while i < 3200 {
+            let m = i % 4
+            if m == 0 {
+                data.push_str("{\"a\":")
+                data.push_u64(i)
+                data.push_str(",\"s\":\"line1\\nline2\"}\n")
+            } else if m == 1 {
+                data.push_str("{\n  \"a\": ")
+                data.push_u64(i)
+                data.push_str(",\n  \"arr\": [1,2,3,4]\n}\n")
+            } else if m == 2 {
+                data.push_str("{\"a\":")
+                data.push_u64(i)
+                data.push_str(",\"nested\":{\"x\":\"}\"}}\r\n")
+            } else {
+                data.push_str("{\"a\":")
+                data.push_u64(i)
+                data.push_str("}\n")
+            }
+            i += 1
+        }
+        data.push_str("{\"a\":999}")
+        pt_write_bytes("/fb_single.json", std.bytes.Bytes.into_vec(move data))?
+
+        let r1 = pt_compare([
+            "-c", "[input_filename, input_line_number, .]", "/fb_single.json"
+        ], 4)
+        assert r1.rc == 0
+        let r2 = pt_compare(["-c", "[input_line_number, .a]", "/fb_single.json"], 4)
+        assert r2.rc == 0
+        let r3 = pt_compare(["-c", ".a | .x", "/fb_single.json"], 4)
+        assert r3.rc == 5
+
+        // Same single-file multi-batch stream with a BOM at stream start.
+        let bom_data = std.sys.Fs.read("/fb_single.json")?
+        let bommed = std.bytes.Bytes.with_capacity(bom_data.len() + 3u64)
+        bommed.push_bytes(b"\xEF\xBB\xBF")
+        bommed.push_bytes(bom_data.view_of())
+        pt_write_bytes("/fb_bom.json", bommed.into_vec())?
+        let rb1 = pt_compare([
+            "-c", "[input_line_number, .]", "/fb_bom.json"
+        ], 4)
+        assert rb1.rc == 0
+        let rb2 = pt_compare(["-c", ".a | .x", "/fb_bom.json"], 4)
+        assert rb2.rc == 5
+
+        // Multi-file mixed segments: split the stream at arbitrary byte
+        // boundaries (even inside a token), with empty files interspersed;
+        // batches then contain multiple file segments.
+        let full = std.sys.Fs.read("/fb_single.json")?
+        let view = full.view_of()
+        let n = full.len()
+        assert n > 65536u64
+        let cut1 = n / 3u64
+        let cut2 = (n * 2u64) / 3u64
+        let f1 = std.bytes.Bytes.with_capacity(cut1)
+        f1.push_bytes(view[0..cut1])
+        let f2 = std.bytes.Bytes.with_capacity(cut2 - cut1)
+        f2.push_bytes(view[cut1..cut2])
+        let f3 = std.bytes.Bytes.with_capacity(n - cut2)
+        f3.push_bytes(view[cut2..n])
+        pt_write_bytes("/fb_seg1.json", std.bytes.Bytes.into_vec(move f1))?
+        pt_write_bytes("/fb_seg2.json", std.bytes.Bytes.into_vec(move f2))?
+        pt_write_bytes("/fb_seg3.json", std.bytes.Bytes.into_vec(move f3))?
+        pt_write("/fb_seg_empty.json", "")?
+        let rm = pt_compare([
+            "-c", "[input_filename, input_line_number, .]",
+            "/fb_seg_empty.json",
+            "/fb_seg1.json",
+            "/fb_seg_empty.json",
+            "/fb_seg2.json",
+            "/fb_seg3.json",
+            "/fb_seg_empty.json",
+        ], 4)
+        assert rm.rc == 0
+        let rme = pt_compare([
+            "-c", ".a | .x",
+            "/fb_seg1.json", "/fb_seg_empty.json", "/fb_seg2.json", "/fb_seg3.json",
+        ], 4)
+        assert rme.rc == 5
+
+        // Trailing-no-newline files with multiple documents where the last
+        // batch crosses file boundaries.
+        pt_write("/fb_head.json", "{\"a\":1}\n{\"a\":2}")?
+        pt_write("/fb_tail.json", "{\"a\":3}\n{\"a\":4}")?
+        let rtn = pt_compare([
+            "-c", "[input_filename, input_line_number, .]",
+            "/fb_head.json", "/fb_tail.json",
+        ], 4)
+        assert rtn.rc == 0
+        assert rtn.out.len() > 0
+
+        // Long physical lines (>4091-byte logical chunks) with lookahead
+        // across batch boundaries: line numbers and runtime error positions
+        // must match sequential parsing.
+        let look = std.bytes.Bytes.with_capacity(140000)
+        let g: u64 = 0
+        let doc_i: u64 = 0
+        while g < 72 {
+            let k: u64 = 0
+            while k < 180 {
+                look.push_str("{\"a\":")
+                look.push_u64(doc_i)
+                look.push_str("} ")
+                doc_i += 1
+                k += 1
+            }
+            look.push_byte('\n')
+            g += 1
+        }
+        pt_write_bytes("/fb_look.json", std.bytes.Bytes.into_vec(move look))?
+        let rl1 = pt_compare(["-c", "[input_line_number, .a]", "/fb_look.json"], 4)
+        assert rl1.rc == 0
+        let rl2 = pt_compare(["-c", ".a | .x", "/fb_look.json"], 4)
+        assert rl2.rc == 5
+    }
+}
+
+test "parallel projected fallback mixed docs and exact positions" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // Many mixed projected-emit and fallback documents (escaped key
+        // forces FieldChain fallback; long arrays/multiline objects exercise
+        // fallback positions). If fallback copied/rescanned the tail per doc
+        // this would be quadratic.
+        let many = std.bytes.Bytes.with_capacity(800000)
+        let reps: u64 = 6000
+        let i: u64 = 0
+        while i < reps {
+            many.push_str("{\"a\":1}\n")
+            many.push_str("{\"\\u0061\":[")
+            let k: u64 = 0
+            while k < 24 {
+                if k > 0 {
+                    many.push_byte(',')
+                }
+                many.push_u64(k)
+                k += 1
+            }
+            many.push_str("]}\n")
+            if i % 5 == 0 {
+                many.push_str("{\n  \"x\": [1,2,3],\n  \"\\u0061\": 2\n}\n")
+            }
+            i += 1
+        }
+        pt_write_bytes("/proj_fb_many", std.bytes.Bytes.into_vec(move many))?
+        let r1 = pt_compare(["-c", ".a", "/proj_fb_many"], 4)
+        assert r1.rc == 0
+        let r2 = pt_compare(["-c", ".a | .b", "/proj_fb_many"], 4)
+        assert r2.rc == 5
+        assert r2.err.len() > 0
+        let r3 = pt_compare(["-c", "-e", ".a | .b", "/proj_fb_many"], 4)
+        assert r3.rc == 5
+
+        // Scalar speculative delimiter boundaries in fallback documents.
+        let delim = std.bytes.Bytes.with_capacity(200000)
+        let di: u64 = 0
+        while di < 2500 {
+            delim.push_str("{\"a\":1}\n")
+            delim.push_str("1\"y\"\n")
+            delim.push_str("1[2]\n")
+            delim.push_str("{\"\\u0061\":2}\n")
+            di += 1
+        }
+        pt_write_bytes("/proj_fb_delim", std.bytes.Bytes.into_vec(move delim))?
+        let rd = pt_compare(["-c", ".a", "/proj_fb_delim"], 4)
+        assert rd.rc == 0
+        assert rd.err.len() > 0
+
+        // Parse error inside a fallback document after many batches: exact
+        // adjusted line/column and message must match sequential.
+        let perr = std.bytes.Bytes.with_capacity(120000)
+        let pi: u64 = 0
+        while pi < 5000 {
+            perr.push_str("{\"a\":1}\n")
+            perr.push_str("{\"\\u0061\":2}\n")
+            pi += 1
+        }
+        perr.push_str("{\n \"\\u0061\": [1, 2, ]\n}\n")
+        pt_write_bytes("/proj_fb_err", std.bytes.Bytes.into_vec(move perr))?
+        let re = pt_compare(["-c", ".a", "/proj_fb_err"], 4)
+        assert re.rc == 5
+        let emsg = std.text.from_utf8_lossy(re.err.view_of())
+        assert emsg.contains("jq: parse error:")
+
+        // Multi-line runtime error positions across projected/fallback docs.
+        let pos = std.bytes.Bytes.with_capacity(160000)
+        let pi2: u64 = 0
+        while pi2 < 3000 {
+            pos.push_str("{\n  \"a\": 1,\n  \"pad\": [1,2,3]\n}\n")
+            pos.push_str("{\n  \"\\u0061\": \"str\",\n  \"pad\": [1,2,3]\n}\n")
+            pi2 += 1
+        }
+        pt_write_bytes("/proj_fb_pos", std.bytes.Bytes.into_vec(move pos))?
+        let rp = pt_compare(["-c", ".a | .b", "/proj_fb_pos"], 4)
+        assert rp.rc == 5
+        assert rp.err.len() > 0
+
+        // Materialize-plan (ArrayElemSparse) projected emits mixed with
+        // multi-line fallback arrays and runtime error positions.
+        let mat = std.bytes.Bytes.with_capacity(300000)
+        let mi: u64 = 0
+        while mi < 2500 {
+            mat.push_str("[{\"id\":1},{\"id\":2},{\"id\":3}]\n")
+            mat.push_str("[\n {\"id\":4},\n 5,\n {\"id\":6}\n]\n")
+            mi += 1
+        }
+        pt_write_bytes("/proj_fb_mat", std.bytes.Bytes.into_vec(move mat))?
+        let rm1 = pt_compare(["-c", "map(.id)", "/proj_fb_mat"], 4)
+        let _ = rm1
+        let rm2 = pt_compare(["-c", "map(.id) | .[0] | .x", "/proj_fb_mat"], 4)
+        assert rm2.rc == 5
+    }
+}
