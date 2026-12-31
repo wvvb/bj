@@ -1391,23 +1391,28 @@ priv fn process_block32(mut f: Framer, data: [u8], at: u64, abs_base: u64, mut o
             nl_raw,
             base_nl,
             base_last,
-        return
+            base_has,
+            abs_base,
+            mut out,
+        )
+        return 32u64
     }
-    if f.depth > 0u32 {
-        if try_depth_block(mut f, quote_raw, bs_raw, open_raw, close_raw, 32u32, 0xFFFF_FFFFu32, abs_base) {
-            return
-        }
-    } else if f.in_string && !f.after_doc && !f.primitive {
-        let raw_bs = bs_raw & 0xFFFF_FFFFu32
-        let esc = escape_mask(raw_bs, f.escape_parity, 32u32)
-        let unesc = (quote_raw & 0xFFFF_FFFFu32) & ~esc.escaped
-        if unesc == 0u32 {
+    let raw_bs = bs_raw & width_mask
+    let esc = escape_mask(raw_bs, base_parity, 32u32)
+    if base_in {
+        let unesc_in = (quote_raw & width_mask) & ~esc.escaped
+        if unesc_in == 0u32 && (f.depth > 0u32 || (!f.after_doc && !f.primitive)) {
             f.escape_parity = esc.carry
-            check_active_size(mut f, abs_base + 32u64)
-            return
+            f.scan_width = 0u32
+            check_active_size(mut f, abs_base + 32u32.to_u64())
+            return 32u64
         }
     }
-    let colon_raw: u32 = (v == std.simd.u8x32.splat(':')).bitmask()
+    let bc = classify_block(
+        quote_raw, raw_bs, esc, open_raw, close_raw, width_mask, base_in,
+    )
+    if f.depth > 0u32 {
+        if try_depth_block(mut f, bc, 32u32, abs_base) {
     let comma_raw: u32 = (v == std.simd.u8x32.splat(',')).bitmask()
     let ws_raw: u32 = ((v == std.simd.u8x32.splat(' ')) | (v == std.simd.u8x32.splat('\t')) | (v == std.simd.u8x32.splat('\r')) | (v == std.simd.u8x32.splat('\n'))).bitmask()
     f.scan_abs = abs_base
