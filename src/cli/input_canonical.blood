@@ -1,0 +1,444 @@
+namespace bj.cli.input
+
+// ---------------------------------------------------------------------------
+// Canonical compact identity validation
+// ---------------------------------------------------------------------------
+//
+// `jq -c .` reproduces a strictly canonical compact JSON stream byte for byte
+// (plus one newline between/after values). The scanner below accepts exactly
+// those streams: no whitespace outside values, no string escapes, RFC 8259
+// numbers with no exponent/leading zeros, valid raw UTF-8, and unique object
+// keys. Anything else returns `CANON_REJECT` so the CLI runs its normal
+// parser/formatter path and preserves exact errors and formatting.
+
+pub const CANON_REJECT: u8 = 0
+pub const CANON_OK: u8 = 1
+pub const CANON_IO: u8 = 2
+
+@derive(Copy, Eq)
+pub struct CanonicalCheck {
+    pub status: u8,
+    pub needs_final_newline: bool,
+}
+
+const CS_START: u8 = 0
+const CS_VALUE: u8 = 1
+const CS_ARR_FIRST: u8 = 2
+const CS_ARR_AFTER: u8 = 3
+const CS_OBJ_FIRST: u8 = 4
+const CS_OBJ_KEY: u8 = 5
+const CS_OBJ_COLON: u8 = 6
+const CS_OBJ_AFTER: u8 = 7
+const CS_TOP_AFTER: u8 = 8
+const CS_NUM_SIGN: u8 = 9
+const CS_NUM_ZERO: u8 = 10
+const CS_NUM_INT: u8 = 11
+const CS_NUM_DOT: u8 = 12
+const CS_NUM_FRAC: u8 = 13
+const CS_LIT: u8 = 14
+const CS_LIT_END: u8 = 15
+const CS_STR: u8 = 16
+
+const CANON_KEY_BYTES_MAX: u64 = 65536
+const CANON_TOTAL_KEYS_MAX: u64 = 1048576
+const CANON_KEYS_PER_OBJ_MAX: u64 = 128
+const CANON_DEPTH_MAX: u64 = 10000
+
+struct CanonState {
+    state: u8,
+    stack: Vec<u8>,
+    key_bases: Vec<u64>,
+    key_ends_bases: Vec<u64>,
+    keys_buf: Vec<u8>,
+    key_ends: Vec<u64>,
+    key_lens: Vec<u64>,
+    key_hashes: Vec<u64>,
+    in_key: bool,
+    key_start: u64,
+    key_limit: u64,
+    lit_kind: u8,
+    lit_pos: u64,
+    utf8_rem: u8,
+    utf8_lo: u8,
+    utf8_hi: u8,
+}
+
+priv fn canon_state_new() -> CanonState {
+    CanonState {
+        state: CS_START,
+        stack: Vec.new<u8>(),
+        key_bases: Vec.new<u64>(),
+        key_ends_bases: Vec.new<u64>(),
+        keys_buf: Vec.new<u8>(),
+        key_ends: Vec.new<u64>(),
+        key_lens: Vec.new<u64>(),
+        key_hashes: Vec.new<u64>(),
+        in_key: false,
+        key_start: 0,
+        key_limit: 0,
+        lit_kind: 0,
+        lit_pos: 0,
+        utf8_rem: 0,
+        utf8_lo: 0x80,
+        utf8_hi: 0xBF,
+    }
+}
+
+@inline(always)
+priv fn canon_is_delim(b: u8) -> bool {
+    b == ',' || b == ']' || b == '}' || b == '\n'
+}
+
+@inline(always)
+priv fn canon_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline(always)
+priv fn canon_after_state(cs: CanonState) -> u8 {
+    let n = cs.stack.len()
+    if n == 0 {
+        return CS_TOP_AFTER
+    }
+    let sv = cs.stack.view_of()
+    if sv[n - 1] == 1 {
+        return CS_ARR_AFTER
+    }
+    CS_OBJ_AFTER
+}
+
+priv fn canon_pop(mut cs: CanonState) {
+    let n = cs.stack.len()
+    if n == 0 {
+        return
+    }
+    let k = {
+        let sv = cs.stack.view_of()
+        sv[n - 1]
+    }
+    if k == 2 {
+        let kb = {
+            let kv = cs.key_bases.view_of()
+            kv[n - 1]
+        }
+        let eb = {
+            let ev = cs.key_ends_bases.view_of()
+            ev[n - 1]
+        }
+        cs.keys_buf.truncate(kb)
+        cs.key_ends.truncate(eb)
+        cs.key_lens.truncate(eb)
+        cs.key_hashes.truncate(eb)
+    }
+    let _ = cs.stack.try_pop()
+    let _ = cs.key_bases.try_pop()
+    let _ = cs.key_ends_bases.try_pop()
+}
+
+priv const CANON_LITERAL_BYTES: [u8; 13] = b"truefalsenull"
+
+@inline(always)
+priv fn canon_lit_len(kind: u8) -> u64 {
+    if kind == 1 { 5 } else { 4 }
+}
+
+@inline(always)
+priv fn canon_lit_offset(kind: u8) -> u64 {
+    if kind == 0 { 0 } else if kind == 1 { 4 } else { 9 }
+}
+
+@inline(always)
+priv fn canon_utf8_need(lead: u8) -> u8 {
+    if lead >= 0xC2 && lead <= 0xDF {
+        return 2
+    }
+    if lead >= 0xE0 && lead <= 0xEF {
+        return 3
+    }
+    if lead >= 0xF0 && lead <= 0xF4 {
+        return 4
+    }
+    0
+}
+
+@inline(always)
+priv fn canon_utf8_first_ok(lead: u8, b: u8) -> bool {
+    if lead == 0xE0 {
+        return b >= 0xA0 && b <= 0xBF
+    }
+    if lead == 0xED {
+        return b >= 0x80 && b <= 0x9F
+    }
+    if lead == 0xF0 {
+        return b >= 0x90 && b <= 0xBF
+    }
+    if lead == 0xF4 {
+        return b >= 0x80 && b <= 0x8F
+    }
+    b >= 0x80 && b <= 0xBF
+}
+
+@inline(always)
+priv fn canon_utf8_first_lo(lead: u8) -> u8 {
+    if lead == 0xE0 {
+        return 0xA0
+    }
+    if lead == 0xF0 {
+        return 0x90
+    }
+    0x80
+}
+
+@inline(always)
+priv fn canon_utf8_first_hi(lead: u8) -> u8 {
+    if lead == 0xED {
+        return 0x9F
+    }
+    if lead == 0xF4 {
+        return 0x8F
+    }
+    0xBF
+}
+
+@derive(Copy)
+priv struct CanonUtf8Result {
+    ok: bool,
+    rem: u8,
+    lo: u8,
+    hi: u8,
+}
+
+priv fn canon_utf8_bad() -> CanonUtf8Result {
+    CanonUtf8Result { ok: false, rem: 0, lo: 0x80, hi: 0xBF }
+}
+
+/// Validates one string segment (no quote/backslash/control/DEL inside). At a
+/// chunk end a trailing partial UTF-8 sequence is carried in `rem/lo/hi`;
+/// anywhere else it is truncated and rejected.
+priv fn canon_validate_utf8_span(
+    data: [u8],
+    from: u64,
+    to: u64,
+    allow_partial: bool,
+) -> CanonUtf8Result {
+    if to <= from {
+        return CanonUtf8Result { ok: true, rem: 0, lo: 0x80, hi: 0xBF }
+    }
+    if !allow_partial {
+        if !std.bytes.is_valid_utf8_range(data, from, to) {
+            return canon_utf8_bad()
+        }
+        return CanonUtf8Result { ok: true, rem: 0, lo: 0x80, hi: 0xBF }
+    }
+    let len = to - from
+    let last = data[to - 1]
+    let need1 = canon_utf8_need(last)
+    if need1 >= 2 {
+        let prefix_end = to - 1
+        if from < prefix_end && !std.bytes.is_valid_utf8_range(data, from, prefix_end) {
+            return canon_utf8_bad()
+        }
+        return CanonUtf8Result {
+            ok: true,
+            rem: need1 - 1u8,
+            lo: canon_utf8_first_lo(last),
+            hi: canon_utf8_first_hi(last),
+        }
+    }
+    if len >= 2 {
+        if last >= 0x80 && last <= 0xBF {
+            let lead = data[to - 2]
+            let need2 = canon_utf8_need(lead)
+            if need2 >= 3 && canon_utf8_first_ok(lead, last) {
+                let prefix_end = to - 2
+                if from < prefix_end && !std.bytes.is_valid_utf8_range(data, from, prefix_end) {
+                    return canon_utf8_bad()
+                }
+                return CanonUtf8Result {
+                    ok: true,
+                    rem: need2 - 2u8,
+                    lo: 0x80,
+                    hi: 0xBF,
+                }
+            }
+        }
+    }
+    if len >= 3 {
+        let b2 = data[to - 1]
+        let b1 = data[to - 2]
+        if b2 >= 0x80 && b2 <= 0xBF && b1 >= 0x80 && b1 <= 0xBF {
+            let lead = data[to - 3]
+            let need3 = canon_utf8_need(lead)
+            if need3 == 4 && canon_utf8_first_ok(lead, b1) {
+                let prefix_end = to - 3
+                if from < prefix_end && !std.bytes.is_valid_utf8_range(data, from, prefix_end) {
+                    return canon_utf8_bad()
+                }
+                return CanonUtf8Result { ok: true, rem: 1, lo: 0x80, hi: 0xBF }
+            }
+        }
+    }
+    if !std.bytes.is_valid_utf8_range(data, from, to) {
+        return canon_utf8_bad()
+    }
+    CanonUtf8Result { ok: true, rem: 0, lo: 0x80, hi: 0xBF }
+}
+
+@derive(Copy)
+priv struct CanonScan {
+    stop: u64,
+    has_high: bool,
+}
+
+/// Finds the first JSON string stop byte (quote, backslash, control, DEL) and
+/// notes whether a non-ASCII byte occurred before it. A 16-byte probe handles
+/// short strings in one load; longer runs use 32-byte blocks plus a 16-byte
+/// tail. High bytes are reported, not stopped on, so UTF-8 spans are validated
+/// in bulk by the caller.
+@inline(always)
+@overflow(wrap)
+priv fn canon_scan_str(data: [u8], from: u64, end: u64) -> CanonScan {
+    let i = from
+    let has_high = false
+    if end - i >= 16 {
+        let q16: simd<u8, 16> = std.simd.u8x16.splat('"')
+        let b16: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let d16: simd<u8, 16> = std.simd.u8x16.splat(0x7fu8)
+        let v: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m: simd<bool, 16> = (v == q16) | (v == b16) | (v == d16)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+        let stop_bits = m.bitmask()
+        let high: simd<bool, 16> = std.simd.u8x16.in_range(v, 0x80u8, 0xffu8)
+        if stop_bits != 0u32 {
+            let lane = stop_bits.trailing_zeros()
+            if high.any() {
+                let high_bits = high.bitmask()
+                let below: u32 = (1u32 << lane) - 1u32
+                if (high_bits & below) != 0u32 {
+                    return CanonScan { stop: i + lane.to_u64(), has_high: true }
+                }
+            }
+            return CanonScan { stop: i + lane.to_u64(), has_high: false }
+        }
+        if high.any() {
+            has_high = true
+        }
+        i += 16
+    }
+    let q32: simd<u8, 32> = std.simd.u8x32.splat('"')
+    let b32: simd<u8, 32> = std.simd.u8x32.splat('\\')
+    let d32: simd<u8, 32> = std.simd.u8x32.splat(0x7fu8)
+    while end - i >= 32 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+        let m: simd<bool, 32> = (v == q32) | (v == b32) | (v == d32)
+            | std.simd.u8x32.in_range(v, 0u8, 0x1fu8)
+        let stop_bits = m.bitmask()
+        let high: simd<bool, 32> = std.simd.u8x32.in_range(v, 0x80u8, 0xffu8)
+        if stop_bits != 0u32 {
+            let lane = stop_bits.trailing_zeros()
+            if high.any() {
+                let high_bits = high.bitmask()
+                let below: u32 = (1u32 << lane) - 1u32
+                if (high_bits & below) != 0u32 {
+                    has_high = true
+                }
+            }
+            return CanonScan { stop: i + lane.to_u64(), has_high }
+        }
+        if high.any() {
+            has_high = true
+        }
+        i += 32
+    }
+    if end - i >= 16 {
+        let q16: simd<u8, 16> = std.simd.u8x16.splat('"')
+        let b16: simd<u8, 16> = std.simd.u8x16.splat('\\')
+        let d16: simd<u8, 16> = std.simd.u8x16.splat(0x7fu8)
+        let v: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m: simd<bool, 16> = (v == q16) | (v == b16) | (v == d16)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+        let stop_bits = m.bitmask()
+        let high: simd<bool, 16> = std.simd.u8x16.in_range(v, 0x80u8, 0xffu8)
+        if stop_bits != 0u32 {
+            let lane = stop_bits.trailing_zeros()
+            if high.any() {
+                let high_bits = high.bitmask()
+                let below: u32 = (1u32 << lane) - 1u32
+                if (high_bits & below) != 0u32 {
+                    has_high = true
+                }
+            }
+            return CanonScan { stop: i + lane.to_u64(), has_high }
+        }
+        if high.any() {
+            has_high = true
+        }
+        i += 16
+    }
+    while i < end {
+        let c = data[i]
+        if c < 0x20u8 || c == 0x7fu8 || c == '"' || c == '\\' {
+            return CanonScan { stop: i, has_high }
+        }
+        if c >= 0x80u8 {
+            has_high = true
+        }
+        i += 1
+    }
+    CanonScan { stop: end, has_high }
+}
+
+priv fn canon_key_complete(mut cs: CanonState, key_start: u64) -> bool {
+    let cur_end = cs.keys_buf.len()
+    let n = cs.stack.len()
+    if n == 0 {
+        return false
+    }
+    let kbase = {
+        let kv = cs.key_bases.view_of()
+        kv[n - 1]
+    }
+    let ebase = {
+        let ev = cs.key_ends_bases.view_of()
+        ev[n - 1]
+    }
+    let nends = cs.key_ends.len()
+    if cur_end - kbase > CANON_KEY_BYTES_MAX {
+        return false
+    }
+    if nends - ebase >= CANON_KEYS_PER_OBJ_MAX {
+        return false
+    }
+    let key_len = cur_end - key_start
+    let hash = {
+        let kb = cs.keys_buf.view_of()
+        std.hash.xxh64(kb[key_start..cur_end], 0)
+    }
+    let dup = false
+    {
+        let kb = cs.keys_buf.view_of()
+        let hashes = cs.key_hashes.view_of()
+        let lens = cs.key_lens.view_of()
+        let ends = cs.key_ends.view_of()
+        let newk = kb[key_start..cur_end]
+        let j = ebase
+        while j < nends && !dup {
+            if lens[j] == key_len && hashes[j] == hash {
+                let pe = ends[j]
+                let ps = if j == ebase { kbase } else { ends[j - 1] }
+                if kb[ps..pe] == newk {
+                    dup = true
+                }
+            }
+            j += 1
+        }
+    }
+    if dup {
+        return false
+    }
+    cs.key_ends.push(cur_end)
+    cs.key_lens.push(key_len)
+    cs.key_hashes.push(hash)
+    true
+}
+
