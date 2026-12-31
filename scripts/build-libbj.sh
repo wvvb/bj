@@ -102,3 +102,44 @@ cat <<'EOF'
  *   hook (recommended when a long-lived process repeatedly creates and joins
  *   threads), but is not required for API calls to work.
  */
+#ifndef LIBBJ_H
+#define LIBBJ_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef uint64_t bj_program_t;
+typedef uint64_t bj_session_t;
+
+#define BJ_ABI_VERSION 1
+
+#define BJ_OK 0
+#define BJ_ERR_INVALID_ARGUMENT 1
+#define BJ_ERR_INVALID_HANDLE 2
+#define BJ_ERR_COMPILE 3
+#define BJ_ERR_INTERNAL 4
+#define BJ_ERR_BUFFER_TOO_SMALL 5
+#define BJ_ERR_BUSY 6
+
+#define BJ_EVAL_OPTIONS_SIZE 16u
+#define BJ_EVAL_INFO_SIZE 32u
+
+#define BJ_EVAL_COMPACT 1u
+#define BJ_EVAL_TAB 2u
+#define BJ_EVAL_SORT_KEYS 4u
+#define BJ_EVAL_ASCII 8u
+#define BJ_EVAL_RAW 16u
+#define BJ_EVAL_JOIN 32u
+#define BJ_EVAL_RAW0 64u
+#define BJ_EVAL_SLURP 128u
+#define BJ_EVAL_RAW_INPUT 256u
+#define BJ_EVAL_NULL_INPUT 512u
+#define BJ_EVAL_SEQ 1024u
+#define BJ_EVAL_COLOR 2048u
+#define BJ_EVAL_NO_COLOR 4096u
+#define BJ_EVAL_EXIT_STATUS 8192u
+#define BJ_EVAL_STREAM 16384u
+#define BJ_EVAL_STREAM_ERRORS 32768u
+
+EOF
