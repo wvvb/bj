@@ -1116,3 +1116,44 @@ static void test_input_modes(void) {
     bj_eval_options slurp_pretty = opts_with_flags(BJ_EVAL_SLURP);
     EXPECT_OK(dot, "1\n2\n", &slurp_pretty, "[\n  1,\n  2\n]\n");
     EXPECT_OK_RAW(dot, NULL, 0, &slurp, "[]\n", 3);
+
+    /* Raw input and raw output. */
+    bj_eval_options raw_in_raw = opts_with_flags(BJ_EVAL_RAW_INPUT | BJ_EVAL_RAW);
+    bj_eval_options raw_in_compact =
+        opts_with_flags(BJ_EVAL_RAW_INPUT | BJ_EVAL_COMPACT);
+    EXPECT_OK_RAW(dot, NULL, 0, &raw_in_raw, "", 0);
+    EXPECT_OK(dot, "a\nb\n", &raw_in_raw, "a\nb\n");
+    EXPECT_OK(dot, "a\nb", &raw_in_raw, "a\nb\n");
+    EXPECT_OK(dot, "a\nb\n", &raw_in_compact, "\"a\"\n\"b\"\n");
+
+    /* CR and NUL bytes are preserved in raw input. */
+    {
+        const uint8_t in[] = {'a', '\r', '\n', 'b', 0, 'c', '\n'};
+        EXPECT_OK_RAW(dot, in, sizeof in, &raw_in_raw, in, sizeof in);
+    }
+    /* Invalid UTF-8 is sanitized to U+FFFD in raw input strings. */
+    {
+        const uint8_t in[] = {'a', 0xFF, 'b', '\n'};
+        const uint8_t want[] = {'a', 0xEF, 0xBF, 0xBD, 'b', '\n'};
+        EXPECT_OK_RAW(dot, in, sizeof in, &raw_in_raw, want, sizeof want);
+    }
+    /* Raw input long line (across 4091-byte chunk boundary) reassembles. */
+    {
+        size_t n = 5000;
+        char *line = (char *)malloc(n + 1);
+        CHECK(line != NULL);
+        if (line) {
+            memset(line, 'a', n);
+            line[n] = '\n';
+            bj_program_t lenprog = COMPILE_OK("length", NULL);
+            EXPECT_OK_RAW(lenprog, line, n + 1, &raw_in_compact, "5000\n", 5);
+            EXPECT_OK_RAW(dot, line, n + 1, &raw_in_raw, line, n + 1);
+            CHECK_INT(bj_program_free(lenprog), BJ_OK);
+            free(line);
+        }
+        n = 5002;
+        line = (char *)malloc(n + 1);
+        CHECK(line != NULL);
+        if (line) {
+            memset(line, 'b', n);
+            line[n] = '\n';
