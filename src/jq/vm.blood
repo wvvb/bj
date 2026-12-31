@@ -1604,6 +1604,21 @@ priv fn fast_restore_fork(mut st: VmState) -> u64 {
     }
     st.data_top = fork.saved_data
     st.curr_frame = fork.saved_frame
+    if st.path_is_array && fork.path_len.to_u64() < st.path.len() {
+        st.path.truncate(fork.path_len.to_u64())
+    }
+    st.value_at_path = fork.value_at_path
+    st.subexp_nest = fork.subexp_nest
+    st.fork_top = fork.prev
+    st.forks.truncate(fki.to_u64())
+    st.phys_count -= 1
+    if fork.retaddr == NONE32 {
+        NONE
+    } else {
+        fork.retaddr.to_u64()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Frames and closures
 // ---------------------------------------------------------------------------
@@ -1709,12 +1724,14 @@ priv fn make_closure(cp: CompiledProgram, mut st: VmState, level: u32, raw_idx: 
 
 /// Port of `frame_push`: creates argument closures relative to the current
 /// `curr_frame`, initializes locals to null, and switches `curr_frame`.
+@inline(always)
 @overflow(wrap)
 priv fn frame_push(
     cp: CompiledProgram,
     mut st: VmState,
     callee: Closure,
-    arg_func: u64,
+    arg_base: u64,
+    arg_flen: u64,
     arg_pc: u64,
     nargs: u64,
     retdata: u64,
@@ -1734,8 +1751,8 @@ priv fn frame_push(
     let vars_off = st.frame_vars.len().to_u32()
     let i: u64 = 0
     while i < nargs {
-        let lraw = cache_code(cp.cache, arg_func, arg_pc + i * 2)
-        let iraw = cache_code(cp.cache, arg_func, arg_pc + i * 2 + 1)
+        let lraw = code_at(cp.cache, arg_base, arg_flen, arg_pc + i * 2)
+        let iraw = code_at(cp.cache, arg_base, arg_flen, arg_pc + i * 2 + 1)
         let cl = make_closure(cp, mut st, lraw.to_u32(), iraw.to_u32())
         st.frame_closures.push(cl)
         i += 1
@@ -1770,6 +1787,23 @@ priv fn frame_push(
 
 @inline(always)
 @overflow(wrap)
+priv fn materialize_slot(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    slot: u64,
+) -> Option<bj.value.Val> {
+    if slot < st.const_cache.len() {
+        let cs = st.const_cache[slot]
+        if cs.ready {
+            return .Some(cs.val)
+        }
+    }
+    materialize_slow(cp, mut st, mut heap, slot)
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn materialize(
     cp: CompiledProgram,
     mut st: VmState,
@@ -1778,13 +1812,7 @@ priv fn materialize(
     index: u64,
 ) -> Option<bj.value.Val> {
     let slot = cache_const_slot(cp.cache, func, index) ?? return .None
-    if slot < st.const_cache.len() {
-        let cs = st.const_cache[slot]
-        if cs.ready {
-            return .Some(cs.val)
-        }
-    }
-    materialize_slow(cp, mut st, mut heap, slot)
+    materialize_slot(cp, mut st, mut heap, slot)
 }
 
 @cold
@@ -1930,6 +1958,7 @@ priv fn num_to_f64_slow(h: bj.value.Heap, v: bj.value.Val) -> f64 needs { bj.ffi
 // ---------------------------------------------------------------------------
 
 /// Shared EACH/EACH_OPT iteration step (fresh run or backtrack resume).
+@inline(always)
 @overflow(wrap)
 priv fn each_step(
     mut st: VmState,
@@ -2024,6 +2053,24 @@ priv fn reset_execution_state(mut st: VmState) {
     st.has_error_message = false
     st.error_message = bj.value.Val.Null
     st.initial_execution = true
+    st.canonical_dirty = false
+}
+
+/// Resets canonical execution state if a previous canonical document left it
+/// dirty, then starts `input` on the canonical VM. Fast-only documents never
+/// touch these stacks, so this reset is skipped entirely on the fast path.
+priv fn canonical_prepare(cp: CompiledProgram, mut st: VmState, input: bj.value.Val) {
+    if st.canonical_dirty {
+        reset_execution_state(mut st)
+    }
+    st.fast_active = false
+    st.fast_done = false
+    if cp.program.is_valid() {
+        canonical_begin(cp, mut st, input)
+        st.canonical_dirty = true
+    } else {
+        st.canonical_dirty = false
+    }
 }
 
 /// Sets up the canonical root frame and initial fork for `input`. The caller
@@ -2061,8 +2108,15 @@ priv fn canonical_begin(cp: CompiledProgram, mut st: VmState, input: bj.value.Va
     stack_save(mut st, 0, sp_data, sp_frame)
 }
 
-/// Begins a document in `st`: resets execution state, clears per-document
-/// constant caches unless pinned, resets the FastState, and starts either the
+priv fn seed_pinned_consts(mut st: VmState) {
+    let n = st.pinned_const_slots.len()
+    let i: u64 = 0
+    while i < n {
+        let slot = st.pinned_const_slots[i]
+        if slot < st.const_cache.len() {
+            let cs = st.const_cache[slot]
+            if cs.ready {
+                st.fast_state.seed_const(slot, cs.val)
 /// FastPlan or the canonical VM. Compiled data is only read.
 pub fn VmState.start(mut st: VmState, compiled: CompiledProgram, input: bj.value.Val) {
     reset_execution_state(mut st)
