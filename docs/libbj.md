@@ -214,3 +214,33 @@ buffer needs freeing.
   applicable.
 - When the evaluation runs but either output buffer is smaller than
   `info.out_len`/`info.err_len`, the call returns `BJ_ERR_BUFFER_TOO_SMALL`.
+  Callers may retry with buffers of at least those sizes; **evaluation
+  re-runs**, so a retry repeats all work.
+- Once buffers fit, runtime and input parse errors still return `BJ_OK`; they
+  are reported through a nonzero `info.exit_code` (matching jq),
+  `info.had_runtime_error`/`had_parse_error`, and stderr bytes. Compile
+  errors happen only during `bj_program_compile`.
+
+### Input modes
+
+The library has no input files; all input arrives as bytes. Flags select jq's
+CLI input semantics:
+
+- Default — JSON value stream: multiple whitespace-separated/NDJSON documents.
+- `BJ_EVAL_SLURP` — slurp parsed JSON values into one array (`[]` for empty
+  input).
+- `BJ_EVAL_RAW_INPUT` — raw lines following jq's `fgets` semantics: chunks up
+  to the first newline or 4091 bytes, UTF-8 sanitization like jq, CR and NUL
+  preserved, and trailing newline does not produce an extra empty line.
+- `BJ_EVAL_RAW_INPUT | BJ_EVAL_SLURP` — all raw input as one string (empty
+  input gives `""`).
+- `BJ_EVAL_NULL_INPUT` — evaluate once with `null`; input bytes are ignored.
+- `BJ_EVAL_SEQ` — jq's RS-framed `--seq` mode with parse-error recovery.
+- `BJ_EVAL_STREAM` — emit jq's `--stream` parser events.
+- `BJ_EVAL_STREAM_ERRORS` — implies `BJ_EVAL_STREAM` and reports parse errors
+  as stream events.
+
+### Output and diagnostics
+
+Output bytes match the jq CLI for the selected flags: compact/pretty/indent/tab
+formatting, sorted keys, ASCII-only escaping, raw/join/raw-output0 framing,
