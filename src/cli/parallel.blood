@@ -5927,6 +5927,46 @@ struct CanonStripeWriterState {
 priv fn canon_stripe_emit(
     mut ws: CanonStripeWriterState,
     move r: CanonStripeResult,
+    credit_sink: std.sync.Sink<std.bytes.Bytes>,
+) -> bool needs { std.sys.Stdio } {
+    let CanonStripeResult {
+        seq,
+        clean,
+        needs_newline,
+        docs,
+        nl_count,
+        payload,
+    } = move r
+    let _ = seq
+    let _ = clean
+    if payload.len() >= WRITE_BUF_BYTES {
+        ws.out.write_direct(payload.view_of())
+    } else if payload.len() > 0u64 {
+        ws.out.push_bytes(payload.view_of())
+        ws.out.maybe_flush(false)
+    }
+    if ws.out.failed {
+        return false
+    }
+    if needs_newline {
+        ws.out.push_byte('\n')
+        ws.out.maybe_flush(false)
+        if ws.out.failed {
+            return false
+        }
+    }
+    ws.written_docs += docs
+    ws.total_nl += nl_count
+    match credit_sink.try_send(payload) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    true
+}
+
+priv fn canon_stripe_ring_take(
+    mut slots: Vec<Option<CanonStripeResult>>,
+    idx: u64,
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
