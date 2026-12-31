@@ -1,0 +1,398 @@
+namespace bj.jq.fastplan
+
+// ---------------------------------------------------------------------------
+// Bytecode helpers and global eligibility guard
+// ---------------------------------------------------------------------------
+
+priv const OP_LOADK: u16 = 0
+priv const OP_DUP: u16 = 1
+priv const OP_DUPN: u16 = 2
+priv const OP_PUSHK_UNDER: u16 = 4
+priv const OP_POP: u16 = 5
+priv const OP_LOADV: u16 = 6
+priv const OP_LOADVN: u16 = 7
+priv const OP_STOREV: u16 = 8
+priv const OP_INDEX: u16 = 10
+priv const OP_INDEX_OPT: u16 = 11
+priv const OP_EACH: u16 = 12
+priv const OP_EACH_OPT: u16 = 13
+priv const OP_FORK: u16 = 14
+priv const OP_JUMP: u16 = 17
+priv const OP_JUMP_F: u16 = 18
+priv const OP_BACKTRACK: u16 = 19
+priv const OP_APPEND: u16 = 20
+priv const OP_SUBEXP_BEGIN: u16 = 23
+priv const OP_SUBEXP_END: u16 = 24
+priv const OP_CALL_BUILTIN: u16 = 27
+priv const OP_CALL_JQ: u16 = 28
+priv const OP_RET: u16 = 29
+priv const OP_TAIL_CALL_JQ: u16 = 30
+priv const OP_TOP: u16 = 35
+
+priv fn code_len(p: bj.jq.bytecode.Program, fid: u64) -> u64 {
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.code.len(),
+        .None => 0,
+    }
+}
+
+priv fn code_at(p: bj.jq.bytecode.Program, fid: u64, pc: u64) -> u16 {
+    if pc >= code_len(p, fid) {
+        return 0
+    }
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.code.get_cloned(pc) ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn const_slot_at(p: bj.jq.bytecode.Program, fid: u64, imm: u64) -> Option<u64> {
+    let slot = match p.funcs.get_view(fid) {
+        .Some(f) => {
+            if imm >= f.constants.len() {
+                return .None
+            }
+            f.constants.get_cloned(imm) ?? return .None
+        }
+        .None => return .None,
+    }
+    if slot == bj.jq.ir.NONE {
+        return .None
+    }
+    if slot >= p.consts.len() {
+        return .None
+    }
+    if p.consts.const_val(slot).is_none() {
+        return .None
+    }
+    .Some(slot)
+}
+
+priv fn func_params_len(p: bj.jq.bytecode.Program, fid: u64) -> u64 {
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.params.len(),
+        .None => 0,
+    }
+}
+
+priv fn func_nclosures(p: bj.jq.bytecode.Program, fid: u64) -> u64 {
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.nclosures,
+        .None => 0,
+    }
+}
+
+priv fn func_parent(p: bj.jq.bytecode.Program, fid: u64) -> Option<i64> {
+    match p.funcs.get_view(fid) {
+        .Some(f) => .Some(f.parent),
+        .None => .None,
+    }
+}
+
+priv fn getlevel_func(p: bj.jq.bytecode.Program, func_id: u64, level: u64) -> Option<u64> {
+    let cur = func_id
+    let remaining = level
+    let steps: u64 = 0
+    while remaining > 0 && steps <= p.funcs.len() {
+        match p.funcs.get_view(cur) {
+            .Some(f) => {
+                if f.parent < 0 {
+                    return .Some(cur)
+                }
+                cur = f.parent.to_u64()
+            }
+            .None => return .None,
+        }
+        remaining -= 1
+        steps += 1
+    }
+    if cur >= p.funcs.len() {
+        return .None
+    }
+    .Some(cur)
+}
+
+@derive(Copy, Eq)
+priv enum CTarget {
+    Func(u64),
+    Param { owner: u64, idx: u64 },
+}
+
+priv fn resolve_target(
+    p: bj.jq.bytecode.Program,
+    cur_func: u64,
+    level: u16,
+    raw: u16,
+) -> Option<CTarget> {
+    let lf = match getlevel_func(p, cur_func, level.to_u64()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if (raw & 0x1000) != 0 {
+        let idx = (raw & 0xEFFF).to_u64()
+        match p.funcs.get_view(lf) {
+            .Some(f) => {
+                if idx >= f.subfunctions.len() {
+                    return .None
+                }
+                let child = f.subfunctions.get_cloned(idx) ?? return .None
+                if child >= p.funcs.len() {
+                    return .None
+                }
+                .Some(.Func(child))
+            }
+            .None => .None,
+        }
+    } else {
+        let idx = raw.to_u64()
+        match p.funcs.get_view(lf) {
+            .Some(f) => {
+                if idx >= f.params.len() {
+                    return .None
+                }
+                .Some(.Param { owner: lf, idx })
+            }
+            .None => .None,
+        }
+    }
+}
+
+priv fn native_supported(id: bj.jq.builtins.NativeBuiltin) -> bool {
+    match id {
+        .Plus | .Minus | .Multiply | .Divide | .Mod | .Equal | .Notequal | .Less
+        | .Lesseq | .Greater | .Greatereq | .Negate | .Length | .Utf8bytelength
+        | .Type | .Tostring | .Format | .SortByImpl | .GroupByImpl
+        | .UniqueByImpl | .MinByImpl | .MaxByImpl
+        | .MatchImpl | .Setpath | .Getpath | .Delpaths | .Error
+        | .KeysUnsorted => true,
+        _ => false,
+    }
+}
+
+priv fn op_allowed_global(raw: u16) -> bool {
+    match bj.jq.bytecode.code_op(raw) {
+        .Some(op) => match op {
+            .Top | .Dup | .Dupn | .PushkUnder | .Pop | .Loadk | .Loadv | .Loadvn
+            | .Storev | .Index | .IndexOpt | .Each | .EachOpt | .Fork
+            | .Jump | .JumpF | .Backtrack | .Append | .SubexpBegin
+            | .SubexpEnd | .CallBuiltin | .CallJq | .TailCallJq | .Ret
+            | .TryBegin | .TryEnd | .Genlabel | .Insert | .Range
+            | .PathBegin | .PathEnd => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Global guard: reject forbidden/non-whitelisted opcodes and native builtins
+/// anywhere in the compiled program, plus malformed instruction streams.
+priv fn program_guard(p: bj.jq.bytecode.Program) -> bool {
+    let nfuncs = p.funcs.len()
+    let fid: u64 = 0
+    while fid < nfuncs {
+        let clen = code_len(p, fid)
+        let pc: u64 = 0
+        while pc < clen {
+            let raw = code_at(p, fid, pc)
+            if !op_allowed_global(raw) {
+                return false
+            }
+            let op = match bj.jq.bytecode.code_op(raw) {
+                .Some(o) => o,
+                .None => return false,
+            }
+            if op == .CallBuiltin {
+                if pc + 2 >= clen {
+                    return false
+                }
+                let cidx = code_at(p, fid, pc + 2).to_u64()
+                match p.cfuncs.get_view(cidx) {
+                    .Some(c) => match c.native {
+                        .Some(id) => {
+                            if !native_supported(id) {
+                                return false
+                            }
+                        }
+                        .None => return false,
+                    },
+                    .None => return false,
+                }
+            }
+            if op == .CallJq || op == .TailCallJq {
+                if pc + 3 >= clen {
+                    return false
+                }
+                let nargs = code_at(p, fid, pc + 1).to_u64()
+                let total = 2 + 2 * (1 + nargs)
+                if pc + total > clen {
+                    return false
+                }
+                let ci: u64 = 0
+                let pairs = nargs + 1
+                while ci < pairs {
+                    let cpc = pc + 2 + ci * 2
+                    let lvl = code_at(p, fid, cpc)
+                    let rawc = code_at(p, fid, cpc + 1)
+                    if resolve_target(p, fid, lvl, rawc).is_none() {
+                        return false
+                    }
+                    ci += 1
+                }
+            }
+            let step = match p.funcs.get_view(fid) {
+                .Some(f) => bj.jq.bytecode.bytecode_operation_length(f.code.view_of(), pc),
+                .None => return false,
+            }
+            if step == 0 {
+                return false
+            }
+            if pc + step > clen {
+                return false
+            }
+            pc += step
+        }
+        fid += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Recognizer builder and symbolic stack
+// ---------------------------------------------------------------------------
+
+priv struct Build {
+    exprs: Vec<FastExpr>,
+    optional: Vec<bool>,
+    args: Vec<u32>,
+}
+
+priv fn b_add(mut b: Build, e: FastExpr, opt: bool) -> u32 {
+    let id = b.exprs.len().to_u32()
+    b.exprs.push(e)
+    b.optional.push(opt)
+    id
+}
+
+priv fn b_opt(b: Build, id: u32) -> bool {
+    match b.optional.get_cloned(id.to_u64()) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+@derive(Copy)
+priv enum Tok {
+    E(u32),
+    Raw(u64),
+}
+
+priv fn tok_opt(b: Build, t: Tok) -> bool {
+    match t {
+        .E(id) => b_opt(b, id),
+        .Raw(_) => false,
+    }
+}
+
+priv fn tok_expr(p: bj.jq.bytecode.Program, mut b: Build, t: Tok) -> Option<u32> {
+    match t {
+        .E(id) => {
+            if id.to_u64() >= b.exprs.len() {
+                return .None
+            }
+            .Some(id)
+        }
+        .Raw(slot) => {
+            if p.consts.const_val(slot).is_none() {
+                return .None
+            }
+            let id = b_add(mut b, .Const { slot }, false)
+            .Some(id)
+        }
+    }
+}
+
+priv fn tok_is_identity(t: Tok) -> bool {
+    match t {
+        .E(id) => id == 0,
+        .Raw(_) => false,
+    }
+}
+
+priv fn st_pop(mut st: Vec<Tok>) -> Option<Tok> {
+    let n = st.len()
+    if n == 0 {
+        return .None
+    }
+    let t = st.get_cloned(n - 1) ?? return .None
+    st.truncate(n - 1)
+    .Some(t)
+}
+
+priv fn st_pushk_under(mut st: Vec<Tok>, slot: u64) -> bool {
+    let n = st.len()
+    if n == 0 {
+        return false
+    }
+    let top = st.get_cloned(n - 1) ?? return false
+    st.truncate(n - 1)
+    st.push(.Raw(slot))
+    st.push(top)
+    true
+}
+
+priv fn st_dup(mut st: Vec<Tok>) -> bool {
+    let n = st.len()
+    if n == 0 {
+        return false
+    }
+    let top = st.get_cloned(n - 1) ?? return false
+    st.push(top)
+    true
+}
+
+priv fn st_swap(mut st: Vec<Tok>) -> bool {
+    let n = st.len()
+    if n < 2 {
+        return false
+    }
+    let a = st.get_cloned(n - 1) ?? return false
+    let c = st.get_cloned(n - 2) ?? return false
+    st.truncate(n - 2)
+    st.push(a)
+    st.push(c)
+    true
+}
+
+priv fn binop_from_native(id: bj.jq.builtins.NativeBuiltin) -> Option<FastBinOp> {
+    match id {
+        .Plus => .Some(.Plus),
+        .Minus => .Some(.Minus),
+        .Multiply => .Some(.Multiply),
+        .Divide => .Some(.Divide),
+        .Mod => .Some(.Mod),
+        .Equal => .Some(.Equal),
+        .Notequal => .Some(.NotEqual),
+        .Less => .Some(.Less),
+        .Lesseq => .Some(.LessEq),
+        .Greater => .Some(.Greater),
+        .Greatereq => .Some(.GreaterEq),
+        _ => .None,
+    }
+}
+
+priv fn call_builtin_info(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    pc: u64,
+) -> Option<(u64, bj.jq.builtins.NativeBuiltin)> {
+    let nargs = code_at(p, fid, pc + 1).to_u64()
+    let cidx = code_at(p, fid, pc + 2).to_u64()
+    let id = match p.cfuncs.get_view(cidx) {
+        .Some(c) => match c.native {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    .Some((nargs, id))
+}
