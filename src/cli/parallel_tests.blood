@@ -2586,3 +2586,43 @@ test "parallel stripe production thresholds on 4MiB files" {
         assert !plan.planned_fallback
         assert plan.stripe_count > 1u64
 
+        let file_bytes = std.sys.Fs.read("/prod_canon.json")?
+        // Direct canonical identity with production config uses the stripe.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        match run_canonical_identity("/prod_canon.json", 4) {
+            .Done(rc) => assert rc == 0,
+            _ => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_bytes() == file_bytes
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        // General JSON app parity through the production threshold.
+        let rg = pt_compare_stripes(["-c", ".id", "/prod_canon.json"], 4, cfg)
+        assert rg.rc == 0
+        // Canonical app parity through the production threshold.
+        let rc = pt_compare_stripes(["-c", ".", "/prod_canon.json"], 4, cfg)
+        assert rc.rc == 0
+        assert rc.out == file_bytes
+
+        // Final document without newline on another >4MiB canonical file.
+        let nv = file_bytes.view_of()
+        let trimmed_len = file_bytes.len() - 1u64
+        let trimmed = std.bytes.Bytes.with_capacity(trimmed_len)
+        trimmed.push_bytes(nv[0..trimmed_len])
+        let tvec = trimmed.into_vec()
+        assert tvec.len() >= 4194304u64
+        pt_write_bytes("/prod_canon_nonl.json", tvec)?
+        std.sys.Stdio.Capture.clear_stdout()
+        match run_canonical_identity_stream("/prod_canon_nonl.json", 4) {
+            .Done(rc) => assert rc == 0,
+            _ => assert false,
+        }
+        let out_nonl = std.sys.Stdio.Capture.stdout_bytes()
+        let f2 = std.sys.Fs.read("/prod_canon_nonl.json")?
+        assert out_nonl.len() == f2.len() + 1u64
+        let exp = std.bytes.Bytes.with_capacity(out_nonl.len())
+        exp.push_bytes(f2.view_of())
+        exp.push_byte('\n')
+        assert out_nonl == exp.into_vec()
+    }
