@@ -2920,6 +2920,78 @@ priv fn fast_pushk_insn(
             if st.subexp_nest == 0 && st.path_is_array {
                 return .None
             }
+            let container = match stack_peek(st) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let x = match fast_const_num(cp, fi.ext.to_u64()) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            match fast_numeric_index_get(heap, container, x) {
+                .Some(v) => {
+                    stack_replace_top(mut st, v)
+                    .Some((Flow.Continue, next_pc))
+                }
+                .None => .None,
+            }
+        }
+        FOP_PUSH_CONST_DUP_CALL => {
+            let input = match stack_peek(st) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let k = match materialize_slot(cp, mut st, mut heap, fi.ext.to_u64()) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let r: Option<bj.value.Val> = match fast_binop3_inline(heap, fi.native, input, k) {
+                .Some(v) => Option.Some(v),
+                .None => fast_builtin_result(mut heap, fi.native, 3, input, input, k),
+            }
+            match r {
+                .Some(res) => {
+                    stack_replace_top(mut st, res)
+                    .Some((Flow.Continue, next_pc))
+                }
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn fast_dup_insn(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    base: u64,
+    flen: u64,
+    op_index: u64,
+    fi: FastInsn,
+) -> Option<(Flow, u64)> needs { bj.ffi.decnumber.DecNumber } {
+    let next_pc = op_index + fi.len.to_u64()
+    match fi.tag {
+        FOP_DUP_PUSH_CONST_CALL => {
+            let input = match stack_peek(st) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let k = match materialize_slot(cp, mut st, mut heap, fi.ext.to_u64()) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let r: Option<bj.value.Val> = match fast_binop3_inline(heap, fi.native, k, input) {
+                .Some(v) => Option.Some(v),
+                .None => fast_builtin_result(mut heap, fi.native, 3, input, k, input),
+            }
+            match r {
+                .Some(res) => {
+                    stack_replace_top(mut st, res)
+                    .Some((Flow.Continue, next_pc))
+                }
+                .None => .None,
 // ---------------------------------------------------------------------------
 // Lazy compacting GC (M4-GC-B)
 // ---------------------------------------------------------------------------
