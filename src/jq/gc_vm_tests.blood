@@ -307,3 +307,38 @@ priv fn gcv_run_worker(
                 out.push(gcv_dump(heap, v))
             }
             .Done => running = false,
+            .Error(e) => {
+                out.push("ERR:")
+                out.push(gcv_err_text(heap, e))
+                running = false
+            }
+            .Halted => {
+                out.push("HALT")
+                running = false
+            }
+        }
+    }
+    let r = GcvWorkerRun {
+        out,
+        collections: VmState.gc_collection_count(st),
+        final_ep: bj.value.Heap.ephemeral_bytes(heap),
+    }
+    VmState.clear_regex_cache(mut st)
+    r
+}
+
+test "gc vm worker exec_next compacts per-worker state and respects isolation" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let c = gcv_compile(r#"reduce range(30000) as $i (0; {v: .} | .v)"#)
+        assert c.is_ok()
+        let cp = CompiledProgram.new(move c.program)
+        let off = gcv_run_worker(cp, "null", false, 8192)
+        assert off.out == "0"
+        assert off.collections == 0u64
