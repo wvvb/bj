@@ -1490,3 +1490,41 @@ pub fn session_pull_out(session: u64, mut buf: [u8]) -> i64 needs {
     let live = program_live(program)
     if live != STATUS_OK {
         return neg_status(live)
+    }
+    let copied: u64 = 0
+    let last_need_more = false
+    let running = true
+    while running {
+        let program: u64 = 0
+        match (drain_session_out(session, mut buf, copied)) {
+            .Invalid => return neg_status(STATUS_INVALID_HANDLE),
+            .Busy => return neg_status(STATUS_BUSY),
+            .Drained { copied: nc, done: d, program: p } => {
+                copied = nc
+                program = p
+                if copied >= buf.len() {
+                    return copied.to_i64()
+                }
+                if d {
+                    return copied.to_i64()
+                }
+                if last_need_more {
+                    return copied.to_i64()
+                }
+            }
+        }
+        match (with_program_shared(program, { ps => pump_session_box(session, ps) })) {
+            .Invalid => return neg_status(STATUS_INVALID_HANDLE),
+            .Busy => return neg_status(STATUS_BUSY),
+            .Done(po) => match po {
+                .Invalid => return neg_status(STATUS_INVALID_HANDLE),
+                .Busy => return neg_status(STATUS_BUSY),
+                .NeedMore => {
+                    last_need_more = true
+                }
+                .Done => {
+                    last_need_more = false
+                }
+                .Budget => {
+                    last_need_more = false
+                }
