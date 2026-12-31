@@ -43,3 +43,25 @@ impl EvalOptions {
     pub fn tab(mut self) -> Self {
         self.flags |= libbj_sys::BJ_EVAL_TAB;
         self
+    }
+
+    /// Sets the pretty-print indentation width in spaces.
+    ///
+    /// Values above 7 are clamped to 7 (the maximum supported by jq).
+    pub fn indent(mut self, indent: u8) -> Self {
+        self.indent = i32::from(if indent > 7 { 7 } else { indent });
+        self
+    }
+
+    /// Sets the pretty-print indentation width, clamping to `0..=7`.
+    pub fn with_indent(mut self, indent: i32) -> Self {
+        self.indent = indent.clamp(0, 7);
+        self
+    }
+
+    /// Sorts object keys on output (`-S`).
+    pub fn sort_keys(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_SORT_KEYS;
+        self
+    }
+
