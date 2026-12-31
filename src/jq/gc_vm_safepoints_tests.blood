@@ -1,0 +1,274 @@
+namespace bj.jq.vm
+
+test "gc vm backedge safepoints bound generator, recursion and while loops" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        // RANGE/OP_BACKTRACK reduce loop.
+        let range_src = r#"reduce range(20000) as $i (0; {v: .} | .v)"#
+        let range_off = gcv_run_doc(range_src, "null", false, 4096, true, false)
+        let range_gc = gcv_run_doc(range_src, "null", true, 4096, true, false)
+        assert range_off.out == "0"
+        assert range_gc.out == range_off.out
+        assert range_gc.collections > 5u64
+        assert range_gc.max_ep < 131072u64
+
+        // Streaming generator resumed through stack_restore between next()
+        // calls (the entry backedge path).
+        let stream_src = r#"range(20000) | {v: .} | .v"#
+        let stream_off = gcv_run_doc(stream_src, "null", false, 4096, true, false)
+        let stream_gc = gcv_run_doc(stream_src, "null", true, 4096, true, false)
+        assert stream_gc.out == stream_off.out
+        assert stream_gc.collections > 5u64
+        assert stream_gc.max_ep < 131072u64
+
+        // foreach generator backtracks through the same root chain.
+        let foreach_src = r#"last(foreach range(20000) as $i (0; {v: .} | .v; .))"#
+        let foreach_off = gcv_run_doc(foreach_src, "null", false, 4096, true, false)
+        let foreach_gc = gcv_run_doc(foreach_src, "null", true, 4096, true, false)
+        assert foreach_off.out == "0"
+        assert foreach_gc.out == foreach_off.out
+        assert foreach_gc.collections > 5u64
+        assert foreach_gc.max_ep < 131072u64
+
+        // repeat generator loop.
+        let repeat_src = r#"last(limit(20000; repeat({v: .} | .v)))"#
+        let repeat_off = gcv_run_doc(repeat_src, "0", false, 4096, true, false)
+        let repeat_gc = gcv_run_doc(repeat_src, "0", true, 4096, true, false)
+        assert repeat_off.out == "0"
+        assert repeat_gc.out == repeat_off.out
+        assert repeat_gc.collections > 5u64
+        assert repeat_gc.max_ep < 131072u64
+
+        // while loop compiles to TAIL_CALL_JQ, exercising call-entry checks.
+        let while_src = r#"last(while(. < 20000; {v: (. + 1)} | .v))"#
+        let while_off = gcv_run_doc(while_src, "0", false, 4096, true, false)
+        let while_gc = gcv_run_doc(while_src, "0", true, 4096, true, false)
+        assert while_off.out == "19999"
+        assert while_gc.out == while_off.out
+        assert while_gc.collections > 5u64
+        assert while_gc.max_ep < 131072u64
+
+        // Direct recursion exercises OP_CALL_JQ with live caller frames.
+        let rec_src = r#"def rec(n): if n <= 0 then 0 else ({v: n} | .v) + rec(n - 1) end; rec(2000)"#
+        let rec_off = gcv_run_doc(rec_src, "null", false, 4096, true, false)
+        let rec_gc = gcv_run_doc(rec_src, "null", true, 4096, true, false)
+        assert rec_off.out == "2001000"
+        assert rec_gc.out == rec_off.out
+        assert rec_gc.collections > 0u64
+        assert rec_gc.max_ep < 131072u64
+
+        // Call-heavy loop with helper calls, objects and backtracks per step.
+        let call_src = r#"def f: . + 1; def g: f | f; reduce range(10000) as $i (0; {v: (g | g)} | .v)"#
+        let call_off = gcv_run_doc(call_src, "null", false, 4096, true, false)
+        let call_gc = gcv_run_doc(call_src, "null", true, 4096, true, false)
+        assert call_off.out == "40000"
+        assert call_gc.out == call_off.out
+        assert call_gc.collections > 5u64
+        assert call_gc.max_ep < 131072u64
+
+        // Long straight-line slow-builtin chain: no loop, checks at builtin
+        // entry keep an allocation chain rooted while it runs.
+        let straight_src = "."
+        let si: u64 = 0
+        while si < 800 {
+            straight_src.push(" + {\"a\":1}")
+            si += 1
+        }
+        let straight_off = gcv_run_doc(straight_src, "{}", false, 1024, true, false)
+        let straight_gc = gcv_run_doc(straight_src, "{}", true, 1024, true, false)
+        assert straight_off.out == "{\"a\":1}"
+        assert straight_gc.out == straight_off.out
+        assert straight_gc.collections > 0u64
+        assert straight_gc.max_ep < 131072u64
+    }
+}
+
+test "gc vm disabled path skips safepoint ticks" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let c = gcv_compile(r#"reduce range(2000) as $i (0; {v: .} | .v)"#)
+        assert c.is_ok()
+        let cp = CompiledProgram.new(move c.program)
+        let st = VmState.new()
+        let heap = bj.value.Heap.new()
+        let _m = VmState.pin_constants(mut st, cp, mut heap)
+        VmState.set_fast_plan_enabled(mut st, cp, false)
+        let input = gcv_parse(mut heap, "null")
+        VmState.start(mut st, cp, input)
+        let io = bj.jq.native.IoState.none()
+        let out = ""
+        let running = true
+        while running {
+            match exec_next(cp, mut st, mut heap, mut io) {
+                .Value(v) => out.push(gcv_dump(heap, v)),
+                .Done => running = false,
+                .Error(e) => {
+                    out.push(gcv_err_text(heap, e))
+                    running = false
+                }
+                .Halted => running = false,
+            }
+        }
+        assert out == "0"
+        assert VmState.gc_collection_count(st) == 0u64
+        assert st.gc_check_ticks == 0u32
+        VmState.clear_regex_cache(mut st)
+    }
+}
+
+test "gc vm faststart pinned consts survive compaction and canonical gc" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        // Direct compaction while FastState holds pinned constant handles.
+        let c = gcv_compile(". + \"!\"")
+        assert c.is_ok()
+        let cp = CompiledProgram.new(move c.program)
+        assert CompiledProgram.has_fast_plan(cp)
+        let st = VmState.new_for_worker()
+        let heap = bj.value.Heap.new()
+        let mark = VmState.pin_constants(mut st, cp, mut heap)
+        let pinned_len = bj.value.Heap.byte_len(heap)
+        let io = bj.jq.native.IoState.none()
+        let input = gcv_parse(mut heap, "\"a\"")
+        VmState.start(mut st, cp, input)
+        assert VmState.fast_plan_active(st)
+        match exec_next(cp, mut st, mut heap, mut io) {
+            .Value(v) => assert gcv_dump(heap, v) == "\"a!\"",
+            _ => assert false,
+        }
+        match exec_next(cp, mut st, mut heap, mut io) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        let gi: u64 = 0
+        while gi < 1500 {
+            let _g = bj.value.string_from_str(mut heap, "gc-faststart-garbage-0123456789")
+            gi += 1
+        }
+        let before_ep = bj.value.Heap.ephemeral_bytes(heap)
+        assert before_ep > 15000u64
+        gc_collect_state(mut st, mut heap)
+        assert VmState.gc_collection_count(st) == 1u64
+        assert bj.value.Heap.ephemeral_bytes(heap) < before_ep / 4u64
+        assert bj.value.Heap.pin_mark(heap) == mark
+        bj.value.Heap.reset_to(mut heap, mark)
+        assert bj.value.Heap.mark(heap) == mark
+        assert bj.value.Heap.byte_len(heap) == pinned_len
+        // Fast cache was reset by GC; next doc must re-seed from const_cache.
+        let input2 = gcv_parse(mut heap, "\"b\"")
+        VmState.start(mut st, cp, input2)
+        assert VmState.fast_plan_active(st)
+        match exec_next(cp, mut st, mut heap, mut io) {
+            .Value(v) => assert gcv_dump(heap, v) == "\"b!\"",
+            _ => assert false,
+        }
+        match exec_next(cp, mut st, mut heap, mut io) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        bj.value.Heap.reset_to(mut heap, mark)
+        assert bj.value.Heap.byte_len(heap) == pinned_len
+        VmState.clear_regex_cache(mut st)
+
+        // Canonical GC run (fast disabled) then fast plan re-enabled reuses
+        // the pinned prefix safely after compaction.
+        let cm = gcv_compile("map(. + 1)")
+        assert cm.is_ok()
+        let cpm = CompiledProgram.new(move cm.program)
+        assert CompiledProgram.has_fast_plan(cpm)
+        let stm = VmState.new_for_worker()
+        let hm = bj.value.Heap.new()
+        let mm = VmState.pin_constants(mut stm, cpm, mut hm)
+        let pin_len_m = bj.value.Heap.byte_len(hm)
+        VmState.set_gc_threshold(mut stm, 1024)
+        VmState.set_gc_enabled(mut stm, true)
+        let iom = bj.jq.native.IoState.none()
+        let in_fast = gcv_parse(mut hm, "[1,2,3]")
+        VmState.start(mut stm, cpm, in_fast)
+        assert VmState.fast_plan_active(stm)
+        match exec_next(cpm, mut stm, mut hm, mut iom) {
+            .Value(v) => assert gcv_dump(hm, v) == "[2,3,4]",
+            _ => assert false,
+        }
+        match exec_next(cpm, mut stm, mut hm, mut iom) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        assert VmState.gc_collection_count(stm) == 0u64
+        bj.value.Heap.reset_to(mut hm, mm)
+        assert bj.value.Heap.byte_len(hm) == pin_len_m
+
+        let doc = "["
+        let ei: u64 = 0
+        while ei < 5000 {
+            if ei > 0 {
+                doc.push(",")
+            }
+            doc.push("1")
+            ei += 1
+        }
+        doc.push("]")
+        VmState.set_fast_plan_enabled(mut stm, cpm, false)
+        let in_big = gcv_parse(mut hm, doc)
+        VmState.start(mut stm, cpm, in_big)
+        assert !VmState.fast_plan_active(stm)
+        let values: u64 = 0
+        let running = true
+        while running {
+            match exec_next(cpm, mut stm, mut hm, mut iom) {
+                .Value(v) => {
+                    values += 1
+                    assert (bj.value.array_len(hm, v) ?? 0) == 5000u64
+                }
+                .Done => running = false,
+                .Error(_) => {
+                    assert false
+                    running = false
+                }
+                .Halted => {
+                    assert false
+                    running = false
+                }
+            }
+        }
+        assert values == 1u64
+        assert VmState.gc_collection_count(stm) > 0u64
+        assert bj.value.Heap.pin_mark(hm) == mm
+        bj.value.Heap.reset_to(mut hm, mm)
+        assert bj.value.Heap.byte_len(hm) == pin_len_m
+
+        VmState.set_fast_plan_enabled(mut stm, cpm, true)
+        let in_after = gcv_parse(mut hm, "[5,6]")
+        VmState.start(mut stm, cpm, in_after)
+        assert VmState.fast_plan_active(stm)
+        match exec_next(cpm, mut stm, mut hm, mut iom) {
+            .Value(v) => assert gcv_dump(hm, v) == "[6,7]",
+            _ => assert false,
+        }
+        match exec_next(cpm, mut stm, mut hm, mut iom) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        bj.value.Heap.reset_to(mut hm, mm)
+        assert bj.value.Heap.byte_len(hm) == pin_len_m
+        VmState.clear_regex_cache(mut stm)
+    }
+}
