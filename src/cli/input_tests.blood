@@ -1977,6 +1977,20 @@ test "input canonical validator reusable reset" {
         v.reset()
         let bad = std.bytes.of_str("{\"a\":1,\"a\":2}\n")
         assert !v.feed(bad.view_of())
+
+        v.reset()
+        let b2 = std.bytes.of_str("true\n")
+        assert v.feed(b2.view_of())
+        let c2 = v.finish(false)
+        assert c2.status == CANON_OK
+        assert !c2.needs_final_newline
+
+        v.reset()
+        let b3 = std.bytes.of_str("123")
+        assert v.feed(b3.view_of())
+        let c3 = v.finish(true)
+        assert c3.status == CANON_OK
+        assert c3.needs_final_newline
     }
 }
 
@@ -2087,3 +2101,19 @@ test "input preload_stdin applies only to stdin after files" {
         s3.close()
     }
 }
+
+priv fn it_dump_value(
+    mut h: bj.value.Heap,
+    v: bj.value.Val,
+) -> str needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    let b = std.bytes.Bytes.new()
+    bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut b)?
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "input resume_file continues JSON at line-aligned offset exactly" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = "{\"a\":1}\n{\"a\":2}\n{\n  \"a\": 3,\n  \"b\": [1,2]\n}\n{\"a\":4}\n"
+        it_write_text("/resume_a.json", text)?
+        let prefix = "{\"a\":1}\n{\"a\":2}\n"
+        let h = bj.value.Heap.new()
