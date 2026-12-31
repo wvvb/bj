@@ -566,3 +566,44 @@ test "framer incomplete tails, nested depth and malformed containers" {
 
     let nested = ft_scan(b"[[[{\"a\":[1,2,3]}]]]", def)
     assert nested.spans.len() == 1
+    ft_assert_span(nested, 0, 0, b"[[[{\"a\":[1,2,3]}]]]".len(), 1)
+    assert !nested.flags.incomplete_tail
+
+    // Lexically closed containers with parse errors are still one span/doc;
+    // Parser reports the exact error.
+    let bad_containers: Vec<[u8]> = [
+        b"[1,]",
+        b"[1 2]",
+        b"[1}",
+        b"{\"a\" 1}",
+        b"{\"a\":}",
+        b"{\"a\":1,}",
+        b"[1}]",
+    ]
+    for inp in bad_containers {
+        let r = scan_all(inp, def)
+        assert r.spans.len() == 1
+        assert r.spans[0].start == 0
+        assert r.spans[0].end == inp.len()
+        assert !r.flags.incomplete_tail
+        let whole = ft_parse_whole(inp)?
+        let fresh = ft_parse_spans_fresh(inp, r.spans)?
+        assert fresh.values.view_of() == whole.values.view_of()
+        assert ft_opt_str_equal(fresh.error, whole.error)
+    }
+
+    // Complete doc followed by incomplete doc.
+    let mix = ft_scan(b"{} [", def)
+    assert mix.spans.len() == 1
+    ft_assert_span(mix, 0, 0, 4, 1)
+    assert mix.flags.incomplete_tail
+
+    let mix_s = ft_scan(b"{} [", ft_cfg(2u64, def.max_single_doc_bytes))
+    assert mix_s.spans.len() == 2
+    ft_assert_span(mix_s, 0, 0, 2, 1)
+    ft_assert_span(mix_s, 1, 2, 4, 0)
+    assert mix_s.flags.incomplete_tail
+    }
+}
+
+test "framer max single document flag and thresholds" {
