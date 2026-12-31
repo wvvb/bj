@@ -991,3 +991,23 @@ test "parallel multi-file missing/directory fallback and canonical paths" {
     } {
         pt_write("/f1.json", "1\n")?
         pt_write("/f2.json", "2\n")?
+        std.sys.Fs.make_dir_all("/adir")?
+
+        // Preflight failures fall back to sequential before any task starts,
+        // preserving lazy-open, partial output and exit status 2 quirks.
+        let rm = pt_compare(["-c", ".", "/f1.json", "/missing.json"], 4)
+        assert rm.rc == 2
+        let rd = pt_compare(["-c", ".", "/f1.json", "/adir"], 4)
+        assert rd.rc == 2
+        let rh = pt_compare(["-c", "if . == 1 then halt else . end", "/f1.json", "/missing.json"], 4)
+        assert rh.rc == 0
+
+        // Canonical identity multi-file: all non-final non-empty files end in
+        // a newline; final file may omit it and gets one appended.
+        pt_write("/c1.json", "{\"a\":1}\n")?
+        pt_write("/c2.json", "[1,2]\n\"x\"\n")?
+        pt_write("/c3.json", "3")?
+        pt_write("/empty.json", "")?
+        let rc = pt_compare([
+            "-c", ".",
+            "/c1.json", "/empty.json", "/c2.json", "/empty.json", "/c3.json", "/empty.json",
