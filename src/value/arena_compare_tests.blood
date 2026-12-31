@@ -1,0 +1,334 @@
+namespace bj.value
+
+test "identical follows jq jv_identical rules" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        assert identical(h, null(), null())
+        assert identical(h, bool_val(false), bool_val(false))
+        assert !identical(h, bool_val(false), bool_val(true))
+        assert !identical(h, null(), bool_val(false))
+
+        let z = 0.0
+        let nz = -0.0
+        assert identical(h, num(z), num(z))
+        assert !identical(h, num(z), num(nz))
+        let nan1 = std.f64.from_bits(0x7FF8000000000000)
+        let nan2 = std.f64.from_bits(0xFFF8000000000000)
+        assert identical(h, num(nan1), num(nan1))
+        assert !identical(h, num(nan1), num(nan2))
+        assert num_is_nan(h, num(nan1))
+
+        let lit_a = vt_lit(mut h, b"1")?
+        let lit_a_copy = lit_a
+        let lit_b = vt_lit(mut h, b"1")?
+        let native1 = num(1.0)
+        assert identical(h, lit_a, lit_a_copy)
+        assert !identical(h, lit_a, lit_b)
+        assert !identical(h, lit_a, native1)
+        let lit_neg = num_neg(mut h, lit_a)?
+        assert !identical(h, lit_a, lit_neg)
+        let lit_abs = num_abs(mut h, lit_neg)?
+        assert !identical(h, lit_neg, lit_abs)
+
+        let s1 = string_from_str(mut h, "same")
+        let s1_copy = s1
+        let s2 = string_from_str(mut h, "same")
+        assert identical(h, s1, s1_copy)
+        assert !identical(h, s1, s2)
+
+        let ab = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab, num(1.0))
+        ArrayBuilder.push(mut ab, num(2.0))
+        let arr = array_finish(mut h, ab)
+        let ab2 = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab2, num(1.0))
+        ArrayBuilder.push(mut ab2, num(2.0))
+        let arr2 = array_finish(mut h, ab2)
+        assert !identical(h, arr, arr2)
+        let full = array_slice(mut h, arr, 0, 2)?
+        assert identical(h, arr, full)
+        let slice_a = array_slice(mut h, arr, 0, 1)?
+        let slice_a2 = array_slice(mut h, arr, 0, 1)?
+        assert identical(h, slice_a, slice_a2)
+        let slice_b = array_slice(mut h, arr, 1, 2)?
+        assert !identical(h, slice_a, slice_b)
+        let empty1 = array_slice(mut h, arr, 0, 0)?
+        let empty2 = array_slice(mut h, arr, 0, 0)?
+        assert !identical(h, empty1, empty2)
+
+        let kb = ObjectBuilder.new()
+        let k = string_from_str(mut h, "x")
+        object_builder_set(mut kb, h, k, num(1.0))?
+        let ob1 = object_finish(mut h, kb)
+        let kb2 = ObjectBuilder.new()
+        let k2 = string_from_str(mut h, "x")
+        object_builder_set(mut kb2, h, k2, num(1.0))?
+        let ob2 = object_finish(mut h, kb2)
+        assert identical(h, ob1, ob1)
+        assert !identical(h, ob1, ob2)
+    }
+}
+
+test "structural equality and jq array offset quirk" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        assert equal(h, null(), null())?
+        assert !equal(h, null(), bool_val(false))?
+        assert !equal(h, bool_val(false), bool_val(true))?
+        assert equal(h, num(1.0), num(1.0))?
+        // native -0.0 == 0.0 is true (unlike raw bit identity)
+        assert equal(h, num(0.0), num(-0.0))?
+        let nan = std.f64.from_bits(0x7FF8000000000000)
+        assert !equal(h, num(nan), num(nan))?
+
+        let l1 = vt_lit(mut h, b"1")?
+        let l2 = vt_lit(mut h, b"1")?
+        let lbig = vt_lit(mut h, b"13911860366432393")?
+        let lbig2 = vt_lit(mut h, b"13911860366432392")?
+        assert equal(h, l1, num(1.0))?
+        assert equal(h, l1, l2)?
+        assert !equal(h, lbig, lbig2)?
+        assert equal(h, lbig, num(13911860366432392.0))?
+        let ls1 = string_from_str(mut h, "abc")
+        let ls2 = string_from_str(mut h, "abc")
+        let ls3 = string_from_str(mut h, "abd")
+        assert equal(h, ls1, ls2)?
+        assert !equal(h, ls1, ls3)?
+
+        let ab = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab, num(1.0))
+        ArrayBuilder.push(mut ab, num(2.0))
+        ArrayBuilder.push(mut ab, num(3.0))
+        let arr = array_finish(mut h, ab)
+        let ab2 = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab2, num(1.0))
+        ArrayBuilder.push(mut ab2, num(2.0))
+        ArrayBuilder.push(mut ab2, num(3.0))
+        let arr2 = array_finish(mut h, ab2)
+        assert equal(h, arr, arr2)?
+        let sl0 = array_slice(mut h, arr, 0, 2)?
+        let sl1 = array_slice(mut h, arr, 1, 3)?
+        // jq 1.8.2 jvp_equal's array shortcut compares pointer + size but not
+        // offset, so equal-length slices of the same backing compare equal.
+        assert equal(h, sl0, sl1)?
+        let other_ab = ArrayBuilder.new()
+        ArrayBuilder.push(mut other_ab, num(1.0))
+        ArrayBuilder.push(mut other_ab, num(2.0))
+        let other = array_finish(mut h, other_ab)
+        assert equal(h, sl0, other)?
+        let other_ab2 = ArrayBuilder.new()
+        ArrayBuilder.push(mut other_ab2, num(2.0))
+        ArrayBuilder.push(mut other_ab2, num(3.0))
+        let other2 = array_finish(mut h, other_ab2)
+        assert !equal(h, sl0, other2)?
+
+        let kb1 = ObjectBuilder.new()
+        let a1 = string_from_str(mut h, "a")
+        let b1 = string_from_str(mut h, "b")
+        object_builder_set(mut kb1, h, a1, num(1.0))?
+        object_builder_set(mut kb1, h, b1, num(2.0))?
+        let ob1 = object_finish(mut h, kb1)
+        let kb2 = ObjectBuilder.new()
+        let b2 = string_from_str(mut h, "b")
+        let a2 = string_from_str(mut h, "a")
+        object_builder_set(mut kb2, h, b2, num(2.0))?
+        object_builder_set(mut kb2, h, a2, num(1.0))?
+        let ob2 = object_finish(mut h, kb2)
+        assert equal(h, ob1, ob2)?
+        let kb3 = ObjectBuilder.new()
+        let a3 = string_from_str(mut h, "a")
+        let b3 = string_from_str(mut h, "b")
+        let c3 = string_from_str(mut h, "c")
+        object_builder_set(mut kb3, h, a3, num(1.0))?
+        object_builder_set(mut kb3, h, b3, num(2.0))?
+        object_builder_set(mut kb3, h, c3, num(3.0))?
+        let ob3 = object_finish(mut h, kb3)
+        assert !equal(h, ob1, ob3)?
+    }
+}
+
+test "equality depth limit matches jq" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let a = vt_nest(mut h, 10000)
+        let b = vt_nest(mut h, 10000)
+        assert equal(h, a, b)?
+        let c = vt_nest(mut h, 10001)
+        let d = vt_nest(mut h, 10001)
+        let res = try equal(h, c, d)
+        assert match res { .Err(e) => e == ValueError.EqualityTooDeep, .Ok(_) => false }
+        // Different-length arrays at the depth boundary fail before any
+        // deeper child comparison would be needed.
+        let shallow = array_new(mut h)
+        assert !equal(h, a, shallow)?
+    }
+}
+
+test "total ordering ranks, keys, NaN quirk, and lexicographic arrays" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let order: Vec<Val> = [null(), bool_val(false), bool_val(true), num(0.0), string_from_str(mut h, ""), array_new(mut h), object_new(mut h)]
+        let i: u64 = 0
+        while i + 1 < order.len() {
+            assert cmp(h, order[i], order[i + 1])? == .Less
+            assert cmp(h, order[i + 1], order[i])? == .Greater
+            assert cmp(h, order[i], order[i])? == .Equal
+            i += 1
+        }
+
+        let s_a = string_from_str(mut h, "a")
+        let s_aa = string_from_str(mut h, "aa")
+        let s_b = string_from_str(mut h, "b")
+        let s_e = string_from_bytes(mut h, b"\xC3\xA9")
+        assert cmp(h, s_a, s_aa)? == .Less
+        assert cmp(h, s_aa, s_b)? == .Less
+        assert cmp(h, s_b, s_e)? == .Less
+
+        let ab1 = ArrayBuilder.new()
+        let ab2 = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab1, num(1.0))
+        ArrayBuilder.push(mut ab2, num(1.0))
+        ArrayBuilder.push(mut ab2, num(2.0))
+        let arr1 = array_finish(mut h, ab1)
+        let arr2 = array_finish(mut h, ab2)
+        let arr3 = array_new(mut h)
+        assert cmp(h, arr3, arr1)? == .Less
+        assert cmp(h, arr1, arr2)? == .Less
+
+        let k1 = string_from_str(mut h, "a")
+        let k2 = string_from_str(mut h, "b")
+        let ob = ObjectBuilder.new()
+        object_builder_set(mut ob, h, k2, num(2.0))?
+        object_builder_set(mut ob, h, k1, num(1.0))?
+        let obj1 = object_finish(mut h, ob)
+        let ob2 = ObjectBuilder.new()
+        let k1b = string_from_str(mut h, "a")
+        let k2b = string_from_str(mut h, "b")
+        object_builder_set(mut ob2, h, k1b, num(1.0))?
+        object_builder_set(mut ob2, h, k2b, num(3.0))?
+        let obj2 = object_finish(mut h, ob2)
+        assert cmp(h, obj1, obj2)? == .Less
+        let ob3 = ObjectBuilder.new()
+        let ka3 = string_from_str(mut h, "a")
+        let kb3 = string_from_str(mut h, "c")
+        object_builder_set(mut ob3, h, ka3, num(1.0))?
+        object_builder_set(mut ob3, h, kb3, num(0.0))?
+        let obj3 = object_finish(mut h, ob3)
+        assert cmp(h, obj1, obj3)? == .Less
+        assert cmp(h, obj3, obj1)? == .Greater
+
+        let nan = std.f64.from_bits(0x7FF8000000000000)
+        assert cmp(h, num(nan), num(1.0))? == .Less
+        assert cmp(h, num(1.0), num(nan))? == .Greater
+        assert cmp(h, num(nan), num(nan))? == .Less
+        assert cmp(h, null(), num(nan))? == .Less
+        assert cmp(h, num(nan), null())? == .Greater
+
+        let l1 = vt_lit(mut h, b"1")?
+        let l2 = vt_lit(mut h, b"1.0")?
+        assert cmp(h, l1, l2)? == .Equal
+        let big1 = vt_lit(mut h, b"13911860366432393")?
+        let big2 = vt_lit(mut h, b"13911860366432392")?
+        assert cmp(h, big1, big2)? == .Greater
+        assert cmp(h, big1, num(13911860366432392.0))? == .Equal
+        let huge = vt_lit(mut h, b"1E+1000")?
+        let huge2 = vt_lit(mut h, b"1E+999")?
+        assert cmp(h, huge, huge2)? == .Greater
+        assert cmp(h, huge, num(1.7976931348623157e308))? == .Greater
+    }
+}
+
+test "containment semantics across kinds" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        assert contains(h, null(), null())?
+        assert !contains(h, null(), bool_val(false))?
+        assert contains(h, bool_val(true), bool_val(true))?
+        assert !contains(h, bool_val(true), bool_val(false))?
+        assert contains(h, num(1.0), num(1.0))?
+        assert !contains(h, num(1.0), num(2.0))?
+        let nan = std.f64.from_bits(0x7FF8000000000000)
+        assert !contains(h, num(nan), num(nan))?
+        let lit1 = vt_lit(mut h, b"1")?
+        assert contains(h, lit1, num(1.0))?
+        assert contains(h, num(1.0), lit1)?
+
+        let hay = string_from_str(mut h, "hello world")
+        let needle = string_from_str(mut h, "o w")
+        let missing = string_from_str(mut h, "xyz")
+        let empty = string_from_str(mut h, "")
+        assert contains(h, hay, needle)?
+        assert !contains(h, hay, missing)?
+        assert contains(h, hay, empty)?
+        assert !contains(h, empty, needle)?
+        let n1 = string_from_bytes(mut h, b"a\x00b")
+        let n2 = string_from_bytes(mut h, b"\x00b")
+        assert contains(h, n1, n2)?
+
+        let ab = ArrayBuilder.new()
+        ArrayBuilder.push(mut ab, num(1.0))
+        ArrayBuilder.push(mut ab, num(2.0))
+        ArrayBuilder.push(mut ab, num(3.0))
+        let arr = array_finish(mut h, ab)
+        let sb = ArrayBuilder.new()
+        ArrayBuilder.push(mut sb, num(3.0))
+        ArrayBuilder.push(mut sb, num(1.0))
+        let sub = array_finish(mut h, sb)
+        assert contains(h, arr, sub)?
+        let sb2 = ArrayBuilder.new()
+        ArrayBuilder.push(mut sb2, num(1.0))
+        ArrayBuilder.push(mut sb2, num(4.0))
+        let sub2 = array_finish(mut h, sb2)
+        assert !contains(h, arr, sub2)?
+        let empty_arr = array_new(mut h)
+        assert contains(h, arr, empty_arr)?
+        assert !contains(h, empty_arr, sub)?
+
+        // nested array/object containment
+        let ob1 = ObjectBuilder.new()
+        let ka = string_from_str(mut h, "a")
+        let kb = string_from_str(mut h, "b")
+        object_builder_set(mut ob1, h, ka, num(1.0))?
+        object_builder_set(mut ob1, h, kb, num(2.0))?
+        let obj_full = object_finish(mut h, ob1)
+        let ob2 = ObjectBuilder.new()
+        let ka2 = string_from_str(mut h, "a")
+        object_builder_set(mut ob2, h, ka2, num(1.0))?
+        let obj_sub = object_finish(mut h, ob2)
+        assert contains(h, obj_full, obj_sub)?
+        assert !contains(h, obj_sub, obj_full)?
+        let ob3 = ObjectBuilder.new()
+        let kc = string_from_str(mut h, "c")
+        object_builder_set(mut ob3, h, kc, num(1.0))?
+        let obj_miss = object_finish(mut h, ob3)
+        assert !contains(h, obj_full, obj_miss)?
+        let empty_obj = object_new(mut h)
+        assert contains(h, obj_full, empty_obj)?
+        assert !contains(h, empty_obj, obj_full)?
+        assert !contains(h, obj_full, arr)?
+
+        let outer = ArrayBuilder.new()
+        ArrayBuilder.push(mut outer, obj_full)
+        let outer_arr = array_finish(mut h, outer)
+        let want_outer = ArrayBuilder.new()
+        ArrayBuilder.push(mut want_outer, obj_sub)
+        let want_arr = array_finish(mut h, want_outer)
+        assert contains(h, outer_arr, want_arr)?
+    }
+}
+
+test "comparison and containment depth limits match jq" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let a = vt_nest(mut h, 10000)
+        let b = vt_nest(mut h, 10000)
+        assert cmp(h, a, b)? == .Equal
+        assert contains(h, a, b)?
+        let c = vt_nest(mut h, 10001)
+        let d = vt_nest(mut h, 10001)
+        let rcmp = try cmp(h, c, d)
+        assert match rcmp { .Err(e) => e == ValueError.ComparisonTooDeep, .Ok(_) => false }
+        let rcont = try contains(h, c, d)
+        assert match rcont { .Err(e) => e == ValueError.ContainmentTooDeep, .Ok(_) => false }
+    }
+}
