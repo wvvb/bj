@@ -34,3 +34,40 @@ const RESULT_DONE: u8 = 2
 
 pub enum ParallelRun {
     Done(u8)
+    Fallback(bj.jq.vm.CompiledProgram)
+}
+
+/// Writer-facing CLI options needed by the parallel path.
+@derive(Copy)
+pub struct ParallelOptions {
+    pub exit_status: bool,
+    pub debug_dump_disasm: bool,
+}
+
+/// Effective worker count for `--parallel` / `--parallel=N`. Auto uses
+/// `Tasks.width()` clamped to 1..=64; explicit counts are clamped to 64.
+pub fn effective_workers(configured: u64) -> u64 needs { std.tasks.Tasks } {
+    if configured == 0 {
+        return 0
+    }
+    if configured == bj.cli.options.AUTO_PARALLEL {
+        let w = std.tasks.Tasks.width()
+        if w < 1 {
+            return 1
+        }
+        if w > MAX_WORKERS {
+            return MAX_WORKERS
+        }
+        return w
+    }
+    if configured > MAX_WORKERS {
+        return MAX_WORKERS
+    }
+    configured
+}
+
+/// Preflight for the single parallel input: must be an existing readable
+/// regular file. Anything else silently falls back to sequential input,
+/// whose error messages and stdin semantics are exact.
+pub fn file_preflight(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
