@@ -1797,7 +1797,8 @@ priv fn framer_main(
 /// allocation/copy) while only sibling framer fields are mutated.
 priv fn FramerState.feed_pending_bytes(
     mut st: FramerState,
-    got: [u8],
+    before: u64,
+    n: u64,
     base: u64,
     result_sink: std.sync.Sink<WorkResult>,
     work_sink: std.sync.Sink<WorkBatch>,
@@ -1807,10 +1808,27 @@ priv fn FramerState.feed_pending_bytes(
     mut lspans: Vec<bj.cli.framer.LineSpan>,
     mut sspans: Vec<bj.cli.framer.SeqSpan>,
 ) -> bool {
-    let aborted = false
     if st.mode == MODE_JSON {
         spans.clear()
-        st.json_framer.feed(got, base, mut spans)
+        if n > 0u64 {
+            let view = st.pending.view_of()
+            st.json_framer.feed(view[before..before + n], base, mut spans)
+        }
+    } else if st.mode == MODE_RAW {
+        lspans.clear()
+        if n > 0u64 {
+            let view = st.pending.view_of()
+            st.raw_framer.feed(view[before..before + n], base, mut lspans)
+        }
+    } else {
+        sspans.clear()
+        if n > 0u64 {
+            let view = st.pending.view_of()
+            st.seq_framer.feed(view[before..before + n], base, mut sspans)
+        }
+    }
+    let aborted = false
+    if st.mode == MODE_JSON {
         let sc = spans.len()
         let xi: u64 = 0
         while xi < sc {
@@ -1825,8 +1843,6 @@ priv fn FramerState.feed_pending_bytes(
             aborted = true
         }
     } else if st.mode == MODE_RAW {
-        lspans.clear()
-        st.raw_framer.feed(got, base, mut lspans)
         let sc = lspans.len()
         let xi: u64 = 0
         while xi < sc {
@@ -1840,8 +1856,6 @@ priv fn FramerState.feed_pending_bytes(
             aborted = true
         }
     } else {
-        sspans.clear()
-        st.seq_framer.feed(got, base, mut sspans)
         let sc = sspans.len()
         let xi: u64 = 0
         while xi < sc {
@@ -2369,6 +2383,8 @@ priv fn process_raw_batch(
         set_last: exec.set_last,
         last_result: exec.last_result,
         fatal: exec.fatal,
+        clean_end: false,
+        nl_count: 0,
         replay_eof: false,
         replay_err: .None,
         flush_out: flush_out,
@@ -2477,6 +2493,8 @@ priv fn process_seq_batch(
         set_last: exec.set_last,
         last_result: exec.last_result,
         fatal: exec.fatal,
+        clean_end: false,
+        nl_count: 0,
         replay_eof: false,
         replay_err: .None,
         flush_out: flush_out,
@@ -2530,6 +2548,7 @@ priv fn process_json_projected_batch(
     let no_lf = cfg.join_output || cfg.raw_output0
     let lc = LineCache.new()
     let acc = ExecAcc.new()
+    let clean_end = true
     let off: u64 = 0
     let n: u64 = pv.len()
     let running = true
