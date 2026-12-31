@@ -2266,3 +2266,43 @@ test "parallel stripe huge lines, >4091 lines, invalid boundaries and broken pip
         let hi: u64 = 0
         while hi < 69990 {
             huge.push_byte('1')
+            hi += 1
+        }
+        huge.push_byte(']')
+        pt_write_bytes("/st_oneline.json", huge.into_vec())?
+        let ro = pt_compare_stripes(["-c", ".", "/st_oneline.json"], 4, cfg)
+        assert ro.rc == 0
+        // A huge single string line followed by normal lines: boundary after
+        // newline is beyond search window -> planned fallback after clean
+        // prefix / immediate fallback.
+        let hline = std.bytes.Bytes.with_capacity(70000)
+        hline.push_str("{\"id\":1}\n")
+        hline.push_str("\"")
+        let hk: u64 = 0
+        while hk < 66000 {
+            hline.push_byte('a')
+            hk += 1
+        }
+        hline.push_str("\"\n")
+        hline.push_str("{\"id\":2}\n")
+        pt_write_bytes("/st_longline.json", hline.into_vec())?
+        let rll = pt_compare_stripes(["-c", ".", "/st_longline.json"], 4, cfg)
+        assert rll.rc == 0
+        let rll2 = pt_compare_stripes(["-c", ".|length", "/st_longline.json"], 4, cfg)
+        assert rll2.rc == 0
+    }
+}
+
+test "parallel stripe broken pipe general" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.BrokenPipe,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = pt_stripe_cfg()
+        let data = std.bytes.Bytes.with_capacity(200000)
