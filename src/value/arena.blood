@@ -3968,3 +3968,32 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
         }
         let cur = cov.heads[brel]
         while cur != COMPACT_NONE {
+            match cov.nodes.get_cloned(cur) {
+                .Some(c) => {
+                    let pos = c.start
+                    while pos < c.end {
+                        let old_v = array_backing_get(h, old_b, pos) ?? Val.Null
+                        let new_v = compact_remap(pin, maps, old_v)
+                        dst.array_vals[off + pos] = new_v
+                        pos += 1
+                    }
+                    cur = c.next
+                }
+                .None => cur = COMPACT_NONE,
+            }
+        }
+        dst.array_backings[new_b_idx] = ArrayBacking {
+            off, len: new_len, cap: new_len, layout: ArrayLayout.Flat,
+        }
+        bi += 1
+    }
+
+    let rj: u64 = 0
+    while rj < roots.len() {
+        roots[rj] = compact_remap(pin, maps, roots[rj])
+        rj += 1
+    }
+
+    h = dst
+    roots
+}
