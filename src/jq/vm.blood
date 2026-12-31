@@ -3737,6 +3737,11 @@ priv fn next_engine(
                             Option.None
                         }
                         match fast {
+                            .Some((fflow, fpc)) => {
+                                pc = fpc
+                                fflow
+                            }
+                            .None => {
                         let imm = code_at(cp.cache, base, flen, pc).to_u64()
                         pc += 1
                         let v = materialize(cp, mut st, mut heap, op_func, imm) ?? bj.value.Val.Null
@@ -3751,6 +3756,8 @@ priv fn next_engine(
                             stack_push(mut st, v2)
                         }
                         Flow.Continue
+                            }
+                        }
                     }
                     OP_POP => {
                         let _ = stack_pop(mut st)
@@ -3821,19 +3828,44 @@ priv fn next_engine(
                             )
                             Flow.Backtrack
                         } else {
-                            match bj.jq.vops.jv_get(mut heap, t, k) {
-                                .Ok(v) => {
+                            let fast_opt: Option<bj.value.Val> = match t {
+                                .Obj(_) => match k {
+                                    .Str(_) => match bj.value.object_get(heap, t, k) {
+                                        .Some(v) => Option.Some(v),
+                                        .None => Option.Some(bj.value.Val.Null),
+                                    },
+                                    _ => Option.None,
+                                },
+                                .Null => match k {
+                                    .Str(_) | .Num(_) | .Dec(_) | .Obj(_) => Option.Some(bj.value.Val.Null),
+                                    _ => Option.None,
+                                },
+                                .Arr(_) => match k {
+                                    .Num(x) => fast_array_index_get(heap, t, x),
+                                    _ => Option.None,
+                                },
+                                _ => Option.None,
+                            }
+                            match fast_opt {
+                                .Some(v) => {
                                     path_append(mut st, k, v)
                                     stack_push(mut st, v)
                                     Flow.Continue
                                 }
-                                .Err(e) => {
-                                    if opt {
-                                        Flow.Backtrack
-                                    } else {
-                                        let ev = bj.value.string_from_str(mut heap, e)
-                                        set_error(mut st, ev)
-                                        Flow.Backtrack
+                                .None => match bj.jq.vops.jv_get(mut heap, t, k) {
+                                    .Ok(v) => {
+                                        path_append(mut st, k, v)
+                                        stack_push(mut st, v)
+                                        Flow.Continue
+                                    }
+                                    .Err(e) => {
+                                        if opt {
+                                            Flow.Backtrack
+                                        } else {
+                                            let ev = bj.value.string_from_str(mut heap, e)
+                                            set_error(mut st, ev)
+                                            Flow.Backtrack
+                                        }
                                     }
                                 }
                             }
@@ -3845,10 +3877,24 @@ priv fn next_engine(
                         Flow.Continue
                     }
                     OP_JUMP_F => {
-                        let off = code_at(cp.cache, base, flen, pc).to_u64()
-                        pc += 1
-                        if stack_top_physical(st) {
-                            let t = st.data_stack[st.data_stack.len() - 1].val
+                        if !tracing && (raw_t & FAST_TAG_BIT) != 0 {
+                            let fi = cp.cache.fast_code[base + op_index]
+                            if fi.tag == FOP_JUMPF_POP {
+                                let t = stack_pop(mut st)
+                                if !is_truthy_val(t) {
+                                    pc = fi.ext.to_u64()
+                                } else {
+                                    pc = op_index + fi.len.to_u64()
+                                }
+                                Flow.Continue
+                            } else {
+                                let off = code_at(cp.cache, base, flen, pc).to_u64()
+                                pc += 1
+                                if stack_top_physical(st) {
+                                    let t = st.data_stack[st.data_stack.len() - 1].val
+                                    if !is_truthy_val(t) {
+                                        pc += off
+                                    }
                             if !is_truthy_val(t) {
                                 pc += off
                             }
