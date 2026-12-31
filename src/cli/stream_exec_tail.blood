@@ -1,0 +1,166 @@
+/// Per-element tail execution helpers for the streaming document driver.
+namespace bj.cli.stream_exec
+
+@derive(Copy)
+pub struct TailOut {
+    pub ret: i32,
+    pub stop: bool,
+    pub emitted: bool,
+    pub fallback: bool,
+}
+
+priv fn write_err(bytes: [u8]) needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_err_bytes(bytes)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn emit_result(
+    mut out: bj.cli.app.OutputBuffer,
+    mut heap: bj.value.Heap,
+    v: bj.value.Val,
+    out_cfg: bj.cli.output.OutputConfig,
+    raw: bool,
+    pos: str,
+) -> i32 needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    match bj.cli.app.append_result_streaming(mut out, heap, v, out_cfg) {
+        .Ok(falsy) => if raw && bj.value.kind(v) == .String {
+            0
+        } else if falsy {
+            -1
+        } else {
+            0
+        },
+        .Err(_) => {
+            let msg = bj.value.string_from_str(
+                mut heap,
+                "Cannot dump a string containing NUL with --raw-output0 option",
+            )
+            let line = bj.cli.app.format_runtime_error(heap, pos, msg)
+            write_err(line.view_of())
+            5
+        }
+    }
+}
+
+pub fn eval_fast_tail(
+    cp: bj.jq.vm.CompiledProgram,
+    fast_plan: bj.jq.fastplan.FastPlan,
+    mut state: bj.jq.fastplan.FastState,
+    mut heap: bj.value.Heap,
+    elem: bj.value.Val,
+    mut out: bj.cli.app.OutputBuffer,
+    out_cfg: bj.cli.output.OutputConfig,
+    raw: bool,
+    pos: str,
+) -> TailOut needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    std.sys.Stdio,
+} {
+    bj.jq.fastplan.FastState.reset(mut state, elem)
+    let ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+    let stop = false
+    let emitted = false
+    let fallback = false
+    match cp.fast_eval_single(fast_plan, mut state, mut heap, elem) {
+        .Value(rv) => {
+            let nr = emit_result(mut out, mut heap, rv, out_cfg, raw, pos)
+            ret = nr
+            if nr == 5 {
+                stop = true
+            } else {
+                emitted = true
+            }
+        }
+        .Done => {}
+        .Error(e) => {
+            let line = bj.cli.app.format_runtime_error(heap, pos, e)
+            write_err(line.view_of())
+            ret = 5
+            stop = true
+        }
+        .Fallback => {
+            fallback = true
+        }
+    }
+    TailOut { ret: ret, stop: stop, emitted: emitted, fallback: fallback }
+}
+
+pub fn eval_vm_tail(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    elem: bj.value.Val,
+    tail_start: u64,
+    pre_slots: [u64],
+    mut io: bj.jq.native.IoState,
+    mut out: bj.cli.app.OutputBuffer,
+    out_cfg: bj.cli.output.OutputConfig,
+    raw: bool,
+    pos: str,
+) -> TailOut needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+} {
+    bj.jq.vm.VmState.start_at_with(
+        mut vmst, cp, mut heap, elem, tail_start, pre_slots,
+    )
+    let ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+    let stop = false
+    let emitted = false
+    let running = true
+    while running {
+        match bj.jq.vm.exec_next(cp, mut vmst, mut heap, mut io) {
+            .Value(rv) => {
+                let nr = emit_result(mut out, mut heap, rv, out_cfg, raw, pos)
+                if nr == 5 {
+                    ret = 5
+                    stop = true
+                    running = false
+                } else {
+                    ret = nr
+                    emitted = true
+                }
+            }
+            .Done => {
+                running = false
+            }
+            .Error(e) => {
+                let line = bj.cli.app.format_runtime_error(heap, pos, e.payload)
+                write_err(line.view_of())
+                ret = 5
+                stop = true
+                running = false
+            }
+            .Halted => {
+                match bj.jq.vm.VmState.exit_code(vmst) {
+                    .None => ret = 0,
+                    .Some(code) => {
+                        if bj.value.kind(code) == .Number {
+                            ret = bj.cli.app.halt_number_to_i32(heap, code)
+                        } else {
+                            ret = 5
+                        }
+                    },
+                }
+                match bj.jq.vm.VmState.error_message(vmst) {
+                    .Some(msg) => {
+                        let eb = std.bytes.Bytes.new()
+                        bj.cli.output.append_halt_error(mut eb, heap, msg)
+                        if eb.len() > 0 {
+                            write_err(eb.view_of())
+                        }
+                    }
+                    .None => {}
+                }
+                stop = true
+                running = false
+            }
+        }
+    }
+    TailOut { ret: ret, stop: stop, emitted: emitted, fallback: false }
+}

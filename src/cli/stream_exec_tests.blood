@@ -1,0 +1,210 @@
+namespace bj.cli.stream_exec
+
+priv fn se_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn se_run(args: [str]) -> (u8, Vec<u8>, Vec<u8>) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = bj.cli.app.run(args)
+    (rc, std.sys.Stdio.Capture.stdout_bytes(), std.sys.Stdio.Capture.stderr_bytes())
+}
+
+priv fn se_check(args: [str], rc: u8, out: str, err: str) -> bool needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    let got = se_run(args)
+    if got.0 != rc { return false }
+    if got.1 != std.bytes.of_str(out) { return false }
+    if got.2 != std.bytes.of_str(err) { return false }
+    true
+}
+
+priv fn se_env_on() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "0")
+    std.sys.Env.Test.set("BJ_STREAM_CHECKPOINT_STRIDE", "1")
+}
+
+priv fn se_env_off() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.unset("BJ_STREAM_MIN_BYTES")
+    std.sys.Env.Test.unset("BJ_STREAM_CHECKPOINT_STRIDE")
+}
+
+test "stream exec CLI parity filters args errors and fallbacks" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        se_env_on()
+        let doc = "{\"records\":[{\"id\":1,\"active\":true,\"tags\":[\"a\",\"b\"],\"a\":{\"b\":3}},{\"id\":2,\"active\":false,\"tags\":[],\"a\":null},{\"x\":9}]}"
+        se_write("/se_doc", std.bytes.of_str(doc))?
+        assert se_check(["-c", ".records[] | empty", "/se_doc"], 0, "", "")
+        assert se_check(["-c", ".records[] | .id", "/se_doc"], 0, "1\n2\nnull\n", "")
+        assert se_check(["-c", ".records[] | select(.active) | .id", "/se_doc"], 0, "1\n", "")
+        assert se_check(["-c", ".records[] | .a.b", "/se_doc"], 0, "3\nnull\nnull\n", "")
+        assert se_check(["-c", ".records[].id", "/se_doc"], 0, "1\n2\nnull\n", "")
+        assert se_check(["-c", ".records[]? | .id", "/se_doc"], 0, "1\n2\nnull\n", "")
+        assert se_check(["-c", ".records | length", "/se_doc"], 0, "3\n", "")
+        assert se_check(["-c", "-r", ".records[] | .id", "/se_doc"], 0, "1\n2\nnull\n", "")
+        assert se_check(["-c", "--arg", "x", "hi", ".records[] | .id, $$x", "/se_doc"], 0,
+            "1\n\"hi\"\n2\n\"hi\"\nnull\n\"hi\"\n", "")
+        assert se_check(["-c", "--argjson", "x", "5", ".records[] | .id + $$x", "/se_doc"], 0,
+            "6\n7\n5\n", "")
+        assert se_check(["-c", ".records[] | .tags[]", "/se_doc"], 5, "\"a\"\n\"b\"\n",
+            "jq: error (at /se_doc:0): Cannot iterate over null (null)\n")
+
+        // Full Pass 1 validation before any Pass 2 output.
+        se_write("/se_late", std.bytes.of_str("{\"records\":[{\"id\":1},{\"id\":2},{\"id\":}]}"))?
+        assert se_check(["-c", ".records[] | .id", "/se_late"], 5, "",
+            "jq: parse error: Unmatched '}' at line 1, column 37\n")
+        assert se_check(["-c", ".records | length", "/se_late"], 5, "",
+            "jq: parse error: Unmatched '}' at line 1, column 37\n")
+
+        // Trailing second (malformed) document falls back to the sequential
+        // stream so the first document's output is preserved.
+        se_write("/se_extra", std.bytes.of_str("{\"records\":[{\"id\":1},{\"id\":2}]} x"))?
+        assert se_check(["-c", ".records[] | .id", "/se_extra"], 5, "1\n2\n",
+            "jq: parse error: Invalid numeric literal at EOF at line 1, column 33\n")
+
+        // Duplicate target keys and escaped keys (last key wins).
+        se_write("/se_dup", std.bytes.of_str("{\"records\":[{\"id\":1}],\"records\":[{\"id\":2}]}"))?
+        assert se_check(["-c", ".records[] | .id", "/se_dup"], 0, "2\n", "")
+        se_write("/se_esc", std.bytes.of_str("{\"rec\\u006frds\":[{\"\\u0069d\":\"a\\n\\u263a\"},{\"id\":\"b\"}]}"))?
+        assert se_check(["-c", ".records[] | .id", "/se_esc"], 0, "\"a\\n☺\"\n\"b\"\n", "")
+
+        // BOM, whitespace, NUL number quirk and invalid raw UTF-8 string.
+        se_write("/se_bom", std.bytes.of_str("\u{feff} \n\t{\"records\":[1,2]} \r\n"))?
+        assert se_check(["-c", ".records | length", "/se_bom"], 0, "2\n", "")
+        let nul = std.bytes.Bytes.with_capacity(64)
+        nul.push_bytes(b"{\"records\":[{\"id\":1\x00x},{\"id\":2}]}")
+        se_write("/se_nul", nul.view_of())?
+        assert se_check(["-c", ".records[] | .id", "/se_nul"], 0, "1\n2\n", "")
+        let raw = std.bytes.Bytes.with_capacity(32)
+        raw.push_bytes(b"{\"records\":[\"")
+        raw.push_byte(0xFFu8)
+        raw.push_bytes(b"\"]}")
+        se_write("/se_raw", raw.view_of())?
+        assert se_check(["-c", ".records[] | .", "/se_raw"], 0, "\"\u{fffd}\"\n", "")
+
+        // Runtime error position after k outputs uses jq's chunked line.
+        se_write("/se_multi", std.bytes.of_str("{\n \"records\": [\n  {\"id\":1},\n  {\"x\":2}\n ]\n}\n"))?
+        assert se_check(["-c", ".records[] | .id | tonumber", "/se_multi"], 5, "1\n",
+            "jq: error (at /se_multi:6): null (null) cannot be parsed as a number\n")
+
+        // Deep limit falls back with exact parser diagnostic and zero stdout.
+        let deep = std.bytes.Bytes.with_capacity(22000)
+        deep.push_bytes(b"{\"records\":[")
+        let i: u64 = 0
+        while i < 10001 {
+            deep.push_byte('[')
+            i += 1
+        }
+        deep.push_byte('0')
+        i = 0
+        while i < 10001 {
+            deep.push_byte(']')
+            i += 1
+        }
+        deep.push_bytes(b"]}")
+        se_write("/se_deep", deep.view_of())?
+        assert se_check(["-c", ".records[] | empty", "/se_deep"], 5, "",
+            "jq: parse error: Exceeds depth limit for parsing at line 1, column 10010\n")
+
+        // Multi-file and stdin fall back to existing sequential handling.
+        se_write("/se_a", std.bytes.of_str("{\"records\":[{\"id\":1}]}"))?
+        se_write("/se_b", std.bytes.of_str("{\"records\":[{\"id\":2}]}"))?
+        assert se_check(["-c", ".records[] | .id", "/se_a", "/se_b"], 0, "1\n2\n", "")
+        std.sys.Stdio.Capture.feed_text("{\"records\":[{\"id\":7}]}")
+        assert se_check(["-c", ".records[] | .id"], 0, "7\n", "")
+
+        // Raw-output0 NUL error after one output, and halt_error behavior.
+        se_write("/se_nul2", std.bytes.of_str("{\"records\":[{\"id\":\"a\"},{\"id\":\"x\\u0000y\"},{\"id\":\"b\"}]}"))?
+        assert se_check(["--raw-output0", ".records[] | .id", "/se_nul2"], 5, "a\u{0}",
+            "jq: error (at /se_nul2:0): Cannot dump a string containing NUL with --raw-output0 option\n")
+        assert se_check(["-c", ".records[] | if .id == 2 then halt_error(3) else .id end", "/se_doc"], 3,
+            "1\n", "{\"id\":2,\"active\":false,\"tags\":[],\"a\":null}\n")
+        se_env_off()
+    }
+}
+
+priv fn se_compile_cp(src: str) -> bj.jq.vm.CompiledProgram needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let parsed = bj.jq.parse.parse_str(src, "<top-level>")
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    let res = bj.jq.compile.jq_compile(move parsed, args)
+    assert res.is_ok()
+    bj.jq.vm.CompiledProgram.new(move res.program)
+}
+
+priv fn se_direct(path: str, filt: str, min_bytes: u64) -> (StreamOutcome, Vec<u8>) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let opts = match bj.cli.options.parse_options(["-c", filt.clone(), path.clone()]) {
+        .Options(o) => o,
+        .Error(_) => return (StreamOutcome.Fallback, Vec.new<u8>()),
+    }
+    let cp = se_compile_cp(filt)
+    let out_cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+    let in_cfg = bj.cli.input.InputConfig.new()
+    let io = bj.jq.native.IoState.none()
+    std.sys.Stdio.Capture.clear_stdout()
+    let res = try_run_with_config(cp, opts, out_cfg, in_cfg, io, StreamConfig.new(min_bytes, 1))
+    (res, std.sys.Stdio.Capture.stdout_bytes())
+}
+
+test "stream exec direct driver path activates and falls back by filter" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+    } {
+        se_write("/se_direct", std.bytes.of_str("{\"records\":[{\"id\":1},{\"id\":2}]}"))?
+        let (r1, o1) = se_direct("/se_direct", ".records[] | .id", 0)
+        assert r1 == .Done(0) && o1 == std.bytes.of_str("1\n2\n")
+        let (r2, o2) = se_direct("/se_direct", ".records | length", 0)
+        assert r2 == .Done(0) && o2 == std.bytes.of_str("2\n")
+        let (r3, o3) = se_direct("/se_direct", ".records[] | input", 0)
+        assert r3 == .Fallback && o3.len() == 0u64
+        let (r4, o4) = se_direct("/se_direct", ".records[] | .id", 100000u64)
+        assert r4 == .Fallback && o4.len() == 0u64
+    }
+}
