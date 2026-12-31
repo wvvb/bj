@@ -2157,3 +2157,35 @@ test "input resume_file continues JSON at line-aligned offset exactly" {
         let sres = InputState.new(it_json_config(), ["/resume_a.json"])
         sres.resume_file(prefix.len(), 3, 0, 2)
         assert sres.current_line() == Option.Some(2)
+        let res_vals = ""
+        let res_pos = ""
+        let rr = true
+        while rr {
+            match sres.next(mut h) {
+                .Value(v) => {
+                    res_vals.push(it_dump_value(mut h, v)?)
+                    res_vals.push("\n")
+                    res_pos.push(sres.current_position())
+                    res_pos.push("\n")
+                }
+                .Eof => rr = false,
+                .ParseError(m) => {
+                    res_vals.push("PE:")
+                    res_vals.push(m)
+                    res_vals.push("\n")
+                    rr = false
+                }
+                .IgnoredParseError(m) => {
+                    res_vals.push("IE:")
+                    res_vals.push(m)
+                    res_vals.push("\n")
+                }
+            }
+        }
+        sres.close()
+        assert res_vals == "{\"a\":3,\"b\":[1,2]}\n{\"a\":4}\n"
+        assert res_pos == full_suffix_pos
+
+        // Parse error line/column parity: prefix then malformed at line 5.
+        let bad = "1\n2\n3\n4\n{\n \"x\": }\n"
+        it_write_text("/resume_bad.json", bad)?
