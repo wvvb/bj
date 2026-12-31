@@ -4075,14 +4075,77 @@ priv fn eval_expr(
                     }
                 }
             }
-        if (c1.arg0_raw & 0x1000) == 0 {
-            return .None
         }
-        let lam = match c1.arg0 {
-            .Some(.Func(x)) => x,
-            _ => return .None,
+        .RegexReplace {
+            arg,
+            pat_slot,
+            rep_slot,
+            flags_slot,
+            flags_present,
+            global,
+            literal,
+        } => {
+            let aout = eval_expr(plan, mut s, mut heap, consts, arg, input)
+            match aout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(v) => {
+                    if bj.value.kind(v) != .String {
+                        return .Fallback
+                    }
+                    let pv = match consts.const_val(pat_slot) {
+                        .Some(x) => x,
+                        .None => return .Fallback,
+                    }
+                    let rv = match consts.const_val(rep_slot) {
+                        .Some(x) => x,
+                        .None => return .Fallback,
+                    }
+                    if bj.value.kind(pv) != .String || bj.value.kind(rv) != .String {
+                        return .Fallback
+                    }
+                    let pb = bj.value.string_bytes(consts.heap, pv) ?? b""
+                    let rb = bj.value.string_bytes(consts.heap, rv) ?? b""
+                    if literal {
+                        match bj.jq.regex.literal_replace(mut heap, v, pb, rb, global) {
+                            .Some(x) => .One(x),
+                            .None => .Fallback,
+                        }
+                    } else {
+                        let fb: [u8] = b""
+                        if flags_present {
+                            let fv = match consts.const_val(flags_slot) {
+                                .Some(x) => x,
+                                .None => return .Fallback,
+                            }
+                            let fk = bj.value.kind(fv)
+                            if fk == .String {
+                                fb = bj.value.string_bytes(consts.heap, fv) ?? b""
+                            } else if fk != .Null {
+                                return .Fallback
+                            }
+                        }
+                        match bj.jq.regex.replace_regex(
+                            mut heap,
+                            mut s.regex_cache,
+                            v,
+                            pb,
+                            fb,
+                            rb,
+                            global,
+                        ) {
+                            .Some(x) => .One(x),
+                            .None => .Fallback,
+                        }
+                    }
+                }
+            }
         }
-        let out = match parse_lambda_expr(p, lam, mut b) {
+        .IfElse { cond, then, alt } => {
+            let cout = eval_expr(plan, mut s, mut heap, consts, cond, input)
+            match cout {
+                .Fallback => .Fallback,
             .Some(x) => x,
             .None => return .None,
         }
