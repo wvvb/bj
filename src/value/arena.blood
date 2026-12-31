@@ -3796,3 +3796,32 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
             work.push(v)
         }
         ri += 1
+    }
+
+    while work.try_pop() is .Some(w) {
+        match w {
+            .Str(old_idx) => {
+                if old_idx < pin.str_meta || old_idx >= old_str_len {
+                    continue
+                }
+                let rel = old_idx - pin.str_meta
+                if maps.str_map[rel] != COMPACT_NONE {
+                    continue
+                }
+                let m = match h.str_meta.get_view(old_idx) {
+                    .Some(s) => StrMeta { off: s.off, len: s.len },
+                    .None => StrMeta { off: 0, len: 0 },
+                }
+                let src_off = if m.off <= h.str_bytes.len() { m.off } else { 0 }
+                let avail = h.str_bytes.len() - src_off
+                let copy_len = if m.len <= avail { m.len } else { avail }
+                let off = dst.str_bytes.len()
+                dst.str_bytes.push_bytes(h.str_bytes.view_of()[src_off..src_off + copy_len])
+                dst.str_meta.push(StrMeta { off, len: copy_len })
+                maps.str_map[rel] = dst.str_meta.len() - 1
+            }
+            .Dec(old_idx) => {
+                if old_idx < pin.dec_meta || old_idx >= old_dec_len {
+                    continue
+                }
+                let rel = old_idx - pin.dec_meta
