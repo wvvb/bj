@@ -44,3 +44,26 @@ never fails on a missing archive; linking is only needed for `cargo test` /
 
 It emits `cargo:rustc-link-search=native=<dir>` and
 `cargo:rustc-link-lib=static:+whole-archive=bj` (and on Linux
+`cargo:rustc-link-lib=m`). The `+whole-archive` modifier forces the static
+archive even when `libbj.dylib`/`libbj.so` is present in the same directory,
+so every Rust binary (including symbol-less unit-test binaries) stays static
+instead of acquiring an `@rpath` load dependency. It tracks `LIBBJ_LIB_DIR`
+and `<dir>/libbj.a` for rebuilds.
+
+```sh
+LIBBJ_LIB_DIR=/path/to/libdir cargo test
+```
+
+### Static vs. dynamic linking
+
+- **Static (default):** the Rust crates link `libbj.a` from the directory
+  above. For a C/C++ consumer of the generated `include/libbj.h`:
+
+  ```sh
+  cc app.c -Iinclude -Ltarget/libbj -lbj -lm -lpthread -o app
+  ```
+
+  Add platform-specific libraries if the archive requires them.
+- **Dynamic:** if a shared `libbj.so` / `libbj.dylib` is available in the
+  directory, C/C++ consumers can link against it instead:
+
