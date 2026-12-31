@@ -4890,14 +4890,72 @@ priv fn proj_analyze_value(
     let e = match plan.exprs.get_cloned(expr.to_u64()) {
         .Some(x) => x,
         .None => {
-    let bop = binop_to_ops(op)
-    let acc = initv
-    if defer_binop_err {
-        // Mirror map(f) followed by add: evaluate every element expression in
-        // order first (so a later map error beats an earlier binop error),
-        // then fold the mapped results left-to-right.
-        let vals = Vec.with_capacity<bj.value.Val>(len)
-        let i: u64 = 0
+            proj_fail(mut st, .UnsupportedExpr)
+            return .None
+        }
+    }
+    match e {
+        .Identity => match ctx {
+            .Node(n) => .Some(.Obj(n)),
+            .Full => .Some(.Val),
+        },
+        .Const { .. } => .Some(.Val),
+        .FieldStr { base, slot, opt } => {
+            if opt {
+                st.plan.optional_fields = true
+            }
+            let bs = match proj_analyze_value(plan, mut st, base, ctx, consts) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            match bs {
+                .Val => {
+                    // Indexing a complete derived value yields a complete value.
+                    .Some(.Val)
+                }
+                .Obj(n) => {
+                    let name = match proj_key_name(consts, slot) {
+                        .Some(x) => x,
+                        .None => {
+                            proj_fail(mut st, .BadKey)
+                            return .None
+                        }
+                    }
+                    let ki = match proj_add_edge(mut st, n, name, slot, opt) {
+                        .Some(x) => x,
+                        .None => return .None,
+                    }
+                    .Some(.Ref(n, ki))
+                }
+                .Ref(parent, ki) => match proj_ref_obj(mut st, parent, ki) {
+                    .Some(.Full) => .Some(.Val),
+                    .Some(.Node(child)) => {
+                        let name = match proj_key_name(consts, slot) {
+                            .Some(x) => x,
+                            .None => {
+                                proj_fail(mut st, .BadKey)
+                                return .None
+                            }
+                        }
+                        let kj = match proj_add_edge(mut st, child, name, slot, opt) {
+                            .Some(x) => x,
+                            .None => return .None,
+                        }
+                        .Some(.Ref(child, kj))
+                    }
+                    .None => .None,
+                },
+            }
+        }
+        .FieldIdx { .. } => {
+            proj_fail(mut st, .FieldIndexUnsupported)
+            .None
+        }
+        .Unary { op: _, arg } => {
+            st.plan.has_unary = true
+            if !proj_complete(plan, mut st, arg, ctx, consts) {
+                return .None
+            }
         while i < len {
             let elem = container_value(heap, container, ck, i)
             let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
