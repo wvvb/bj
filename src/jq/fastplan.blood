@@ -4566,73 +4566,20 @@ pub fn FastState.next(
             if s.done {
                 return .Done
             }
+            let out = eval_map_collect(plan, mut s, mut heap, consts, opt, has_select, pred, body)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
         }
-        .Unary { op, arg } => {
-            let aout = eval_expr(plan, mut s, mut heap, consts, arg, input)
-            match aout {
-                .Fallback => .Fallback,
-                .Err(x) => .Err(x),
-                .Zero => .Zero,
-                .One(v) => match op {
-                    .Not => .One(bj.value.bool_val(!bj.value.is_truthy(v))),
-                    .TypeName => .One(bj.value.string_from_str(mut heap, bj.value.type_name(v))),
-                    .ToString => .One(bj.jq.native_util.tostring_val(mut heap, v)),
-                    .Negate => match bj.jq.ops.negate(mut heap, v) {
-                        .Ok(x) => .One(x),
-                        .Err(msg) => error_from_str(mut heap, msg),
-                    },
-                    .Utf8ByteLength => match bj.value.kind(v) {
-                        .String => {
-                            let n = bj.value.string_len(heap, v) ?? 0
-                            .One(bj.value.num(n.to_f64()))
-                        }
-                        _ => {
-                            let msg = bj.jq.native_util.type_error(heap, v, "only strings have UTF-8 byte length")
-                            error_from_str(mut heap, msg)
-                        }
-                    },
-                    .Length => match bj.value.kind(v) {
-                        .Array => {
-                            let n = bj.value.array_len(heap, v) ?? 0
-                            .One(bj.value.num(n.to_f64()))
-                        }
-                        .Object => {
-                            let n = bj.value.object_len(heap, v) ?? 0
-                            .One(bj.value.num(n.to_f64()))
-                        }
-                        .String => {
-                            // Heap strings are valid UTF-8; use the SIMD
-                            // codepoint counter like the VM fast builtin.
-                            let bytes = bj.value.string_bytes(heap, v) ?? b""
-                            let n = bj.value.utf8.valid_utf8_codepoint_len(bytes)
-                            .One(bj.value.num(n.to_f64()))
-                        }
-                        .Number => match (try bj.value.num_abs(mut heap, v)) {
-                            .Ok(x) => .One(x),
-                            .Err(_) => {
-                                let msg = bj.jq.native_util.type_error(heap, v, "has no length")
-                                error_from_str(mut heap, msg)
-                            }
-                        },
-                        .Null => .One(bj.value.num(0.0)),
-                        .Boolean => {
-                            let msg = bj.jq.native_util.type_error(heap, v, "has no length")
-                            error_from_str(mut heap, msg)
-                        }
-                    }
-                }
+        .CountWhere { opt, pred } => {
+            if s.done {
+                return .Done
             }
+            let out = eval_count_where(plan, mut s, mut heap, consts, opt, pred)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
         }
-        .Binary { op, lhs, rhs } => {
-            // jq compiles binary operands right-first; preserve that error order.
-            let rout = eval_expr(plan, mut s, mut heap, consts, rhs, input)
-            match rout {
-                .Fallback => .Fallback,
-                .Err(x) => .Err(x),
-                .Zero => .Zero,
-                .One(rv) => {
-                    let lout = eval_expr(plan, mut s, mut heap, consts, lhs, input)
-                    match lout {
+        .ReduceEach { opt, init_slot, op, elem_expr, defer_binop_err } => {
+            if s.done {
                         .Fallback => .Fallback,
                         .Err(x) => .Err(x),
                         .Zero => .Zero,
