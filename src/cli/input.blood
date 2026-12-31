@@ -1400,21 +1400,27 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
             if state != CS_STR {
                 continue
             }
-            if i >= end {
-                break
-            }
+            break
         }
         if state == CS_LIT {
-            let b = data[i]
-            let want = canon_lit_expected(lit_kind, lit_pos)
-            if b != want {
+            let total = canon_lit_len(lit_kind)
+            let off = canon_lit_offset(lit_kind)
+            let rem = total - lit_pos
+            let avail = end - i
+            if avail >= rem {
+                if data[i..i + rem] != CANON_LITERAL_BYTES[off + lit_pos..off + lit_pos + rem] {
+                    return false
+                }
+                i += rem
+                lit_pos = total
+                state = CS_LIT_END
+                continue
+            }
+            if data[i..i + avail] != CANON_LITERAL_BYTES[off + lit_pos..off + lit_pos + avail] {
                 return false
             }
-            lit_pos += 1
-            i += 1
-            if lit_pos >= canon_lit_len(lit_kind) {
-                state = CS_LIT_END
-            }
+            i += avail
+            lit_pos += avail
             continue
         }
         if state == CS_LIT_END {
@@ -1422,8 +1428,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
             if !canon_is_delim(b) {
                 return false
             }
-            canon_after_value(mut cs)
-            state = cs.state
+            state = canon_after_state(cs)
             continue
         }
         if state == CS_NUM_ZERO {
@@ -1434,8 +1439,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                 continue
             }
             if canon_is_delim(b) {
-                canon_after_value(mut cs)
-                state = cs.state
+                state = canon_after_state(cs)
                 continue
             }
             return false
