@@ -2156,6 +2156,21 @@ priv fn chain_root_key(
     let node = match plan.nodes.get_cloned(0) {
         .Some(x) => x,
         .None => return .None,
+    }
+    if node.key_len != 1 {
+        return .None
+    }
+    let key_idx = node.key_first
+    let child = match plan.key_children.get_cloned(key_idx.to_u64()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let kname = match plan.key_names.get_view(key_idx.to_u64()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let kb: [u8] = kname
+    .Some((child, kb))
 }
 
 /// Tier 1A entry point: direct scalar emit for a `FieldChain` projection.
@@ -2180,18 +2195,27 @@ pub fn scan_field_chain(
     if start > end {
         return .Fallback
     }
-    let pos = skip_ws(data, start, end)
+    let pos = start
+    skip_ws_pos(data, mut pos)
     if pos >= end {
         return .NeedMore
     }
     if data[pos] != '{' {
         return .Fallback
     }
-    let cr = scan_chain_object(plan, 0, data, pos, end, 1)
+    let root = match chain_root_key(plan) {
+        .Some(x) => x,
+        .None => return .Fallback,
+    }
+    let child = root.0
+    let kb = root.1
+    let klen = kb.len()
+    let kfirst: u8 = if klen > 0 { kb[0] } else { 0u8 }
+    let cr = scan_chain_object_k(plan, data, pos, 1, child, kb, klen, kfirst)
     match cr {
-        .NeedMore => return .NeedMore,
-        .Fallback => return .Fallback,
-        .Ok { next, kind, start: vs, end: ve } => {
+        .NeedMore => .NeedMore,
+        .Fallback => .Fallback,
+        .Ok { next, kind, start: vs, end: ve, nl: _, last_nl: _ } => {
             let before = out.len()
             let falsy = false
             if kind == .Missing || kind == .Null {
