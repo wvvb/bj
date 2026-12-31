@@ -2253,7 +2253,69 @@ priv fn process_raw_batch(
     let acc_bytes = std.bytes.Bytes.with_capacity(4096)
     let have_acc = false
     let exec = ExecAcc.new()
-        column: adj_col,
+    let last_seg_fi: u64 = 0
+    let last_seg_line: u64 = 0
+    let seg_i: u64 = 0
+    while seg_i < segments.len() && !exec.stop_now {
+        let seg = segments[seg_i]
+        let seg_end = seg.batch_end
+        let cur_line = seg.nl_before
+        let i = seg.batch_off
+        while i < seg_end && !exec.stop_now {
+            let rem = seg_end - i
+            let lim = if rem < 4091u64 { rem } else { 4091u64 }
+            let nl = std.bytes.find_byte(pv, i, i + lim, '\n')
+            if nl < i + lim {
+                cur_line += 1u64
+                bj.value.Heap.reset_to(mut heap, mark)
+                if have_acc {
+                    raw_append_sanitized(mut acc_bytes, pv[i..nl])
+                    let v = bj.value.string_from_bytes(mut heap, acc_bytes.view_of())
+                    acc_bytes.clear()
+                    have_acc = false
+                    exec_doc(
+                        cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+                        names[seg.file_idx], cur_line,
+                        mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+                    )
+                } else {
+                    let v = bj.value.string_from_bytes(mut heap, pv[i..nl])
+                    exec_doc(
+                        cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+                        names[seg.file_idx], cur_line,
+                        mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+                    )
+                }
+                i = nl + 1u64
+            } else if rem < 4091u64 {
+                raw_append_sanitized(mut acc_bytes, pv[i..seg_end])
+                have_acc = true
+                i = seg_end
+            } else {
+                let base_end = i + 4091u64
+                let miss = pv_missing_at_end(pv, i, base_end)
+                let avail = seg_end - base_end
+                let pull = if miss < avail { miss } else { avail }
+                let chunk_end = base_end + pull
+                let last_byte = pv[chunk_end - 1u64]
+                if last_byte == '\n' {
+                    // Backtrack-pulled newline terminates the raw value but
+                    // does not increment current_line (fill_chunk saw_nl=false).
+                    bj.value.Heap.reset_to(mut heap, mark)
+                    if have_acc {
+                        raw_append_sanitized(mut acc_bytes, pv[i..chunk_end - 1u64])
+                        let v = bj.value.string_from_bytes(mut heap, acc_bytes.view_of())
+                        acc_bytes.clear()
+                        have_acc = false
+                        exec_doc(
+                            cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+                            names[seg.file_idx], cur_line,
+                            mut batch_out, mut batch_err, needs_pos, stop, mut exec,
+                        )
+                    } else {
+                        let v = bj.value.string_from_bytes(mut heap, pv[i..chunk_end - 1u64])
+                        exec_doc(
+                            cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
         offset: batch.start_abs + e.offset,
         at_eof: e.at_eof,
         has_position: e.has_position,
