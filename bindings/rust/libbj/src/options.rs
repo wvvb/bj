@@ -133,3 +133,26 @@ impl EvalOptions {
 
     /// Disables colored output (`-M`); wins over [`color`](Self::color).
     pub fn no_color(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_NO_COLOR;
+        self
+    }
+
+    /// Uses output-dependent exit codes (`-e`).
+    pub fn exit_status(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_EXIT_STATUS;
+        self
+    }
+
+    pub(crate) fn is_null_input(&self) -> bool {
+        self.flags & libbj_sys::BJ_EVAL_NULL_INPUT != 0
+    }
+
+    pub(crate) fn to_sys(self) -> BjEvalOptions {
+        BjEvalOptions {
+            struct_size: libbj_sys::BJ_EVAL_OPTIONS_SIZE,
+            flags: self.flags,
+            indent: self.indent,
+            reserved: 0,
+        }
+    }
+}
