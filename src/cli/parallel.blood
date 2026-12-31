@@ -692,3 +692,39 @@ priv fn process_batch(
                                             "Cannot dump a string containing NUL with --raw-output0 option",
                                         )
                                         let er = bj.cli.app.format_runtime_error(heap, pos, msgb)
+                                        batch_err.push_bytes(er.view_of())
+                                        doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                                        ev_running = false
+                                    }
+                                }
+                            }
+                            .Done => {
+                                ev_running = false
+                            }
+                            .Error(e) => {
+                                let lineval = lc.runtime_line(batch, p_abs)
+                                let pos = make_position(filename, lineval)
+                                let er = bj.cli.app.format_runtime_error(heap, pos, e.payload)
+                                batch_err.push_bytes(er.view_of())
+                                doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                                ev_running = false
+                            }
+                            .Halted => {
+                                match bj.jq.vm.VmState.exit_code(vmst) {
+                                    .None => doc_ret = bj.cli.app.JQ_OK,
+                                    .Some(code) => {
+                                        if bj.value.kind(code) == .Number {
+                                            doc_ret = bj.cli.app.halt_number_to_i32(heap, code)
+                                        } else {
+                                            doc_ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                                        }
+                                    }
+                                }
+                                match bj.jq.vm.VmState.error_message(vmst) {
+                                    .Some(msg) => {
+                                        let eb = std.bytes.Bytes.new()
+                                        bj.cli.output.append_halt_error(mut eb, heap, msg)
+                                        if eb.len() > 0 {
+                                            batch_err.push_bytes(eb.view_of())
+                                        }
+                                    }
