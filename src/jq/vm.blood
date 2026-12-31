@@ -268,6 +268,78 @@ priv fn fast_builtin_hot(id: bj.jq.builtins.NativeBuiltin) -> bool {
 
 priv fn build_fast_func(
     p: bj.jq.bytecode.Program,
+    fid: u64,
+    base: u64,
+    clen: u64,
+    mut fast: Vec<FastInsn>,
+) {
+    let f = match p.funcs.get_view(fid) { .Some(x) => x, .None => return }
+    let code = f.code.view_of()
+    let targets = Vec.filled<bool>(clen, false)
+    let starts = Vec.filled<bool>(clen, false)
+    let pc: u64 = 0
+    while pc < clen {
+        starts[pc] = true
+        let raw = src_word(code, pc)
+        let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+        if step == 0 || pc + step > clen { break }
+        if raw == OP_FORK || raw == OP_TRY_BEGIN || raw == OP_TRY_END
+            || raw == OP_DESTRUCTURE_ALT || raw == OP_EACH || raw == OP_EACH_OPT
+            || raw == OP_RANGE || raw == OP_PATH_BEGIN || raw == OP_PATH_END
+            || raw == OP_STOREVN {
+            targets[pc] = true
+        }
+        if raw == OP_JUMP || raw == OP_JUMP_F || raw == OP_FORK
+            || raw == OP_TRY_BEGIN || raw == OP_DESTRUCTURE_ALT {
+            let off = src_word(code, pc + 1).to_u64()
+            let target = pc + 2 + off
+            if target < clen { targets[target] = true }
+        }
+        if raw == OP_CALL_JQ || raw == OP_TAIL_CALL_JQ {
+            let next = pc + step
+            if next < clen { targets[next] = true }
+        }
+        pc += step
+    }
+
+    let pc: u64 = 0
+    while pc < clen {
+        let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+        if step == 0 || pc + step > clen { break }
+        let fused = fuse_fast_at(p, f, code, targets, starts, clen, pc, base, mut fast)
+        if fused > 0 {
+            pc += fused
+        } else {
+            pc += step
+        }
+    }
+}
+
+priv fn fuse_fast_at(
+    p: bj.jq.bytecode.Program,
+    f: bj.jq.bytecode.Bytecode,
+    code: [u16],
+    targets: Vec<bool>,
+    starts: Vec<bool>,
+    clen: u64,
+    pc: u64,
+    base: u64,
+    mut fast: Vec<FastInsn>,
+) -> u64 {
+    let raw = src_word(code, pc)
+    // PUSHK_UNDER constant field/dynamic fast forms.
+    if raw == OP_PUSHK_UNDER && pc + 3 <= clen {
+        let imm = src_word(code, pc + 1).to_u64()
+        let slot_opt = f.constants.get_cloned(imm)
+        let next2 = src_word(code, pc + 2)
+        // PUSHK_UNDER str + LOADV + INDEX[_OPT] (static field of a local).
+        if starts[pc + 2] && next2 == OP_LOADV && pc + 6 <= clen {
+            let idxop = src_word(code, pc + 5)
+            if starts[pc + 5]
+                && (idxop == OP_INDEX || idxop == OP_INDEX_OPT)
+                && span_no_target(targets, pc, 6) {
+                match slot_opt {
+                    .Some(slot) => {
 }
 
 priv fn build_program_cache(p: bj.jq.bytecode.Program) -> ProgramCache {
