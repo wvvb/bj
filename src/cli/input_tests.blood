@@ -1937,6 +1937,46 @@ test "input canonical validator generated valid and invalid corpus" {
                     b.push_bytes(b"\xe2\x82")
                 }
                 b.push_bytes(b"\"\n")
+            } else if kind == 6 {
+                // Blank line or trailing comma.
+                if (seed & 1u64) == 0 {
+                    b.push_bytes(b"[1,2]\n\n")
+                } else {
+                    b.push_bytes(b"{\"a\":1,}\n")
+                }
+            } else {
+                // Leading whitespace before an otherwise canonical value.
+                b.push_byte(' ')
+                seed = it_canon_gen_value(mut b, seed, 1)
+                b.push_byte('\n')
+            }
+            let c_false = validate_canonical_bytes(b.view_of(), false)
+            let c_true = validate_canonical_bytes(b.view_of(), true)
+            assert c_false.status == CANON_REJECT
+            assert !c_false.needs_final_newline
+            assert c_true.status == CANON_REJECT
+            assert !c_true.needs_final_newline
+            it_canon_chunk_matrix(b.view_of())
+            bad_count += 1
+            i += 1
+        }
+        assert bad_count == 160
+    }
+}
+
+test "input canonical validator reusable reset" {
+    provide { std.sys.MemFs } {
+        let v = CanonValidator.new()
+        let b1 = std.bytes.of_str("{\"a\":[1,2],\"b\":\"x\"}\n")
+        assert v.feed(b1.view_of()[0..5])
+        assert v.feed(b1.view_of()[5..])
+        let c1 = v.finish(false)
+        assert c1.status == CANON_OK
+        assert !c1.needs_final_newline
+
+        v.reset()
+        let bad = std.bytes.of_str("{\"a\":1,\"a\":2}\n")
+        assert !v.feed(bad.view_of())
     }
 }
 
