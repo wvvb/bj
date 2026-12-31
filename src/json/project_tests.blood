@@ -943,3 +943,43 @@ test "projection differential generated docs" {
         }
     }
 }
+
+
+priv fn pjt_check_materialize_scratch(
+    plan: bj.jq.fastplan.FastPlan,
+    consts: bj.jq.ops.ConstPool,
+    doc: [u8],
+    mut scratch: bj.json.Parser,
+    require_value: bool,
+) -> bool needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let proj = plan.projection(consts)
+    assert proj.is_eligible()
+    let hc = bj.value.Heap.new()
+    let parsed = pjt_parse_ok(mut hc, doc)
+    if parsed is .Some(cv) {
+        let canon = pjt_eval_all(plan, consts, cv, mut hc)
+        let hs = bj.value.Heap.new()
+        let mark = bj.value.Heap.mark(hs)
+        let out = materialize_with_parser(proj, doc, 0, mut hs, mut scratch)
+        match out {
+            .Value { consumed, value } => {
+                assert consumed <= doc.len()
+                let proj_out = pjt_eval_all(plan, consts, value, mut hs)
+                assert proj_out == canon
+                return true
+            }
+            .NeedMore => {
+                assert !require_value
+                return false
+            }
+            .Fallback => {
+                assert !require_value
+                let after = hs.byte_len()
+                bj.value.Heap.reset_to(mut hs, mark)
+                assert hs.byte_len() == 0
+                assert after >= 0
+                return false
+            }
+            .Emitted { .. } => {
+                assert false
+                return false
