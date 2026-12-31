@@ -1,0 +1,126 @@
+namespace bj.jq.vops
+
+test "getpath and setpath" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert vt_getpath("null", "[\"a\",\"b\"]") == "null"
+        assert vt_getpath("{\"a\":{\"b\":1}}", "[\"a\",\"b\"]") == "1"
+        assert vt_getpath("1", "\"x\"") == "ERR:Path must be specified as an array"
+        assert vt_getpath("1", "[]") == "1"
+        assert vt_setpath("null", "[\"a\",\"b\"]", "1") == "{\"a\":{\"b\":1}}"
+        assert vt_setpath("{}", "[\"a\",\"b\"]", "1") == "{\"a\":{\"b\":1}}"
+        assert vt_setpath("[1]", "[-1]", "9") == "[9]"
+        assert vt_setpath("[1]", "[-2]", "9") == "ERR:Out of bounds negative array index"
+        assert vt_setpath("[1,2,3]", "[{\"start\":1,\"end\":2}]", "[9,8]") == "[1,9,8,3]"
+        assert vt_setpath("[1,2,3]", "[1]", "9") == "[1,9,3]"
+        assert vt_setpath("1", "[\"a\"]", "2") == "ERR:Cannot index number with string (\"a\")"
+        assert vt_setpath("null", "[{\"start\":0,\"end\":0}]", "[1,2]") == "[1,2]"
+    }
+}
+
+test "getpath and setpath depth limits" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let vals = Vec.with_capacity<bj.value.Val>(10001)
+        let i: u64 = 0
+        while i < 10001 {
+            vals.push(bj.value.num(0.0))
+            i += 1
+        }
+        let deep = bj.value.array_from_slice(mut h, vals.view_of())
+        assert vt_result(jv_getpath(mut h, bj.value.Val.Null, deep), h) == "ERR:Path too deep"
+        let one = bj.value.array_from_slice(mut h, [deep])
+        assert vt_result(jv_setpath(mut h, bj.value.Val.Null, deep, bj.value.num(1.0)), h) == "ERR:Path too deep"
+        assert vt_result(jv_delpaths(mut h, bj.value.Val.Null, one), h) == "ERR:Path too deep"
+    }
+}
+
+test "jv_setpath error ordering on invalid multi-segment paths" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert vt_setpath("[5]", "[[1],\"x\"]", "9") == "ERR:Cannot update field at array index of array"
+        assert vt_setpath("[5]", "[[1],0]", "9") == "ERR:Cannot update field at array index of array"
+        assert vt_setpath("[5]", "[{\"start\":0,\"end\":1},\"x\"]", "9") == "ERR:Cannot index array with string (\"x\")"
+        assert vt_setpath("[5]", "[\"x\",{\"start\":0,\"end\":1}]", "9") == "ERR:Cannot index array with string (\"x\")"
+        assert vt_setpath("\"abc\"", "[{\"start\":0,\"end\":1}]", "[9]") == "ERR:Cannot update string slices"
+        assert vt_setpath("\"abc\"", "[{\"start\":0,\"end\":1},0]", "9") == "ERR:Cannot index string with number (0)"
+        assert vt_setpath("[1]", "[nan]", "9") == "ERR:Cannot set array element at NaN index"
+        assert vt_setpath("[1]", "[-2]", "9") == "ERR:Out of bounds negative array index"
+        assert vt_setpath("{}", "[0,\"x\"]", "9") == "ERR:Cannot index object with number (0)"
+        assert vt_setpath("{\"a\":1}", "[\"a\",\"b\"]", "9") == "ERR:Cannot index number with string (\"b\")"
+        assert vt_setpath("{\"a\":1}", "[\"a\",0]", "9") == "ERR:Cannot index number with number (0)"
+    }
+}
+
+test "jv_setpath preserves old snapshots and order for wide objects and arrays" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let obj = vt_parse(mut h, vt_obj_json_n(24))
+        let old_obj_dump = vt_dump(h, obj)
+        let p5 = vt_parse(mut h, "[\"k5\"]")
+        let updated = match jv_setpath(mut h, obj, p5, bj.value.num(99.0)) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert vt_dump(h, obj) == old_obj_dump
+        let exp_upd = "{"
+        let i: u64 = 0
+        while i < 24 {
+            if i > 0 {
+                exp_upd.push(",")
+            }
+            exp_upd.push("\"k")
+            std.text.push_u64(mut exp_upd, i)
+            exp_upd.push("\":")
+            if i == 5 {
+                exp_upd.push("99")
+            } else {
+                std.text.push_u64(mut exp_upd, i)
+            }
+            i += 1
+        }
+        exp_upd.push("}")
+        assert vt_dump(h, updated) == exp_upd
+
+        let pnew = vt_parse(mut h, "[\"knew\"]")
+        let inserted = match jv_setpath(mut h, obj, pnew, bj.value.num(7.0)) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert vt_dump(h, obj) == old_obj_dump
+        let exp_ins = "{"
+        i = 0
+        while i < 24 {
+            exp_ins.push("\"k")
+            std.text.push_u64(mut exp_ins, i)
+            exp_ins.push("\":")
+            std.text.push_u64(mut exp_ins, i)
+            exp_ins.push(",")
+            i += 1
+        }
+        exp_ins.push("\"knew\":7}")
+        assert vt_dump(h, inserted) == exp_ins
+
+        let arr = vt_parse(mut h, vt_arr_json_n(24))
+        let old_arr_dump = vt_dump(h, arr)
+        let pidx = vt_parse(mut h, "[5]")
+        let updated_arr = match jv_setpath(mut h, arr, pidx, bj.value.num(99.0)) {
+            .Ok(v) => v,
+            .Err(_) => bj.value.Val.Null,
+        }
+        assert vt_dump(h, arr) == old_arr_dump
+        let exp_arr = "["
+        i = 0
+        while i < 24 {
+            if i > 0 {
+                exp_arr.push(",")
+            }
+            if i == 5 {
+                exp_arr.push("99")
+            } else {
+                std.text.push_u64(mut exp_arr, i)
+            }
+            i += 1
+        }
+        exp_arr.push("]")
+        assert vt_dump(h, updated_arr) == exp_arr
+    }
+}
