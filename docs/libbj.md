@@ -152,3 +152,34 @@ int32_t bj_program_compile(const uint8_t *filter_ptr, size_t filter_len,
   jq-formatted diagnostics (source carets and the final
   `jq: N compile error(s)` line) to the error buffer.
 - `BJ_ERR_INVALID_ARGUMENT` is returned for invalid configuration JSON, a
+  NUL byte in the filter (`jq: program file contains NUL bytes\n`), or a
+  config schema error. Invalid UTF-8 in filter text is replaced with U+FFFD
+  the way jq's loader does.
+- Error text is copied up to `err_buf_len` bytes; `*err_len` receives the
+  full required byte length even when truncated. Truncation does not change
+  the primary status (for example, compile errors still return
+  `BJ_ERR_COMPILE`). Retry compilation with a larger buffer when
+  `*err_len > err_buf_len`.
+- `filename` is the filter's locfile name; when absent or empty it defaults
+  to `<top-level>`. `config` may be empty or `NULL` (length 0) for defaults.
+
+### Compile config JSON
+
+`config` is a JSON object. Empty input or `{}` uses all defaults; malformed
+JSON, a non-object root, unknown keys, or wrong field types return
+`BJ_ERR_INVALID_ARGUMENT` (diagnostic `libbj: invalid compile config: ...`).
+Optional members:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `args` | object | `{}` | Named `$name` bindings: name → JSON value. JSON strings remain jq strings (not re-parsed as JSON). |
+| `positional` | array | `[]` | JSON values for `$ARGS.positional`. |
+| `library_paths` | array of strings | `default_search_list()` | Module search paths (`-L`), resolved with `realpath` like the CLI. Non-empty replaces defaults; omitted or empty uses `bj.jq.linker.default_search_list()` (`~/.jq` and jq's standard `$ORIGIN/...` library paths). |
+| `jq_origin` | string or `null` | `null` | jq origin attribute used for `$ORIGIN` expansion and origin builtins. |
+| `prog_origin` | string or `null` | realpath of `.` | Program origin attribute used for relative module search and origin builtins. Omitting the key uses the default; an explicit `null` leaves it unset. |
+
+CLI-compatible injection and environment:
+
+- `$ARGS` (`{named, positional}`) and `$JQ_BUILD_CONFIGURATION` are injected
+  like the jq CLI. A user-supplied named `ARGS` binding is overridden; a
+  user-supplied `JQ_BUILD_CONFIGURATION` binding is respected.
