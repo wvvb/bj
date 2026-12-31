@@ -384,3 +384,78 @@ test "parallel stripe planner chunked probing matches sequential" {
         assert m1.stripe_count == 0u64 && m4.stripe_count == 0u64
     }
 }
+
+test "parallel stripe planner avoids multiline single-doc containers" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = StripeConfig { stripe_bytes: 64, max_search: 16, min_bytes: 1 }
+        let arr = "[\n"
+        let i: u64 = 0
+        while i < 600 {
+            if i > 0 {
+                arr.push(",\n")
+            }
+            arr.push("{\"id\": ")
+            std.text.push_u64(mut arr, i)
+            arr.push("}")
+            i += 1
+        }
+        arr.push("\n]\n")
+        pt_write("/pl_pretty_arr.json", arr)?
+        let asize = std.bytes.of_str(arr).len()
+        let ap = plan_stripes("/pl_pretty_arr.json", asize, cfg, 4)
+        assert ap.status == STRIPE_PLAN_OK
+        assert ap.stripe_count == 0u64
+        assert ap.planned_fallback
+
+        let obj = "{\n"
+        let j: u64 = 0
+        while j < 700 {
+            if j > 0 {
+                obj.push(",\n")
+            }
+            obj.push(" \"k")
+            std.text.push_u64(mut obj, j)
+            obj.push("\" : ")
+            std.text.push_u64(mut obj, j)
+            j += 1
+        }
+        obj.push("\n}\n")
+        pt_write("/pl_pretty_obj.json", obj)?
+        let osize = std.bytes.of_str(obj).len()
+        let op = plan_stripes("/pl_pretty_obj.json", osize, cfg, 4)
+        assert op.status == STRIPE_PLAN_OK
+        assert op.stripe_count == 0u64
+        assert op.planned_fallback
+
+        // Line-delimited array NDJSON still plans multiple stripes.
+        let lines = "[1,2]\n{\"a\":1}\n"
+        let l = std.bytes.Bytes.with_capacity(lines.len() * 20u64)
+        let li: u64 = 0
+        while li < 20 {
+            l.push_str(lines)
+            li += 1
+        }
+        pt_write_bytes("/pl_array_ndjson.json", l.into_vec())?
+        let lsize = 20u64 * lines.len()
+        let lp = plan_stripes("/pl_array_ndjson.json", lsize, cfg, 4)
+        assert lp.status == STRIPE_PLAN_OK
+        assert !lp.planned_fallback
+        assert lp.stripe_count > 1u64
+
+        // Exact CLI parity on the pretty single-doc shapes.
+        let ra = pt_compare(["-c", ".", "/pl_pretty_arr.json"], 4)
+        assert ra.rc == 0
+        assert std.bytes.count_byte(ra.out.view_of(), '\n') == 1u64
+        let ro = pt_compare(["-c", ".", "/pl_pretty_obj.json"], 4)
+        assert ro.rc == 0
+    }
+}

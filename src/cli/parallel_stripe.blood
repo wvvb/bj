@@ -10,6 +10,112 @@ priv struct StripePlan {
     status: u8,
 }
 
+const STRIPE_GUARD_OK: u8 = 0
+const STRIPE_GUARD_MULTILINE: u8 = 1
+const STRIPE_GUARD_SCAN_MAX: u64 = 1048576
+
+/// First-document preflight for stripe planning: a container document that
+/// contains a newline before its closing bracket is not line-delimited
+/// NDJSON, so fixed newline offsets would split one JSON value across
+/// speculative workers. Other shapes stay eligible for the existing planner.
+priv fn stripe_line_doc_guard(fd: std.os.Fd, size: u64) -> u8 needs { std.sys.Fs } {
+    if size == 0u64 {
+        return STRIPE_GUARD_OK
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let pos: u64 = 0
+    let scanned: u64 = 0
+    let first_chunk = true
+    let started = false
+    let depth: u64 = 0
+    let in_string = false
+    let escaped = false
+    while pos < size && scanned < STRIPE_GUARD_SCAN_MAX {
+        let rem = size - pos
+        let want = if rem < 4096u64 { rem } else { 4096u64 }
+        buf.clear()
+        let n = match (try std.sys.Fs.read_at(fd, pos, want, mut buf)) {
+            .Ok(got) => got,
+            .Err(_) => return STRIPE_GUARD_OK,
+        }
+        if n == 0u64 {
+            pos = size
+        } else {
+            let view = buf.view_of()
+            let k: u64 = 0
+            let start_k: u64 = 0
+            if first_chunk {
+                let bom = (n >= 3u64 && view[0] == 0xEFu8 && view[1] == 0xBBu8
+                    && view[2] == 0xBFu8)
+                if bom {
+                    start_k = 3u64
+                }
+                first_chunk = false
+            }
+            let done = false
+            while k + start_k < n && !done {
+                let b = view[k + start_k]
+                k += 1u64
+                scanned += 1u64
+                if !started {
+                    if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                        continue
+                    }
+                    if b == '{' || b == '[' {
+                        started = true
+                        depth = 1u64
+                        continue
+                    }
+                    return STRIPE_GUARD_OK
+                }
+                if in_string {
+                    if escaped {
+                        escaped = false
+                    } else if b == '\\' {
+                        escaped = true
+                    } else if b == '"' {
+                        in_string = false
+                    }
+                    continue
+                }
+                if b == '"' {
+                    in_string = true
+                    escaped = false
+                    continue
+                }
+                if b == '{' || b == '[' {
+                    depth += 1u64
+                    continue
+                }
+                if b == '}' || b == ']' {
+                    if depth > 0u64 {
+                        depth -= 1u64
+                    }
+                    if depth == 0u64 {
+                        return STRIPE_GUARD_OK
+                    }
+                    continue
+                }
+                if b == '\n' || b == '\r' {
+                    return STRIPE_GUARD_MULTILINE
+                }
+            }
+            pos += n
+        }
+    }
+    STRIPE_GUARD_OK
+}
+
+priv fn stripe_guard_path(path: str, size: u64) -> u8 needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return STRIPE_GUARD_OK,
+    }
+    let g = stripe_line_doc_guard(fd, size)
+    std.sys.Fs.close_quiet(move fd)
+    g
+}
+
 /// Plans stripe boundaries from fixed positions `k * stripe_bytes`, using
 /// bounded positional reads only. Stops at the first boundary whose 64 KiB
 /// search window finds no newline before EOF; earlier stripes remain valid
@@ -24,6 +130,16 @@ priv fn plan_stripes(
 ) -> StripePlan needs { std.sys.Fs, std.tasks.Tasks } {
     let stripe_bytes = if cfg.stripe_bytes == 0u64 { 1u64 } else { cfg.stripe_bytes }
     let k_count = if size == 0u64 { 0u64 } else { (size - 1u64) / stripe_bytes }
+    if stripe_guard_path(path, size) == STRIPE_GUARD_MULTILINE {
+        let bounds = Vec.with_capacity<u64>(1)
+        bounds.push(0u64)
+        return StripePlan {
+            bounds: bounds,
+            stripe_count: 0,
+            planned_fallback: true,
+            status: STRIPE_PLAN_OK,
+        }
+    }
     if stripe_bytes > cfg.max_search && k_count >= 64u64 && workers > 1u64 {
         return plan_stripes_parallel(path, size, cfg, stripe_bytes, k_count, workers)
     }
