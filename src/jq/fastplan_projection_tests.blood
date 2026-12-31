@@ -157,3 +157,56 @@ test "projection analyzer array element shapes" {
         assert p_collect.is_eligible()
         assert p_collect.kind == .ArrayElemSparse
         assert p_collect.has_select || p_collect.has_binary || p_collect.total_keys >= 1
+        assert fptp_has_key(p_collect, 0, b"active")
+        assert fptp_has_key(p_collect, 0, b"id")
+
+        let p_count = fptp_proj("[.[] | select(.active)] | length")
+        assert p_count.is_eligible()
+        assert p_count.kind == .ArrayElemSparse
+        assert fptp_has_key(p_count, 0, b"active")
+
+        let p_red = fptp_proj("map(.score) | add")
+        assert p_red.is_eligible()
+        assert p_red.kind == .ArrayElemSparse
+        assert fptp_has_key(p_red, 0, b"score")
+
+        let p_red2 = fptp_proj("reduce .[] as $$x (0; . + $$x.score)")
+        assert p_red2.is_eligible()
+        assert p_red2.kind == .ArrayElemSparse
+        assert fptp_has_key(p_red2, 0, b"score")
+
+        let p_names = fptp_proj("map(.name | length)")
+        assert p_names.is_eligible()
+        assert p_names.kind == .ArrayElemSparse
+        assert fptp_has_key(p_names, 0, b"name")
+
+        let p_red3 = fptp_proj("map(.score) | add")
+        assert p_red3.is_eligible()
+        assert p_red3.kind == .ArrayElemSparse
+        assert fptp_has_key(p_red3, 0, b"score")
+    }
+}
+
+test "projection analyzer rejects leaks unsupported and limits" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
+        let p_id = fptp_proj(".")
+        assert !p_id.is_eligible()
+        assert p_id.kind == .None
+
+        let p_const = fptp_proj("42")
+        assert !p_const.is_eligible()
+
+        let p_len = fptp_proj("length")
+        assert !p_len.is_eligible()
+        assert p_len.reject == .IdentityLeak
+
+        let p_addroot = fptp_proj(". + 1")
+        assert !p_addroot.is_eligible()
+        assert p_addroot.reject == .IdentityLeak
+
+        let p_selroot = fptp_proj("select(.active)")
+        assert !p_selroot.is_eligible()
+        assert p_selroot.reject == .IdentityLeak
+
+        let p_arrroot = fptp_proj("[.]")
+        assert !p_arrroot.is_eligible()
