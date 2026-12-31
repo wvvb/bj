@@ -154,3 +154,24 @@ mv "$out" include/libbj.h
 cp include/libbj.h "$OUT/libbj.h"
 rm -f "$norm"
 
+# Verify the shared library exports every public ABI symbol.
+missing=0
+for sym in bj_abi_version bj_eval_options_init bj_program_compile bj_program_free \
+           bj_program_eval bj_session_new bj_session_feed bj_session_pull_out \
+           bj_session_pull_err bj_session_info bj_session_status \
+           bj_session_exit_code bj_session_done bj_session_free; do
+    if [ "$(uname -s)" = Darwin ]; then
+        if ! nm -gU "$LIB" 2>/dev/null | grep -q " _$sym\$"; then
+            echo "build-libbj: missing exported symbol $sym in $LIB" >&2
+            missing=1
+        fi
+    else
+        if ! nm -D --defined-only "$LIB" 2>/dev/null | grep -q " $sym\$"; then
+            echo "build-libbj: missing exported symbol $sym in $LIB" >&2
+            missing=1
+        fi
+    fi
+done
+if [ "$missing" -ne 0 ]; then
+    exit 1
+fi
