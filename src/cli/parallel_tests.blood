@@ -385,3 +385,36 @@ test "parallel long-line runtime line semantics" {
         bj.ffi.time.Time,
         std.sys.Stdio.Capture,
         std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // A line longer than the 4091-byte logical chunk changes
+        // InputState.current_line() across docs on the same physical line.
+        let data = std.bytes.Bytes.with_capacity(8000)
+        data.push_str("{\"a\":1}\n")
+        let i: u64 = 0
+        while i < 3000 {
+            if i > 0 {
+                data.push_byte(' ')
+            }
+            data.push_byte('1')
+            i += 1
+        }
+        data.push_byte('\n')
+        data.push_str("{\"a\":2}\n")
+        std.sys.Fs.write("/longline.json", std.bytes.Bytes.into_vec(move data))?
+        let r = pt_compare(["-c", ".a", "/longline.json"], 4)
+        assert r.rc == 0
+        assert r.err.len() > 100
+
+        // Long array docs across several batches: each batch starts mid-line
+        // chunk geometry and runtime positions must remain exact.
+        let arrdata = std.bytes.Bytes.with_capacity(400000)
+        let n: u64 = 0
+        while n < 40 {
+            let line = std.bytes.Bytes.with_capacity(5000)
+            line.push_byte('[')
+            let k: u64 = 0
+            while k < 2600 {
+                if k > 0 {
+                    line.push_byte(',')
