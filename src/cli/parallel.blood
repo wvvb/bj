@@ -1056,3 +1056,40 @@ priv fn run_core(
                             out.flush()
                         }
                         if out.failed {
+                            fatal = true
+                        }
+                        next_seq += 1
+                        match credit_sink.try_send(0) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                    }
+                    .None => draining = false,
+                }
+            }
+        }
+        if fallback {
+            stop.store(true, std.sync.Ordering.Relaxed)
+            std.sync.Channel.close(work_ch)
+            std.sync.Channel.close(result_ch)
+            std.sync.Sink.close(credit_sink)
+            outcome.fallback = true
+            outcome.exit_code = 0
+        } else {
+            if fatal {
+                stop.store(true, std.sync.Ordering.Release)
+                std.sync.Channel.close(work_ch)
+                std.sync.Channel.close(result_ch)
+                std.sync.Sink.close(credit_sink)
+            } else {
+                std.sync.Channel.close(work_ch)
+                std.sync.Channel.close(result_ch)
+                std.sync.Sink.close(credit_sink)
+            }
+            let final_ret = finalize_writer(mut out, ret)
+            outcome.exit_code = bj.cli.app.final_exit_code(final_ret, exit_status, last_result)
+        }
+        // Join every spawned task before the scope exits / sinks are released.
+        tasks.drain_with { move t => t.join_ok() }
+        0
+    }
