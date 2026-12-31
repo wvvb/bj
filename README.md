@@ -86,9 +86,14 @@ blood lint
 scripts/run-upstream-tests.sh   # 9 upstream jq 1.8.2 suites
 scripts/diff-cli.sh             # 199 CLI differential cases vs jq 1.8.2
 
-# benchmarks
+# benchmarks (default data ~72 MiB; never generates giant files)
 python3 bench/gen_data.py
 ./bench/run.sh --engine both
+
+# opt-in giant datasets via the Blood streaming generator (~70 GB free;
+# see bench/README.md)
+bench/gen_huge.sh all
+./bench/run.sh --manifest bench/workloads-huge.txt --engine both
 ```
 
 ## libbj

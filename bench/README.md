@@ -61,6 +61,43 @@ intentionally used for regex workloads: `gsub` on the padded long-name
 large array triggers pathological Oniguruma replacement behavior (~22 s) that
 would dominate the suite without measuring anything useful.
 
+### Giant datasets (opt-in)
+
+For multi-GB streaming tests, `bench/gen_huge.blood` is an opt-in Blood-native
+streaming generator, faster and lower-memory than Python for huge files. Run it
+through the lazy release wrapper `bench/gen_huge.sh` (it builds the generator
+on demand). It is deterministic, writes an exact decimal GB payload, and
+streams to a temp file and atomically renames it into place. Existing
+nonempty files are skipped unless `--force` is passed.
+
+```sh
+bench/gen_huge.sh ndjson 20          # bench/data/huge_20gb.ndjson (20 GB)
+bench/gen_huge.sh ndjson 25          # bench/data/huge_25gb.ndjson (25 GB)
+bench/gen_huge.sh deep 25            # bench/data/deep_nested_25gb.json (25 GB, depth 9000)
+bench/gen_huge.sh array 10           # bench/data/array_10gb.json (10 GB)
+bench/gen_huge.sh deep 25 bench/data/deep_nested_25gb_d4000.json --depth 4000
+bench/gen_huge.sh all                # server bundle: 20 GB NDJSON, 25 GB NDJSON, 25 GB deep
+```
+
+The `ndjson`, `array`, and `deep` commands accept an explicit optional output
+path. `deep` accepts `--depth N` (default 9000, under jq's depth limit). The
+deep document alternates arrays and objects strictly through jq 1.8.2's parser
+stack budget (depth 6533), then uses arrays for deeper levels up to the
+configured depth so both `./jq` and `.ref/jq-1.8.2` parse it. `all` accepts
+`--force` and writes the three server-bundle files above; the full bundle needs
+roughly 70 GB of free disk space.
+
+The optional `bench/workloads-huge.txt` manifest targets those files under
+`bench/data/`:
+
+```sh
+bench/run.sh --manifest bench/workloads-huge.txt --engine ref
+```
+
+It is never the default manifest; normal runs, tests, and CI never generate or
+benchmark giant data. Default `bench/gen_data.py` datasets and behavior are
+unchanged.
+
 ## Workloads
 
 `bench/workloads.txt` is a tab-separated manifest:
