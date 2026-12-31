@@ -170,3 +170,37 @@ test "gc vm state roots all fields with identity and pinned prefix" {
         assert gcv_str(h, d0) == "shared-live"
         assert gcv_str(h, d2) == "shared-live"
         assert !bj.value.identical(h, d0, d2)
+        assert gcv_dump(h, d1) == "[1,\"shared-live\",\"shared-live\",2]"
+        assert bj.value.identical(h, st.value_at_path, d1)
+        // data hole and dead frame var / consumed side effect cleared.
+        assert bj.value.identical(h, st.data_stack[3].val, bj.value.Val.Null)
+        assert bj.value.identical(h, st.frame_vars[3], bj.value.Val.Null)
+        assert bj.value.identical(h, st.side_effects[0].value, bj.value.Val.Null)
+
+        // Frame vars (current/env/closure env) rooted and rewritten.
+        assert bj.value.identical(h, st.frame_vars[0], d0)
+        let slice_a = bj.value.array_slice(mut h, d1, 1, 3)?
+        assert bj.value.identical(h, st.frame_vars[1], slice_a)
+        assert gcv_dump(h, st.frame_vars[1]) == "[\"shared-live\",\"shared-live\"]"
+        let dec_v = st.frame_vars[2]
+        assert gcv_dump(h, dec_v) == "1.5E+100"
+        assert bj.value.identical(h, st.exit_code, dec_v)
+        assert bj.value.identical(h, st.side_effects[2].value, dec_v)
+        assert bj.value.identical(h, st.const_cache[3].val, dec_v)
+
+        let fork_v = st.forks[0].value_at_path
+        assert bj.value.identical(h, st.path[0], fork_v)
+        assert bj.value.identical(h, st.err_value, fork_v)
+        assert bj.value.identical(h, st.side_effects[1].value, fork_v)
+        assert gcv_dump(h, fork_v) == "{\"k\":[\"shared-live\",\"shared-live\"]}"
+        assert bj.value.identical(h, st.path[1], d1)
+        assert bj.value.identical(h, st.error_message, d2)
+        assert bj.value.identical(h, st.fast_input, d2)
+
+        // Const cache: unpinned ephemeral values remapped, ready flags kept.
+        assert st.const_cache[1].ready == false
+        let grow_v = st.const_cache[2].val
+        assert gcv_dump(h, grow_v) == "[1,2,3]"
+
+        // Pinned value handles stayed below the pin mark.
+        assert bj.value.Heap.pin_mark(h) == pin
