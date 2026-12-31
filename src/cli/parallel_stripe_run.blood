@@ -1,0 +1,435 @@
+namespace bj.cli.parallel
+
+struct StripeWriterState {
+    out: bj.cli.app.OutputBuffer,
+    ret: i32,
+    last_result: i32,
+    total_nl: u64,
+}
+
+priv fn stripe_emit_general(
+    mut ws: StripeWriterState,
+    move r: WorkResult,
+    credit_sink: std.sync.Sink<BufferToken>,
+) -> bool needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    let WorkResult {
+        kind,
+        seq,
+        set_ret,
+        ret,
+        set_last,
+        last_result,
+        fatal,
+        clean_end,
+        nl_count,
+        replay_eof,
+        replay_err,
+        flush_out,
+        token,
+    } = move r
+    let _ = kind
+    let _ = seq
+    let _ = fatal
+    let _ = clean_end
+    let _ = replay_eof
+    let _ = replay_err
+    let _ = flush_out
+    if token.out.len() >= WRITE_BUF_BYTES {
+        ws.out.write_direct(token.out.view_of())
+    } else if token.out.len() > 0 {
+        ws.out.push_bytes(token.out.view_of())
+        ws.out.maybe_flush(false)
+    }
+    if ws.out.failed {
+        return false
+    }
+    if set_ret {
+        ws.ret = ret
+    }
+    if set_last {
+        ws.last_result = last_result
+    }
+    ws.total_nl += nl_count
+    match credit_sink.try_send(token) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    true
+}
+
+@derive(Copy)
+priv enum StripeCoreEnd {
+    Done(u8)
+    FallbackStart
+    Resume {
+        offset: u64,
+        parser_line: u64,
+        parser_col: u64,
+        current_line: u64,
+        ret: i32,
+        last_result: i32,
+    }
+}
+
+priv enum StripeGeneralOutcome {
+    Done(u8)
+    FallbackStart(bj.jq.vm.CompiledProgram)
+    Resume {
+        cp: bj.jq.vm.CompiledProgram,
+        offset: u64,
+        parser_line: u64,
+        parser_col: u64,
+        current_line: u64,
+        ret: i32,
+        last_result: i32,
+    }
+}
+
+priv fn run_general_stripe_core(
+    cp_sh: std.sync.Shared<bj.jq.vm.CompiledProgram>,
+    io_sh: std.sync.Shared<bj.jq.native.IoState>,
+    proj_sh: std.sync.Shared<bj.json.project.ProjectionPlan>,
+    path: str,
+    size: u64,
+    stripe_count: u64,
+    planned_fallback: bool,
+    bounds: Vec<u64>,
+    workers: u64,
+    cfg: bj.cli.output.OutputConfig,
+    options: ParallelOptions,
+    stripe_cfg: StripeConfig,
+    result_ch: std.sync.Channel<WorkResult>,
+    credit_ch: std.sync.Channel<BufferToken>,
+    job_ch: std.sync.Channel<GeneralStripeJob>,
+    credit_rx: std.sync.Receiver<BufferToken>,
+    job_rx: std.sync.Receiver<GeneralStripeJob>,
+) -> StripeCoreEnd needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let active = if workers < stripe_count { workers } else { stripe_count }
+    let window = active * 2u64 + 4u64
+    let stop = std.sync.Atomic.new(false)
+    let next_idx = std.sync.Atomic.new(0u64)
+    let result_sink = result_ch.sink()
+    let credit_sink = credit_ch.sink()
+    let job_sink = job_ch.sink()
+    let bounds_sh = std.sync.Shared.new(clone_u64s(bounds.view_of()))
+    let ci: u64 = 0
+    while ci < window {
+        let tok = make_stripe_token(stripe_cfg)
+        match credit_sink.try_send(tok) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        ci += 1
+    }
+    let end = StripeCoreEnd.FallbackStart
+    let decoupled = std.tasks.Tasks.width() > 1u64
+    let scope_res: u8 = scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if decoupled {
+            let rt = fork {
+                general_stripe_reader(
+                    path.clone(),
+                    move credit_rx.share(),
+                    move job_sink.share(),
+                    bounds_sh.share(),
+                    stop,
+                    stripe_cfg,
+                    stripe_count,
+                )
+            }
+            tasks.push_linear(rt)
+            let wi: u64 = 0
+            while wi < active {
+                let wt = fork {
+                    general_stripe_compute_worker(
+                        path.clone(),
+                        move job_rx.share(),
+                        move result_sink.share(),
+                        cp_sh.share(),
+                        cfg,
+                        io_sh.share(),
+                        proj_sh.share(),
+                        stop,
+                        size,
+                    )
+                }
+                tasks.push_linear(wt)
+                wi += 1
+            }
+        } else {
+            let wi: u64 = 0
+            while wi < active {
+                let wt = fork {
+                    general_stripe_worker(
+                        path.clone(),
+                        cp_sh.share(),
+                        move credit_rx.share(),
+                        move result_sink.share(),
+                        cfg,
+                        io_sh.share(),
+                        proj_sh.share(),
+                        bounds_sh.share(),
+                        next_idx,
+                        stop,
+                        stripe_cfg,
+                        size,
+                        stripe_count,
+                    )
+                }
+                tasks.push_linear(wt)
+                wi += 1
+            }
+        }
+        let ws = StripeWriterState {
+            out: bj.cli.app.OutputBuffer.new(),
+            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+            last_result: -1,
+            total_nl: 0u64,
+        }
+        let slots = Vec.with_capacity<Option<WorkResult>>(window)
+        let zi: u64 = 0
+        while zi < window {
+            slots.push(.None)
+            zi += 1
+        }
+        let next_seq: u64 = 0
+        let unclean = false
+        let unclean_seq: u64 = 0
+        let write_failed = false
+        let writer_running = true
+        while writer_running && next_seq < stripe_count {
+            match (try result_ch.recv()) {
+                .Err(_) => {
+                    writer_running = false
+                }
+                .Ok(msg) => {
+                    if msg.seq == next_seq {
+                        if !msg.clean_end {
+                            unclean = true
+                            unclean_seq = next_seq
+                            writer_running = false
+                        } else {
+                            // Advance before recycling the token so workers
+                            // cannot outrun the result window boundary.
+                            next_seq += 1u64
+                            if !stripe_emit_general(mut ws, move msg, credit_sink) {
+                                write_failed = true
+                                writer_running = false
+                            } else {
+                                let draining = true
+                                while draining && next_seq < stripe_count {
+                                    let idx = next_seq % window
+                                    match ring_take(mut slots, idx) {
+                                        .Some(r) => {
+                                            if !r.clean_end {
+                                                unclean = true
+                                                unclean_seq = next_seq
+                                                draining = false
+                                                writer_running = false
+                                            } else {
+                                                next_seq += 1u64
+                                                if !stripe_emit_general(
+                                                    mut ws, move r, credit_sink
+                                                ) {
+                                                    write_failed = true
+                                                    draining = false
+                                                    writer_running = false
+                                                }
+                                            }
+                                        }
+                                        .None => {
+                                            draining = false
+                                        }
+                                    }
+                                }
+                                if next_seq >= stripe_count {
+                                    writer_running = false
+                                }
+                            }
+                        }
+                    } else if msg.seq > next_seq && msg.seq < next_seq + window {
+                        let idx = msg.seq % window
+                        ring_store(mut slots, idx, move msg)
+                    } else {
+                        // Stale/out-of-window message; drop.
+                    }
+                }
+            }
+        }
+        if next_seq < stripe_count && !unclean && !write_failed {
+            unclean = true
+            unclean_seq = next_seq
+        }
+        if unclean || write_failed {
+            stop.store(true, std.sync.Ordering.Release)
+        }
+        std.sync.Channel.close(result_ch)
+        std.sync.Channel.close(credit_ch)
+        std.sync.Channel.close(job_ch)
+        std.sync.Sink.close(credit_sink)
+        std.sync.Sink.close(job_sink)
+        tasks.drain_with { move t => t.join_ok() }
+        if write_failed || ws.out.failed {
+            let _ = finalize_writer(mut ws.out, bj.cli.app.JQ_ERROR_SYSTEM)
+            end = StripeCoreEnd.Done(2)
+        } else if unclean {
+            ws.out.flush()
+            if ws.out.failed {
+                let _ = finalize_writer(mut ws.out, bj.cli.app.JQ_ERROR_SYSTEM)
+                end = StripeCoreEnd.Done(2)
+            } else if unclean_seq == 0u64 {
+                end = StripeCoreEnd.FallbackStart
+            } else {
+                end = StripeCoreEnd.Resume {
+                    offset: bounds[unclean_seq],
+                    parser_line: ws.total_nl + 1u64,
+                    parser_col: 0u64,
+                    current_line: ws.total_nl,
+                    ret: ws.ret,
+                    last_result: ws.last_result,
+                }
+            }
+        } else if planned_fallback {
+            ws.out.flush()
+            if ws.out.failed {
+                let _ = finalize_writer(mut ws.out, bj.cli.app.JQ_ERROR_SYSTEM)
+                end = StripeCoreEnd.Done(2)
+            } else {
+                end = StripeCoreEnd.Resume {
+                    offset: bounds[stripe_count],
+                    parser_line: ws.total_nl + 1u64,
+                    parser_col: 0u64,
+                    current_line: ws.total_nl,
+                    ret: ws.ret,
+                    last_result: ws.last_result,
+                }
+            }
+        } else {
+            let final_ret = finalize_writer(mut ws.out, ws.ret)
+            let rc = bj.cli.app.final_exit_code(
+                final_ret, options.exit_status, ws.last_result
+            )
+            end = StripeCoreEnd.Done(rc)
+        }
+        0
+    }
+    let _ = scope_res
+    std.sync.Sink.release(move result_sink)
+    std.sync.Sink.release(move credit_sink)
+    std.sync.Sink.release(move job_sink)
+    std.sync.Shared.release(move bounds_sh)
+    end
+}
+
+priv fn run_general_stripe(
+    move cp: bj.jq.vm.CompiledProgram,
+    path: str,
+    size: u64,
+    plan: StripePlan,
+    workers: u64,
+    cfg: bj.cli.output.OutputConfig,
+    options: ParallelOptions,
+    io_template: bj.jq.native.IoState,
+    projection: bj.json.project.ProjectionPlan,
+    stripe_cfg: StripeConfig,
+) -> StripeGeneralOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let stripe_count = plan.stripe_count
+    let planned_fallback = plan.planned_fallback
+    let bounds = plan.bounds
+    let active = if workers < stripe_count { workers } else { stripe_count }
+    let window = active * 2u64 + 4u64
+    let result_ch = std.sync.Channel.new<WorkResult>(window)
+    let credit_ch = std.sync.Channel.new<BufferToken>(window)
+    let job_ch = std.sync.Channel.new<GeneralStripeJob>(window)
+    let cp_sh = std.sync.Shared.new(move cp)
+    let io_sh = std.sync.Shared.new(clone_io(io_template))
+    let proj_sh = std.sync.Shared.new(clone_projection_plan(projection))
+    let end = credit_ch.with_receiver { credit_rx =>
+        job_ch.with_receiver { job_rx =>
+            run_general_stripe_core(
+                cp_sh,
+                io_sh,
+                proj_sh,
+                path,
+                size,
+                stripe_count,
+                planned_fallback,
+                bounds,
+                workers,
+                cfg,
+                options,
+                stripe_cfg,
+                result_ch,
+                credit_ch,
+                job_ch,
+                credit_rx,
+                job_rx,
+            )
+        }
+    }
+    std.sync.Channel.release(move result_ch)
+    std.sync.Channel.release(move credit_ch)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Shared.release(move io_sh)
+    std.sync.Shared.release(move proj_sh)
+    match end {
+        .Done(rc) => {
+            std.sync.Shared.release(move cp_sh)
+            StripeGeneralOutcome.Done(rc)
+        }
+        .FallbackStart => {
+            match std.sync.Shared.try_unwrap(move cp_sh) {
+                .Ok(cp_back) => StripeGeneralOutcome.FallbackStart(cp_back),
+                .Err(sh_left) => {
+                    std.sync.Shared.release(move sh_left)
+                    write_stderr_text("jq: error: parallel fallback failed\n")
+                    StripeGeneralOutcome.Done(2)
+                }
+            }
+        }
+        .Resume {
+            offset,
+            parser_line,
+            parser_col,
+            current_line,
+            ret,
+            last_result,
+        } => {
+            match std.sync.Shared.try_unwrap(move cp_sh) {
+                .Ok(cp_back) => StripeGeneralOutcome.Resume {
+                    cp: cp_back,
+                    offset: offset,
+                    parser_line: parser_line,
+                    parser_col: parser_col,
+                    current_line: current_line,
+                    ret: ret,
+                    last_result: last_result,
+                },
+                .Err(sh_left) => {
+                    std.sync.Shared.release(move sh_left)
+                    write_stderr_text("jq: error: parallel fallback failed\n")
+                    StripeGeneralOutcome.Done(2)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical identity prevalidation
+// ---------------------------------------------------------------------------
+
