@@ -1132,19 +1132,28 @@ pub fn run(args: [str]) -> u8 needs {
                         stdin_mode = bj.cli.parallel.STDIN_POLL
                     }
                 }
+                .None => {
+                    stdin_mode = bj.cli.parallel.STDIN_DIRECT
+                }
+            }
+        }
+    }
     let parallel_workers: u64 = 0
-    if skip_values == 0 && opts.parallel != 0 && !opts.null_input && !opts.raw_input
-        && !opts.slurp && !opts.seq && !opts.stream && !opts.stream_errors
-        && !opts.debug_trace && !opts.unbuffered && opts.files.len() == 1
-        && opts.files[0] != "-" {
+    if parallel_ok {
         let w = bj.cli.parallel.effective_workers(opts.parallel)
-        if w > 1 && bj.cli.parallel.file_preflight(opts.files[0])
-            && bj.jq.vm.CompiledProgram.worker_eligible(cp) {
+        if w > 1 && bj.jq.vm.CompiledProgram.worker_eligible_with_context(cp) {
             parallel_workers = w
         }
     }
+    let replay_bytes = std.bytes.Bytes.new()
+    let replay_eof = false
+    let replay_err: Option<str> = .None
+    let have_replay = false
     let cp_seq = if parallel_workers > 1 {
-        match bj.cli.parallel.run(
+        let preflight_res = bj.cli.parallel.preflight_inputs(opts.files.view_of(), stdin_size_hint)
+        match preflight_res {
+            .Some(table) => {
+                let io_tpl = bj.cli.parallel.clone_io(io)
             move cp,
             opts.files[0],
             parallel_workers,
