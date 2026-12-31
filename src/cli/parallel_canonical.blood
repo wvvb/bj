@@ -1,0 +1,298 @@
+namespace bj.cli.parallel
+
+priv struct CanonSegment {
+    path: str,
+    start: u64,
+    end: u64,
+    last: bool,
+}
+
+/// Finds the first newline at/after `from` (returning the byte just after it)
+/// within a bounded 1 MiB search window; 0 means "don't split" or read error.
+priv fn canon_find_boundary(
+    fd: std.os.Fd,
+    size: u64,
+    from: u64,
+    mut buf: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs } {
+    let pos = from
+    let searched: u64 = 0
+    while pos < size && searched < 1048576 {
+        let rem = size - pos
+        let want = if rem < 4096 { rem } else { 4096 }
+        buf.clear()
+        match (try std.sys.Fs.read_at(fd, pos, want, mut buf)) {
+            .Ok(n) => {
+                if n == 0 {
+                    return 0
+                }
+                let hit = std.bytes.find_byte(buf.view_of(), 0, buf.len(), '\n')
+                if hit < buf.len() {
+                    return pos + hit + 1
+                }
+                pos += n
+                searched += n
+            }
+            .Err(_) => return 0,
+        }
+    }
+    if pos >= size {
+        size + 1
+    } else {
+        0
+    }
+}
+
+/// Parallel version of `bj.cli.input.validate_canonical_file`: splits at
+/// newline boundaries into up to `workers` independent canonical value ranges
+/// and validates them concurrently. Falls back to the single-thread validator
+/// when the file is small, single-line, or a boundary cannot be found.
+pub fn validate_canonical_parallel(
+    path: str,
+    workers: u64,
+) -> bj.cli.input.CanonicalCheck needs { std.sys.Fs, std.tasks.Tasks } {
+    if workers <= 1 {
+        return bj.cli.input.validate_canonical_file(path)
+    }
+    let size = match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.len,
+        .Err(_) => {
+            return bj.cli.input.CanonicalCheck {
+                status: bj.cli.input.CANON_IO,
+                needs_final_newline: false,
+            }
+        }
+    }
+    if size < 2097152 {
+        return bj.cli.input.validate_canonical_file(path)
+    }
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            return bj.cli.input.CanonicalCheck {
+                status: bj.cli.input.CANON_IO,
+                needs_final_newline: false,
+            }
+        }
+    }
+    let starts = Vec.with_capacity<u64>(workers + 1)
+    starts.push(0)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let failed = false
+    let prev: u64 = 0
+    let k: u64 = 1
+    while k < workers && !failed {
+        let target = (size / workers) * k
+        if target <= prev || target >= size {
+            failed = true
+        } else {
+            let b = canon_find_boundary(fd, size, target, mut buf)
+            if b == 0 || b <= prev || b >= size {
+                failed = true
+            } else {
+                starts.push(b)
+                prev = b
+            }
+        }
+        k += 1
+    }
+    match (try std.sys.Fs.close(move fd)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    if failed {
+        return bj.cli.input.validate_canonical_file(path)
+    }
+    starts.push(size)
+    let nseg = starts.len() - 1
+    let segs = Vec.with_capacity<CanonSegment>(nseg)
+    let i: u64 = 0
+    while i < nseg {
+        let s = starts.get_cloned(i) ?? 0
+        let e = starts.get_cloned(i + 1) ?? 0
+        segs.push(CanonSegment { path: path.clone(), start: s, end: e, last: i + 1 == nseg })
+        i += 1
+    }
+    let codes = std.tasks.par_map(segs.view_of(), { seg: CanonSegment =>
+        let chk = bj.cli.input.validate_canonical_range(seg.path, seg.start, seg.end, seg.last)
+        let code: u64 = if chk.status == bj.cli.input.CANON_OK {
+            1
+        } else if chk.status == bj.cli.input.CANON_IO {
+            2
+        } else {
+            0
+        }
+        let extra: u64 = if seg.last && chk.needs_final_newline { 0x10 } else { 0 }
+        code | extra
+    })
+    let any_io = false
+    let any_reject = false
+    let needs_nl = false
+    let ri: u64 = 0
+    while ri < codes.len() {
+        let c = codes.get_cloned(ri) ?? 0
+        let base = c & 3
+        if base == 2 {
+            any_io = true
+        } else if base != 1 {
+            any_reject = true
+        }
+        if (c & 0x10) != 0 {
+            needs_nl = true
+        }
+        ri += 1
+    }
+    if any_io {
+        return bj.cli.input.CanonicalCheck {
+            status: bj.cli.input.CANON_IO,
+            needs_final_newline: false,
+        }
+    }
+    if any_reject {
+        return bj.cli.input.CanonicalCheck {
+            status: bj.cli.input.CANON_REJECT,
+            needs_final_newline: false,
+        }
+    }
+    bj.cli.input.CanonicalCheck {
+        status: bj.cli.input.CANON_OK,
+        needs_final_newline: needs_nl,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming canonical identity (`--parallel -c .` on large files)
+// ---------------------------------------------------------------------------
+
+const CANON_BATCH_TARGET: u64 = 524288
+
+/// Result of the parallel canonical-identity fast path.
+@derive(Copy, Eq)
+pub enum CanonicalParallelRun {
+    Done(u8)
+    Fallback
+    FallbackAfter(u64)
+}
+
+priv struct CanonBatch {
+    seq: u64,
+    kind: u8,
+    last: bool,
+    payload: std.bytes.Bytes,
+}
+
+priv struct CanonResult {
+    seq: u64,
+    kind: u8,
+    status: u8,
+    needs_newline: bool,
+    docs: u64,
+    payload: std.bytes.Bytes,
+}
+
+priv fn make_canon_token(target: u64) -> std.bytes.Bytes {
+    std.bytes.Bytes.with_capacity(target)
+}
+
+priv fn canon_reader_main(
+    path: str,
+    move work_sink: std.sync.Sink<CanonBatch>,
+    move credit_rx: std.sync.Receiver<std.bytes.Bytes>,
+    stop: std.sync.Atomic<bool>,
+    reader_status: std.sync.Atomic<u8>,
+) needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            reader_status.store(2u8, std.sync.Ordering.Relaxed)
+            std.sync.Sink.close(work_sink)
+            std.sync.Sink.release(move work_sink)
+            std.sync.Receiver.release(move credit_rx)
+            return
+        }
+    }
+    let pending = std.bytes.Bytes.with_capacity(CANON_BATCH_TARGET)
+    let seq: u64 = 0
+    let eof = false
+    let aborted = false
+    while !eof && !aborted {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            aborted = true
+        } else if pending.len() >= CANON_BATCH_TARGET {
+            let view = pending.view_of()
+            match std.bytes.rfind_byte(view, '\n') {
+                .Some(idx) => {
+                    let cut = idx + 1
+                    let total = pending.len()
+                    match (try credit_rx.recv()) {
+                        .Ok(tok) => {
+                            if stop.load(std.sync.Ordering.Relaxed) {
+                                aborted = true
+                            } else {
+                                let next = tok
+                                next.clear()
+                                if cut < total {
+                                    next.push_bytes(pending.view_of()[cut..total])
+                                }
+                                pending.truncate(cut)
+                                let payload = pending
+                                pending = next
+                                let batch = CanonBatch {
+                                    seq: seq,
+                                    kind: 0,
+                                    last: false,
+                                    payload: payload,
+                                }
+                                match work_sink.send(batch) {
+                                    .Ok(_) => seq += 1,
+                                    .Err(_) => aborted = true,
+                                }
+                            }
+                        }
+                        .Err(_) => aborted = true,
+                    }
+                }
+                .None => aborted = true,
+            }
+        } else {
+            let before = pending.len()
+            let want = CANON_BATCH_TARGET - before
+            match (try std.sys.Fs.read_some_max(fd, mut pending, want)) {
+                .Ok(n) => {
+                    if n == 0 {
+                        eof = true
+                    }
+                }
+                .Err(_) => aborted = true,
+            }
+        }
+    }
+    if !aborted && eof && pending.len() > 0 {
+        match (try credit_rx.recv()) {
+            .Ok(_) => {
+                if stop.load(std.sync.Ordering.Relaxed) {
+                    aborted = true
+                } else {
+                    let payload = pending
+                    let batch = CanonBatch {
+                        seq: seq,
+                        kind: 0,
+                        last: true,
+                        payload: payload,
+                    }
+                    match work_sink.send(batch) {
+                        .Ok(_) => seq += 1,
+                        .Err(_) => aborted = true,
+                    }
+                }
+            }
+            .Err(_) => aborted = true,
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    reader_status.store(if aborted { 2u8 } else { 1u8 }, std.sync.Ordering.Relaxed)
+    std.sync.Sink.close(work_sink)
+    std.sync.Sink.release(move work_sink)
+    std.sync.Receiver.release(move credit_rx)
+}
+
