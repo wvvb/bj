@@ -434,3 +434,75 @@ test "tier1a fallbacks malformed and deep skipped content" {
             deep.push_byte('[')
             k += 1
         }
+        deep.push_byte('0')
+        k = 0
+        while k < 70 {
+            deep.push_byte(']')
+            k += 1
+        }
+        deep.push_byte('}')
+        pjt_check_emit(".a", deep.view_of(), c, false)
+    }
+}
+
+test "tier1a consumption boundaries and chunks" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = EmitOptions.new()
+        let (plan, consts) = pjt_plan_for(".a")
+        let proj = plan.projection(consts)
+        assert proj.is_eligible()
+
+        let out = std.bytes.Bytes.new()
+        let res = scan_field_chain(proj, b"  {\"a\":1}  ", 0, mut out, c)
+        match res {
+            .Emitted { consumed, written, falsy } => {
+                assert consumed == 9
+                assert written == 1
+                assert !falsy
+                assert out.view_of() == b"1"
+            }
+            _ => assert false,
+        }
+
+        // Adjacent top-level documents: stop at root closing brace.
+        out.clear()
+        let res2 = scan_field_chain(proj, b"{\"a\":1}{\"b\":2}", 0, mut out, c)
+        match res2 {
+            .Emitted { consumed, .. } => {
+                assert consumed == 7
+                assert out.view_of() == b"1"
+            }
+            _ => assert false,
+        }
+
+        // Missing key emits null and marks falsy.
+        out.clear()
+        let res3 = scan_field_chain(proj, b"{\"b\":1}", 0, mut out, c)
+        match res3 {
+            .Emitted { consumed, written, falsy } => {
+                assert consumed == 7
+                assert written == 4
+                assert falsy
+                assert out.view_of() == b"null"
+            }
+            _ => assert false,
+        }
+
+        // False/true falsy flag and raw empty string written count.
+        let res_f = scan_field_chain(proj, b"{\"a\":false}", 0, mut out, c)
+        match res_f {
+            .Emitted { falsy, .. } => assert falsy,
+            _ => assert false,
+        }
+        out.clear()
+        let res_t = scan_field_chain(proj, b"{\"a\":true}", 0, mut out, c)
+        match res_t {
+            .Emitted { falsy, .. } => assert !falsy,
+            _ => assert false,
+        }
+        out.clear()
+        let res_n = scan_field_chain(proj, b"{\"a\":2}", 0, mut out, c)
+        match res_n {
+            .Emitted { falsy, .. } => assert !falsy,
+            _ => assert false,
+        }
