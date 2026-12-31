@@ -579,3 +579,76 @@ test "tier1b single array and arithmetic" {
         assert pjt_check_materialize(padd, cadd, b"{\"a\":null,\"b\":2}", true)
         assert pjt_check_materialize(padd, cadd, b"{\"a\":1}", true)
         assert pjt_check_materialize(padd, cadd, b"{\"a\":\"x\",\"b\":\"y\"}", true)
+        assert pjt_check_materialize(padd, cadd, b"{\"a\":\"x\",\"b\":2}", true)
+        assert !pjt_check_materialize(padd, cadd, b"{\"a\":1,\"b\":2,\"bad\":[1,}", false)
+
+        let (pnest, cnest) = pjt_plan_for(".meta.a + .meta.b")
+        assert pjt_check_materialize(pnest, cnest, b"{\"meta\":{\"a\":1,\"b\":2},\"x\":1}", true)
+        assert pjt_check_materialize(pnest, cnest, b"{\"meta\":{\"a\":1,\"b\":2,\"c\":3}}", true)
+        assert pjt_check_materialize(pnest, cnest, b"{\"meta\":{\"a\":1,\"b\":2},\"meta\":{\"a\":5}}", true)
+        assert pjt_check_materialize(pnest, cnest, b"{\"meta\":null}", true)
+        assert pjt_check_materialize(pnest, cnest, b"{}", true)
+        assert !pjt_check_materialize(pnest, cnest, b"{\"meta\":123}", false)
+        assert !pjt_check_materialize(pnest, cnest, b"{\"meta\":[1,2]}", false)
+
+        // Leaf container value materialized exactly.
+        let (ptags, ctags) = pjt_plan_for("[.tags]")
+        assert pjt_check_materialize(ptags, ctags, b"{\"tags\":[\"a\",\"b\"],\"x\":1}", true)
+        assert pjt_check_materialize(ptags, ctags, b"{\"tags\":{\"k\":[1,2]},\"x\":1}", true)
+        assert pjt_check_materialize(ptags, ctags, b"{}", true)
+    }
+}
+
+test "tier1b select if unary format" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let (psel, csel) = pjt_plan_for("select(.active) | .id")
+        assert pjt_check_materialize(psel, csel, b"{\"active\":true,\"id\":5}", true)
+        assert pjt_check_materialize(psel, csel, b"{\"active\":false,\"id\":5}", true)
+        assert pjt_check_materialize(psel, csel, b"{\"active\":true,\"id\":5,\"extra\":[1]}", true)
+        assert pjt_check_materialize(psel, csel, b"{\"active\":1,\"id\":\"v\"}", true)
+        assert pjt_check_materialize(psel, csel, b"{\"id\":5}", true)
+        assert pjt_check_materialize(psel, csel, b"{\"active\":true,\"active\":false,\"id\":5}", true)
+        assert !pjt_check_materialize(psel, csel, b"{\"active\":true,\"id\":5,\"x\":}", false)
+
+        let (pif, cif) = pjt_plan_for("if .active then .id else .name end")
+        assert pjt_check_materialize(pif, cif, b"{\"active\":true,\"id\":1,\"name\":\"n\"}", true)
+        assert pjt_check_materialize(pif, cif, b"{\"active\":false,\"id\":1,\"name\":\"n\"}", true)
+        assert pjt_check_materialize(pif, cif, b"{\"id\":1,\"name\":\"n\"}", true)
+        assert pjt_check_materialize(pif, cif, b"{\"active\":true,\"id\":null,\"name\":\"n\"}", true)
+
+        let (plen, clen) = pjt_plan_for(".name | length")
+        assert pjt_check_materialize(plen, clen, b"{\"name\":\"abc\",\"x\":1}", true)
+        assert pjt_check_materialize(plen, clen, b"{\"name\":\"h\xc3\xa9llo\"}", true)
+        assert pjt_check_materialize(plen, clen, b"{}", true)
+        assert pjt_check_materialize(plen, clen, b"{\"name\":1}", true)
+
+        let (pcsv, ccsv) = pjt_plan_for("[.id,.name] | @csv")
+        assert pjt_check_materialize(pcsv, ccsv, b"{\"id\":1,\"name\":\"x\"}", true)
+        assert pjt_check_materialize(pcsv, ccsv, b"{\"id\":\"a,b\",\"name\":\"c\\\"d\"}", true)
+        assert pjt_check_materialize(pcsv, ccsv, b"{\"id\":null,\"name\":true}", true)
+        assert !pjt_check_materialize(pcsv, ccsv, b"{\"id\":1,\"name\":\"x\",\"z\":01}", false)
+
+        // Select on a scalar field value (not the root object) must treat the
+        // field as complete, not as a nested sparse object.
+        let (pscalar, cscalar) = pjt_plan_for(".a | select(. > 1)")
+        assert pjt_check_materialize(pscalar, cscalar, b"{\"a\":2,\"x\":9}", true)
+        assert pjt_check_materialize(pscalar, cscalar, b"{\"a\":0}", true)
+        assert pjt_check_materialize(pscalar, cscalar, b"{}", true)
+        assert pjt_check_materialize(pscalar, cscalar, b"{\"a\":\"s\"}", true)
+        let (pscalar2, cscalar2) = pjt_plan_for(".a | select(. > 1) | .b")
+        assert pjt_check_materialize(pscalar2, cscalar2, b"{\"a\":{\"b\":7}}", true)
+        assert pjt_check_materialize(pscalar2, cscalar2, b"{\"a\":{\"b\":7},\"x\":1}", true)
+        assert !pjt_check_materialize(pscalar2, cscalar2, b"{\"a\":{\"b\":7,\"bad\":}", false)
+    }
+}
+
+test "tier1b array element plans" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let (pmap, cmap) = pjt_plan_for("map(.id)")
+        assert pjt_check_materialize(pmap, cmap, b"[{\"id\":1,\"x\":2},{\"id\":3},{\"x\":4},{\"id\":null}]", true)
+        assert pjt_check_materialize(pmap, cmap, b"[]", true)
+        assert pjt_check_materialize(pmap, cmap, b"[{\"id\":1,\"id\":2},{\"id\":3,\"extra\":[1,2]}]", true)
+        assert pjt_check_materialize(pmap, cmap, b" [ {\"id\":1} , {\"id\":2} ] ", true)
+        assert !pjt_check_materialize(pmap, cmap, b"[{\"id\":1},2]", false)
+        assert !pjt_check_materialize(pmap, cmap, b"[{\"id\":1},null]", false)
+        assert !pjt_check_materialize(pmap, cmap, b"[{\"id\":1},]", false)
