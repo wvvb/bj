@@ -137,3 +137,26 @@ session.finish()?;
 - `Session::feed`/`feed_eof` do not clone input. Do not feed after EOF or after
   the session is done (`ErrorKind::InvalidArgument`). For `null_input`, the
   session is done immediately after creation and feeding returns
+  `InvalidArgument`.
+- `pull_out`/`pull_err` return 0 when no bytes are currently available; negative
+  C results are mapped to `Error`. `read_out_chunk(max)` allocates a `max`-byte
+  buffer and pulls one chunk (empty when none available; `max == 0` returns
+  empty without calling in).
+- `EvalOptions` defaults to pretty output with indent 2 and no flags. Builder
+  methods set flags: `compact`, `tab`, `indent(u8)` (clamped to 0..=7) or
+  `with_indent(i32)` (clamped to `0..=7`), `sort_keys`, `ascii`, `raw`, `join`,
+  `raw_output0`, `slurp`, `raw_input`, `null_input`, `seq`, `stream`,
+  `stream_errors`, `color`, `no_color`, `exit_status`. Precedence: `compact`
+  wins over `tab`/indent; `no_color` wins over `color`; colored output uses the
+  process `JQ_COLORS` environment variable when color is enabled.
+- `CompileOptions::arg`/`positional` JSON-encode their string values;
+  `arg_json`/`positional_json` embed raw JSON text verbatim (invalid JSON is
+  rejected by the library at compile time with `ErrorKind::InvalidArgument`).
+  `filename` is passed separately from the config JSON. The default config is
+  `{}`. `config_json()` exposes the serialized config.
+- Compile errors carry the full jq stderr text in `Error::message` and
+  `ErrorKind::Compile`. The initial error buffer is 8 KiB; if the library
+  reports a longer error, `Program::compile_with` recompiles once with an
+  exact-sized buffer to retrieve the full message (this means a failed compile
+  whose diagnostic exceeds 8 KiB runs compilation twice).
+- `Error` exposes `kind` / `message` (fields and accessors) plus `new` and
