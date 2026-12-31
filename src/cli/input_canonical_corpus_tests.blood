@@ -1,0 +1,337 @@
+/// Input canonical validator keys, limits, chunk invariance, generated corpus and reset tests.
+namespace bj.cli.input
+
+test "input canonical validator keys, duplicates, limits and depth" {
+    provide { std.sys.MemFs } {
+        // Duplicates inside one object and across sibling objects.
+        assert it_canon_bytes("{\"\":1}\n", false).status == CANON_OK
+        assert it_canon_bytes("{\"\":1,\"\":2}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"a\":1}\n{\"a\":2}\n", false).status == CANON_OK
+        assert it_canon_bytes("[{\"a\":1},{\"a\":2}]\n", false).status == CANON_OK
+        assert it_canon_bytes("{\"x\":{\"a\":1},\"y\":{\"a\":2}}\n", false).status == CANON_OK
+        assert it_canon_bytes("{\"x\":[{\"a\":1},{\"a\":2}],\"a\":3}\n", false).status == CANON_OK
+        assert it_canon_bytes("{\"x\":[{\"a\":1},{\"a\":2}],\"a\":3,\"x\":4}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"a\":{\"b\":{\"c\":1,\"c\":2}}}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"x\":{\"a\":1,\"a\":2},\"y\":3}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"a\":{\"b\":1},\"b\":2,\"a\":3}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"é\":1,\"é\":2}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"é\":1,\"è\":2}\n", false).status == CANON_OK
+
+        // Same-length different keys accepted; identical long keys rejected.
+        let ka = std.bytes.Bytes.with_capacity(1000)
+        it_fill_repeat(mut ka, 'a', 1000)
+        let kb = std.bytes.Bytes.with_capacity(1000)
+        it_fill_repeat(mut kb, 'a', 999)
+        kb.push_byte('b')
+        let good = std.bytes.Bytes.with_capacity(2100)
+        good.push_bytes(b"{\"")
+        good.push_bytes(ka.view_of())
+        good.push_bytes(b"\":1,\"")
+        good.push_bytes(kb.view_of())
+        good.push_bytes(b"\":2}\n")
+        assert validate_canonical_bytes(good.view_of(), false).status == CANON_OK
+        let dup = std.bytes.Bytes.with_capacity(2100)
+        dup.push_bytes(b"{\"")
+        dup.push_bytes(ka.view_of())
+        dup.push_bytes(b"\":1,\"")
+        dup.push_bytes(ka.view_of())
+        dup.push_bytes(b"\":2}\n")
+        assert validate_canonical_bytes(dup.view_of(), false).status == CANON_REJECT
+
+        // Keys per object: <=128 accepted, 129 rejected.
+        assert it_canon_many_keys(1).status == CANON_OK
+        assert it_canon_many_keys(127).status == CANON_OK
+        assert it_canon_many_keys(128).status == CANON_OK
+        assert it_canon_many_keys(129).status == CANON_REJECT
+
+        // Key bytes per object: 65536 accepted, 65537 rejected.
+        assert it_canon_key_len(1).status == CANON_OK
+        assert it_canon_key_len(65536).status == CANON_OK
+        assert it_canon_key_len(65537).status == CANON_REJECT
+
+        // Nesting depth: 10000 accepted, 10001 rejected.
+        assert it_canon_depth(64).status == CANON_OK
+        assert it_canon_depth(10000).status == CANON_OK
+        assert it_canon_depth(10001).status == CANON_REJECT
+    }
+}
+
+test "input canonical validator chunk invariance at every boundary" {
+    provide { std.sys.MemFs } {
+        it_canon_chunk_matrix_str("1\n")
+        it_canon_chunk_matrix_str("-0.5\n")
+        it_canon_chunk_matrix_str("true\nfalse\nnull\n")
+        it_canon_chunk_matrix_str("{\"a\":[1,2,{\"b\":\"héllo☃😀\"}],\"empty\":{}}\n")
+        it_canon_chunk_matrix_str("12345.6789\n")
+        it_canon_chunk_matrix_str("1\n2\n3\n4")
+        it_canon_chunk_matrix_str("{\"alpha\":1,\"beta\":2,\"alpha\":3}\n")
+        it_canon_chunk_matrix_str("{\"alpha\":1,\"beta\":2,\"gamma\":3,\"delta\":\"long string over thirty two bytes\"}\n")
+        it_canon_chunk_matrix_str("01\n")
+        it_canon_chunk_matrix_str("1e2\n")
+        it_canon_chunk_matrix_str("tru\n")
+        it_canon_chunk_matrix_str("truex\n")
+        it_canon_chunk_matrix_str("[1,]\n")
+        it_canon_chunk_matrix_str("1\n\n2\n")
+
+        // SIMD string scan boundaries (16/32-byte probes and tails).
+        let alen: u64 = 0
+        while alen <= 70 {
+            let ab = std.bytes.Bytes.with_capacity(alen + 3)
+            ab.push_byte('"')
+            it_fill_repeat(mut ab, 'a', alen)
+            ab.push_byte('"')
+            ab.push_byte('\n')
+            assert validate_canonical_bytes(ab.view_of(), false).status == CANON_OK
+            it_canon_chunk_matrix(ab.view_of())
+            alen += 1
+        }
+
+        // Object keys split across chunk boundaries.
+        let klen: u64 = 0
+        while klen <= 40 {
+            let kb = std.bytes.Bytes.with_capacity(klen + 10)
+            kb.push_bytes(b"{\"")
+            it_fill_repeat(mut kb, 'k', klen)
+            kb.push_bytes(b"\":1}\n")
+            assert validate_canonical_bytes(kb.view_of(), false).status == CANON_OK
+            it_canon_chunk_matrix(kb.view_of())
+            klen += 1
+        }
+
+        // Multi-byte UTF-8 split inside sequences at every byte.
+        let reps: u64 = 1
+        while reps <= 12 {
+            let p = std.bytes.Bytes.with_capacity(reps * 3)
+            let ri: u64 = 0
+            while ri < reps {
+                p.push_bytes(b"\xe2\x82\xac")
+                ri += 1
+            }
+            let w = it_canon_wrap_string(p.view_of())
+            assert validate_canonical_bytes(w.view_of(), false).status == CANON_OK
+            it_canon_chunk_matrix(w.view_of())
+            reps += 1
+        }
+        let mixed = it_canon_wrap_string(b"a\xc3\xa9b\xe2\x82\xacc\xf0\x9f\x98\x80d")
+        assert validate_canonical_bytes(mixed.view_of(), false).status == CANON_OK
+        it_canon_chunk_matrix(mixed.view_of())
+
+        // Invalid UTF-8 split at every byte must stay rejected.
+        let bad1 = it_canon_wrap_string(b"\xc0\x80")
+        assert validate_canonical_bytes(bad1.view_of(), false).status == CANON_REJECT
+        it_canon_chunk_matrix(bad1.view_of())
+        let bad2 = it_canon_wrap_string(b"\xed\xa0\x80")
+        assert validate_canonical_bytes(bad2.view_of(), false).status == CANON_REJECT
+        it_canon_chunk_matrix(bad2.view_of())
+        let bad3 = it_canon_wrap_string(b"\xf4\x90\x80\x80")
+        assert validate_canonical_bytes(bad3.view_of(), false).status == CANON_REJECT
+        it_canon_chunk_matrix(bad3.view_of())
+        let bad4 = it_canon_wrap_string(b"\xe2\x82")
+        assert validate_canonical_bytes(bad4.view_of(), false).status == CANON_REJECT
+        it_canon_chunk_matrix(bad4.view_of())
+        let bad5 = std.bytes.Bytes.with_capacity(48)
+        bad5.push_byte('"')
+        it_fill_repeat(mut bad5, 'a', 40)
+        bad5.push_byte(0xff)
+        bad5.push_bytes(b"\"\n")
+        assert validate_canonical_bytes(bad5.view_of(), false).status == CANON_REJECT
+        it_canon_chunk_matrix(bad5.view_of())
+
+        // Random raw byte streams: split invariance only (no expected status).
+        let rseed: u64 = 0xDEADBEEFCAFEBABEu64
+        let ri: u64 = 0
+        while ri < 80 {
+            rseed = it_rng_next(rseed)
+            let rlen = rseed % 48u64
+            let rb = std.bytes.Bytes.with_capacity(rlen)
+            let rj: u64 = 0
+            while rj < rlen {
+                rseed = it_rng_next(rseed)
+                let pick = (rseed >> 32) % 18u64
+                if pick == 0 {
+                    rb.push_byte('{')
+                } else if pick == 1 {
+                    rb.push_byte('}')
+                } else if pick == 2 {
+                    rb.push_byte('[')
+                } else if pick == 3 {
+                    rb.push_byte(']')
+                } else if pick == 4 {
+                    rb.push_byte(',')
+                } else if pick == 5 {
+                    rb.push_byte(':')
+                } else if pick == 6 {
+                    rb.push_byte('\n')
+                } else if pick == 7 {
+                    rb.push_byte('"')
+                } else if pick == 8 {
+                    rb.push_byte('\\')
+                } else if pick == 9 {
+                    rb.push_byte(' ')
+                } else if pick == 10 {
+                    rb.push_byte('0')
+                } else if pick == 11 {
+                    rb.push_byte('1')
+                } else if pick == 12 {
+                    rb.push_byte('t')
+                } else if pick == 13 {
+                    rb.push_byte('n')
+                } else if pick == 14 {
+                    rb.push_byte(0xc3)
+                } else if pick == 15 {
+                    rb.push_byte(0xa9)
+                } else if pick == 16 {
+                    rb.push_byte(0xe2)
+                } else {
+                    rb.push_byte(0xff)
+                }
+                rj += 1
+            }
+            it_canon_chunk_matrix(rb.view_of())
+            ri += 1
+        }
+    }
+}
+
+test "input canonical validator generated valid and invalid corpus" {
+    provide { std.sys.MemFs } {
+        let seed: u64 = 0x123456789ABCDEF0u64
+        let i: u64 = 0
+        let ok_count: u64 = 0
+        let bad_count: u64 = 0
+        while i < 160 {
+            seed = it_rng_next(seed)
+            let out = std.bytes.Bytes.with_capacity(256)
+            seed = it_canon_gen_value(mut out, seed, 2)
+            let docs = 1u64 + ((seed >> 32) % 2u64)
+            let d: u64 = 1
+            while d < docs {
+                out.push_byte('\n')
+                seed = it_canon_gen_value(mut out, seed, 2)
+                d += 1
+            }
+            let with_nl = ((seed >> 17) % 2u64) == 0
+            if with_nl {
+                out.push_byte('\n')
+            }
+            let c_false = validate_canonical_bytes(out.view_of(), false)
+            let c_true = validate_canonical_bytes(out.view_of(), true)
+            if with_nl {
+                assert c_false.status == CANON_OK
+                assert !c_false.needs_final_newline
+                assert c_true.status == CANON_OK
+                assert !c_true.needs_final_newline
+            } else {
+                assert c_false.status == CANON_REJECT
+                assert !c_false.needs_final_newline
+                assert c_true.status == CANON_OK
+                assert c_true.needs_final_newline
+            }
+            it_canon_chunk_matrix(out.view_of())
+            ok_count += 1
+            i += 1
+        }
+        assert ok_count == 160
+
+        let digits: [u8; 9] = b"123456789"
+        let ctrl: [u8; 4] = b"\x01\x02\x1f\x7f"
+        i = 0
+        while i < 160 {
+            seed = it_rng_next(seed)
+            let b = std.bytes.Bytes.with_capacity(128)
+            let kind = i % 8u64
+            if kind == 0 {
+                // Duplicate key in one object.
+                b.push_bytes(b"{\"k")
+                b.push_u64(seed % 10000u64)
+                b.push_bytes(b"\":1,\"k")
+                b.push_u64(seed % 10000u64)
+                b.push_bytes(b"\":2}\n")
+            } else if kind == 1 {
+                // Leading zero number.
+                b.push_byte('0')
+                b.push_byte(digits[seed % 9u64])
+                b.push_byte('\n')
+            } else if kind == 2 {
+                // Exponent, forbidden by canonical compact identity.
+                b.push_bytes(b"12e")
+                b.push_u64(100u64 + (seed % 900u64))
+                b.push_byte('\n')
+            } else if kind == 3 {
+                // Non-canonical escape in a string.
+                b.push_bytes(b"\"a\\nb\"\n")
+            } else if kind == 4 {
+                // Raw control/DEL inside a string.
+                b.push_bytes(b"\"a")
+                b.push_byte(ctrl[seed % 4u64])
+                b.push_bytes(b"b\"\n")
+            } else if kind == 5 {
+                // Invalid UTF-8 (overlong/surrogate/>U+10FFFF/truncated).
+                let bad = seed % 4u64
+                b.push_bytes(b"\"a")
+                if bad == 0 {
+                    b.push_bytes(b"\xc0\x80")
+                } else if bad == 1 {
+                    b.push_bytes(b"\xed\xa0\x80")
+                } else if bad == 2 {
+                    b.push_bytes(b"\xf4\x90\x80\x80")
+                } else {
+                    b.push_bytes(b"\xe2\x82")
+                }
+                b.push_bytes(b"\"\n")
+            } else if kind == 6 {
+                // Blank line or trailing comma.
+                if (seed & 1u64) == 0 {
+                    b.push_bytes(b"[1,2]\n\n")
+                } else {
+                    b.push_bytes(b"{\"a\":1,}\n")
+                }
+            } else {
+                // Leading whitespace before an otherwise canonical value.
+                b.push_byte(' ')
+                seed = it_canon_gen_value(mut b, seed, 1)
+                b.push_byte('\n')
+            }
+            let c_false = validate_canonical_bytes(b.view_of(), false)
+            let c_true = validate_canonical_bytes(b.view_of(), true)
+            assert c_false.status == CANON_REJECT
+            assert !c_false.needs_final_newline
+            assert c_true.status == CANON_REJECT
+            assert !c_true.needs_final_newline
+            it_canon_chunk_matrix(b.view_of())
+            bad_count += 1
+            i += 1
+        }
+        assert bad_count == 160
+    }
+}
+
+test "input canonical validator reusable reset" {
+    provide { std.sys.MemFs } {
+        let v = CanonValidator.new()
+        let b1 = std.bytes.of_str("{\"a\":[1,2],\"b\":\"x\"}\n")
+        assert v.feed(b1.view_of()[0..5])
+        assert v.feed(b1.view_of()[5..])
+        let c1 = v.finish(false)
+        assert c1.status == CANON_OK
+        assert !c1.needs_final_newline
+
+        v.reset()
+        let bad = std.bytes.of_str("{\"a\":1,\"a\":2}\n")
+        assert !v.feed(bad.view_of())
+
+        v.reset()
+        let b2 = std.bytes.of_str("true\n")
+        assert v.feed(b2.view_of())
+        let c2 = v.finish(false)
+        assert c2.status == CANON_OK
+        assert !c2.needs_final_newline
+
+        v.reset()
+        let b3 = std.bytes.of_str("123")
+        assert v.feed(b3.view_of())
+        let c3 = v.finish(true)
+        assert c3.status == CANON_OK
+        assert c3.needs_final_newline
+    }
+}
