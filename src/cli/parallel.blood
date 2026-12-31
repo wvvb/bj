@@ -326,3 +326,40 @@ priv fn FramerState.flush(
     credit_rx: std.sync.Receiver<u64>,
     stop: std.sync.Atomic<bool>,
     eof: bool,
+) -> bool {
+    let ok = true
+    while ok && !st.queue.is_empty() {
+        let end_abs: u64 = match st.queue.front() {
+            .Some(v) => v.end,
+            .None => 0,
+        }
+        if !eof && st.total_read < end_abs + LOOKAHEAD_BYTES {
+            break
+        }
+        let slot = match st.queue.pop_front() {
+            .Some(s) => s,
+            .None => break,
+        }
+        if stop.load(std.sync.Ordering.Relaxed) {
+            ok = false
+        } else {
+            // Credit bound: keeps outstanding batches (and the writer's
+            // reorder map) bounded even when one early document is slow.
+            match (try credit_rx.recv()) {
+                .Ok(_) => {
+                    if stop.load(std.sync.Ordering.Relaxed) {
+                        ok = false
+                    } else if !st.send_batch(work_sink, slot) {
+                        ok = false
+                    }
+                }
+                .Err(_) => ok = false,
+            }
+        }
+    }
+    ok
+}
+
+priv fn framer_send_fallback(result_sink: std.sync.Sink<WorkResult>) {
+    let res = empty_result(RESULT_FALLBACK)
+    match result_sink.send(res) {
