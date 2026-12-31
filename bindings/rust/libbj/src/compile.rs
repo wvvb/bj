@@ -99,3 +99,29 @@ impl CompileOptions {
             for (index, value) in self.positional.iter().enumerate() {
                 if index > 0 {
                     out.push(',');
+                }
+                out.push_str(value);
+            }
+            out.push(']');
+        }
+        if !self.library_paths.is_empty() {
+            if out.len() > 1 {
+                out.push(',');
+            }
+            out.push_str("\"library_paths\":[");
+            for (index, path) in self.library_paths.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json_string(&mut out, path);
+            }
+            out.push(']');
+        }
+        if let Some(origin) = &self.jq_origin {
+            if out.len() > 1 {
+                out.push(',');
+            }
+            out.push_str("\"jq_origin\":");
+            write_json_string(&mut out, origin);
+        }
+        if let Some(origin) = &self.prog_origin {
