@@ -512,3 +512,43 @@ test "compact_ephemeral drops uncovered backing slots between shared slices" {
     let s2 = array_slice(mut h, big, 598, 600)?
     let before_strings = h.str_meta.len()
     let before_len = Heap.byte_len(h)
+    let roots = Vec.new<Val>()
+    roots.push(s1)
+    roots.push(s2)
+    let out = Heap.compact_ephemeral(mut h, move roots)
+    let a1 = out[0]
+    let a2 = out[1]
+    assert (array_len(h, a1) ?? 0u64) == 2u64
+    assert (array_len(h, a2) ?? 0u64) == 2u64
+    assert array_offset(h, a2) == 598u64
+    assert gc_str(h, array_get(h, a1, 0) ?? Val.Null) == "kept-slot-string"
+    assert gc_str(h, array_get(h, a2, 1) ?? Val.Null) == "kept-slot-string"
+    assert h.str_meta.len() == 4u64
+    assert h.str_meta.len() < before_strings
+    assert Heap.byte_len(h) < before_len / 4u64
+    // The shared new backing has null holes where unreachable slots were.
+    let node = match h.array_nodes.get_view(match a1 { .Arr(x) => x, _ => 0u64 }) {
+        .Some(n) => ArrayNode { backing: n.backing, start: n.start, len: n.len },
+        .None => ArrayNode { backing: 0, start: 0, len: 0 },
+    }
+    let backing = match h.array_backings.get_view(node.backing) {
+        .Some(b) => ArrayBacking { off: b.off, len: b.len, cap: b.cap, layout: b.layout },
+        .None => ArrayBacking { off: 0, len: 0, cap: 0, layout: ArrayLayout.Flat },
+    }
+    assert backing.len == 600u64
+    assert arrival_null(h, backing.off + 300u64)
+}
+
+priv fn arrival_null(h: Heap, idx: u64) -> bool {
+    match h.array_vals.get_view(idx) {
+        .Some(v) => gc_is_null(v),
+        .None => false,
+    }
+}
+
+priv fn gc_keys_names(h: Heap, obj: Val) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = object_len(h, obj) ?? 0u64
+    let i: u64 = 0
+    while i < n {
+        match object_key_at(h, obj, i) {
