@@ -410,3 +410,31 @@ test "vm worker API runs on shared compiled program across PoolTasks" {
         std.tasks.PoolTasks,
     } {
         let prog = "[ (map(. * 2) | sort | reduce .[] as $$x (0; . + $$x)), (if (\"abc123\" | test(\"[0-9]+\")) then 1 else 0 end), (0 | gmtime | .[0]) ]"
+        let c = vwt_compile(prog)
+        assert c.is_ok()
+        let cp = CompiledProgram.new(move c.program)
+        assert CompiledProgram.worker_eligible(cp)
+        let sh = std.sync.Shared.new(move cp)
+        let items = Vec.with_capacity<u64>(24)
+        let i: u64 = 0
+        while i < 24 {
+            items.push(i)
+            i += 1
+        }
+        let outs = std.tasks.par_map(items.view_of(), { idx => vwt_worker_pipeline(sh, idx) })
+        assert outs.len() == 24
+        let expected: [str; 4] = ["[12,1,1970]", "[0,1,1970]", "[18,1,1970]", "[0,1,1970]"]
+        let j: u64 = 0
+        while j < 24 {
+            let got = outs.get_cloned(j) ?? ""
+            assert got == expected[j % 4]
+            j += 1
+        }
+        // Forked workers share the same compiled program too.
+        let forked = scope {
+            let t1 = fork { vwt_worker_pipeline(sh, 0) }
+            let t2 = fork { vwt_worker_pipeline(sh, 2) }
+            let a = t1.join_ok()
+            let b = t2.join_ok()
+            "[\"${a}\",\"${b}\"]"
+        }
