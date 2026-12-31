@@ -3297,64 +3297,18 @@ priv fn run_core(
                             writer_running = false
                         }
                     } else if msg.seq == next_seq {
-                            }
-                            if ready.err.len() > 0 {
-                                write_stderr_bytes(ready.err.view_of())
-                            }
-                            out.write_direct(ready.out.view_of())
-                            if ready.set_ret {
-                                ret = ready.ret
-                            }
-                            if ready.set_last {
-                                last_result = ready.last_result
-                            }
-                            if ready.fatal {
-                                fatal = true
-                                writer_running = false
-                            }
-                            if out.failed {
-                                fatal = true
-                                writer_running = false
-                            }
-                            next_seq += 1
-                            // Return one credit after this in-order batch.
-                            match credit_sink.try_send(0) {
-                                .Ok(_) => {}
-                                .Err(_) => {}
-                            }
-                            // Drain any already-buffered contiguous results.
+                        writer_emit(mut ws, move msg, prefix.view_of(), credit_sink)
+                        next_seq += 1
+                        if ws.fatal {
+                            writer_running = false
+                        } else {
                             let draining = true
-                            while draining && writer_running {
-                                match pending.remove(next_seq) {
+                            while draining && !ws.fatal {
+                                let idx = next_seq % window
+                                match ring_take(mut slots, idx) {
                                     .Some(r) => {
-                                        if !wrote_prefix {
-                                            out.push_bytes(prefix.view_of())
-                                            wrote_prefix = true
-                                        }
-                                        if r.err.len() > 0 {
-                                            write_stderr_bytes(r.err.view_of())
-                                        }
-                                        out.write_direct(r.out.view_of())
-                                        if r.set_ret {
-                                            ret = r.ret
-                                        }
-                                        if r.set_last {
-                                            last_result = r.last_result
-                                        }
-                                        if r.fatal {
-                                            fatal = true
-                                            writer_running = false
-                                        }
-                                        if out.failed {
-                                            fatal = true
-                                            writer_running = false
-                                        }
+                                        writer_emit(mut ws, move r, prefix.view_of(), credit_sink)
                                         next_seq += 1
-                                        match credit_sink.try_send(0) {
-                                            .Ok(_) => {}
-                                            .Err(_) => {}
-                                        }
-                                    }
                                     .None => {
                                         draining = false
                                     }
