@@ -1,0 +1,439 @@
+namespace bj.cli.parallel
+
+@derive(Copy)
+priv struct BatchSlot {
+    start: u64,
+    end: u64,
+    nl_count: u64,
+    last_nl_abs: u64,
+    has_nl: bool,
+    flush_out: bool,
+}
+
+priv struct FramerState {
+    files: ParallelFiles,
+    mode: u8,
+    stdin_mode: u8,
+    pending: std.bytes.Bytes,
+    pending_abs: u64,
+    open_start: u64,
+    queue: std.VecDeque<BatchSlot>,
+    total_read: u64,
+    nl_sent: u64,
+    line_start_sent: u64,
+    bom_len: u64,
+    sent_batches: u64,
+    seq: u64,
+    src_start: Vec<u64>,
+    src_end: Vec<u64>,
+    src_nl: Vec<u64>,
+    src_line_start: Vec<u64>,
+    src_cursor: u64,
+    json_framer: bj.cli.framer.Framer,
+    raw_framer: bj.cli.framer.LineFramer,
+    seq_framer: bj.cli.framer.SeqFramer,
+    stdin_ranges_start: Vec<u64>,
+    stdin_ranges_end: Vec<u64>,
+    stdin_eof: bool,
+    stdin_err: Option<str>,
+    stdin_consumed_eof: bool,
+    poll: Option<std.sys.Poller>,
+    held_nl: u64,
+    held_last: u64,
+    held_has: bool,
+    flush_next: bool,
+}
+
+priv fn framer_state_new(move files: ParallelFiles, mode: u8, stdin_mode: u8) -> FramerState {
+    let target = files.batch_target
+    let n = files.names.len()
+    let src_start = Vec.with_capacity<u64>(n)
+    let src_end = Vec.with_capacity<u64>(n)
+    let src_nl = Vec.with_capacity<u64>(n)
+    let src_line_start = Vec.with_capacity<u64>(n)
+    let fi: u64 = 0
+    while fi < n {
+        src_start.push(u64.MAX)
+        src_end.push(0u64)
+        src_nl.push(0u64)
+        src_line_start.push(0u64)
+        fi += 1
+    }
+    let json_framer = bj.cli.framer.Framer.new(bj.cli.framer.FramerConfig {
+        target_batch_bytes: target,
+        max_single_doc_bytes: bj.cli.framer.DEFAULT_MAX_SINGLE_DOC_BYTES,
+    })
+    let raw_framer = bj.cli.framer.LineFramer.new(bj.cli.framer.LineFramerConfig {
+        target_batch_bytes: target,
+        max_single_line_bytes: bj.cli.framer.DEFAULT_MAX_SINGLE_LINE_BYTES,
+    })
+    let seq_framer = bj.cli.framer.SeqFramer.new(bj.cli.framer.SeqFramerConfig {
+        target_batch_bytes: target,
+        max_single_record_bytes: bj.cli.framer.DEFAULT_MAX_SINGLE_RECORD_BYTES,
+    })
+    FramerState {
+        files: files,
+        mode: mode,
+        stdin_mode: stdin_mode,
+        pending: std.bytes.Bytes.with_capacity(payload_prealloc(target)),
+        pending_abs: 0,
+        open_start: 0,
+        queue: std.VecDeque.with_capacity<BatchSlot>(8),
+        total_read: 0,
+        nl_sent: 0,
+        line_start_sent: 0,
+        bom_len: 0,
+        sent_batches: 0,
+        seq: 0,
+        src_start: src_start,
+        src_end: src_end,
+        src_nl: src_nl,
+        src_line_start: src_line_start,
+        src_cursor: 0,
+        json_framer: json_framer,
+        raw_framer: raw_framer,
+        seq_framer: seq_framer,
+        stdin_ranges_start: Vec.with_capacity<u64>(2),
+        stdin_ranges_end: Vec.with_capacity<u64>(2),
+        stdin_eof: false,
+        stdin_err: .None,
+        stdin_consumed_eof: false,
+        poll: .None,
+        held_nl: 0,
+        held_last: 0,
+        held_has: false,
+        flush_next: false,
+    }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn pv_coding_length(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if b < 0xC0 {
+        0xFF
+    } else if b < 0xC2 {
+        0
+    } else if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else if b < 0xF5 {
+        4
+    } else {
+        0
+    }
+}
+
+/// `utf8_missing_at_end` on bytes[from..to] (input.blood semantics).
+priv fn pv_missing_at_end(bytes: [u8], from: u64, to: u64) -> u64 {
+    if to <= from + 1u64 {
+        return 0
+    }
+    let idx = to - 1u64
+    let seen: u64 = 1
+    let length = pv_coding_length(bytes[idx])
+    while length == 0xFF && idx > from {
+        idx -= 1u64
+        seen += 1u64
+        length = pv_coding_length(bytes[idx])
+    }
+    if length == 0 || length == 0xFF || length < seen {
+        0
+    } else {
+        length - seen
+    }
+}
+
+/// Counts `fill_chunk` chunks that increment jq `current_line` (a newline is
+/// found among the first 4091 bytes of the chunk) over a segment that starts
+/// and ends at logical chunk boundaries.
+priv fn raw_saw_nl_count(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < n {
+        let rem = n - i
+        let lim = if rem < 4091u64 { rem } else { 4091u64 }
+        let nl = std.bytes.find_byte(bytes, i, i + lim, '\n')
+        if nl < i + lim {
+            count += 1
+            i = nl + 1u64
+        } else if rem < 4091u64 {
+            i = n
+        } else {
+            let base_end = i + 4091u64
+            let miss = pv_missing_at_end(bytes, i, base_end)
+            let avail = n - base_end
+            let pull = if miss < avail { miss } else { avail }
+            let chunk_end = base_end + pull
+            if chunk_end <= i {
+                i = base_end
+            } else {
+                i = chunk_end
+            }
+        }
+    }
+    count
+}
+
+priv fn framer_state_begin_source(mut st: FramerState, si: u64) {
+    let start = st.total_read
+    st.src_start[si] = start
+    st.src_nl[si] = 0u64
+    st.src_line_start[si] = start
+    let kind = st.files.kinds[si]
+    if kind == SRC_FILE {
+        st.src_end[si] = start + st.files.sizes[si]
+    } else {
+        st.src_end[si] = OPEN_SOURCE_END
+        st.stdin_ranges_start.push(start)
+        st.stdin_ranges_end.push(start)
+    }
+}
+
+priv fn framer_state_end_source(mut st: FramerState, si: u64) {
+    st.src_end[si] = st.total_read
+}
+
+priv fn framer_state_note_stdin_read(mut st: FramerState, n: u64) {
+    st.total_read += n
+    if n > 0 {
+        let last = st.stdin_ranges_end.len() - 1
+        st.stdin_ranges_end[last] = st.total_read
+    }
+}
+
+priv fn framer_state_record_file_read(mut st: FramerState, n: u64) {
+    st.total_read += n
+}
+
+priv fn framer_state_build_replay(mut st: FramerState) -> std.bytes.Bytes {
+    let nr = st.stdin_ranges_start.len()
+    if nr == 0 {
+        return std.bytes.Bytes.new()
+    }
+    if nr == 1 {
+        let s = st.stdin_ranges_start[0]
+        let e = st.stdin_ranges_end[0]
+        if e > s && s == st.pending_abs && e == st.pending_abs + st.pending.len() {
+            return std.mem.replace(mut st.pending, std.bytes.Bytes.new())
+        }
+    }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < nr {
+        let s = st.stdin_ranges_start[i]
+        let e = st.stdin_ranges_end[i]
+        if e > s {
+            total += e - s
+        }
+        i += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    let pv = st.pending.view_of()
+    let plen = st.pending.len()
+    let j: u64 = 0
+    while j < nr {
+        let s = st.stdin_ranges_start[j]
+        let e = st.stdin_ranges_end[j]
+        if e > s && s >= st.pending_abs {
+            let lo = s - st.pending_abs
+            let hi = e - st.pending_abs
+            if hi <= plen && lo < hi {
+                out.push_bytes(pv[lo..hi])
+            }
+        }
+        j += 1
+    }
+    out
+}
+
+priv fn framer_send_fallback(
+    mut st: FramerState,
+    result_sink: std.sync.Sink<WorkResult>,
+) {
+    let replay = framer_state_build_replay(mut st)
+    let res = empty_result(RESULT_FALLBACK)
+    res.token.payload = replay
+    res.replay_eof = st.stdin_eof
+    res.replay_err = st.stdin_err.clone()
+    match result_sink.send(res) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn framer_state_enqueue_held(mut st: FramerState, end_abs: u64) {
+    if end_abs <= st.open_start {
+        return
+    }
+    st.queue.push_back(BatchSlot {
+        start: st.open_start,
+        end: end_abs,
+        nl_count: st.held_nl,
+        last_nl_abs: st.held_last,
+        has_nl: st.held_has,
+        flush_out: st.flush_next,
+    })
+    st.open_start = end_abs
+    st.held_nl = 0
+    st.held_last = 0
+    st.held_has = false
+}
+
+/// Incorporates one JSON framer span. Batches only end at complete top-level
+/// document boundaries; the primitive-adjacent merge rule preserves the exact
+/// parser token boundary across spans.
+priv fn framer_state_add_json_span(mut st: FramerState, span: bj.cli.framer.FrameSpan, eof: bool) {
+    if span.end <= st.open_start {
+        return
+    }
+    let span_has = span.nl_count > 0u64
+    st.held_nl += span.nl_count
+    st.held_has = st.held_has || span_has
+    if span_has {
+        st.held_last = span.last_nl_abs
+    }
+    if eof || span.docs == 0 {
+        framer_state_enqueue_held(mut st, span.end)
+        return
+    }
+    let last_idx = span.end - 1 - st.pending_abs
+    let pv = st.pending.view_of()
+    if last_idx >= pv.len() {
+        return
+    }
+    let last_byte = pv[last_idx]
+    let primitive = !is_ws_byte(last_byte) && last_byte != '"' && last_byte != ']' && last_byte != '}'
+    if !primitive {
+        framer_state_enqueue_held(mut st, span.end)
+        return
+    }
+    let next_idx = span.end - st.pending_abs
+    if next_idx >= pv.len() {
+        return
+    }
+    let next_byte = pv[next_idx]
+    if is_ws_byte(next_byte) {
+        if next_byte == '\n' {
+            st.held_nl += 1u64
+            st.held_last = span.end
+            st.held_has = true
+        }
+        framer_state_enqueue_held(mut st, span.end + 1u64)
+    } else if next_byte == '"' || next_byte == '{' || next_byte == '[' {
+        // Hold and merge with the span containing the next document.
+    } else {
+        // Malformed structural bytes keep partitioning the tail.
+    }
+}
+
+priv fn framer_state_add_simple_span(mut st: FramerState, start_abs: u64, end_abs: u64) {
+    if end_abs <= start_abs {
+        return
+    }
+    st.queue.push_back(BatchSlot {
+        start: start_abs,
+        end: end_abs,
+        nl_count: 0u64,
+        last_nl_abs: 0u64,
+        has_nl: false,
+        flush_out: st.flush_next,
+    })
+    st.open_start = end_abs
+}
+
+priv fn source_for_abs(st: FramerState, abs: u64) -> u64 {
+    let n = st.src_start.len()
+    let i: u64 = 0
+    while i < n {
+        let s = st.src_start[i]
+        if s != u64.MAX && s <= abs {
+            let e = st.src_end[i]
+            if e == OPEN_SOURCE_END || e > abs {
+                return i
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn next_nl_from_tail(st: FramerState, max_want: u64) -> u64 {
+    let tail = st.pending.view_of()
+    let avail = tail.len()
+    let lim = if avail < max_want { avail } else { max_want }
+    if lim == 0 {
+        return LOOKAHEAD_BYTES
+    }
+    let hit = std.bytes.find_byte(tail, 0, lim, '\n')
+    if hit < lim { hit } else { LOOKAHEAD_BYTES }
+}
+
+priv fn framer_state_slot_ready(st: FramerState, slot: BatchSlot, eof: bool) -> bool {
+    if eof {
+        return true
+    }
+    if st.total_read < slot.end {
+        return false
+    }
+    if slot.end <= slot.start {
+        return true
+    }
+    if st.mode == MODE_RAW {
+        return true
+    }
+    if st.mode == MODE_JSON {
+        if slot.end <= st.pending_abs || slot.end > st.pending_abs + st.pending.len() {
+            return true
+        }
+        let last_idx = slot.end - 1 - st.pending_abs
+        let pv = st.pending.view_of()
+        if last_idx < pv.len() && pv[last_idx] == '\n' {
+            return true
+        }
+        let fidx = source_for_abs(st, slot.end - 1)
+        if fidx >= st.src_start.len() {
+            return true
+        }
+        let fend = st.src_end[fidx]
+        if fend == OPEN_SOURCE_END {
+            return st.total_read >= slot.end + LOOKAHEAD_BYTES
+        }
+        if slot.end >= fend {
+            return true
+        }
+        let rem = fend - slot.end
+        let need = if rem < LOOKAHEAD_BYTES { rem } else { LOOKAHEAD_BYTES }
+        return st.total_read >= slot.end + need
+    }
+    // MODE_SEQ: worker runtime positions depend on the 4091-byte logical chunk
+    // lookahead, so wait until that lookahead is buffered or the source ends.
+    // A newline-terminated span carries its own lookahead newline.
+    if slot.end > st.pending_abs && slot.end <= st.pending_abs + st.pending.len() {
+        let last_idx = slot.end - 1 - st.pending_abs
+        let pv = st.pending.view_of()
+        if last_idx < pv.len() && pv[last_idx] == '\n' {
+            return true
+        }
+    }
+    let fidx = source_for_abs(st, slot.end - 1)
+    if fidx >= st.src_start.len() {
+        return true
+    }
+    let fend = st.src_end[fidx]
+    if fend == OPEN_SOURCE_END {
+        return st.total_read >= slot.end + LOOKAHEAD_BYTES
+    }
+    if slot.end >= fend {
+        return true
+    }
+    let rem = fend - slot.end
+    let need = if rem < LOOKAHEAD_BYTES { rem } else { LOOKAHEAD_BYTES }
+    return st.total_read >= slot.end + need
+}
+
