@@ -482,3 +482,35 @@ test "parallel parse errors across batches and boundary tokens" {
         // CRLF, adjacent docs and missing trailing newline.
         pt_write_bytes("/bom.json", b"\xef\xbb\xbf{\"a\":1}\n{\"a\":2}\n")?
         assert pt_compare(["-c", ".", "/bom.json"], 4).rc == 0
+        pt_write_bytes("/badbom2.json", b"\xef\xbbx{\"a\":1}\n")?
+        let rbb = pt_compare(["-c", ".", "/badbom2.json"], 4)
+        assert rbb.rc == 5
+        pt_write_bytes("/partbom.json", b"\xef")?
+        let rpb = pt_compare(["-c", ".", "/partbom.json"], 4)
+        assert rpb.rc == 0
+        pt_write("/empty.json", "")?
+        assert pt_compare(["-c", ".", "/empty.json"], 4).rc == 0
+        let rempty_e = pt_compare(["-e", ".", "/empty.json"], 4)
+        assert rempty_e.rc == 4
+        pt_write("/ws.json", " \n\t\r\n")?
+        assert pt_compare(["-c", ".", "/ws.json"], 4).rc == 0
+        pt_write("/crlf.json", "{\"a\":1}\r\n{\"a\":2}\r\n")?
+        assert pt_compare(["-c", ".", "/crlf.json"], 4).rc == 0
+        pt_write("/adjacent.json", "{\"a\":1}{\"a\":2}[1]\"x\"1\"y\"\n")?
+        assert pt_compare(["-c", ".", "/adjacent.json"], 4).rc == 0
+        pt_write("/nonl.json", "1\n2\n3")?
+        assert pt_compare(["-c", ".", "/nonl.json"], 4).rc == 0
+        pt_write("/errs.json", "1 2 ]")?
+        assert pt_compare(["-c", ".", "/errs.json"], 4).rc == 5
+    }
+}
+
+test "parallel fallback modes, stdin, multi-file and disallowed builtins" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
