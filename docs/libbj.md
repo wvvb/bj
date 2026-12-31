@@ -183,3 +183,34 @@ CLI-compatible injection and environment:
 - `$ARGS` (`{named, positional}`) and `$JQ_BUILD_CONFIGURATION` are injected
   like the jq CLI. A user-supplied named `ARGS` binding is overridden; a
   user-supplied `JQ_BUILD_CONFIGURATION` binding is respected.
+- `$ENV` and `env` read the process environment.
+- Module imports/includes are resolved through Blood's linker using
+  `library_paths` and the origins above. Imported module locfiles use their
+  resolved file names; the main filter's locfile defaults to `<top-level>`.
+
+## One-shot evaluation
+
+```c
+int32_t bj_program_eval(uint64_t program,
+                        const uint8_t *input_ptr, size_t input_len,
+                        const bj_eval_options *opts,
+                        uint8_t *out_buf_ptr, size_t out_buf_len,
+                        uint8_t *err_buf_ptr, size_t err_buf_len,
+                        bj_eval_info *info);
+```
+
+`opts` must be initialized with `bj_eval_options_init`. The program is
+immutable and reusable across calls. One call consumes all input bytes exactly
+once and copies stdout and stderr bytes into caller-owned buffers; no returned
+buffer needs freeing.
+
+- `info` is written before a normal return, including API-error and
+  buffer-too-small returns. It records total required `out_len`/`err_len`,
+  `exit_code`, and the error/halt flags. Sizes are total bytes, not just bytes
+  copied; truncated output/error buffers still receive their prefix.
+- API failures (`BJ_ERR_INVALID_ARGUMENT`, `BJ_ERR_INVALID_HANDLE`,
+  `BJ_ERR_BUSY`, `BJ_ERR_INTERNAL`) take precedence over buffer sizing and
+  return their own status, with a diagnostic in the error bytes where
+  applicable.
+- When the evaluation runs but either output buffer is smaller than
+  `info.out_len`/`info.err_len`, the call returns `BJ_ERR_BUFFER_TOO_SMALL`.
