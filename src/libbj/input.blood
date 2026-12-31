@@ -83,3 +83,31 @@ pub fn InputSource.new(config: InputConfig) -> InputSource {
     let builders = Vec.new<bj.value.ArrayBuilder>()
     builders.push(bj.value.ArrayBuilder.new())
     InputSource {
+        pending: std.bytes.Bytes.new(),
+        pending_head: 0,
+        config: config,
+        parser: bj.json.Parser.new_with_flags(config.parser_flags() | bj.json.PARSE_RECOVER),
+        parser_finished: false,
+        raw_acc: Vec.new<u8>(),
+        raw_have_acc: false,
+        slurp_builders: builders,
+        current_line: 0,
+        started: false,
+        eof: false,
+        all_done: false,
+    }
+}
+
+/// Appends stream bytes and optionally marks EOF. Feeds after EOF are ignored
+/// (the session layer rejects them as invalid arguments).
+pub fn InputSource.feed(mut s: InputSource, data: [u8], eof: bool) {
+    if s.eof {
+        return
+    }
+    if data.len() > 0 {
+        compact_pending(mut s)
+        s.pending.push_bytes(data)
+    }
+    if eof {
+        s.eof = true
+    }
