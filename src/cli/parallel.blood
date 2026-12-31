@@ -3353,35 +3353,66 @@ priv fn run_core(
             }
             std.sync.Channel.close(work_ch)
             std.sync.Channel.close(result_ch)
-            outcome.exit_code = bj.cli.app.final_exit_code(final_ret, exit_status, last_result)
+            std.sync.Sink.close(credit_sink)
+            let final_ret = finalize_writer(mut ws.out, ws.ret)
+            outcome.exit_code = bj.cli.app.final_exit_code(final_ret, options.exit_status, ws.last_result)
         }
-        // Join every spawned task before the scope exits / sinks are released.
         tasks.drain_with { move t => t.join_ok() }
         0
     }
     std.sync.Sink.release(move work_sink)
     std.sync.Sink.release(move result_sink)
     std.sync.Sink.release(move credit_sink)
-    // scope_res is unused; keeping it forces scope join verification.
+    std.sync.Sink.release(move wake_sink)
     let _ = scope_res
     outcome
 }
 
-/// Runs the parallel pipeline. Never writes output before the framer has
-/// committed to at least one batch; returns `.Fallback(cp)` only when nothing
-/// was written and the sequential path must run instead.
-pub fn run(
+/// Runs the parallel pipeline for preflighted files. `io_template` must carry
+/// the context snapshot (env entries, search/origins) for context builtins and
+/// is cloned per worker. Never writes output before the framer has committed
+/// to at least one batch; returns `.Fallback` only when nothing was written
+/// and the sequential path must run instead.
+pub fn run_files(
     move cp: bj.jq.vm.CompiledProgram,
-    path: str,
+    move files: ParallelFiles,
     workers: u64,
     cfg: bj.cli.output.OutputConfig,
     options: ParallelOptions,
+    io_template: bj.jq.native.IoState,
 ) -> ParallelRun needs {
     bj.ffi.decnumber.DecNumber,
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
     std.sys.Fs,
     std.sys.Stdio,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    run_files_projected(
+        move cp, move files, workers, cfg, options, io_template,
+        bj.json.project.ProjectionPlan.none(),
+    )
+}
+
+/// Parallel runner with a pre-derived projection schema (shared read-only to
+/// workers, cloned once per worker). The CLI derives it before moving the
+/// compiled program into `CompiledProgram`.
+pub fn run_files_projected(
+    move cp: bj.jq.vm.CompiledProgram,
+    move files: ParallelFiles,
+    workers: u64,
+    cfg: bj.cli.output.OutputConfig,
+    options: ParallelOptions,
+    io_template: bj.jq.native.IoState,
+    projection: bj.json.project.ProjectionPlan,
+) -> ParallelRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Poll,
     std.tasks.Tasks,
 } {
     let prefix = std.bytes.Bytes.new()
@@ -3389,16 +3420,28 @@ pub fn run(
         prefix.push_str(bj.jq.vm.CompiledProgram.program_disassembly(cp, 0))
         prefix.push_byte('\n')
     }
+    let needs_pos = !bj.jq.vm.CompiledProgram.worker_eligible(cp)
     let sh = std.sync.Shared.new(move cp)
+    let target = files.batch_target
+    let names_owned = clone_strs(files.names.view_of())
+    let names_sh = std.sync.Shared.new(names_owned)
+    let proj_owned = clone_projection_plan(projection)
+    let proj_sh = std.sync.Shared.new(move proj_owned)
+    let files_sh = std.sync.Shared.new(files)
+    let io_owned = clone_io(io_template)
+    let io_sh = std.sync.Shared.new(move io_owned)
     let stop = std.sync.Atomic.new(false)
     let window = workers * 2 + 4
     let work_ch = std.sync.Channel.new<WorkBatch>(window)
     let result_ch = std.sync.Channel.new<WorkResult>(window)
-    let credit_ch = std.sync.Channel.new<u64>(window)
+    let credit_ch = std.sync.Channel.new<BufferToken>(window)
+    let wake_ch = std.sync.Channel.new<std.sys.Waker>(1u64)
     let outcome: WriterOutcome = credit_ch.with_receiver { credit_rx =>
         work_ch.with_receiver { work_rx =>
-            run_core(
-                sh,
+            wake_ch.with_receiver { wake_rx =>
+                run_core(
+                    sh,
+                    files_sh,
                 workers,
                 cfg,
                 path,
