@@ -1266,3 +1266,41 @@ priv fn make_session(
 }
 
 pub fn session_new(program: u64, opts: bj_eval_options) -> SessionNewOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+} {
+    let resolved = match (resolve_options(opts)) {
+        .Some(r) => r,
+        .None => return api_fail_session(STATUS_INVALID_ARGUMENT, "libbj: invalid options\n"),
+    }
+    let made = with_program_shared(program, { ps => make_session(program, ps, resolved) })
+    match made {
+        .Invalid => api_fail_session(STATUS_INVALID_HANDLE, "libbj: invalid handle\n"),
+        .Busy => api_fail_session(STATUS_BUSY, "libbj: busy\n"),
+        .Done(sess) => match std.hot.try_box_new_shared<Session>(move sess) {
+            .Ok(handle) => SessionNewOutcome {
+                status: STATUS_OK,
+                session: handle,
+                err: std.bytes.Bytes.new(),
+            },
+            .Err(back) => {
+                let b = back
+                bj.jq.vm.VmState.clear_regex_cache(mut b.engine.vm)
+                api_fail_session(STATUS_INTERNAL, "libbj: internal error\n")
+            }
+        },
+    }
+}
+
+@derive(Copy)
+priv enum SessionProg {
+    Ok(u64)
+    Invalid
+    Busy
+}
+
+priv fn session_program(session: u64) -> SessionProg {
+    if session == 0 {
+        return .Invalid
