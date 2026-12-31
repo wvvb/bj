@@ -2234,3 +2234,35 @@ test "parallel stripe huge lines, >4091 lines, invalid boundaries and broken pip
         let long = std.bytes.Bytes.with_capacity(6000)
         let li: u64 = 0
         while li < 12 {
+            long.push_str("{\"id\":")
+            long.push_u64(li)
+            long.push_str(",\"s\":\"")
+            let k: u64 = 0
+            while k < 4500 {
+                long.push_byte('x')
+                k += 1
+            }
+            long.push_str("\"}\n")
+            li += 1
+        }
+        pt_write_bytes("/st_long.json", long.into_vec())?
+        let rl = pt_compare_stripes(["-c", ".id", "/st_long.json"], 4, cfg)
+        assert rl.rc == 0
+        let rl2 = pt_compare_stripes(["-c", ".", "/st_long.json"], 4, cfg)
+        assert rl2.rc == 0
+        let rl3 = pt_compare_stripes(["-c", ".id | .x", "/st_long.json"], 4, cfg)
+        assert rl3.rc == 5
+        // Runtime error at a later long line so resume positions matter.
+        let rl4 = pt_compare_stripes([
+            "-c", "if .id == 8 then error(\"late\") else .id end", "/st_long.json"
+        ], 4, cfg)
+        assert rl4.rc == 0
+        assert rl4.err.len() > 0
+
+        // Single-line huge doc without newline -> invalid boundary early,
+        // transparent fallback from 0.
+        let huge = std.bytes.Bytes.with_capacity(70000)
+        huge.push_byte('[')
+        let hi: u64 = 0
+        while hi < 69990 {
+            huge.push_byte('1')
