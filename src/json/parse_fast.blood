@@ -24,6 +24,10 @@ priv fn fast_parse_plain(
     let line = start_line
     let line_start = start_line_start
     let depth = if resume { p.fast_depth } else { 0u64 }
+    if !resume {
+        p.fast_stack.clear()
+        p.fast_key_entries = 0
+    }
     let need_key = if resume { p.fast_need_key } else { false }
     let pending = if resume { p.fast_pending } else { false }
     let val = if resume && p.fast_pending { p.fast_pending_val } else { bj.value.Val.Null }
@@ -55,6 +59,7 @@ priv fn fast_parse_plain(
                         return fast_anomaly(pos, line, line_start, depth, true, false, bj.value.Val.Null)
                     }
                     depth -= 1
+                    p.fast_stack.truncate(depth)
                     val = fin.0
                     if depth == 0 {
                         return fast_value(val, pos, line, line_start)
@@ -104,6 +109,7 @@ priv fn fast_parse_plain(
                 }
                 pos += 1
                 p.fast_stack[fi].key_idx = kidx
+                p.fast_key_entries += 1
                 need_key = false
             }
             // Parse a value (after any object key/colon above).
@@ -133,6 +139,7 @@ priv fn fast_parse_plain(
                     let arr = bj.value.array_from_slice(mut h, p.arr_stage.view_of()[top.base..])
                     p.arr_stage.truncate(top.base)
                     depth -= 1
+                    p.fast_stack.truncate(depth)
                     if depth == 0 {
                         return fast_value(arr, pos, line, line_start)
                     }
@@ -142,24 +149,24 @@ priv fn fast_parse_plain(
                 }
             }
             if ch == '{' {
-                if depth >= FAST_STACK_MAX {
-                    return fast_anomaly(pos, line, line_start, depth, false, false, bj.value.Val.Null)
+                if depth + p.fast_key_entries >= MAX_PARSING_DEPTH {
+                    return fast_anomaly(pos, line, line_start, depth, need_key, pending, val)
                 }
-                p.fast_stack[depth] = FastFrame {
+                p.fast_stack.push(FastFrame {
                     kind: 1, wide: false, base: p.obj_stage.len(), key_idx: 0, bloom: 0,
-                }
+                })
                 depth += 1
                 pos += 1
                 need_key = true
                 continue
             }
             if ch == '[' {
-                if depth >= FAST_STACK_MAX {
-                    return fast_anomaly(pos, line, line_start, depth, false, false, bj.value.Val.Null)
+                if depth + p.fast_key_entries >= MAX_PARSING_DEPTH {
+                    return fast_anomaly(pos, line, line_start, depth, need_key, pending, val)
                 }
-                p.fast_stack[depth] = FastFrame {
+                p.fast_stack.push(FastFrame {
                     kind: 0, wide: false, base: p.arr_stage.len(), key_idx: 0, bloom: 0,
-                }
+                })
                 depth += 1
                 pos += 1
                 continue
@@ -309,6 +316,7 @@ priv fn fast_parse_plain(
                     let arr = bj.value.array_from_slice(mut h, p.arr_stage.view_of()[fr.base..])
                     p.arr_stage.truncate(fr.base)
                     depth -= 1
+                    p.fast_stack.truncate(depth)
                     val = arr
                     if depth == 0 {
                         return fast_value(arr, pos, line, line_start)
@@ -385,6 +393,9 @@ priv fn fast_parse_plain(
                     }
                 }
             }
+            if p.fast_key_entries > 0 {
+                p.fast_key_entries -= 1
+            }
             if d == ',' {
                 pos += 1
                 need_key = true
@@ -397,6 +408,7 @@ priv fn fast_parse_plain(
                 return fast_anomaly(pos, line, line_start, depth, false, true, val)
             }
             depth -= 1
+            p.fast_stack.truncate(depth)
             val = fin.0
             if depth == 0 {
                 return fast_value(val, pos, line, line_start)

@@ -86,14 +86,17 @@ pub struct Parser {
     /// Cleared builders retained across objects/resets for reuse; capped and
     /// filtered by `ObjectBuilder.poolable` to avoid pinning wide-object memory.
     obj_pool: Vec<bj.value.ObjectBuilder>,
-    /// Reusable fixed-depth stack for `fast_parse_plain` (initialized once per
-    /// parser instead of per value).
-    fast_stack: [FastFrame; 64],
+    /// Reusable growable frame stack for `fast_parse_plain` (len tracks open
+    /// containers; cleared on value completion/reset with capacity retained).
+    fast_stack: Vec<FastFrame>,
     /// Resumable fast-path state for an in-progress top-level plain value
     /// spanning input chunks. Staging/stack state lives in the normal arena
     /// vectors above; these fields hold the fast parser continuation.
     fast_active: bool,
     fast_depth: u64,
+    /// Pending object key entries in the fast stack; counted alongside
+    /// `fast_depth` for the jq parse depth limit and persisted across chunks.
+    fast_key_entries: u64,
     fast_need_key: bool,
     fast_pending: bool,
     fast_pending_val: bj.value.Val,
@@ -146,9 +149,10 @@ pub fn Parser.new_with_flags(flags: u64) -> Parser {
         obj_starts: Vec.new<u64>(),
         obj_builders: Vec.new<bj.value.ObjectBuilder>(),
         obj_pool: Vec.new<bj.value.ObjectBuilder>(),
-        fast_stack: [FastFrame { kind: 0, wide: false, base: 0, key_idx: 0, bloom: 0 }; 64],
+        fast_stack: Vec.new<FastFrame>(),
         fast_active: false,
         fast_depth: 0,
+        fast_key_entries: 0,
         fast_need_key: false,
         fast_pending: false,
         fast_pending_val: bj.value.Val.Null,
@@ -247,9 +251,11 @@ pub fn Parser.reset_with_owned_input(
     p.out_val = bj.value.Val.Null
     p.fast_active = false
     p.fast_depth = 0
+    p.fast_key_entries = 0
     p.fast_need_key = false
     p.fast_pending = false
     p.fast_pending_val = bj.value.Val.Null
+    p.fast_stack.clear()
 }
 
 /// Moves the parser's input buffer out (for buffer recycling). Callers must
@@ -393,9 +399,11 @@ priv fn reset_runtime(mut p: Parser) {
     p.waiting_rs = false
     p.fast_active = false
     p.fast_depth = 0
+    p.fast_key_entries = 0
     p.fast_need_key = false
     p.fast_pending = false
     p.fast_pending_val = bj.value.Val.Null
+    p.fast_stack.clear()
 }
 
 /// Mirrors `parse_check_done`/`stream_check_done`: removes one completed value
