@@ -1901,6 +1901,46 @@ test "parser owned-buffer reuse, retained input and slice steps" {
     }
 }
 
+test "parse fast number at helper parity and boundaries" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        // Accepted canonical plain integers/decimals with terminator/end.
+        let ok_cases: [str; 10] = [
+            "0,", "-0,", "1.5,", "-12.25]", "12345678901234567,",
+            "0.000001,", "0.000000,", "12", "5 ", "123.45,",
+        ]
+        let ok_ends: [u64; 10] = [1, 2, 3, 6, 17, 8, 8, 2, 1, 6]
+        let ok_dumps: [str; 10] = [
+            "0", "-0", "1.5", "-12.25", "12345678901234567",
+            "0.000001", "0.000000", "12", "5", "123.45",
+        ]
+        let i: u64 = 0
+        while i < 10u64 {
+            let bytes = std.bytes.of_str(ok_cases[i])
+            let r = parse_fast_number_at(mut h, bytes.view_of(), 0)
+            assert r.ok
+            assert r.end == ok_ends[i]
+            assert dump_compact(h, r.value) == ok_dumps[i]
+            i += 1
+        }
+
+        // Exotic/malformed/non-fast tokens report ok=false and do not allocate.
+        let bad_cases: [str; 15] = [
+            "", "-", "01,", "+1,", "1e5,", "1e0,", ".5,", "1.,", "NaN,",
+            "Infinity,", "123456789012345678,", "0.0000001,", "0.0000000,",
+            "1x,", "12.",
+        ]
+        i = 0
+        while i < 15u64 {
+            let bytes = std.bytes.of_str(bad_cases[i])
+            let m = bj.value.Heap.mark(h)
+            let r = parse_fast_number_at(mut h, bytes.view_of(), 0)
+            assert !r.ok
+            assert r.end == 0u64
+            assert bj.value.Heap.mark(h) == m
+            i += 1
+        }
+
 priv fn dump_compact(
     h: bj.value.Heap,
     v: bj.value.Val,
