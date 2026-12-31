@@ -972,3 +972,43 @@ test "framer feed chunk invariance on long strings and escapes" {
     let b2 = std.bytes.Bytes.with_capacity(4200)
     b2.push_byte('"')
     i = 0
+    while i < 4001u64 {
+        if i % 13u64 == 0u64 {
+            b2.push_byte('\\')
+            b2.push_byte('\\')
+        } else {
+            b2.push_byte('b')
+        }
+        i += 1
+    }
+    b2.push_byte('"')
+    ft_assert_chunk_invariant(b2.view_of(), cfg)
+    let r = scan_all(b2.view_of(), cfg)
+    assert r.spans.len() == 1
+    assert !r.flags.incomplete_tail
+    assert !r.flags.malformed
+}
+
+test "framer feed chunk invariance on generated documents and thresholds" {
+    let def = FramerConfig.new()
+    let g1 = ft_gen_stream(101u64, 40u64)
+    assert g1.len() > 100u64
+    ft_assert_chunk_invariant(g1.view_of(), def)
+    ft_assert_chunk_invariant(g1.view_of(), ft_cfg(17u64, 64u64))
+    ft_assert_chunk_invariant(g1.view_of(), ft_cfg(0u64, 12u64))
+
+    let g2 = ft_gen_stream(202u64, 25u64)
+    ft_assert_chunk_invariant(g2.view_of(), ft_cfg(7u64, 100000u64))
+
+    // Long single document over a small max threshold, fed in chunks.
+    let big = std.bytes.Bytes.with_capacity(300)
+    big.push_byte('[')
+    let i: u64 = 0
+    while i < 60u64 {
+        if i > 0u64 {
+            big.push_byte(',')
+        }
+        big.push_bytes(b"1234")
+        i += 1
+    }
+    big.push_byte(']')
