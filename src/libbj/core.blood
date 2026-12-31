@@ -221,3 +221,41 @@ priv fn api_fail_eval(status: i32, msg: str) -> EvalOutcome {
 }
 
 priv fn api_fail_session(status: i32, msg: str) -> SessionNewOutcome {
+    SessionNewOutcome {
+        status: status,
+        session: 0,
+        err: error_bytes(msg),
+    }
+}
+
+priv fn neg_status(status: i32) -> i64 {
+    let st: i64 = status.to_i64()
+    -st
+}
+
+// ---------------------------------------------------------------------------
+// Option resolution
+// ---------------------------------------------------------------------------
+
+priv struct ResolvedOptions {
+    out_cfg: bj.cli.output.OutputConfig
+    input_cfg: bj.libbj.input.InputConfig
+    exit_status: bool
+    null_input: bool
+    jq_colors_failed: bool
+}
+
+priv fn resolve_options(opts: bj_eval_options) -> Option<ResolvedOptions> needs { std.sys.Env } {
+    if opts.struct_size != EVAL_OPTIONS_SIZE {
+        return .None
+    }
+    let flags = opts.flags
+    if (flags & FLAG_UNKNOWN_MASK) != 0 {
+        return .None
+    }
+    let compact = (flags & FLAG_COMPACT) != 0
+    let tab = (flags & FLAG_TAB) != 0
+    if !compact && !tab {
+        if opts.indent < 0 || opts.indent > 7 {
+            return .None
+        }
