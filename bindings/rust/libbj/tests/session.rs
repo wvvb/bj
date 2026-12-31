@@ -67,3 +67,26 @@ fn session_streams_ndjson_and_matches_eval() {
     assert_eq!(second, b"{\"a\":2}\n");
 
     let info = session.info().unwrap();
+    assert_eq!(info.out_len, 16);
+    assert_eq!(info.err_len, 0);
+    assert_eq!(info.exit_code, 0);
+    assert!(!info.halted);
+    assert!(!info.had_runtime_error);
+    assert!(!info.had_parse_error);
+    assert!(!info.had_output_error);
+    assert_eq!(session.exit_code().unwrap(), 0);
+    assert_eq!(session.pull_out(&mut buf).unwrap(), 0);
+
+    let eval_out = program.eval(b"{\"a\":1}\n{\"a\":2}\n", &opts).unwrap();
+    assert_eq!(eval_out.stdout, b"{\"a\":1}\n{\"a\":2}\n");
+    assert_eq!(eval_out.exit_code, 0);
+
+    let err = session.feed(b"x").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+    let err = session.finish().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+}
+
+#[test]
+fn session_read_out_chunk_splits_output() {
+    let program = Program::compile("map(.id)").unwrap();
