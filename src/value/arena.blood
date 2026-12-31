@@ -165,8 +165,9 @@ priv struct ObjectNode {
 // - RAW|HAS_F64: canonical plain decimal <=17 coefficient digits with raw text
 //   and cached f64 bits in `val`; formatting/exact compare use the raw text.
 // - BLOB (optionally |RAW for long canonical plain tokens): materialized
-// decNumber); fast canonical integers/decimals are RAW-only with a cached
-// magnitude or f64 so common operations never touch decNumber FFI.
+//   decNumber in `dec_words`; non-plain/exotic literals have no raw text.
+// Fast literals avoid decNumber FFI; every literal has at least one of
+// FAST_INT/HAS_F64/BLOB, and RAW when its canonical text is stored.
 priv const DF_FAST_INT: u8 = 0x01
 priv const DF_HAS_F64: u8 = 0x02
 priv const DF_RAW: u8 = 0x04
@@ -581,16 +582,18 @@ priv fn shrink_arena(mut h: Heap, m: HeapMark, pol: ShrinkPolicy) {
 /// at least 2x the retained mark (minimum 4096 elements) when this saves at
 /// least 256 KiB of capacity. Calling with repeated/nested marks >= pin is
 /// supported; a mark below the pin is clamped to the pin.
+@inline(always)
 pub fn Heap.reset_to(mut h: Heap, m: HeapMark) {
+    if m == h.pin && heap_cap_bytes_fast(h) <= 16 * 1024 * 1024 {
+        truncate_arena(mut h, h.pin)
+        h.small_streak = 0
+        return
+    }
     reset_to_with_policy(mut h, m, default_shrink_policy())
 }
 
-priv fn reset_to_with_policy(mut h: Heap, m: HeapMark, pol: ShrinkPolicy) {
-    let current = Heap.mark(h)
-    let target = clamp_mark(m, h.pin, current)
-    let doc_bytes = Heap.byte_len(h)
-    let cap_bytes = Heap.byte_cap(h)
-    let (shrink, next_streak) = shrink_decision(cap_bytes, doc_bytes, h.small_streak, pol)
+@inline(always)
+priv fn truncate_arena(mut h: Heap, target: HeapMark) {
     h.small_streak = next_streak
     h.str_bytes.truncate(target.str_bytes)
     h.str_meta.truncate(target.str_meta)
