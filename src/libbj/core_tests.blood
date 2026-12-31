@@ -243,3 +243,38 @@ test "libbj compile args and config validation" {
         let cfg = r#"{"args":{"x":"hello","n":42,"obj":{"a":[1,2]}},"positional":["p1",2,true]}"#
         let filter = r#"[ $x, $n, $obj.a, $ARGS.named.x, $ARGS.named.n, $ARGS.positional, $JQ_BUILD_CONFIGURATION ]"#
         let co = ct_compile(filter, cfg)
+        assert co.status == STATUS_OK
+        let inb = std.bytes.of_str("null\n")
+        let r = eval_program(co.program, inb.view_of(), ct_opts(FLAG_COMPACT))
+        assert r.status == STATUS_OK
+        let expected = "[\"hello\",42,[1,2],\"hello\",42,[\"p1\",2,true],\"${bj.cli.options.JQ_CONFIG}\"]\n"
+        assert ct_text(r.out) == expected
+
+        let cfg2 = r#"{"args":{"ARGS":"ignored","JQ_BUILD_CONFIGURATION":"custom"}}"#
+        let filter2 = r#"[ $ARGS, $JQ_BUILD_CONFIGURATION, $ARGS.named.ARGS ]"#
+        let co2 = ct_compile(filter2, cfg2)
+        assert co2.status == STATUS_OK
+        let r2 = eval_program(co2.program, inb.view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(r2.out) == "[{\"positional\":[],\"named\":{\"ARGS\":\"ignored\",\"JQ_BUILD_CONFIGURATION\":\"custom\"}},\"custom\",\"ignored\"]\n"
+
+        // JSON values are cloned with their original literal representation.
+        let cfg3 = r#"{"args":{"lit":1E123}}"#
+        let co3 = ct_compile(r#"$lit"#, cfg3)
+        assert co3.status == STATUS_OK
+        let r3 = eval_program(co3.program, inb.view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(r3.out) == "1E+123\n"
+
+        // Invalid configs.
+        let bad1 = ct_compile(".", "{")
+        assert bad1.status == STATUS_INVALID_ARGUMENT && bad1.program == 0
+        assert ct_text(bad1.err) == "libbj: invalid compile config: Unfinished JSON term at EOF at line 1, column 1\n"
+        let bad2 = ct_compile(".", "[]")
+        assert bad2.status == STATUS_INVALID_ARGUMENT
+        assert ct_text(bad2.err) == "libbj: invalid compile config: expected object\n"
+        let bad3 = ct_compile(".", r#"{"bogus":1}"#)
+        assert bad3.status == STATUS_INVALID_ARGUMENT
+        assert ct_text(bad3.err) == "libbj: invalid compile config: unknown key: bogus\n"
+        let bad4 = ct_compile(".", r#"{"args":[]}"#)
+        assert ct_text(bad4.err) == "libbj: invalid compile config: args must be an object\n"
+        let bad5 = ct_compile(".", r#"{"positional":{}}"#)
+        assert ct_text(bad5.err) == "libbj: invalid compile config: positional must be an array\n"
