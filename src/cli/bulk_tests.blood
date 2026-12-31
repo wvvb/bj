@@ -142,3 +142,35 @@ test "bulk lazy line positions errors and multi-file parity" {
         let rmb = bt_compare(["/bt_m1", "/bt_m2"], ["-c", ".a"])
         assert rmb.rc == 5u8
         assert rmb.out == std.bytes.of_str("1\n")
+        assert bt_text(rmb.err) ==
+            "jq: parse error: Unfinished JSON term at EOF at line 6, column 0\n"
+
+        // Split token across file boundary.
+        bt_write("/bt_s1", std.bytes.of_str("{\"a\":"))?
+        bt_write("/bt_s2", std.bytes.of_str("1}\n{\"a\":2}"))?
+        let rs = bt_compare(["/bt_s1", "/bt_s2"], ["-c", ".a"])
+        assert rs.rc == 0u8
+        assert rs.out == std.bytes.of_str("1\n2\n")
+        assert rs.err.len() == 0u64
+
+        // BOM strip at stream start only; later file starts with data.
+        bt_write("/bt_bom", std.bytes.of_str("\u{feff}{\"a\":1}\r\n{\"a\":2}\r\n"))?
+        let rbo = bt_compare(["/bt_bom"], ["-c", ".a"])
+        assert rbo.rc == 0u8
+        assert rbo.out == std.bytes.of_str("1\n2\n")
+    }
+}
+
+test "bulk batch newline checkpoint across large pretty prefixes" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // 30k multi-line Tier 1A docs (>256 KiB) before a malformed document:
+        // exercises batch newline counting and lazy parse seed (line 90003).
