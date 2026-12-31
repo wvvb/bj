@@ -1,0 +1,327 @@
+namespace bj.json
+
+test "parser parse_one_fast matches canonical outcomes and rollback" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let cases: Vec<[u8]> = [
+            b"",
+            b"   \t\r\n",
+            b"{}",
+            b"[]",
+            b"{\"a\":1,\"b\":[true,false,null,1.5,-0.0],\"c\":\"hello\",\"d\":{\"x\":0}}",
+            b"[1,2,3]",
+            b"{\"a\":1,\"a\":2,\"b\":3}",
+            b"{\"a\":{\"b\":{\"c\":[0,1,2]}}}",
+            b"0",
+            b"-0",
+            b"42",
+            b"99999999999999999",
+            b"-99999999999999999",
+            b"1.50",
+            b"-0.0",
+            b"0.000001",
+            b"0.000000",
+            b"0.0000000",
+            b"0.0000001",
+            b"0.10000000000000001",
+            b"12345678901234567890",
+            b"1e3",
+            b"01",
+            b".5",
+            b"1.",
+            b"NaN",
+            b"Infinity",
+            b"-Infinity",
+            b"1\x00x",
+            b"NaN\x00y",
+            b"\"abc\"",
+            b"\"\"",
+            b"\"a\\nb\"",
+            b"\"a\nb\"",
+            b"\"\xff\xfe\"",
+            b"\"\xc3\xa9\xe2\x82\xac\"",
+            b"  \n\t [1,\n 2]\r\n",
+            b"1  ",
+            b"1\n",
+            b"true ",
+            b"false",
+            b"null",
+            b"\xef\xbb\xbf[1]",
+            b"\xef\xbb1",
+            b"1 2",
+            b"{} []",
+            b"1\"a\"",
+            b"[1 2]",
+            b"[1,]",
+            b"{\"a\":1,}",
+            b"[truex]",
+            b"tru",
+            b"[",
+            b"{\"a\":1",
+            b"\"abc",
+        ]
+        // 17-key object exercises wide promotion inside the fast parser.
+        let wide = std.bytes.Bytes.with_capacity(200)
+        wide.push_byte('{')
+        let wi: u64 = 0
+        while wi < 17u64 {
+            if wi > 0 {
+                wide.push_byte(',')
+            }
+            wide.push_bytes(b"\"k")
+            wide.push_u64(wi)
+            wide.push_bytes(b"\":")
+            wide.push_u64(wi)
+            wi += 1
+        }
+        wide.push_byte('}')
+        // 64- and 65-deep nesting exercises the fast stack limit + fallback.
+        let d64 = std.bytes.Bytes.with_capacity(129)
+        let di: u64 = 0
+        while di < 64u64 {
+            d64.push_byte('[')
+            di += 1
+        }
+        d64.push_byte('0')
+        di = 0
+        while di < 64u64 {
+            d64.push_byte(']')
+            di += 1
+        }
+        let d65 = std.bytes.Bytes.with_capacity(131)
+        di = 0
+        while di < 65u64 {
+            d65.push_byte('[')
+            di += 1
+        }
+        d65.push_byte('0')
+        di = 0
+        while di < 65u64 {
+            d65.push_byte(']')
+            di += 1
+        }
+        let extra: Vec<[u8]> = [wide.view_of(), d64.view_of(), d65.view_of()]
+        for inp in cases {
+            for eof in [false, true] {
+                let c = pt_canonical_one(mut h, inp, eof)
+                let f = parse_one_fast(mut h, inp, eof)
+                assert pt_outcome_repr(mut h, c)? == pt_outcome_repr(mut h, f)?
+            }
+        }
+        for inp in extra {
+            for eof in [false, true] {
+                let c = pt_canonical_one(mut h, inp, eof)
+                let f = parse_one_fast(mut h, inp, eof)
+                assert pt_outcome_repr(mut h, c)? == pt_outcome_repr(mut h, f)?
+            }
+        }
+
+        // Fallback rollback leaves no garbage: compare heap state against a
+        // byte-by-byte canonical parse that never enters the clean fast path.
+        let fallbacks: Vec<[u8]> = [
+            b"{\"a\":1,\"b\":\"x\\n\",\"c\":[true,false,1.50]}",
+            b"{\"a\":\"\xff\",\"b\":[1,2,3]}",
+            b"{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k10\":10,\"k11\":11,\"k12\":12,\"k13\":13,\"k14\":14,\"k15\":15,\"k16\":16}",
+        ]
+        for inp in fallbacks {
+            let h1 = bj.value.Heap.new()
+            let pre1 = bj.value.string_from_str(mut h1, "prefix")
+            let m1 = bj.value.Heap.mark(h1)
+            let r1 = parse_one_fast(mut h1, inp, true)
+            let h2 = bj.value.Heap.new()
+            let pre2 = bj.value.string_from_str(mut h2, "prefix")
+            let m2 = bj.value.Heap.mark(h2)
+            let p2 = Parser.new()
+            let pos: u64 = 0
+            while pos < inp.len() {
+                p2.feed(inp[pos..pos + 1])
+                pos += 1
+            }
+            p2.finish()
+            let r2 = p2.next(mut h2)
+            assert pt_outcome_repr(mut h1, r1)? == pt_outcome_repr(mut h2, r2)?
+            assert bj.value.identical(h1, pre1, pre1)
+            assert bj.value.identical(h2, pre2, pre2)
+            assert bj.value.Heap.mark(h1) == bj.value.Heap.mark(h2)
+            assert bj.value.Heap.byte_len(h1) == bj.value.Heap.byte_len(h2)
+            assert m1 == m2
+        }
+    }
+}
+
+test "parser next_from_slice fast path, positions, and incremental fallback" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let p = Parser.new()
+        match p.next_from_slice(mut h, b"{\"a\":1}\n", false) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"{\"a\":1}"
+            }
+            _ => assert false,
+        }
+        match p.next_from_slice(mut h, b"[2,3] ", false) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"[2,3]"
+            }
+            _ => assert false,
+        }
+        match p.next_from_slice(mut h, b"4", true) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"4"
+            }
+            _ => assert false,
+        }
+        match p.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
+        // Fast success advances line/column/offset across slices; a later
+        // fallback error reports the exact position.
+        let p2 = Parser.new()
+        match p2.next_from_slice(mut h, b"1\n", false) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"1"
+            }
+            _ => assert false,
+        }
+        match p2.next_from_slice(mut h, b" x", true) {
+            .Error(e) => {
+                assert e.message == "Invalid numeric literal"
+                assert e.line == 2u64 && e.column == 2u64 && e.offset == 4u64
+                assert e.at_eof
+            }
+            _ => assert false,
+        }
+
+        // Incomplete first slice falls back to canonical incremental state and
+        // resumes across the next slice.
+        let p3 = Parser.new()
+        match p3.next_from_slice(mut h, b"[1,", false) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        match p3.next_from_slice(mut h, b"2]", false) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"[1,2]"
+            }
+            _ => assert false,
+        }
+        // Trailing non-whitespace in a slice is retained via canonical
+        // buffering and parsed by the next plain call.
+        let p4 = Parser.new()
+        match p4.next_from_slice(mut h, b"{} [5]", false) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"{}"
+            }
+            _ => assert false,
+        }
+        p4.finish()
+        match p4.next(mut h) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"[5]"
+            }
+            _ => assert false,
+        }
+        match p4.next(mut h) {
+            .Eof => {}
+            _ => assert false,
+        }
+
+        // BOM split across slices matches canonical stream behavior.
+        let p5 = Parser.new()
+        match p5.next_from_slice(mut h, b"\xef", false) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        match p5.next_from_slice(mut h, b"\xbb\xbf[7]", true) {
+            .Value(v) => {
+                let out = std.bytes.Bytes.new()
+                dump(h, v, PrintOptions.compact(), mut out)?
+                assert out.view_of() == b"[7]"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "parser resumable fast handoff matches canonical chunked" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let chunks: Vec<u64> = [1, 2, 3, 5, 7, 11, 13, 16, 17, 64, 4091]
+        let cases: Vec<[u8]> = [
+            b"[{\"a\":1},{\"b\":\"x\\n\"}]",
+            b"{\"aa\":1,\"b\\tc\":2}",
+            b"[1,2,3.5e2,4]",
+            b"[1,01,2]",
+            b"[1,0.0000001,2]",
+            b"[1,12345678901234567890,2]",
+            b"[{\"a\":1},{\"b\":\"x\ny\"}]",
+            b"[{\"a\":1},{\"b\":\"x\xffy\"}]",
+            b"{\"a\":1,\"b\" 2}",
+            b"[1,2,]",
+            b"[1 2]",
+            b"{\"a\":1,\"b\":2\n,\n\"c\":[true,false,null]}",
+            b"  \n\t [ 1 ,\r\n 2 , 3 ]  ",
+        ]
+        for inp in cases {
+            let full = pt_run_all(mut h, inp, 0)?
+            for c in chunks {
+                let got = pt_chunked_run(mut h, inp, 0, c)?
+                assert got.view_of() == full.view_of()
+            }
+        }
+        // Object crossing the 16-key promotion boundary mid-chunk and nested
+        // depth beyond the fast stack crossing chunks.
+        let wide = std.bytes.Bytes.with_capacity(300)
+        wide.push_byte('{')
+        let i: u64 = 0
+        while i < 20u64 {
+            if i > 0 {
+                wide.push_byte(',')
+            }
+            wide.push_bytes(b"\"k")
+            wide.push_u64(i)
+            wide.push_bytes(b"\":")
+            wide.push_u64(i)
+            i += 1
+        }
+        wide.push_byte('}')
+        let wide_full = pt_run_all(mut h, wide.view_of(), 0)?
+        for c in chunks {
+            let got = pt_chunked_run(mut h, wide.view_of(), 0, c)?
+            assert got.view_of() == wide_full.view_of()
+        }
+        let deep = std.bytes.Bytes.with_capacity(140)
+        i = 0
+        while i < 70u64 {
+            deep.push_byte('[')
+            i += 1
+        }
+        deep.push_byte('7')
+        i = 0
+        while i < 70u64 {
+            deep.push_byte(']')
+            i += 1
+        }
+        let deep_full = pt_run_all(mut h, deep.view_of(), 0)?
+        for c in [1u64, 5, 10, 16, 64, 100] {
+            let got = pt_chunked_run(mut h, deep.view_of(), 0, c)?
+            assert got.view_of() == deep_full.view_of()
+        }
+    }
+}
