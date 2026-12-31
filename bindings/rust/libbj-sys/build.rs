@@ -24,3 +24,19 @@ fn main() {
         println!("cargo:rustc-link-lib=m");
     }
 }
+
+fn default_lib_dir() -> PathBuf {
+    let Some(manifest_dir) = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
+        return PathBuf::from("target").join("libbj");
+    };
+    // bindings/rust/libbj-sys -> bindings/rust -> bindings -> repo root
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(PathBuf::from);
+    match repo_root {
+        Some(root) => root.join("target").join("libbj"),
+        None => manifest_dir.join("target").join("libbj"),
+    }
+}
