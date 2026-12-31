@@ -682,3 +682,79 @@ priv fn skip_value(data: [u8], start: u64, end: u64, base_depth: u64) -> SkipSca
                         return SkipScan { kind: .Bad, next: i }
                     }
                 }
+                if c == '{' {
+                    stack[sp] = ST_OBJ_EMPTY
+                } else {
+                    stack[sp] = ST_ARR_EMPTY
+                }
+                sp += 1
+                i += 1
+                want_value = false
+                continue
+            }
+            if c == '"' {
+                let sr = scan_json_string(data, i, end)
+                if sr.kind == .NeedMore {
+                    return SkipScan { kind: .NeedMore, next: end }
+                }
+                if sr.kind == .Bad {
+                    return SkipScan { kind: .Bad, next: sr.next }
+                }
+                i = sr.next
+            } else if c == 't' {
+                let lr = scan_literal_token(data, i, end, b"true")
+                if lr.kind != .Ok {
+                    return SkipScan { kind: lr.kind, next: lr.next }
+                }
+                i = lr.next
+            } else if c == 'f' {
+                let lr = scan_literal_token(data, i, end, b"false")
+                if lr.kind != .Ok {
+                    return SkipScan { kind: lr.kind, next: lr.next }
+                }
+                i = lr.next
+            } else if c == 'n' {
+                let lr = scan_literal_token(data, i, end, b"null")
+                if lr.kind != .Ok {
+                    return SkipScan { kind: lr.kind, next: lr.next }
+                }
+                i = lr.next
+            } else if c == '-' || is_digit(c) {
+                let nr = scan_strict_number(data, i, end)
+                if nr.kind != .Ok {
+                    return SkipScan { kind: nr.kind, next: nr.next }
+                }
+                i = nr.next
+            } else {
+                return SkipScan { kind: .Bad, next: i }
+            }
+            if sp == 0 {
+                return SkipScan { kind: .Ok, next: i }
+            }
+            let ps = stack[sp - 1]
+            if ps == ST_OBJ_VALUE {
+                stack[sp - 1] = ST_OBJ_AFTER
+            } else if ps == ST_ARR_EMPTY || ps == ST_ARR_REQ {
+                stack[sp - 1] = ST_ARR_AFTER
+            } else {
+                return SkipScan { kind: .Bad, next: i }
+            }
+            want_value = false
+            continue
+        }
+        // Not expecting a value: process top container state.
+        if sp == 0 {
+            return SkipScan { kind: .Bad, next: i }
+        }
+        i = skip_ws(data, i, end)
+        if i >= end {
+            return SkipScan { kind: .NeedMore, next: end }
+        }
+        let c = data[i]
+        let st = stack[sp - 1]
+        if st == ST_ARR_EMPTY {
+            if c == ']' {
+                sp -= 1
+                i += 1
+                if sp == 0 {
+                    return SkipScan { kind: .Ok, next: i }
