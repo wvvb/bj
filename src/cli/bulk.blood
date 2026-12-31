@@ -609,3 +609,71 @@ priv fn position_at(mut r: BulkReader, p_local: u64) -> (u64, u64) needs { std.s
                     if !got && running {
                         // Segment/file EOF or I/O error resolves on the next
                         // iteration (mark_seg_done / io_err).
+                        if r.io_err is .Some(_) {
+                            out_file = seg.file_idx
+                            out_line = lines_before
+                            running = false
+                        } else if r.eof_stream && !seg.file_done {
+                            // No more bytes; segment EOF may not have been
+                            // marked if it was the only file; mark now.
+                            mark_seg_done(mut r)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (out_file, out_line)
+}
+
+/// Grows the buffer (appending new file chunks without moving existing bytes)
+/// until the top-level document at buffer index 0 is lexically complete, a
+/// malformed boundary is seen, or the stream ends. Used only when a document
+/// already spans a large buffered prefix so retrying the scanner does not
+/// rescan the prefix on every 256 KiB refill.
+priv fn grow_doc_complete(mut r: BulkReader) needs { std.sys.Fs } {
+    // Small/medium remaining current-file suffix: read the whole file suffix
+    // directly so a single large document is parsed once instead of being
+    // rescanned after each refill (and without an extra lexical pass).
+    if r.cur_file_open && r.cur_file_size != u64.MAX
+        && r.cur_file_size >= r.cur_file_read_pos
+        && r.cur_file_size - r.cur_file_read_pos + r.buf.len() <= 67108864u64 {
+        let read_done = false
+        while !read_done && r.cur_file_open {
+            let before = r.buf.len()
+            let start_abs = r.cur_file_read_pos
+            r.buf.reserve(before + BULK_READ_SIZE)
+            let fd = std.os.from_raw(r.cur_fd_raw)
+            let res = try std.sys.Fs.read_some_max(fd, mut r.buf, BULK_READ_SIZE)
+            r.cur_fd_raw = std.os.into_raw(move fd)
+            match res {
+                .Ok(n) => {
+                    if n == 0 {
+                        mark_seg_done(mut r)
+                        let fd2 = std.os.from_raw(r.cur_fd_raw)
+                        std.sys.Fs.close_quiet(move fd2)
+                        r.cur_fd_raw = -1
+                        r.cur_file_open = false
+                        r.cur_file_done = true
+                        read_done = true
+                    } else {
+                        append_seg(mut r, before, n, start_abs)
+                        r.cur_file_read_pos = start_abs + n
+                    }
+                }
+                .Err(e) => {
+                    let fd2 = std.os.from_raw(r.cur_fd_raw)
+                    std.sys.Fs.close_quiet(move fd2)
+                    r.cur_fd_raw = -1
+                    r.cur_file_open = false
+                    r.cur_file_done = true
+                    r.io_err = .Some("jq: error: ${bulk_reason_of(e.kind)}")
+                    r.eof_stream = true
+                    read_done = true
+                }
+            }
+        }
+        return
+    }
+    let fr = bj.cli.framer.Framer.new(bj.cli.framer.FramerConfig {
+        target_batch_bytes: 1u64,
