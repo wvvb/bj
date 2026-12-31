@@ -1309,3 +1309,65 @@ pub fn LineFramer.feed(mut f: LineFramer, bytes: [u8], base_abs: u64, mut out: V
             continue
         }
         if limit > 0 {
+            let abs_end = base_abs + i + limit
+            if abs_end > f.line_start_abs
+                && abs_end - f.line_start_abs > f.cfg.max_single_line_bytes {
+                f.single_line_too_large = true
+            }
+            f.update_trail(bytes[i..i + limit])
+            f.chunk_len += limit
+            f.chunk_last = bytes[i + limit - 1]
+            i += limit
+        }
+        if f.chunk_len == 4091 {
+            let missing = line_missing_utf8(f.prev_run_len, f.trail_cont, f.chunk_len)
+            if missing > 0 {
+                f.backtrack = true
+                f.backtrack_remaining = missing
+            } else {
+                f.reset_chunk()
+            }
+        }
+    }
+    f.stream_end_abs = base_abs + n
+}
+
+/// Marks the end of the current input file source. Logical chunking and
+/// UTF-8 backtrack never cross file boundaries; raw line accumulation can
+/// continue into the next file, so no raw value is emitted here unless the
+/// file's final logical chunk ended in a newline (a backtrack-pulled newline).
+pub fn LineFramer.end_file(mut f: LineFramer, end_abs: u64, mut out: Vec<LineSpan>) {
+    if f.finished || !f.started {
+        return
+    }
+    if f.chunk_len > 0 {
+        let last = f.chunk_last
+        if last == '\n' {
+            f.on_boundary(end_abs, mut out)
+        }
+        f.reset_chunk()
+    } else if f.backtrack {
+        let last = f.chunk_last
+        if last == '\n' {
+            f.on_boundary(end_abs, mut out)
+        }
+        f.reset_chunk()
+    }
+    f.stream_end_abs = end_abs
+}
+
+/// Flushes completed newline-terminated raw values before the batching target
+/// (used when a polled pipe producer pauses).
+pub fn LineFramer.flush_ready(mut f: LineFramer, mut out: Vec<LineSpan>) -> bool {
+    if f.finished || f.ready_docs == 0 || f.last_boundary_abs <= f.span_start_abs {
+        return false
+    }
+    out.push(LineSpan {
+        start: f.span_start_abs,
+        end: f.last_boundary_abs,
+        docs: f.ready_docs,
+        newline_terminated: true,
+    })
+    f.span_start_abs = f.last_boundary_abs
+    f.ready_docs = 0
+    true
