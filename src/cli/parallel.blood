@@ -71,3 +71,40 @@ pub fn effective_workers(configured: u64) -> u64 needs { std.tasks.Tasks } {
 /// whose error messages and stdin semantics are exact.
 pub fn file_preflight(path: str) -> bool needs { std.sys.Fs } {
     match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => {
+            if st.kind != .File {
+                return false
+            }
+        }
+        .Err(_) => return false,
+    }
+    match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(fd) => {
+            match (try std.sys.Fs.close(move fd)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// One framed input batch. `payload` is the exact contiguous byte interval
+/// `[start_abs, start_abs + payload.len())` of the input file.
+pub struct WorkBatch {
+    pub seq: u64,
+    pub start_abs: u64,
+    /// Parser line/column at `start_abs` (sequential stream coordinates,
+    /// matching `Parser`'s 1-based line and 0-based byte column, BOM excluded).
+    pub base_line: u64,
+    pub base_col: u64,
+    /// Newlines in the stream before `start_abs` and the raw byte offset just
+    /// after the last newline before `start_abs` (0 if none), used to
+    /// reproduce `InputState`'s 4091-byte logical chunk line counting.
+    pub nl_before: u64,
+    pub line_start_before: u64,
