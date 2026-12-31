@@ -1,0 +1,166 @@
+namespace bj.jq.bind
+
+@derive(Copy)
+priv struct MarkFrame {
+    cur: u64,
+    saw_top: bool,
+}
+
+/// Port of `block_mark_referenced`: walks blocks backward from the tail,
+/// marking each bound target referenced and recursing into `arglist` then
+/// `subfn`. Once `TOP` has been passed (i.e. instructions before `TOP`),
+/// self-bound unreferenced definitions are skipped entirely. Iterative via
+/// an explicit frame stack (no Blood recursion on closure nesting).
+///
+pub fn block_mark_referenced(mut arena: bj.jq.ir.IrArena, body: bj.jq.ir.Block) {
+    let frames = Vec.new<MarkFrame>()
+    if body.last != bj.jq.ir.NONE {
+        frames.push(MarkFrame { cur: body.last, saw_top: false })
+    }
+    while frames.len() > 0 {
+        let fi = frames.len() - 1
+        let cur = frames[fi].cur
+        if cur == bj.jq.ir.NONE {
+            frames.truncate(fi)
+            continue
+        }
+        frames[fi].cur = bj.jq.ir.inst_prev(arena, cur)
+        if frames[fi].saw_top && bj.jq.ir.inst_bound_by(arena, cur) == cur &&
+            !bj.jq.ir.inst_referenced(arena, cur) {
+            continue
+        }
+        if bj.jq.ir.inst_op(arena, cur) == .Top {
+            frames[fi].saw_top = true
+        }
+        let bound = bj.jq.ir.inst_bound_by(arena, cur)
+        if bound != bj.jq.ir.NONE {
+            bj.jq.ir.set_inst_referenced(mut arena, bound, true)
+        }
+        let arg = bj.jq.ir.inst_arglist(arena, cur)
+        let sub = bj.jq.ir.inst_subfn(arena, cur)
+        if sub.last != bj.jq.ir.NONE {
+            frames.push(MarkFrame { cur: sub.last, saw_top: false })
+        }
+        if arg.last != bj.jq.ir.NONE {
+            frames.push(MarkFrame { cur: arg.last, saw_top: false })
+        }
+    }
+}
+
+/// Port of `block_drop_unreferenced`: mark references from the program body
+/// and drop top-level self-bound definitions that are never referenced
+/// (removed instructions stay orphaned in the arena).
+///
+pub fn block_drop_unreferenced(mut arena: bj.jq.ir.IrArena, body_in: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    block_mark_referenced(mut arena, body_in)
+    let body = body_in
+    let refd = bj.jq.ir.gen_noop()
+    let running = true
+    while running {
+        let cur = bj.jq.ir.block_take(mut arena, mut body)
+        if cur == bj.jq.ir.NONE {
+            running = false
+        } else if bj.jq.ir.inst_bound_by(arena, cur) == cur && !bj.jq.ir.inst_referenced(arena, cur) {
+            // Drop this definition (orphaned in the arena).
+        } else {
+            bj.jq.ir.block_append(mut arena, mut refd, bj.jq.ir.inst_block(cur))
+        }
+    }
+    refd
+}
+
+/// Port of `block_take_imports`: consumes leading `MODULEMETA` and `DEPS`
+/// instructions from `body`, appending the constant of each `DEPS` to a JSON
+/// array in `pool` (metadata blocks are consumed without being included).
+/// Returns the constant-pool slot of the resulting array (empty when there
+/// were no imports).
+///
+pub fn block_take_imports(
+    mut arena: bj.jq.ir.IrArena,
+    mut body: bj.jq.ir.Block,
+    mut pool: bj.jq.ops.ConstPool,
+) -> Result<u64, str> {
+    let slots = Vec.new<u64>()
+    let running = true
+    while running {
+        let first = body.first
+        if first == bj.jq.ir.NONE {
+            running = false
+        } else {
+            let op = bj.jq.ir.inst_op(arena, first)
+            if op != .Modulemeta && op != .Deps {
+                running = false
+            } else {
+                let dep = bj.jq.ir.block_take(mut arena, mut body)
+                if bj.jq.ir.inst_op(arena, dep) == .Deps {
+                    match bj.jq.ir.inst_constant(arena, dep) {
+                        .Some(slot) => slots.push(slot),
+                        .None => return .Err("Deps constant missing"),
+                    }
+                }
+            }
+        }
+    }
+    pool.add_array_ids(slots.view_of())
+}
+
+/// Port of `block_list_funcs`: insertion-ordered list of `name/arity` keys
+/// for `CLOSURE_CREATE` and `CLOSURE_CREATE_C` instructions in `body`,
+/// deduplicated by key (first occurrence wins). When `omit_underscores` is
+/// true, definitions whose symbol starts with `_` are omitted.
+///
+pub fn block_list_funcs(
+    arena: bj.jq.ir.IrArena,
+    body: bj.jq.ir.Block,
+    omit_underscores: bool,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = body.first
+    while cur != bj.jq.ir.NONE {
+        let op = bj.jq.ir.inst_op(arena, cur)
+        if op == .ClosureCreate || op == .ClosureCreateC {
+            let sym = bj.jq.ir.inst_symbol(arena, cur)
+            if sym.len() > 0 && (!omit_underscores || sym.byte(0) != '_') {
+                let key = "${sym}/${bj.jq.ir.inst_nformals(arena, cur)}"
+                let seen = false
+                let j: u64 = 0
+                while j < out.len() {
+                    if (out.get_cloned(j) ?? "") == key {
+                        seen = true
+                    }
+                    j += 1
+                }
+                if !seen {
+                    out.push(key)
+                }
+            }
+        }
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+    out
+}
+
+/// Port of `gen_cbinding`: prepends one `CLOSURE_CREATE_C` binder for each
+/// entry in `names`/`nargs` (in order, so the final linked-list order is
+/// reversed relative to the inputs, matching jq). `nargs` includes the
+/// implicit input argument; the binder's `nformals` is `nargs - 1`.
+///
+pub fn gen_cbinding(
+    mut arena: bj.jq.ir.IrArena,
+    names: [str],
+    nargs: [i32],
+    code: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let out = code
+    let n = if names.len() < nargs.len() { names.len() } else { nargs.len() }
+    let i: u64 = 0
+    while i < n {
+        let id = bj.jq.ir.new_inst(mut arena, .ClosureCreateC)
+        bj.jq.ir.set_inst_symbol(mut arena, id, names[i])
+        bj.jq.ir.set_inst_nformals(mut arena, id, nargs[i] - 1)
+        bj.jq.ir.set_inst_any_unbound(mut arena, id, 0)
+        out = bj.jq.ir.block_join(mut arena, bj.jq.ir.inst_block(id), out)
+        i += 1
+    }
+    out
+}
