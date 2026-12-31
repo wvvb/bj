@@ -361,3 +361,76 @@ test "tier1a string output flags" {
 test "tier1a fallbacks noncanonical numbers and structure" {
     provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
         let c = EmitOptions.new()
+        // Root non-objects fall back to canonical (error/optional semantics).
+        pjt_check_emit(".a", b"1", c, false)
+        pjt_check_emit(".a", b"[1,2]", c, false)
+        pjt_check_emit(".a", b"null", c, false)
+        pjt_check_emit(".a", b"\"x\"", c, false)
+        pjt_check_emit(".a?", b"[1]", c, false)
+        pjt_check_emit(".a", b"true", c, false)
+
+        // Noncanonical / jq-quirk numeric tokens fall back.
+        pjt_check_emit(".a", b"{\"a\":1e2}", c, false)
+        pjt_check_emit(".a", b"{\"a\":0.0000001}", c, false)
+        pjt_check_emit(".a", b"{\"a\":0.0000000}", c, false)
+        pjt_check_emit(".a", b"{\"a\":01}", c, false)
+        pjt_check_emit(".a", b"{\"a\":.5}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1.}", c, false)
+        pjt_check_emit(".a", b"{\"a\":+1}", c, false)
+        pjt_check_emit(".a", b"{\"a\":NaN}", c, false)
+        pjt_check_emit(".a", b"{\"a\":Infinity}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1x}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1e}", c, false)
+
+        // Selected non-scalar leaves / invalid intermediate values.
+        pjt_check_emit(".a", b"{\"a\":[1,2]}", c, false)
+        pjt_check_emit(".a", b"{\"a\":{\"b\":1}}", c, false)
+        pjt_check_emit(".a.b", b"{\"a\":1}", c, false)
+        pjt_check_emit(".a.b", b"{\"a\":[1]}", c, false)
+        pjt_check_emit(".a.b?", b"{\"a\":1}", c, false)
+        pjt_check_emit(".a?.b", b"{\"a\":1}", c, false)
+
+        // Escaped keys anywhere in a projected object fall back.
+        pjt_check_emit(".a", b"{\"a\":1,\"\\u0061\":2}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"\\u0062\":2}", c, false)
+        pjt_check_emit(".a", b"{\"\\u0061\":2}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\xc3\xa9\":2}", c, false)
+    }
+}
+
+test "tier1a fallbacks malformed and deep skipped content" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = EmitOptions.new()
+        pjt_check_emit(".a", b"{\"a\":1,}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1", c, false)
+        pjt_check_emit(".a", b"{\"a\":", c, false)
+        pjt_check_emit(".a", b"{\"a", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":x}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":01}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":truex}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":\"\\q\"}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":\"\\ud800\"}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":\"\\ud800\\u0041\"}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":\"raw\nline\"}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":\"nul\x00x\"}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":[1,]}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":{\"x\":}}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":1 2}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":}", c, false)
+
+        // Valid skipped content with jq-accepted quirks falls back (not error).
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":NaN}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":\"\\udc00\"}", c, true)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":\"\xff\"}", c, true)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":\"\x7f\"}", c, true)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":1e999999}", c, false)
+        pjt_check_emit(".a", b"{\"a\":1,\"b\":[true,false,null,1.5e2,\"x\"]}", c, true)
+
+        // Depth > 64 anywhere must fall back (canonical handles depth).
+        let deep = std.bytes.Bytes.with_capacity(256)
+        deep.push_bytes(b"{\"a\":1,\"b\":")
+        let k: u64 = 0
+        while k < 70 {
+            deep.push_byte('[')
+            k += 1
+        }
