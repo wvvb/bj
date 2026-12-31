@@ -4368,44 +4368,49 @@ priv fn eval_reduce_each(
     elem_expr: u32,
     defer_binop_err: bool,
 ) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
-    }
-    let raw = match consts.const_val(slot) {
+    let initv = match materialize_const(mut s, mut heap, consts, init_slot) {
         .Some(v) => v,
-        .None => return .None,
+        .None => return .Fallback,
     }
-    let v = match raw {
-        .Null | .False | .True | .Num(_) => raw,
-        _ => bj.value.clone_into(consts.heap, raw, mut heap),
+    let container = s.input
+    let ck = bj.value.kind(container)
+    if ck != .Array && ck != .Object {
+        if opt {
+            return .One(initv)
+        }
+        return .Err(cannot_iterate_val(mut heap, container))
     }
-    while s.const_vals.len() <= slot {
-        s.const_vals.push(bj.value.Val.Null)
-        s.const_ready.push(false)
-    }
-    s.const_vals[slot] = v
-    s.const_ready[slot] = true
-    .Some(v)
-}
-
-priv fn container_len(
-    heap: bj.value.Heap,
-    container: bj.value.Val,
-    ck: bj.value.Kind,
-) -> u64 {
-    match ck {
-        .Array => bj.value.array_len(heap, container) ?? 0,
-        .Object => bj.value.object_len(heap, container) ?? 0,
-        _ => 0,
-    }
-}
-
-priv fn container_value(
-    heap: bj.value.Heap,
-    container: bj.value.Val,
-    ck: bj.value.Kind,
-    idx: u64,
-) -> bj.value.Val {
-    match ck {
-        .Array => bj.value.array_get(heap, container, idx) ?? bj.value.Val.Null,
+    let len = container_len(heap, container, ck)
+    let acc = initv
+    if defer_binop_err {
+        // Mirror map(f) followed by add: evaluate every element expression in
+        // order first (so a later map error beats an earlier binop error),
+        // then fold the mapped results left-to-right.
+        let vals = Vec.with_capacity<bj.value.Val>(len)
+        let i: u64 = 0
+        while i < len {
+            let elem = container_value(heap, container, ck, i)
+            let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
+            match eo {
+                .Fallback => return .Fallback,
+                .Err(x) => return .Err(x),
+                .Zero => return .Fallback,
+                .One(v) => vals.push(v),
+            }
+            i += 1
+        }
+        let fi: u64 = 0
+        while fi < vals.len() {
+            let v = vals.get_cloned(fi) ?? bj.value.Val.Null
+            match fast_binary(mut heap, op, acc, v) {
+                .Ok(nv) => acc = nv,
+                .Err(msg) => return error_from_str(mut heap, msg),
+            }
+            fi += 1
+        }
+        .One(acc)
+    } else {
+        let i: u64 = 0
         .Object => match bj.value.object_entry_at(heap, container, idx) {
             .Some(kv) => kv.1,
             .None => bj.value.Val.Null,
