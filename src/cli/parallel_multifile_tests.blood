@@ -1,0 +1,290 @@
+/// Parallel multi-file stream, error, path and large-batch recycling tests.
+namespace bj.cli.parallel
+
+test "parallel multi-file streams, empty files, BOM and splices" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pt_write("/a1.json", "{\"a\":1}\n[2]\n\"x\"\n")?
+        pt_write("/a2.json", "{\"a\":2}\n3\n")?
+        pt_write("/empty.json", "")?
+        pt_write("/ws.json", " \n\t\r\n")?
+        pt_write_bytes("/bom1.json", b"\xEF\xBB\xBF{\"a\":1}\n{\"a\":2}\n")?
+        pt_write_bytes("/bom2.json", b"\xEF\xBB\xBF{\"a\":3}\n")?
+        pt_write_bytes("/partbom.json", b"\xEF\xBB")?
+        pt_write_bytes("/badbom.json", b"\xEF\xBBx{\"a\":1}\n")?
+        pt_write("/crlf.json", "{\"a\":1}\r\n{\"a\":2}\r\n")?
+        pt_write("/nonl.json", "4")?
+        pt_write("/s1.json", "\"abc")?
+        pt_write("/s2.json", "def\"\n12")?
+        pt_write("/s3.json", "34\n{\"a\":")?
+        pt_write("/s4.json", "1}\ntru")?
+        pt_write("/s5.json", "e\n")?
+        pt_write("/adj1.json", "{\"a\":1}")?
+        pt_write("/adj2.json", "{\"a\":2}")?
+
+        let r1 = pt_compare(["-c", ".", "/a1.json", "/a2.json"], 4)
+        assert r1.rc == 0
+        assert std.text.from_utf8_lossy(r1.out.view_of()) ==
+            "{\"a\":1}\n[2]\n\"x\"\n{\"a\":2}\n3\n"
+
+        // Empty files anywhere in the list are skipped without segments.
+        let re = pt_compare([
+            "-c", ".",
+            "/empty.json", "/a1.json", "/empty.json", "/a2.json", "/empty.json",
+        ], 4)
+        assert re.rc == 0
+        assert re.out == r1.out
+        let re2 = pt_compare(["-c", ".", "/empty.json", "/ws.json"], 4)
+        assert re2.rc == 0
+        assert re2.out.len() == 0
+        let ree = pt_compare(["-e", "-c", ".", "/empty.json"], 4)
+        assert ree.rc == 4
+
+        // BOM is stripped only at stream start; BOM in a later file is data
+        // and follows the sequential parser error exactly.
+        let rb1 = pt_compare(["-c", ".", "/bom1.json", "/empty.json", "/a2.json"], 4)
+        assert rb1.rc == 0
+        assert std.text.from_utf8_lossy(rb1.out.view_of()).starts_with("{\"a\":1}\n{\"a\":2}\n")
+        let rb2 = pt_compare(["-c", ".", "/a1.json", "/bom2.json"], 4)
+        assert rb2.rc == 5
+        let rpb = pt_compare(["-c", ".", "/partbom.json"], 4)
+        assert rpb.rc == 0
+        let rbd = pt_compare(["-c", ".", "/badbom.json"], 4)
+        assert rbd.rc == 5
+        let rcr = pt_compare(["-c", ".", "/crlf.json", "/a2.json"], 4)
+        assert rcr.rc == 0
+
+        // Tokens, strings, numbers and containers spliced across file bounds
+        // parse as one continuous stream (no synthetic separators).
+        let rs = pt_compare([
+            "-c", ".",
+            "/s1.json", "/s2.json", "/s3.json", "/s4.json", "/s5.json",
+        ], 4)
+        assert rs.rc == 0
+        assert std.text.from_utf8_lossy(rs.out.view_of()) ==
+            "\"abcdef\"\n1234\n{\"a\":1}\ntrue\n"
+
+        let ra = pt_compare(["-c", ".", "/adj1.json", "/adj2.json"], 4)
+        assert ra.rc == 0
+        assert std.text.from_utf8_lossy(ra.out.view_of()) ==
+            "{\"a\":1}\n{\"a\":2}\n"
+        let rn = pt_compare(["-c", ".", "/nonl.json", "/a2.json"], 4)
+        assert rn.rc == 0
+    }
+}
+
+test "parallel multi-file errors, positions, context and fallback builtins" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Env.Test.set("BJ_MF", "42")
+        pt_write("/p1.json", "{\n \"a\": 1\n}\n{\n \"a\": 2\n}\n")?
+        pt_write("/p2.json", "{\n \"a\": 3\n}\n{\n \"a\": 4\n}\n")?
+        pt_write("/empty.json", "")?
+        pt_write("/bad.json", "{\"a\":1}\n{\"a\":\n")?
+        pt_write("/sp1.json", "{\"a\":1}\n{\"a\"")?
+        pt_write("/sp2.json", ":2}\n")?
+
+        // Multi-line parse-error global line/column and runtime positions.
+        let rerr = pt_compare(["-c", ".a | .x", "/p1.json", "/empty.json", "/p2.json"], 4)
+        assert rerr.rc == 5
+        assert rerr.err.len() > 0
+        let rbad = pt_compare(["-c", ".", "/p1.json", "/bad.json"], 4)
+        assert rbad.rc == 5
+        assert rbad.err.len() > 0
+
+        // Long physical lines exercise the 4091-byte logical chunk rule.
+        let longline = std.bytes.Bytes.with_capacity(9000)
+        longline.push_str("{\"a\":1}")
+        let li: u64 = 0
+        while li < 5000 {
+            longline.push_byte(' ')
+            li += 1
+        }
+        longline.push_str("{\"a\":2}\n{\"a\":3}\n")
+        pt_write_bytes("/long1.json", std.bytes.Bytes.into_vec(move longline))?
+        pt_write("/long2.json", "{\"a\":4}\n")?
+        let rl = pt_compare([
+            "-c", "[.a, input_filename, input_line_number]",
+            "/long1.json", "/long2.json",
+        ], 4)
+        assert rl.rc == 0
+
+        // Context builtins receive the snapshot and per-document filename/line.
+        let ctxprog = r#"[input_filename, input_line_number, env.BJ_MF, $ENV.BJ_MF, get_search_list, get_prog_origin, get_jq_origin]"#
+        let rctx = pt_compare([
+            "-c", ctxprog, "/p1.json", "/empty.json", "/p2.json",
+        ], 4)
+        assert rctx.rc == 0
+        assert rctx.err.len() == 0
+        assert rctx.out.len() > 0
+
+        // A spliced value belongs to the file containing its last scanned byte.
+        let rsp = pt_compare([
+            "-c", "[., input_filename, input_line_number]",
+            "/sp1.json", "/sp2.json",
+        ], 4)
+        assert rsp.rc == 0
+
+        // Builtins that need sequential callbacks remain sequential fallbacks.
+        let progs: [str; 6] = [
+            "input",
+            "inputs",
+            "debug",
+            "stderr",
+            "\"x\" | modulemeta",
+            "[input_filename, input_line_number, env.BJ_MF]",
+        ]
+        let pi: u64 = 0
+        while pi < progs.len() {
+            let p = progs[pi]
+            let rr = pt_compare(["-c", p.clone(), "/p1.json", "/p2.json"], 4)
+            let _ = rr
+            pi += 1
+        }
+    }
+}
+
+test "parallel multi-file missing/directory fallback and canonical paths" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pt_write("/f1.json", "1\n")?
+        pt_write("/f2.json", "2\n")?
+        std.sys.Fs.make_dir_all("/adir")?
+
+        // Preflight failures fall back to sequential before any task starts,
+        // preserving lazy-open, partial output and exit status 2 quirks.
+        let rm = pt_compare(["-c", ".", "/f1.json", "/missing.json"], 4)
+        assert rm.rc == 2
+        let rd = pt_compare(["-c", ".", "/f1.json", "/adir"], 4)
+        assert rd.rc == 2
+        let rh = pt_compare(["-c", "if . == 1 then halt else . end", "/f1.json", "/missing.json"], 4)
+        assert rh.rc == 0
+
+        // Canonical identity multi-file: all non-final non-empty files end in
+        // a newline; final file may omit it and gets one appended.
+        pt_write("/c1.json", "{\"a\":1}\n")?
+        pt_write("/c2.json", "[1,2]\n\"x\"\n")?
+        pt_write("/c3.json", "3")?
+        pt_write("/empty.json", "")?
+        let rc = pt_compare([
+            "-c", ".",
+            "/c1.json", "/empty.json", "/c2.json", "/empty.json", "/c3.json", "/empty.json",
+        ], 4)
+        assert rc.rc == 0
+        assert std.text.from_utf8_lossy(rc.out.view_of()) ==
+            "{\"a\":1}\n[1,2]\n\"x\"\n3\n"
+
+        // Non-final missing newline or spliced tokens reject the canonical
+        // fast path and are parsed by the general multi-file stream path.
+        pt_write("/n1.json", "1")?
+        pt_write("/n2.json", "\n2\n")?
+        let rn = pt_compare(["-c", ".", "/n1.json", "/n2.json"], 4)
+        assert rn.rc == 0
+        assert std.text.from_utf8_lossy(rn.out.view_of()) == "1\n2\n"
+        pt_write("/s1.json", "12")?
+        pt_write("/s2.json", "34\n")?
+        let rs = pt_compare(["-c", ".", "/s1.json", "/s2.json"], 4)
+        assert rs.rc == 0
+        assert std.text.from_utf8_lossy(rs.out.view_of()) == "1234\n"
+        pt_write("/t1.json", "{\"a\":1}")?
+        pt_write("/t2.json", "{\"a\":2}\n")?
+        let rt = pt_compare(["-c", ".", "/t1.json", "/t2.json"], 4)
+        assert rt.rc == 0
+        assert std.text.from_utf8_lossy(rt.out.view_of()) ==
+            "{\"a\":1}\n{\"a\":2}\n"
+
+        // Sequential canonical path also handles multiple files.
+        let rsc = pt_run(["-c", ".", "/c1.json", "/c2.json", "/c3.json"])
+        assert rsc.rc == 0
+        assert std.text.from_utf8_lossy(rsc.out.view_of()) ==
+            "{\"a\":1}\n[1,2]\n\"x\"\n3\n"
+    }
+}
+
+test "parallel multi-file large second doc and large output recycling" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pt_write("/f1.json", "1\n")?
+        // File 1 delivers batches of small docs; file 2 is one >16 MiB array
+        // document (mixed large single doc after batches were already sent).
+        let small = std.bytes.Bytes.with_capacity(400000)
+        let si: u64 = 0
+        while si < 40000 {
+            small.push_str("{\"a\":1}\n")
+            si += 1
+        }
+        pt_write_bytes("/mf_small.json", std.bytes.Bytes.into_vec(move small))?
+
+        let big = std.bytes.Bytes.with_capacity(18000000)
+        big.push_byte('[')
+        let chunk = std.bytes.Bytes.with_capacity(2048)
+        let ci: u64 = 0
+        while ci < 1024 {
+            chunk.push_str("1,")
+            ci += 1
+        }
+        let bi: u64 = 0
+        while bi < 8200 {
+            big.push_bytes(chunk.view_of())
+            bi += 1
+        }
+        big.push_str("1]\n")
+        pt_write_bytes("/mf_big.json", std.bytes.Bytes.into_vec(move big))?
+        let rbig = pt_compare([
+            "-c", "if type == \"object\" then .a else length end",
+            "/mf_small.json", "/mf_big.json",
+        ], 4)
+        assert rbig.rc == 0
+        assert rbig.out.len() > 1000
+
+        // A batch whose output exceeds the pooled buffer cap is recycled
+        // safely for the following batch/document.
+        let arr = std.bytes.Bytes.with_capacity(1000000)
+        arr.push_byte('[')
+        let k: u64 = 0
+        while k < 400000 {
+            if k > 0 {
+                arr.push_byte(',')
+            }
+            arr.push_byte('1')
+            k += 1
+        }
+        arr.push_str("] \n{\"a\":2}\n")
+        pt_write_bytes("/mf_out.json", std.bytes.Bytes.into_vec(move arr))?
+        let rout = pt_compare(["-c", ".", "/mf_out.json", "/f1.json"], 4)
+        assert rout.rc == 0
+        assert rout.out.len() > 700000
+    }
+}
