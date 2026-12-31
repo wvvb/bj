@@ -120,3 +120,43 @@ priv fn ft_prefix_line_col(data: [u8], upto: u64) -> (u64, u64) {
         if b == '\n' {
             line += 1
             col = 0
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    (line, col)
+}
+
+priv fn ft_parse_whole(data: [u8]) -> ParseSummary needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    let values = std.bytes.Bytes.new()
+    let error: Option<str> = .None
+    let h = bj.value.Heap.new()
+    let p = bj.json.Parser.new()
+    p.feed(data)
+    p.finish()
+    let running = true
+    while running {
+        match p.next(mut h) {
+            .Value(v) => {
+                ft_dump_into(mut h, v, mut values)?
+                values.push_byte('\n')
+            }
+            .Error(e) => {
+                error = .Some(ft_error_key(e, e.line, e.column, e.offset))
+                running = false
+            }
+            .NeedMore => {
+                error = .Some("NEEDMORE_AFTER_FINISH")
+                running = false
+            }
+            .Eof => running = false,
+        }
+    }
+    ParseSummary { values: values, error: error }
+}
+
+// Feeds all spans in order into one Parser. Returns the same summary shape;
+// since spans partition the stream this must byte-match the whole buffer.
+priv fn ft_parse_spans_joined(data: [u8], spans: Vec<FrameSpan>) -> ParseSummary needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    let values = std.bytes.Bytes.new()
