@@ -3117,8 +3117,73 @@ priv fn writer_emit(
             .Ok(_) => {}
             .Err(_) => {}
         }
+    }
+}
+
+priv fn ring_store(mut slots: Vec<Option<WorkResult>>, idx: u64, move r: WorkResult) {
+    let old = std.mem.replace(mut slots[idx], .Some(r))
+    let _ = old
+}
+
+priv fn ring_take(mut slots: Vec<Option<WorkResult>>, idx: u64) -> Option<WorkResult> {
+    std.mem.replace(mut slots[idx], .None)
+}
+
+priv fn capture_fallback(mut outcome: WriterOutcome, move r: WorkResult) {
+    let WorkResult {
+        kind,
+        seq,
+        set_ret,
+        ret,
+        set_last,
+        last_result,
+        fatal,
+        replay_eof,
+        replay_err,
+        flush_out,
+        token,
+    } = r
+    let _ = kind
+    let _ = seq
+    let _ = set_ret
+    let _ = ret
+    let _ = set_last
+    let _ = last_result
+    let _ = fatal
+    let _ = flush_out
+    outcome.fallback = true
+    outcome.replay = token.payload
+    outcome.replay_eof = replay_eof
+    outcome.replay_err = replay_err
+}
+
+priv fn wake_and_drain(
+    wake_ch: std.sync.Channel<std.sys.Waker>,
+    stop: std.sync.Atomic<bool>,
+    should_wake: bool,
+) {
+    if should_wake {
+        stop.store(true, std.sync.Ordering.Release)
+    }
+    let running = true
+    while running {
+        match wake_ch.try_recv() {
+            .Ok(w) => {
+                if should_wake {
+                    std.sys.Waker.wake(w)
+                }
+                std.sys.Waker.release(move w)
+            }
+            .Err(_) => {
+                running = false
+            }
+        }
+    }
+}
+
 priv fn run_core(
     sh: std.sync.Shared<bj.jq.vm.CompiledProgram>,
+    files_sh: std.sync.Shared<ParallelFiles>,
     workers: u64,
     cfg: bj.cli.output.OutputConfig,
     filename: str,
