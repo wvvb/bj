@@ -433,3 +433,43 @@ test "compact_ephemeral preserves flat grow and chunked array identities and off
         // Chunked identities/offsets/values.
         let nch = out[11]
         let nchs = out[12]
+        let nchsame = out[13]
+        let nchfull = out[14]
+        assert (array_len(h, nch) ?? 0u64) == 40u64
+        assert array_offset(h, nch) == 0u64
+        assert array_offset(h, nchs) == 5u64
+        assert identical(h, nchs, nchsame)
+        assert !identical(h, nchs, nchfull)
+        assert equal(h, nchs, nchfull)? == false
+        assert gc_arr_get_num(h, nch, 5) == 500.0
+        assert gc_arr_get_num(h, nch, 39) == 3999.0
+        assert gc_arr_get_num(h, nch, 4) == 4.0
+        assert gc_arr_get_num(h, nchs, 0) == 500.0
+        assert gc_arr_get_num(h, nchs, 24) == 29.0
+        assert identical(h, nch, array_slice(mut h, nch, 0, 40)?)
+        // Mutating a compacted chunked/now-flat snapshot stays persistent.
+        let mutated = array_set(mut h, nch, 5, num(777.0))?
+        assert gc_arr_get_num(h, nch, 5) == 500.0
+        assert gc_arr_get_num(h, mutated, 5) == 777.0
+        assert gc_arr_get_num(h, mutated, 39) == 3999.0
+    }
+}
+
+test "compact_ephemeral preserves array_offset 65536 slice quirk" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let big = gc_arr_nums(mut h, 65540)
+        let before = array_slice(mut h, big, 65535, 65540)?
+        assert array_offset(h, before) == 65535u64
+        assert (array_len(h, before) ?? 0u64) == 5u64
+        // Keep only the slice; the full big backing is unreachable.
+        let roots = Vec.new<Val>()
+        roots.push(before)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let nb = out[0]
+        assert array_offset(h, nb) == 65535u64
+        assert (array_len(h, nb) ?? 0u64) == 5u64
+        let i: u64 = 0
+        while i < 5 {
+            assert gc_arr_get_num(h, nb, i) == (65535 + i).to_f64()
+            i += 1
