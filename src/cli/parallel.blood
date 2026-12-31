@@ -1930,39 +1930,66 @@ priv struct LineCache {
 }
 
 priv fn LineCache.new() -> LineCache {
-    LineCache { local_pos: 0, nl_count: 0, last_nl: .None }
+    LineCache { seg_idx: 0, local_pos: 0, nl_count: 0, last_nl_local: .None }
 }
 
-/// Scratch-backed runtime error position: sequential jq uses
-/// `InputState.current_line()`, which is the number of newlines in the
-/// prefix read through the end of the 4091-byte logical chunk containing the
-/// parser's last scanned byte (BOM bytes are part of raw chunk geometry but
-/// never count as newlines). This reproduces that exact chunk rule without
-/// rescanning the batch per error.
-priv fn LineCache.runtime_line(
+/// Maps a stream byte position to `(file_idx, per-file line number)` using
+/// the batch's segments and the sequential 4091-byte logical chunk rule:
+/// `current_line` counts newlines in all logical chunks read through the chunk
+/// containing `p_abs` (lookahead within the same file/chunk is required before
+/// incrementing). Newlines before the current chunk are exactly the file's
+/// newlines before `p_abs`; chunks never cross file boundaries.
+priv fn LineCache.position(
     mut lc: LineCache,
-    batch: WorkBatch,
+    start_abs: u64,
+    payload: [u8],
+    segments: [FileSegment],
     p_abs: u64,
-) -> u64 {
-    let payload = batch.payload.view_of()
-    let start = batch.start_abs
-    let local_p: u64 = if p_abs >= start {
-        let d = p_abs - start
-        if d < payload.len() {
+) -> (u64, u64) {
+    if segments.len() == 0 {
+        return (0u64, 0u64)
+    }
+    let len = payload.len()
+    let local_p: u64 = if p_abs >= start_abs {
+        let d = p_abs - start_abs
+        if d < len {
             d
+        } else if len == 0 {
+            0
         } else {
-            if payload.len() == 0 { 0 } else { payload.len() - 1 }
+            len - 1
         }
     } else {
         0
+    }
+    let seg_i: u64 = 0
+    let found = false
+    let si: u64 = 0
+    while si < segments.len() {
+        let s = segments[si]
+        if local_p >= s.batch_off && local_p < s.batch_end {
+            seg_i = si
+            found = true
+            break
+        }
+        si += 1
+    }
+    if !found {
+        seg_i = segments.len() - 1
+    }
+    let seg = segments[seg_i]
+    if seg_i != lc.seg_idx || lc.local_pos < seg.batch_off || local_p < lc.local_pos {
+        lc.seg_idx = seg_i
+        lc.local_pos = seg.batch_off
+        lc.nl_count = 0
+        lc.last_nl_local = .None
     }
     if local_p > lc.local_pos {
         let slice = payload[lc.local_pos..local_p]
         let n = std.bytes.count_byte(slice, '\n')
         if n > 0 {
-            let idx = match std.bytes.rfind_byte(slice, '\n') {
-                .Some(i) => i,
-                .None => 0,
+            match std.bytes.rfind_byte(slice, '\n') {
+                .Some(idx) => lc.last_nl_local = .Some(lc.local_pos + idx),
             }
             lc.last_nl = .Some(lc.local_pos + idx)
         }
