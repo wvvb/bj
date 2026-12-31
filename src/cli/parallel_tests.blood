@@ -851,3 +851,23 @@ test "parallel multi-file streams, empty files, BOM and splices" {
         let r1 = pt_compare(["-c", ".", "/a1.json", "/a2.json"], 4)
         assert r1.rc == 0
         assert std.text.from_utf8_lossy(r1.out.view_of()) ==
+            "{\"a\":1}\n[2]\n\"x\"\n{\"a\":2}\n3\n"
+
+        // Empty files anywhere in the list are skipped without segments.
+        let re = pt_compare([
+            "-c", ".",
+            "/empty.json", "/a1.json", "/empty.json", "/a2.json", "/empty.json",
+        ], 4)
+        assert re.rc == 0
+        assert re.out == r1.out
+        let re2 = pt_compare(["-c", ".", "/empty.json", "/ws.json"], 4)
+        assert re2.rc == 0
+        assert re2.out.len() == 0
+        let ree = pt_compare(["-e", "-c", ".", "/empty.json"], 4)
+        assert ree.rc == 4
+
+        // BOM is stripped only at stream start; BOM in a later file is data
+        // and follows the sequential parser error exactly.
+        let rb1 = pt_compare(["-c", ".", "/bom1.json", "/empty.json", "/a2.json"], 4)
+        assert rb1.rc == 0
+        assert std.text.from_utf8_lossy(rb1.out.view_of()).starts_with("{\"a\":1}\n{\"a\":2}\n")
