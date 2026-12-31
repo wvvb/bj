@@ -13,8 +13,10 @@
 ///   Persistent constants use `Heap.mark(h)`, `Heap.pin(mut h)` (pin all
 ///   current data as immutable), `Heap.pin_mark(h)`, and
 ///   `Heap.reset_to(mut h, mark)` (truncates ephemeral data while keeping
-///   the pinned prefix and applying shrink hysteresis). `Heap.byte_len` and
-///   `Heap.byte_cap` report logical/capacity bytes across all arena vectors.
+///   the pinned prefix and applying shrink hysteresis), and
+///   `Heap.reset_to_pin(mut h)` (fast pin reset; skips shrink accounting while
+///   capacity stays <= 16 MiB). `Heap.byte_len` and `Heap.byte_cap` report
+///   logical/capacity bytes across all arena vectors.
 ///   `Heap.compact_ephemeral(mut h, move roots) -> Vec<Val>` copies only the
 ///   ephemeral values reachable from `roots` into a compact tail after the
 ///   pinned prefix, preserving handle sharing and array `(backing, start,
@@ -39,8 +41,9 @@
 /// * Objects: `object_new`, `object_len`, `object_get`, `object_get_bytes`,
 ///   `object_set`, `object_delete`, `object_delete_keys(h, obj, keys)`,
 ///   `object_key_at`, `object_value_at`, `object_entry_at`,
-///   `object_keys_unsorted`, `object_keys_sorted`, `ObjectBuilder` (`new`,
-///   `len`, `clear`, `poolable`), `object_builder_set`, `object_builder_delete`,
+///   `object_keys_unsorted`, `object_keys_sorted`, `SmallPair`,
+///   `object_from_small_pairs`, `ObjectBuilder` (`new`, `len`, `clear`,
+///   `poolable`), `object_builder_set`, `object_builder_delete`,
 ///   `object_builder_get`, `object_finish`, `object_finish_reuse`. Objects are
 ///   flat for builders and parsed values, and promote lazily to a persistent
 ///   32-entry chunk layout with a shared open-addressing index on mutation of
@@ -156,8 +159,12 @@ priv struct ObjectNode {
     dir_off: u64,
 }
 
-// DecMeta flags. A literal keeps at least one of RAW (canonical plain text
-// usable for formatting and exact decimal comparison) or BLOB (materialized
+// DecMeta flags. A literal is one of:
+// - FAST_INT: canonical plain integer <=17 digits; `val` holds the magnitude
+//   and no raw text/blob is stored (formatting emits sign + digits directly).
+// - RAW|HAS_F64: canonical plain decimal <=17 coefficient digits with raw text
+//   and cached f64 bits in `val`; formatting/exact compare use the raw text.
+// - BLOB (optionally |RAW for long canonical plain tokens): materialized
 // decNumber); fast canonical integers/decimals are RAW-only with a cached
 // magnitude or f64 so common operations never touch decNumber FFI.
 priv const DF_FAST_INT: u8 = 0x01
