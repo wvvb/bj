@@ -2550,6 +2550,8 @@ priv fn process_json_projected_batch(
     let acc = ExecAcc.new()
     let clean_end = true
     let off: u64 = 0
+    let line_rel: u64 = 1u64
+    let col_rel: u64 = 0u64
     let n: u64 = pv.len()
     let running = true
     let docs_checked: u64 = 0
@@ -2557,12 +2559,19 @@ priv fn process_json_projected_batch(
         docs_checked += 1
         if (docs_checked & 63u64) == 0u64 && stop.load(std.sync.Ordering.Relaxed) {
             acc.stop_now = true
+            clean_end = false
             running = false
         } else {
             // Skip inter-document JSON whitespace; the slice ends at a batch
             // boundary after trailing whitespace.
             while off < n && pj_is_ws(pv[off]) {
-                off += 1
+                if pv[off] == '\n' {
+                    line_rel += 1u64
+                    col_rel = 0u64
+                } else {
+                    col_rel += 1u64
+                }
+                off += 1u64
             }
             if off >= n {
                 running = false
@@ -2590,7 +2599,12 @@ priv fn process_json_projected_batch(
                                 acc.set_last = true
                                 acc.last_result = if doc_ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
                             }
-                            off = off + consumed
+                            let old_off = off
+                            let new_off = old_off + consumed
+                            let cursor = advance_line_col(pv, old_off, new_off, line_rel, col_rel)
+                            line_rel = cursor.0
+                            col_rel = cursor.1
+                            off = new_off
                             doc_done = true
                         }
                         .Fallback | .NeedMore | .Value { .. } => {
@@ -2600,7 +2614,8 @@ priv fn process_json_projected_batch(
                 } else {
                     match bj.json.project.materialize(plan, pv, off, mut heap) {
                         .Value { consumed, value } => {
-                            let new_off = off + consumed
+                            let old_off = off
+                            let new_off = old_off + consumed
                             let p_abs = start_abs + new_off - 1
                             let (fi, lineval) = lc.position(start_abs, pv, segments, p_abs)
                             let fi_safe = if fi < names.len() { fi } else { names.len() - 1 }
@@ -2609,6 +2624,9 @@ priv fn process_json_projected_batch(
                                 names[fi_safe], lineval,
                                 mut batch_out, mut batch_err, needs_pos, stop, mut acc,
                             )
+                            let cursor = advance_line_col(pv, old_off, new_off, line_rel, col_rel)
+                            line_rel = cursor.0
+                            col_rel = cursor.1
                             off = new_off
                             doc_done = true
                             if acc.stop_now {
@@ -2622,14 +2640,14 @@ priv fn process_json_projected_batch(
                 }
                 if !doc_done && running {
                     // Projection rejected this document: restore the heap and
-                    // parse exactly this document with the canonical parser
-                    // seeded at the document's batch-relative coordinates.
+                    // parse exactly this document from the borrowed tail slice
+                    // with the canonical parser, seeded at the batch-relative
+                    // cursor tracked incrementally above (no tail copy and no
+                    // prefix rescan per fallback document).
                     bj.value.Heap.reset_to(mut heap, mark)
-                    let last_nl = std.bytes.rfind_byte(pv[0..off], '\n')
-                    let nls = std.bytes.count_byte(pv[0..off], '\n')
-                    let line_rel = 1u64 + nls
-                    let col_rel: u64 = match last_nl {
-                        .Some(idx) => off - idx - 1u64,
+                    match bj.json.Parser.parse_slice_step(
+                        mut parser,
+                        mut heap,
                         .None => off,
                     }
                     let tail_len = n - off
