@@ -646,7 +646,7 @@ priv struct FramerState {
     flush_next: bool,
 }
 
-priv fn FramerState.new(move files: ParallelFiles, mode: u8, stdin_mode: u8) -> FramerState {
+priv fn framer_state_new(move files: ParallelFiles, mode: u8, stdin_mode: u8) -> FramerState {
     let target = files.batch_target
     let n = files.names.len()
     let src_start = Vec.with_capacity<u64>(n)
@@ -782,7 +782,7 @@ priv fn raw_saw_nl_count(bytes: [u8]) -> u64 {
     count
 }
 
-priv fn FramerState.begin_source(mut st: FramerState, si: u64) {
+priv fn framer_state_begin_source(mut st: FramerState, si: u64) {
     let start = st.total_read
     st.src_start[si] = start
     st.src_nl[si] = 0u64
@@ -797,11 +797,11 @@ priv fn FramerState.begin_source(mut st: FramerState, si: u64) {
     }
 }
 
-priv fn FramerState.end_source(mut st: FramerState, si: u64) {
+priv fn framer_state_end_source(mut st: FramerState, si: u64) {
     st.src_end[si] = st.total_read
 }
 
-priv fn FramerState.note_stdin_read(mut st: FramerState, n: u64) {
+priv fn framer_state_note_stdin_read(mut st: FramerState, n: u64) {
     st.total_read += n
     if n > 0 {
         let last = st.stdin_ranges_end.len() - 1
@@ -809,11 +809,11 @@ priv fn FramerState.note_stdin_read(mut st: FramerState, n: u64) {
     }
 }
 
-priv fn FramerState.record_file_read(mut st: FramerState, n: u64) {
+priv fn framer_state_record_file_read(mut st: FramerState, n: u64) {
     st.total_read += n
 }
 
-priv fn FramerState.build_replay(mut st: FramerState) -> std.bytes.Bytes {
+priv fn framer_state_build_replay(mut st: FramerState) -> std.bytes.Bytes {
     let nr = st.stdin_ranges_start.len()
     if nr == 0 {
         return std.bytes.Bytes.new()
@@ -858,7 +858,7 @@ priv fn framer_send_fallback(
     mut st: FramerState,
     result_sink: std.sync.Sink<WorkResult>,
 ) {
-    let replay = st.build_replay()
+    let replay = framer_state_build_replay(mut st)
     let res = empty_result(RESULT_FALLBACK)
     res.token.payload = replay
     res.replay_eof = st.stdin_eof
@@ -869,7 +869,7 @@ priv fn framer_send_fallback(
     }
 }
 
-priv fn FramerState.enqueue_held(mut st: FramerState, end_abs: u64) {
+priv fn framer_state_enqueue_held(mut st: FramerState, end_abs: u64) {
     if end_abs <= st.open_start {
         return
     }
@@ -890,7 +890,7 @@ priv fn FramerState.enqueue_held(mut st: FramerState, end_abs: u64) {
 /// Incorporates one JSON framer span. Batches only end at complete top-level
 /// document boundaries; the primitive-adjacent merge rule preserves the exact
 /// parser token boundary across spans.
-priv fn FramerState.add_json_span(mut st: FramerState, span: bj.cli.framer.FrameSpan, eof: bool) {
+priv fn framer_state_add_json_span(mut st: FramerState, span: bj.cli.framer.FrameSpan, eof: bool) {
     if span.end <= st.open_start {
         return
     }
@@ -901,7 +901,7 @@ priv fn FramerState.add_json_span(mut st: FramerState, span: bj.cli.framer.Frame
         st.held_last = span.last_nl_abs
     }
     if eof || span.docs == 0 {
-        st.enqueue_held(span.end)
+        framer_state_enqueue_held(mut st, span.end)
         return
     }
     let last_idx = span.end - 1 - st.pending_abs
@@ -912,7 +912,7 @@ priv fn FramerState.add_json_span(mut st: FramerState, span: bj.cli.framer.Frame
     let last_byte = pv[last_idx]
     let primitive = !is_ws_byte(last_byte) && last_byte != '"' && last_byte != ']' && last_byte != '}'
     if !primitive {
-        st.enqueue_held(span.end)
+        framer_state_enqueue_held(mut st, span.end)
         return
     }
     let next_idx = span.end - st.pending_abs
@@ -926,7 +926,7 @@ priv fn FramerState.add_json_span(mut st: FramerState, span: bj.cli.framer.Frame
             st.held_last = span.end
             st.held_has = true
         }
-        st.enqueue_held(span.end + 1u64)
+        framer_state_enqueue_held(mut st, span.end + 1u64)
     } else if next_byte == '"' || next_byte == '{' || next_byte == '[' {
         // Hold and merge with the span containing the next document.
     } else {
@@ -934,7 +934,7 @@ priv fn FramerState.add_json_span(mut st: FramerState, span: bj.cli.framer.Frame
     }
 }
 
-priv fn FramerState.add_simple_span(mut st: FramerState, start_abs: u64, end_abs: u64) {
+priv fn framer_state_add_simple_span(mut st: FramerState, start_abs: u64, end_abs: u64) {
     if end_abs <= start_abs {
         return
     }
@@ -976,7 +976,7 @@ priv fn next_nl_from_tail(st: FramerState, max_want: u64) -> u64 {
     if hit < lim { hit } else { LOOKAHEAD_BYTES }
 }
 
-priv fn FramerState.slot_ready(st: FramerState, slot: BatchSlot, eof: bool) -> bool {
+priv fn framer_state_slot_ready(st: FramerState, slot: BatchSlot, eof: bool) -> bool {
     if eof {
         return true
     }
@@ -1039,7 +1039,7 @@ priv fn FramerState.slot_ready(st: FramerState, slot: BatchSlot, eof: bool) -> b
     return st.total_read >= slot.end + need
 }
 
-priv fn FramerState.send_batch(
+priv fn framer_state_send_batch(
     mut st: FramerState,
     work_sink: std.sync.Sink<WorkBatch>,
     slot: BatchSlot,
@@ -1228,7 +1228,7 @@ priv fn FramerState.send_batch(
     }
 }
 
-priv fn FramerState.flush(
+priv fn framer_state_flush(
     mut st: FramerState,
     work_sink: std.sync.Sink<WorkBatch>,
     credit_rx: std.sync.Receiver<BufferToken>,
@@ -1248,7 +1248,7 @@ priv fn FramerState.flush(
             },
             .None => break,
         }
-        if !st.slot_ready(slot, eof) {
+        if !framer_state_slot_ready(st, slot, eof) {
             break
         }
         let last_queued = st.queue.len() == 1u64
@@ -1263,7 +1263,7 @@ priv fn FramerState.flush(
                 .Ok(tok) => {
                     if stop.load(std.sync.Ordering.Relaxed) {
                         ok = false
-                    } else if !st.send_batch(work_sink, popped, move tok, eof && last_queued) {
+                    } else if !framer_state_send_batch(mut st, work_sink, popped, move tok, eof && last_queued) {
                         ok = false
                     }
                 }
@@ -1435,7 +1435,7 @@ priv fn framer_main(
     let names = clone_strs(files.names.view_of())
     let target = files.batch_target
     let read_chunk = read_chunk_for(target)
-    let st = FramerState.new(move files, options.mode, options.stdin_mode)
+    let st = framer_state_new(move files, options.mode, options.stdin_mode)
     let spans = Vec.new<bj.cli.framer.FrameSpan>()
     let lspans = Vec.new<bj.cli.framer.LineSpan>()
     let sspans = Vec.new<bj.cli.framer.SeqSpan>()
@@ -1491,7 +1491,7 @@ priv fn framer_main(
         if stop.load(std.sync.Ordering.Relaxed) {
             aborted = true
         } else {
-            st.begin_source(si)
+            framer_state_begin_source(mut st, si)
             let kind = st.files.kinds[si]
             if kind == SRC_FILE {
                 let path = names[si].clone()
@@ -1518,8 +1518,9 @@ priv fn framer_main(
                                             eof = true
                                         } else {
                                             let base = st.total_read
-                                            st.record_file_read(n)
-                                            aborted = st.feed_pending_bytes(
+                                            framer_state_record_file_read(mut st, n)
+                                            aborted = framer_state_feed_pending_bytes(
+                                                mut st,
                                                 before,
                                                 n,
                                                 base,
@@ -1590,8 +1591,9 @@ priv fn framer_main(
                                             running = false
                                         } else {
                                             let base = st.total_read
-                                            st.note_stdin_read(n)
-                                            aborted = st.feed_pending_bytes(
+                                            framer_state_note_stdin_read(mut st, n)
+                                            aborted = framer_state_feed_pending_bytes(
+                                                mut st,
                                                 before,
                                                 n,
                                                 base,
@@ -1666,8 +1668,9 @@ priv fn framer_main(
                                         running = false
                                     } else {
                                         let base = st.total_read
-                                        st.note_stdin_read(n)
-                                        aborted = st.feed_pending_bytes(
+                                        framer_state_note_stdin_read(mut st, n)
+                                        aborted = framer_state_feed_pending_bytes(
+                                            mut st,
                                             before,
                                             n,
                                             base,
@@ -1700,14 +1703,14 @@ priv fn framer_main(
                     }
                 }
             }
-            st.end_source(si)
+            framer_state_end_source(mut st, si)
             if !aborted && st.mode == MODE_RAW {
                 lspans.clear()
                 st.raw_framer.end_file(st.total_read, mut lspans)
                 let sc = lspans.len()
                 let xi: u64 = 0
                 while xi < sc {
-                    st.add_simple_span(lspans[xi].start, lspans[xi].end)
+                    framer_state_add_simple_span(mut st, lspans[xi].start, lspans[xi].end)
                     xi += 1
                 }
                 lspans.clear()
@@ -1715,7 +1718,7 @@ priv fn framer_main(
                 if st.sent_batches == 0 && fl.single_line_too_large {
                     framer_send_fallback(mut st, result_sink)
                     aborted = true
-                } else if !st.flush(work_sink, credit_rx, stop, false) {
+                } else if !framer_state_flush(mut st, work_sink, credit_rx, stop, false) {
                     aborted = true
                 }
             }
@@ -1732,7 +1735,7 @@ priv fn framer_main(
             let sc = spans.len()
             let xi: u64 = 0
             while xi < sc {
-                st.add_json_span(spans[xi], true)
+                framer_state_add_json_span(mut st, spans[xi], true)
                 xi += 1
             }
             spans.clear()
@@ -1741,7 +1744,7 @@ priv fn framer_main(
                     || fl.single_doc_too_large || fl.whitespace_only) {
                 framer_send_fallback(mut st, result_sink)
             } else {
-                let ok = st.flush(work_sink, credit_rx, stop, true)
+                let ok = framer_state_flush(mut st, work_sink, credit_rx, stop, true)
                 if ok && st.sent_batches == 0 {
                     framer_send_fallback(mut st, result_sink)
                 }
@@ -1752,14 +1755,14 @@ priv fn framer_main(
             let sc = lspans.len()
             let xi: u64 = 0
             while xi < sc {
-                st.add_simple_span(lspans[xi].start, lspans[xi].end)
+                framer_state_add_simple_span(mut st, lspans[xi].start, lspans[xi].end)
                 xi += 1
             }
             lspans.clear()
             if st.sent_batches == 0 && (fl.single_line_too_large || fl.empty) {
                 framer_send_fallback(mut st, result_sink)
             } else {
-                let ok = st.flush(work_sink, credit_rx, stop, true)
+                let ok = framer_state_flush(mut st, work_sink, credit_rx, stop, true)
                 if ok && st.sent_batches == 0 {
                     framer_send_fallback(mut st, result_sink)
                 }
@@ -1770,14 +1773,14 @@ priv fn framer_main(
             let sc = sspans.len()
             let xi: u64 = 0
             while xi < sc {
-                st.add_simple_span(sspans[xi].start, sspans[xi].end)
+                framer_state_add_simple_span(mut st, sspans[xi].start, sspans[xi].end)
                 xi += 1
             }
             sspans.clear()
             if st.sent_batches == 0 && (fl.fallback || fl.single_doc_too_large || fl.empty) {
                 framer_send_fallback(mut st, result_sink)
             } else {
-                let ok = st.flush(work_sink, credit_rx, stop, true)
+                let ok = framer_state_flush(mut st, work_sink, credit_rx, stop, true)
                 if ok && st.sent_batches == 0 {
                     framer_send_fallback(mut st, result_sink)
                 }
@@ -1795,7 +1798,7 @@ priv fn framer_main(
 /// and enqueues emitted spans; returns true when the pipeline must abort
 /// (fallback or stop). The pending buffer is borrowed directly (no per-read
 /// allocation/copy) while only sibling framer fields are mutated.
-priv fn FramerState.feed_pending_bytes(
+priv fn framer_state_feed_pending_bytes(
     mut st: FramerState,
     before: u64,
     n: u64,
@@ -1832,7 +1835,7 @@ priv fn FramerState.feed_pending_bytes(
         let sc = spans.len()
         let xi: u64 = 0
         while xi < sc {
-            st.add_json_span(spans[xi], false)
+            framer_state_add_json_span(mut st, spans[xi], false)
             xi += 1
         }
         spans.clear()
@@ -1846,7 +1849,7 @@ priv fn FramerState.feed_pending_bytes(
         let sc = lspans.len()
         let xi: u64 = 0
         while xi < sc {
-            st.add_simple_span(lspans[xi].start, lspans[xi].end)
+            framer_state_add_simple_span(mut st, lspans[xi].start, lspans[xi].end)
             xi += 1
         }
         lspans.clear()
@@ -1859,7 +1862,7 @@ priv fn FramerState.feed_pending_bytes(
         let sc = sspans.len()
         let xi: u64 = 0
         while xi < sc {
-            st.add_simple_span(sspans[xi].start, sspans[xi].end)
+            framer_state_add_simple_span(mut st, sspans[xi].start, sspans[xi].end)
             xi += 1
         }
         sspans.clear()
@@ -1875,7 +1878,7 @@ priv fn FramerState.feed_pending_bytes(
     if stop.load(std.sync.Ordering.Relaxed) {
         return true
     }
-    !st.flush(work_sink, credit_rx, stop, false)
+    !framer_state_flush(mut st, work_sink, credit_rx, stop, false)
 }
 
 priv fn flush_ready_framer(
@@ -1895,7 +1898,7 @@ priv fn flush_ready_framer(
             let sc = spans.len()
             let xi: u64 = 0
             while xi < sc {
-                st.add_json_span(spans[xi], false)
+                framer_state_add_json_span(mut st, spans[xi], false)
                 xi += 1
             }
             spans.clear()
@@ -1908,7 +1911,7 @@ priv fn flush_ready_framer(
             return true
         }
         if !st.queue.is_empty() {
-            return !st.flush(work_sink, credit_rx, stop, false)
+            return !framer_state_flush(mut st, work_sink, credit_rx, stop, false)
         }
         return false
     }
@@ -1919,13 +1922,13 @@ priv fn flush_ready_framer(
         let sc = lspans.len()
         let xi: u64 = 0
         while xi < sc {
-            st.add_simple_span(lspans[xi].start, lspans[xi].end)
+            framer_state_add_simple_span(mut st, lspans[xi].start, lspans[xi].end)
             xi += 1
         }
         st.flush_next = false
         lspans.clear()
         if any && !st.queue.is_empty() {
-            return !st.flush(work_sink, credit_rx, stop, false)
+            return !framer_state_flush(mut st, work_sink, credit_rx, stop, false)
         }
         return false
     }
@@ -1936,13 +1939,13 @@ priv fn flush_ready_framer(
         let sc = sspans.len()
         let xi: u64 = 0
         while xi < sc {
-            st.add_simple_span(sspans[xi].start, sspans[xi].end)
+            framer_state_add_simple_span(mut st, sspans[xi].start, sspans[xi].end)
             xi += 1
         }
         st.flush_next = false
         sspans.clear()
         if any && !st.queue.is_empty() {
-            return !st.flush(work_sink, credit_rx, stop, false)
+            return !framer_state_flush(mut st, work_sink, credit_rx, stop, false)
         }
     }
     false
@@ -1960,7 +1963,7 @@ priv struct LineCache {
     last_nl_local: Option<u64>,
 }
 
-priv fn LineCache.new() -> LineCache {
+priv fn line_cache_new() -> LineCache {
     LineCache { seg_idx: 0, local_pos: 0, nl_count: 0, last_nl_local: .None }
 }
 
@@ -1970,7 +1973,7 @@ priv fn LineCache.new() -> LineCache {
 /// containing `p_abs` (lookahead within the same file/chunk is required before
 /// incrementing). Newlines before the current chunk are exactly the file's
 /// newlines before `p_abs`; chunks never cross file boundaries.
-priv fn LineCache.position(
+priv fn line_cache_position(
     mut lc: LineCache,
     start_abs: u64,
     payload: [u8],
@@ -2111,7 +2114,7 @@ priv struct ExecAcc {
     stop_now: bool,
 }
 
-priv fn ExecAcc.new() -> ExecAcc {
+priv fn exec_acc_new() -> ExecAcc {
     ExecAcc {
         set_ret: false,
         ret: bj.cli.app.JQ_OK_NO_OUTPUT,
@@ -2283,7 +2286,7 @@ priv fn process_raw_batch(
     let pv = payload.view_of()
     let acc_bytes = std.bytes.Bytes.with_capacity(4096)
     let have_acc = false
-    let exec = ExecAcc.new()
+    let exec = exec_acc_new()
     let last_seg_fi: u64 = 0
     let last_seg_line: u64 = 0
     let seg_i: u64 = 0
@@ -2435,8 +2438,8 @@ priv fn process_seq_batch(
     }
     parser.finish()
     let total_fed = payload_len + if is_final { 0u64 } else { 1u64 }
-    let lc = LineCache.new()
-    let exec = ExecAcc.new()
+    let lc = line_cache_new()
+    let exec = exec_acc_new()
     let running = true
     let docs_checked: u64 = 0
     while running {
@@ -2466,7 +2469,8 @@ priv fn process_seq_batch(
                     } else {
                         start_abs
                     }
-                    let (fi, lineval) = lc.position(
+                    let (fi, lineval) = line_cache_position(
+                        mut lc,
                         start_abs,
                         bj.json.Parser.buffered_bytes(parser)[0..payload_len],
                         segments,
@@ -2546,8 +2550,8 @@ priv fn process_json_projected_batch(
         color: cfg.color,
     }
     let no_lf = cfg.join_output || cfg.raw_output0
-    let lc = LineCache.new()
-    let acc = ExecAcc.new()
+    let lc = line_cache_new()
+    let acc = exec_acc_new()
     let clean_end = true
     let off: u64 = 0
     let line_rel: u64 = 1u64
@@ -2617,7 +2621,7 @@ priv fn process_json_projected_batch(
                             let old_off = off
                             let new_off = old_off + consumed
                             let p_abs = start_abs + new_off - 1
-                            let (fi, lineval) = lc.position(start_abs, pv, segments, p_abs)
+                            let (fi, lineval) = line_cache_position(mut lc, start_abs, pv, segments, p_abs)
                             let fi_safe = if fi < names.len() { fi } else { names.len() - 1 }
                             exec_doc(
                                 cp, mut vmst, mut heap, mut io, mut scratch, cfg, value,
@@ -2658,7 +2662,7 @@ priv fn process_json_projected_batch(
                             let old_off = off
                             let new_off = old_off + consumed
                             let p_abs = start_abs + new_off - 1
-                            let (fi, lineval) = lc.position(start_abs, pv, segments, p_abs)
+                            let (fi, lineval) = line_cache_position(mut lc, start_abs, pv, segments, p_abs)
                             let fi_safe = if fi < names.len() { fi } else { names.len() - 1 }
                             exec_doc(
                                 cp, mut vmst, mut heap, mut io, mut scratch, cfg, value,
@@ -2806,7 +2810,7 @@ priv fn process_batch(
     parser.finish()
     let total_fed = payload_len + guard
     let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
-    let lc = LineCache.new()
+    let lc = line_cache_new()
     let clean_end = true
     let reached_eof = false
     let running = true
@@ -2853,7 +2857,8 @@ priv fn process_batch(
                         start_abs
                     }
                     if needs_pos {
-                        let (fi, lineval) = lc.position(
+                        let (fi, lineval) = line_cache_position(
+                            mut lc,
                             start_abs,
                             bj.json.Parser.buffered_bytes(parser)[guard..guard + payload_len],
                             segments,
@@ -2895,7 +2900,8 @@ priv fn process_batch(
                                             }
                                         }
                                         .Err(_) => {
-                                            let (fi, lineval) = lc.position(
+                                            let (fi, lineval) = line_cache_position(
+                                                mut lc,
                                                 start_abs,
                                                 bj.json.Parser.buffered_bytes(parser)[guard..guard + payload_len],
                                                 segments,
@@ -2925,7 +2931,8 @@ priv fn process_batch(
                                     } else {
                                         start_abs
                                     }
-                                    let (fi, lineval) = lc.position(
+                                    let (fi, lineval) = line_cache_position(
+                                        mut lc,
                                         start_abs,
                                         bj.json.Parser.buffered_bytes(parser)[guard..guard + payload_len],
                                         segments,
