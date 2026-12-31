@@ -1,0 +1,76 @@
+/// Selective JSON projection parser core (blueprint P0 / Tier 1A + Tier 1B).
+///
+/// This module is intentionally free of CLI and `bj.jq.fastplan` dependencies:
+/// `bj.jq.fastplan` imports the projection schema types from here, and the
+/// sequential / parallel input pipelines call the scanners on borrowed input
+/// slices. All scanners are conservative: every malformed, exotic, deeply
+/// nested (> 64 containers), or unsupported input returns `.Fallback` (or
+/// `.NeedMore` when the slice ends inside an otherwise valid prefix), never a
+/// guessed value. Callers must save a `bj.value.Heap.mark` before a call and
+/// `Heap.reset_to(mark)` on `.NeedMore` / `.Fallback` before re-running the
+/// canonical `bj.json.Parser` from the same pre-document byte offset.
+///
+/// Contract shared by both scanners:
+/// * `data` is a borrowed slice; `start` is the first candidate byte of the
+///   top-level document (leading JSON whitespace is skipped and counted).
+/// * `consumed` is the byte count from `start` up to and including the final
+///   token of the complete top-level value (the matching `}` / `]`). Trailing
+///   whitespace is not consumed, so the next call resumes at `start + consumed`.
+///   Top-level objects/arrays complete at their closing bracket regardless of
+///   following bytes, matching jq's top-level adjacency semantics.
+/// * `.NeedMore`: the slice ended before the root completed (or inside a
+///   string/escape/container). The caller may feed more bytes and retry the
+///   scanner from `start`, or hand the bytes to the canonical parser.
+/// * `.Fallback`: any syntax anomaly, jq-only number/literal quirk, escaped
+///   key at a projected object level, >64 nested containers, unsupported
+///   selected leaf type, or non-object root where the schema requires an
+///   object. No output byte is appended and no returned value is valid; reset
+///   the heap mark and let the canonical parser produce the exact value/error.
+/// * Tier 1A (`scan_field_chain`) performs zero heap allocations: fixed
+///   `[u8; 64]` skip stack, scalar output appended only after the whole root
+///   object has been validated. `out` is untouched on NeedMore/Fallback.
+///   It emits only value bytes; newline / NUL / RS framing is caller-owned.
+///   `EmitOptions.color == true` always returns `.Fallback`.
+/// * Tier 1B (`materialize`) builds sparse `Val.Obj` nodes (and for
+///   `ArrayElemSparse` an array of sparse objects) in the supplied heap. The
+///   whole source document is validated before `.Value` is returned.
+///
+/// Schema (`ProjectionPlan`): flattened `ProjNode` records index into parallel
+/// `key_names` / `key_slots` / `key_children` arrays. `key_children[i] == -1`
+/// marks a whole-value leaf (materialize the complete original value);
+/// `>= 0` names the child schema node for a nested sparse object. `-2` is an
+/// analyzer-internal "unresolved" marker that never appears in a finished
+/// eligible plan. `nodes[0]` is always the root object schema.
+namespace bj.json.project
+
+pub const PROJ_MAX_KEYS_PER_NODE: u64 = 16
+pub const PROJ_MAX_SCHEMA_DEPTH: u64 = 8
+pub const PROJ_MAX_NODES: u64 = 16
+pub const SKIP_MAX_DEPTH: u64 = 64
+pub const MAX_NUMBER_TOKEN_BYTES: u64 = 64
+pub const MAX_EXPONENT_DIGITS: u64 = 4
+pub const PROJ_NO_SLOT: u64 = 0xFFFFFFFFFFFFFFFF
+/// Internal analyzer marker: key exists but is not yet known leaf/object.
+pub const PROJ_KEY_UNRESOLVED: i32 = -2
+
+@derive(Copy, Eq, Show)
+pub enum ProjRootKind {
+    None,
+    /// Tier 1A: `Single` pure FieldStr chain; direct scalar emit.
+    FieldChain,
+    /// Tier 1B: `Single` expression over one object root; sparse object.
+    ObjectSparse,
+    /// Tier 1B: depth-1 array of objects; sparse object per element.
+    ArrayElemSparse,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProjReject {
+    None,
+    PlanNone,
+    UnsupportedPlanKind,
+    UnsupportedExpr,
+    FieldIndexUnsupported,
+    IdentityLeak,
+    NoRootFields,
+    TooManyKeys,
