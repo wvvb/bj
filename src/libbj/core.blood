@@ -744,3 +744,40 @@ pub fn compile_program(
     let ps = ProgramState {
         compiled: cp,
         search_list: search_list,
+        jq_origin: jq_origin,
+        prog_origin: prog_origin,
+    }
+    let sh = std.sync.Shared.new(move ps)
+    match std.hot.try_box_new_shared<std.sync.Shared<ProgramState>>(move sh) {
+        .Ok(handle) => CompileOutcome {
+            status: STATUS_OK,
+            program: handle,
+            err: std.bytes.Bytes.new(),
+        },
+        .Err(returned) => {
+            std.sync.Shared.release(move returned)
+            CompileOutcome {
+                status: STATUS_INTERNAL,
+                program: 0,
+                err: error_bytes("libbj: internal error\n"),
+            }
+        }
+    }
+}
+
+pub fn free_program(program: u64) -> i32 {
+    if program == 0 {
+        return STATUS_INVALID_HANDLE
+    }
+    match std.hot.try_box_into_inner<std.sync.Shared<ProgramState>>(program) {
+        .Some(sh) => {
+            std.sync.Shared.release(move sh)
+            STATUS_OK
+        }
+        .None => STATUS_INVALID_HANDLE,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine (shared by one-shot evaluation and sessions)
+// ---------------------------------------------------------------------------
