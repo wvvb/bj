@@ -2240,6 +2240,70 @@ priv fn fast_word_state(data: [u8], pos: u64, len: u64, w: [u8]) -> u8 {
     }
     if is_json_token_term(data[pos + n]) {
         return 1
+    }
+    0
+}
+
+/// Tight resumable parser for one top-level plain JSON value over a borrowed
+/// slice (chunk). Accepts a strict fast subset; anomalies return a state
+/// snapshot so the caller can either roll back (fresh attempt) or convert the
+/// partially built staging/frames to the canonical slow parser and continue
+/// from the exact offending position. Incomplete tokens rewind to their start
+/// so only that token's bytes need to be retained for the next chunk.
+@overflow(wrap)
+@inline(never)
+priv fn fast_parse_plain(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    start: u64,
+    start_line: u64,
+    start_line_start: u64,
+    abs_delta: u64,
+    eof: bool,
+    resume: bool,
+) -> FastResult {
+    let len = data.len()
+    let pos = start
+    let line = start_line
+    let line_start = start_line_start
+    let depth = if resume { p.fast_depth } else { 0u64 }
+    let need_key = if resume { p.fast_need_key } else { false }
+    let pending = if resume { p.fast_pending } else { false }
+    let val = if resume && p.fast_pending { p.fast_pending_val } else { bj.value.Val.Null }
+    while true {
+        if !pending {
+            if need_key {
+                if pos < len {
+                    let c0 = data[pos]
+                    if c0 != '"' && c0 != '}' && is_json_ws(c0) {
+                        let ws = fast_skip_ws(data, FastWs { pos, line, line_start }, len, abs_delta)
+                        pos = ws.pos
+                        line = ws.line
+                        line_start = ws.line_start
+                    }
+                }
+                if pos >= len {
+                    if eof {
+                        return fast_anomaly(pos, line, line_start, depth, true, false, bj.value.Val.Null)
+                    }
+                    return fast_pause(pos, line, line_start, depth, true, false, bj.value.Val.Null)
+                }
+                let ch = data[pos]
+                let fi = depth - 1
+                let fr = p.fast_stack[fi]
+                if ch == '}' && !fr.wide && p.obj_stage.len() == fr.base {
+                    pos += 1
+                    let fin = fast_finish_object(mut p, mut h, fr)
+                    if !fin.1 {
+                        return fast_anomaly(pos, line, line_start, depth, true, false, bj.value.Val.Null)
+                    }
+                    depth -= 1
+                    val = fin.0
+                    if depth == 0 {
+                        return fast_value(val, pos, line, line_start)
+                    }
+                    pending = true
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
