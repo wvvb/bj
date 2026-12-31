@@ -4111,6 +4111,46 @@ priv fn general_stripe_reader(
     stop: std.sync.Atomic<bool>,
     stripe_cfg: StripeConfig,
     stripe_count: u64,
+) needs { std.sys.Fs } {
+    match (try std.sys.Fs.open(path, .Read)) {
+        .Err(_) => {
+            if stripe_count > 0u64 && !stop.load(std.sync.Ordering.Relaxed) {
+                match (try credit_rx.recv()) {
+                    .Ok(tok) => {
+                        if stop.load(std.sync.Ordering.Relaxed) {
+                            let _ = tok
+                        } else {
+                            let job = GeneralStripeJob {
+                                seq: 0,
+                                start: 0,
+                                end: 0,
+                                last: stripe_count == 1u64,
+                                ok: false,
+                                token: tok,
+                            }
+                            match job_sink.send(job) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        .Ok(fd) => {
+            let seq: u64 = 0
+            let running = true
+            while running && seq < stripe_count {
+                if stop.load(std.sync.Ordering.Relaxed) {
+                    running = false
+                } else {
+                    match (try credit_rx.recv()) {
+                        .Err(_) => {
+                            running = false
+                        }
+                        .Ok(tok) => {
+                            if stop.load(std.sync.Ordering.Relaxed) {
     }
 }
 
