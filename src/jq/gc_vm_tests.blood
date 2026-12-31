@@ -66,3 +66,38 @@ test "gc vm state roots all fields with identity and pinned prefix" {
             let gs = bj.value.string_from_str(mut h, "unreachable-garbage-payload-0123456789")
             let _ga = bj.value.array_from_slice(mut h, [gs, bj.value.num(gi.to_f64())])
             gi += 1
+        }
+        let garbage = bj.value.string_from_str(mut h, "dead-slot-value")
+        let garbage2 = bj.value.string_from_str(mut h, "dead-frame-value")
+        let garbage3 = bj.value.string_from_str(mut h, "consumed-side-effect")
+        let before_ep = bj.value.Heap.ephemeral_bytes(h)
+        assert before_ep > 150000u64
+
+        let none32: u32 = 0xFFFFFFFFu32
+        let st = VmState.new()
+        // Data stack: 0 <- 1 (data_top); 2 saved by fork; 3 is an
+        // unreachable physical hole.
+        let ds = Vec.new<DataSlot>()
+        ds.push(DataSlot { seq: 0, prev: none32, val: s1 })
+        ds.push(DataSlot { seq: 1, prev: 0, val: arr_flat })
+        ds.push(DataSlot { seq: 2, prev: none32, val: s1b })
+        ds.push(DataSlot { seq: 3, prev: none32, val: garbage })
+        st.data_stack = ds
+        st.data_top = 1
+
+        // Frames: 0 current, 1 via env, 2 via closure env, 3 unreachable.
+        let fs = Vec.new<FrameSlot>()
+        fs.push(FrameSlot {
+            seq: 0, prev: none32, env: 1, retdata: none32, retaddr: none32,
+            func: 0, nclosures: 1, nlocals: 1, closures_off: 0, vars_off: 0,
+        })
+        fs.push(FrameSlot {
+            seq: 1, prev: 0, env: none32, retdata: none32, retaddr: none32,
+            func: 0, nclosures: 0, nlocals: 1, closures_off: 0, vars_off: 1,
+        })
+        fs.push(FrameSlot {
+            seq: 2, prev: none32, env: none32, retdata: none32, retaddr: none32,
+            func: 0, nclosures: 0, nlocals: 1, closures_off: 0, vars_off: 2,
+        })
+        fs.push(FrameSlot {
+            seq: 3, prev: none32, env: none32, retdata: none32, retaddr: none32,
