@@ -120,3 +120,28 @@ const _: () = {
 };
 
 /// Raw C ABI declarations.
+///
+/// Empty byte slices must be passed as `(NULL, 0)` by callers.
+pub mod ffi {
+    use crate::{BjEvalInfo, BjEvalOptions};
+
+    extern "C" {
+        /// Returns the C ABI version.
+        pub fn bj_abi_version() -> u32;
+
+        /// Initializes `opts` with defaults (`struct_size = 16`, `indent = 2`).
+        pub fn bj_eval_options_init(opts: *mut BjEvalOptions) -> i32;
+
+        /// Compiles a jq filter into an immutable program handle.
+        pub fn bj_program_compile(
+            filter_ptr: *const u8,
+            filter_len: usize,
+            filename_ptr: *const u8,
+            filename_len: usize,
+            config_ptr: *const u8,
+            config_len: usize,
+            out_program: *mut u64,
+            err_ptr: *mut u8,
+            err_cap: usize,
+            err_len: *mut u64,
+        ) -> i32;
