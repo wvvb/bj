@@ -4517,36 +4517,54 @@ priv fn eval_keyed(
             .Err(msg) => error_from_str(mut heap, msg),
         },
         .MinBy => match bj.jq.sortlib.min_by_impl(heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+        .MaxBy => match bj.jq.sortlib.max_by_impl(heap, container, keys) {
+            .Ok(v) => .One(v),
+            .Err(msg) => error_from_str(mut heap, msg),
+        },
+    }
+}
+
+priv fn out_to_next(mut s: FastState, mut heap: bj.value.Heap, out: Out) -> FastNext {
+    match out {
+        .One(v) => {
+            s.emitted = true
+            .Value(v)
+        }
+        .Zero => .Done,
+        .Err(e) => .Error(e),
+        .Fallback => {
+            if s.emitted {
+                .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
+            } else {
+                .Fallback
             }
         }
-        .FieldIdx { base, idx, opt } => {
-            // Key expression is evaluated first (matching canonical bytecode
-            // error order), then the base; both see the same input.
-            let kout = eval_expr(plan, mut s, mut heap, consts, idx, input)
-            match kout {
-                .Fallback => .Fallback,
-                .Err(x) => .Err(x),
-                .Zero => .Zero,
-                .One(kv) => {
-                    let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
-                    match bout {
-                        .Fallback => .Fallback,
-                        .Err(x) => .Err(x),
-                        .Zero => .Zero,
-                        .One(bv) => {
-                            match bj.jq.vops.jv_get(mut heap, bv, kv) {
-                                .Ok(v) => .One(v),
-                                .Err(msg) => {
-                                    if opt {
-                                        .Zero
-                                    } else {
-                                        error_from_str(mut heap, msg)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    }
+}
+
+pub fn FastState.next(
+    mut s: FastState,
+    plan: FastPlan,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+) -> FastNext needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    match plan.kind {
+        .None => .Fallback,
+        .Single { expr } => {
+            if s.done {
+                return .Done
+            }
+            let inp = s.input
+            let out = eval_expr(plan, mut s, mut heap, consts, expr, inp)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .MapCollect { opt, has_select, pred, body } => {
+            if s.done {
+                return .Done
             }
         }
         .Unary { op, arg } => {
