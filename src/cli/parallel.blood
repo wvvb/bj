@@ -956,13 +956,32 @@ priv fn FramerState.slot_ready(st: FramerState, slot: BatchSlot, eof: bool) -> b
     if slot.end > st.pending_abs && slot.end <= st.pending_abs + st.pending.len() {
         let last_idx = slot.end - 1 - st.pending_abs
         let pv = st.pending.view_of()
+        if last_idx < pv.len() && pv[last_idx] == '\n' {
+            return true
+        }
     }
+    let fidx = source_for_abs(st, slot.end - 1)
+    if fidx >= st.src_start.len() {
+        return true
+    }
+    let fend = st.src_end[fidx]
+    if fend == OPEN_SOURCE_END {
+        return st.total_read >= slot.end + LOOKAHEAD_BYTES
+    }
+    if slot.end >= fend {
+        return true
+    }
+    let rem = fend - slot.end
+    let need = if rem < LOOKAHEAD_BYTES { rem } else { LOOKAHEAD_BYTES }
+    return st.total_read >= slot.end + need
 }
 
 priv fn FramerState.send_batch(
     mut st: FramerState,
     work_sink: std.sync.Sink<WorkBatch>,
     slot: BatchSlot,
+    move tok: BufferToken,
+    is_final: bool,
 ) -> bool {
     let pview = st.pending.view_of()
     if slot.start != st.pending_abs {
@@ -972,35 +991,30 @@ priv fn FramerState.send_batch(
     if plen == 0 || plen > pview.len() {
         return false
     }
+    let total_len = st.pending.len()
     let start_abs = st.pending_abs
-    let segment = pview[0..plen]
-    let payload = std.bytes.Bytes.with_capacity(plen)
-    payload.push_bytes(segment)
-    let nls = std.bytes.count_byte(segment, '\n')
-    let has_nl = nls > 0
-    let last_nl_off: u64 = if has_nl {
-        match std.bytes.rfind_byte(segment, '\n') {
-            .Some(i) => i,
-            .None => 0,
-        }
-    } else {
-        0
+    let target = st.files.batch_target
+    normalize_token(mut tok, target)
+
+    let BufferToken { payload: next_pending, out: out_buf, err: err_buf, segments: segs } = move tok
+    if plen < total_len {
+        next_pending.push_bytes(st.pending.view_of()[plen..total_len])
     }
-    let from_next = slot.end - st.pending_abs
-    let look_end = if pview.len() - from_next > LOOKAHEAD_BYTES {
-        from_next + LOOKAHEAD_BYTES
+    let payload = std.mem.replace(mut st.pending, move next_pending)
+    payload.truncate(plen)
+    let payload_bytes = payload.view_of()
+    let tail_view = st.pending.view_of()
+    let base_line = st.nl_sent + 1u64
+    let base_col = if start_abs == 0 {
+        0u64
+    } else if st.line_start_sent == 0 {
+        start_abs - st.bom_len
     } else {
-        pview.len()
-    }
-    let hit = std.bytes.find_byte(pview, from_next, look_end, '\n')
-    let next_nl_dist: u64 = if hit < look_end {
-        hit - from_next
-    } else {
-        LOOKAHEAD_BYTES
+        start_abs - st.line_start_sent
     }
     let is_first = st.sent_batches == 0 && start_abs == 0
     let bom: u64 = if is_first {
-        if plen >= 3 && segment[0] == 0xEFu8 && segment[1] == 0xBBu8 && segment[2] == 0xBFu8 {
+        if plen >= 3 && payload_bytes[0] == 0xEFu8 && payload_bytes[1] == 0xBBu8 && payload_bytes[2] == 0xBFu8 {
             3
         } else {
             0
@@ -1008,6 +1022,11 @@ priv fn FramerState.send_batch(
     } else {
         st.bom_len
     }
+
+    let pos_abs: u64 = start_abs
+    let fi: u64 = st.src_cursor
+    let nsrc = st.src_start.len()
+    let raw_mode = st.mode == MODE_RAW
     let base_line = st.nl_sent + 1
     let base_col = if start_abs == 0 {
         0
