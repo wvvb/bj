@@ -1371,3 +1371,65 @@ pub fn LineFramer.flush_ready(mut f: LineFramer, mut out: Vec<LineSpan>) -> bool
     f.span_start_abs = f.last_boundary_abs
     f.ready_docs = 0
     true
+}
+
+pub fn LineFramer.flags(f: LineFramer) -> LineFramerFlags {
+    LineFramerFlags {
+        single_line_too_large: f.single_line_too_large,
+        empty: f.finished && f.total_bytes == 0,
+    }
+}
+
+pub fn LineFramer.finish(mut f: LineFramer, mut out: Vec<LineSpan>) -> LineFramerFlags {
+    if f.finished {
+        return LineFramer.flags(f)
+    }
+    f.finished = true
+    if !f.started {
+        return LineFramer.flags(f)
+    }
+    if f.chunk_len > 0 || f.backtrack {
+        let last = f.chunk_last
+        let end_abs = f.stream_end_abs
+        let active = f.backtrack
+        f.reset_chunk()
+        if active && last == '\n' {
+            f.on_boundary(end_abs, mut out)
+        }
+    }
+    if f.stream_end_abs > f.span_start_abs {
+        let trailing = f.stream_end_abs > f.last_boundary_abs
+        let docs = f.ready_docs + if trailing { 1u64 } else { 0u64 }
+        out.push(LineSpan {
+            start: f.span_start_abs,
+            end: f.stream_end_abs,
+            docs: docs,
+            newline_terminated: !trailing,
+        })
+        f.span_start_abs = f.stream_end_abs
+        f.ready_docs = 0
+    }
+    LineFramer.flags(f)
+}
+
+// ---------------------------------------------------------------------------
+// JSON text sequence (`--seq`) framer
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_SINGLE_RECORD_BYTES: u64 = 16777216
+
+@derive(Copy, Eq, Show)
+pub struct SeqFramerConfig {
+    pub target_batch_bytes: u64 = DEFAULT_TARGET_BATCH_BYTES,
+    pub max_single_record_bytes: u64 = DEFAULT_MAX_SINGLE_RECORD_BYTES,
+}
+
+pub fn SeqFramerConfig.new() -> SeqFramerConfig {
+    SeqFramerConfig {
+        target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
+        max_single_record_bytes: DEFAULT_MAX_SINGLE_RECORD_BYTES,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SeqSpan {
