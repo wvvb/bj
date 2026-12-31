@@ -3309,75 +3309,50 @@ priv fn run_core(
                                     .Some(r) => {
                                         writer_emit(mut ws, move r, prefix.view_of(), credit_sink)
                                         next_seq += 1
-                                    .None => {
-                                        draining = false
                                     }
+                                    .None => draining = false,
                                 }
                             }
-                        } else {
-                            pending.insert(ready.seq, ready)
+                            if ws.fatal {
+                                writer_running = false
+                            }
                         }
+                    } else if msg.seq > next_seq && msg.seq < next_seq + window {
+                        let idx = msg.seq % window
+                        ring_store(mut slots, idx, move msg)
+                    } else {
+                        // Stale/out-of-window message; drop.
                     }
                 }
             }
         }
-        // Normal completion may need to flush contiguous results still held
-        // in the reorder map (all results arrived before the last done
-        // sentinel, so bounded window guarantees they are present).
-        if !fatal && !fallback && done_workers == workers {
+        if !fallback && !ws.fatal && done_workers == workers {
             let draining = true
-            while draining && !fatal {
-                match pending.remove(next_seq) {
+            while draining && !ws.fatal {
+                let idx = next_seq % window
+                match ring_take(mut slots, idx) {
                     .Some(r) => {
-                        if !wrote_prefix {
-                            out.push_bytes(prefix.view_of())
-                            wrote_prefix = true
-                        }
-                        if r.err.len() > 0 {
-                            write_stderr_bytes(r.err.view_of())
-                        }
-                        out.write_direct(r.out.view_of())
-                        if r.set_ret {
-                            ret = r.ret
-                        }
-                        if r.set_last {
-                            last_result = r.last_result
-                        }
-                        if r.fatal {
-                            fatal = true
-                        }
-                        if out.failed {
-                            fatal = true
-                        }
+                        writer_emit(mut ws, move r, prefix.view_of(), credit_sink)
                         next_seq += 1
-                        match credit_sink.try_send(0) {
-                            .Ok(_) => {}
-                            .Err(_) => {}
-                        }
                     }
                     .None => draining = false,
                 }
             }
         }
         if fallback {
-            stop.store(true, std.sync.Ordering.Relaxed)
+            wake_and_drain(wake_ch, stop, true)
             std.sync.Channel.close(work_ch)
             std.sync.Channel.close(result_ch)
             std.sync.Sink.close(credit_sink)
-            outcome.fallback = true
             outcome.exit_code = 0
         } else {
-            if fatal {
-                stop.store(true, std.sync.Ordering.Release)
-                std.sync.Channel.close(work_ch)
-                std.sync.Channel.close(result_ch)
-                std.sync.Sink.close(credit_sink)
+            if ws.fatal {
+                wake_and_drain(wake_ch, stop, true)
             } else {
-                std.sync.Channel.close(work_ch)
-                std.sync.Channel.close(result_ch)
-                std.sync.Sink.close(credit_sink)
+                wake_and_drain(wake_ch, stop, false)
             }
-            let final_ret = finalize_writer(mut out, ret)
+            std.sync.Channel.close(work_ch)
+            std.sync.Channel.close(result_ch)
             outcome.exit_code = bj.cli.app.final_exit_code(final_ret, exit_status, last_result)
         }
         // Join every spawned task before the scope exits / sinks are released.
