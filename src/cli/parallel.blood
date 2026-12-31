@@ -1,27 +1,45 @@
 /// Opt-in multi-core document processing (`--parallel[=N]`).
 ///
-/// Pipeline: one framer task reads the single explicit regular file with
-/// `std.sys.Fs`, runs the SIMD `bj.cli.framer.Framer`, and sends bounded
-/// owned `WorkBatch` spans to a work channel. N worker tasks each own a
-/// private `VmState`/`Heap`/`Parser`/`DumpScratch`, parse their batch with a
-/// fresh `bj.json.Parser`, run the shared immutable `CompiledProgram` through
-/// `exec_next`, and send ordered `WorkResult`s. The caller thread writes
-/// results in strict sequence order, tracks the sequential CLI `ret` /
-/// `last_result` state, and keeps the pipeline bounded with a credit window
-/// plus bounded work/result channels.
+/// Pipeline: one framer task reads the input source list (regular files and
+/// stdin entries, in argv order) into one continuous stream, runs a
+/// mode-specific framer (`bj.cli.framer.Framer` for JSON, `LineFramer` for
+/// `-R`, `SeqFramer` for `--seq`) with adaptive batch sizing, and sends bounded
+/// `WorkBatch` spans to a work channel. Polled stdin pipes are gated with a
+/// `std.sys.Poll` readiness queue; its `Waker` is handed to the writer thread
+/// for instant cancellation. N worker tasks each own a private `VmState`/
+/// `Heap`/`Parser`/`DumpScratch`, parse their batch, run the shared immutable
+/// `CompiledProgram` through `exec_next`, and send ordered `WorkResult`s. The
+/// caller thread is the ordered writer: results are reordered through an O(1)
+/// ring sized to the credit window, coalesced in the buffered stdout writer,
+/// and error-ordered exactly like the sequential CLI loop.
+///
+/// Buffer recycling: the credit window is a bounded pool of `BufferToken`s
+/// carrying reusable input payload, stdout/error output, and per-batch
+/// file-segment metadata buffers. The framer swaps its pending buffer with the
+/// recycled payload and only copies the unread tail; workers clear/reuse the
+/// output buffers; the writer returns each token after writing it in order.
+/// Buffer capacities are capped so huge documents cannot pin RSS.
+///
+/// Multi-file streams are continuous: no synthetic separator is inserted, BOM
+/// stripping only applies at stream start, tokens/strings/numbers/lines/records
+/// may splice across files, and workers map each document/value position back
+/// to its source display name (`<stdin>` for stdin) and per-file logical-chunk
+/// line number using `FileSegment` metadata and the shared filename table.
 ///
 /// All routing happens in `bj.cli.app`: this module is called only for
-/// `effective_workers > 1`, exactly one explicit non-stdin regular file
-/// (multi-file streams fall back to sequential v1), pure worker-eligible
-/// programs, and no modes that need the sequential input cursor (`-n`, `-R`,
-/// `-s`, `--seq`, `--stream`, `--stream-errors`, `--debug-trace`, `--unbuffered`).
-/// Before any batch is dispatched, framer-side fallback conditions (malformed
-/// BOM, empty/whitespace-only stream, `single_doc_too_large`, open failure)
-/// abort the pipeline and return the recovered `CompiledProgram` so the app
-/// runs its unchanged sequential loop from the start. A mid-file read failure
-/// after batches were dispatched is the only case without an exact replay.
-/// Runtime error lines reproduce `InputState.current_line()`'s 4091-byte
-/// logical chunk newline count, not a plain physical line count.
+/// `effective_workers > 1`, eligible sources (regular files and/or stdin,
+/// preflighted before spawning and classified as direct `<file`/MemFs or
+/// polled pipe), worker-eligible programs (including context builtins when the
+/// caller supplies a complete `IoState` snapshot), and JSON, raw input (`-R`,
+/// without slurp) or `--seq` modes without flags that need the sequential
+/// cursor (`-n`, `-s`, `--stream`, `--stream-errors`, `--debug-trace`,
+/// `--unbuffered`). Before any batch is dispatched, framer-side fallback
+/// conditions (malformed/partial BOM, empty/whitespace stream, oversized single
+/// document/line/record, preflight/open/read/Poll failure) abort the pipeline
+/// and return the recovered `CompiledProgram` plus consumed-stdin replay bytes
+/// so the app runs its unchanged sequential loop from the exact byte offset.
+/// Mid-stream I/O failures after batches were dispatched emit an ordered fatal
+/// `WorkResult` with the exact `jq: error:` line and exit status 2.
 namespace bj.cli.parallel
 
 pub const MAX_WORKERS: u64 = 64
@@ -31,6 +49,12 @@ const WRITE_BUF_BYTES: u64 = 262144
 const RESULT_BATCH: u8 = 0
 const RESULT_FALLBACK: u8 = 1
 const RESULT_DONE: u8 = 2
+const RESULT_IO: u8 = 3
+
+const BATCH_16M: u64 = 16777216
+const BATCH_64M: u64 = 67108864
+const BATCH_SMALL: u64 = 65536
+const BATCH_MEDIUM: u64 = 131072
 
 pub enum ParallelRun {
     Done(u8)
