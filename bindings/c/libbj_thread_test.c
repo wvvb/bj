@@ -270,3 +270,38 @@ int main(void) {
                                 NULL, 0, NULL, 0, &shared_prog, err,
                                 sizeof err, &elen);
     if (rc != BJ_OK || shared_prog == 0) {
+        fprintf(stderr, "shared compile failed rc=%d\n", rc);
+        return 1;
+    }
+    rc = bj_program_compile((const uint8_t *)regex_filter,
+                            strlen(regex_filter), NULL, 0, NULL, 0,
+                            &shared_regex, err, sizeof err, &elen);
+    if (rc != BJ_OK || shared_regex == 0) {
+        fprintf(stderr, "regex compile failed rc=%d\n", rc);
+        bj_program_free(shared_prog);
+        return 1;
+    }
+
+    atomic_init(&failures, 0);
+    const int nthreads = 6;
+    const int iterations = 100;
+    int ok = 1;
+    /* Unregistered foreign threads, then explicitly registered threads. */
+    for (int round = 0; round < 3 && ok; round++)
+        ok = run_round(0, nthreads, iterations);
+    for (int round = 0; round < 2 && ok; round++)
+        ok = run_round(1, nthreads, iterations);
+
+    bj_program_free(shared_regex);
+    bj_program_free(shared_prog);
+
+    int f = atomic_load_explicit(&failures, memory_order_relaxed);
+    if (!ok || f != 0) {
+        fprintf(stderr, "libbj_thread_test: %d failure(s)\n", f);
+        return 1;
+    }
+    printf("libbj_thread_test: OK (5 rounds, %d threads x %d evals, "
+           "unregistered + blood_thread_enter/leave)\n",
+           nthreads, iterations);
+    return 0;
+}
