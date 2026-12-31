@@ -2194,3 +2194,43 @@ test "parallel stripe parse/runtime errors, halts and -e" {
             std.text.push_u64(mut ef, ei)
             ef.push("}\n")
             ei += 1
+        }
+        ef.push("{\n  \"id\": false\n}\n")
+        let ej: u64 = 0
+        while ej < 10 {
+            ef.push("{\"id\":")
+            std.text.push_u64(mut ef, 100 + ej)
+            ef.push("}\n")
+            ej += 1
+        }
+        pt_write("/st_e.json", ef)?
+        let re_f = pt_compare_stripes(["-c", "-e", "if .id == 109 then false else .id end", "/st_e.json"], 4, cfg)
+        assert re_f.rc == 1
+        let re_t = pt_compare_stripes(["-c", "-e", "if .id == 109 then true else .id end", "/st_e.json"], 4, cfg)
+        assert re_t.rc == 0
+        let re_null = pt_compare_stripes(["-c", "-e", "if .id == 109 then null else .id end", "/st_e.json"], 4, cfg)
+        assert re_null.rc == 1
+        let re_empty = pt_compare_stripes(["-c", "-e", "if .id == 5 then empty else .id end", "/st_e.json"], 4, cfg)
+        assert re_empty.rc == 0
+        // -e with only empty output -> exit 4.
+        let re_none = pt_compare_stripes(["-c", "-e", "empty", "/st_rt.json"], 4, cfg)
+        assert re_none.rc == 4
+    }
+}
+
+test "parallel stripe huge lines, >4091 lines, invalid boundaries and broken pipe" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = pt_stripe_cfg()
+        // Lines > 4091 bytes in clean stripes and across fallback/continuation.
+        let long = std.bytes.Bytes.with_capacity(6000)
+        let li: u64 = 0
+        while li < 12 {
