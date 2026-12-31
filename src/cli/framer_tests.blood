@@ -1497,6 +1497,46 @@ test "framer long in-string runs: escapes, parity and block-edge quotes" {
     assert r.spans.len() == 1u64
     ft_assert_span(r, 0, 0, b.len(), 1)
     assert r.spans[0].nl_count == 1u64
+    assert r.spans[0].last_nl_abs == nl_pos
+    assert r.spans[0].has_nl
+    ft_assert_chunk_invariant(b.view_of(), def)
+    ft_assert_stats_chunked(b.view_of(), def)
+    ft_assert_differential(b.view_of(), def)?
+    ft_assert_differential(b.view_of(), ft_cfg(31u64, 100000u64))?
+
+    // Closing quotes placed around 32-byte block edges after long clean runs.
+    let lens: Vec<u64> = [62u64, 63u64, 64u64, 94u64, 95u64, 96u64, 126u64, 127u64]
+    for n in lens {
+        let c = std.bytes.Bytes.with_capacity(256u64)
+        c.push_byte('"')
+        ft_push_repeat(mut c, 'q', n)
+        c.push_byte('"')
+        c.push_byte('\n')
+        let cr = scan_all(c.view_of(), def)
+        assert !cr.flags.malformed
+        assert !cr.flags.incomplete_tail
+        assert cr.spans.len() == 1u64
+        ft_assert_span(cr, 0, 0, c.len(), 1)
+        ft_assert_chunk_invariant(c.view_of(), def)
+        ft_assert_stats_chunked(c.view_of(), def)
+        ft_assert_differential(c.view_of(), ft_cfg(32u64, 100000u64))?
+    }
+    }
+}
+
+test "framer long in-string runs: thresholds, malformed stops and EOF" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let def = FramerConfig.new()
+    let b = std.bytes.Bytes.with_capacity(400u64)
+    b.push_byte('"')
+    ft_push_repeat(mut b, 'x', 300u64)
+    b.push_byte('"')
+    b.push_byte('\n')
+
+    // max_single_doc_bytes is crossed only while inside the long clean string
+    // run consumed by the fast in-string scanner.
+    let small = ft_cfg(100u64, 100u64)
+    let f = Framer.new(small)
 /// Micro-benchmark: scan ~30 MB of synthetic NDJSON (similar line shape to
 /// bench/data/ndjson.jsonl) through the SIMD framer.
 pub fn bench_framer_scan_ndjson(mut b: std.perf.Bencher) -> u64 {
