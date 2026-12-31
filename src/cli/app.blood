@@ -640,6 +640,29 @@ priv fn process_value_at(
         }
         match next {
             .Value(v) => {
+                match append_result_with_scratch(mut out, heap, v, cfg) {
+                    .Ok(falsy) => {
+                        if raw && bj.value.kind(v) == .String {
+                            ret = JQ_OK
+                        } else if falsy {
+                            ret = JQ_OK_NULL_KIND
+                        } else {
+                            ret = JQ_OK
+                        }
+                        out.maybe_flush(unbuffered)
+                    }
+                    .Err(_) => {
+                        let line = bj.cli.bulk.BulkReader.current_line(mut br)
+                        let pos = make_pos(pos_file, line)
+                        let msg = bj.value.string_from_str(
+                            mut heap,
+                            "Cannot dump a string containing NUL with --raw-output0 option",
+                        )
+                        let line = format_runtime_error(heap, pos, msg)
+                        write_stderr_bytes(line.view_of())
+                        ret = JQ_ERROR_UNKNOWN
+                        running = false
+                    }
 /// Copies a regular file to buffered stdout in 256 KiB chunks; returns false
 /// only if opening/reading fails before any output is written.
 pub fn copy_file_canonical(
