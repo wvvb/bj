@@ -269,6 +269,67 @@ priv fn pair_key_cmp(h: bj.value.Heap, a: ObjPair, b: ObjPair) -> Ordering {
     let ab = bj.value.string_bytes(h, a.key) ?? b""
     let bb = bj.value.string_bytes(h, b.key) ?? b""
     std.bytes.cmp(ab, bb)
+}
+
+/// Collects an object's entries into `scratch.sort_buf` sorted by key bytes,
+/// matching `arena.sorted_object_entries` without allocating per comparison.
+priv fn load_sorted_object(
+    h: bj.value.Heap,
+    obj: bj.value.Val,
+    mut scratch: CmpScratch,
+) {
+    scratch.sort_buf.clear()
+    let n = bj.value.object_len(h, obj) ?? 0
+    let i: u64 = 0
+    while i < n {
+        match bj.value.object_entry_at(h, obj, i) {
+            .Some(e) => scratch.sort_buf.push(ObjPair { key: e.0, value: e.1 }),
+            .None => scratch.sort_buf.push(ObjPair {
+                key: bj.value.Val.Null,
+                value: bj.value.Val.Null,
+            }),
+        }
+        i += 1
+    }
+    if n <= 1 {
+        return
+    }
+    if n <= 32 {
+        let k: u64 = 1
+        while k < n {
+            let cur = scratch.sort_buf.get_cloned(k) ?? ObjPair {
+                key: bj.value.Val.Null,
+                value: bj.value.Val.Null,
+            }
+            let j = k
+            let moving = true
+            while j > 0 && moving {
+                let prev = scratch.sort_buf.get_cloned(j - 1) ?? ObjPair {
+                    key: bj.value.Val.Null,
+                    value: bj.value.Val.Null,
+                }
+                let ord = pair_key_cmp(h, prev, cur)
+                match ord {
+                    .Greater => {
+                        scratch.sort_buf[j] = prev
+                        j -= 1
+                    }
+                    _ => moving = false,
+                }
+            }
+            scratch.sort_buf[j] = cur
+            k += 1
+        }
+        return
+    }
+    let width: u64 = 1
+    while width < n {
+        scratch.sort_tmp.clear()
+        let left: u64 = 0
+        while left < n {
+            let mid0 = left + width
+            let mid = if mid0 < n { mid0 } else { n }
+            let right0 = mid0 + width
     input: bj.value.Val,
     keys: bj.value.Val,
 ) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
