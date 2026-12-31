@@ -67,11 +67,65 @@ priv fn rank(v: Val) -> i32 {
 // Strings
 // ---------------------------------------------------------------------------
 
+priv const STR_GROW_MIN_NEED: u64 = 64u64 * 1024u64
+priv const STR_SLACK_MIN: u64 = 64u64 * 1024u64
+priv const STR_SLACK_MAX: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Keeps the string arena off the exact-fit cliff: `Vec.push_bytes` grows to
+/// exactly `len + extra` when that exceeds `2*cap`, so a 50 MB string would be
+/// followed by a 100 MB doubling on the next small key byte. Only those large
+/// or exact-capacity appends reserve slack; ordinary geometric growth stays
+/// untouched so capacity ladders and peak RSS do not regress.
+@overflow(wrap)
+priv fn ensure_str_capacity(mut h: Heap, extra: u64) {
+    let len = h.str_bytes.len()
+    let cap = h.str_bytes.cap()
+    if cap >= len && extra <= cap - len {
+        return
+    }
+    let need = len + extra
+    if need <= STR_GROW_MIN_NEED {
+        return
+    }
+    let doubled = cap * 2u64
+    if cap > len && need <= doubled {
+        return
+    }
+    let slack = need / 16u64
+    if slack < STR_SLACK_MIN {
+        slack = STR_SLACK_MIN
+    } else if slack > STR_SLACK_MAX {
+        slack = STR_SLACK_MAX
+    }
+    let target = need + slack
+    if len == 0 {
+        h.str_bytes.reserve(target)
+        return
+    }
+    if cap == len && cap > STR_GROW_MIN_NEED && extra <= cap / 2048u64 {
+        // Tiny append to an exact-capacity huge buffer: add slack instead of
+        // doubling it. Break exact-fill alignment by one byte so repeated
+        // small appends resume ordinary geometric growth.
+        let want = target + 1u64
+        let bigger = Vec.with_capacity<u8>(want)
+        bigger.push_bytes(h.str_bytes.view_of())
+        h.str_bytes = bigger
+        return
+    }
+    if cap == len && need <= doubled {
+        return
+    }
+    let bigger = Vec.with_capacity<u8>(target)
+    bigger.push_bytes(h.str_bytes.view_of())
+    h.str_bytes = bigger
+}
+
 /// Creates a string from raw bytes, applying jq's exact UTF-8 sanitization
 /// (invalid sequences become U+FFFD). Embedded NUL bytes are preserved.
 @inline
 pub fn string_from_bytes(mut h: Heap, bytes: [u8]) -> Val {
     let off = h.str_bytes.len()
+    ensure_str_capacity(mut h, bytes.len())
     if bj.value.utf8.is_valid(bytes) {
         h.str_bytes.push_bytes(bytes)
     } else {
@@ -88,6 +142,7 @@ pub fn string_from_bytes(mut h: Heap, bytes: [u8]) -> Val {
 @inline(always)
 pub fn string_from_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
     let off = h.str_bytes.len()
+    ensure_str_capacity(mut h, bytes.len())
     h.str_bytes.push_bytes(bytes)
     let len = h.str_bytes.len() - off
     h.str_meta.push(StrMeta { off, len })
@@ -98,7 +153,50 @@ pub fn string_from_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
 @inline
 pub fn string_from_str(mut h: Heap, s: str) -> Val {
     let off = h.str_bytes.len()
+    ensure_str_capacity(mut h, s.len())
     h.str_bytes.push_bytes(s)
+    let len = h.str_bytes.len() - off
+    h.str_meta.push(StrMeta { off, len })
+    Val.Str(h.str_meta.len() - 1)
+}
+
+// Resumable raw-string accumulation for chunked parsers. Bytes live directly
+// in the string arena between `string_raw_start` and `string_raw_finish`; no
+// StrMeta exists until commit, so an uncommitted tail is invisible to values
+// and can be dropped with `string_raw_truncate`.
+pub fn string_raw_start(h: Heap) -> u64 {
+    h.str_bytes.len()
+}
+
+pub fn string_raw_append(mut h: Heap, bytes: [u8]) {
+    ensure_str_capacity(mut h, bytes.len())
+    h.str_bytes.push_bytes(bytes)
+}
+
+pub fn string_raw_view(h: Heap, off: u64) -> [u8] {
+    h.str_bytes.view_of()[off..]
+}
+
+pub fn string_raw_truncate(mut h: Heap, off: u64) {
+    h.str_bytes.truncate(off)
+}
+
+/// Commits raw arena bytes as a string value. Caller-proven ASCII skips UTF-8
+/// validation; non-ASCII tails validate in place (or sanitize on invalid).
+pub fn string_raw_finish(mut h: Heap, off: u64, ascii_only: bool) -> Val {
+    let end = h.str_bytes.len()
+    let ok = if ascii_only {
+        true
+    } else {
+        bj.value.utf8.is_valid(h.str_bytes.view_of()[off..end])
+    }
+    if !ok {
+        let bad = Vec.with_capacity<u8>(end - off)
+        bad.push_bytes(h.str_bytes.view_of()[off..end])
+        h.str_bytes.truncate(off)
+        ensure_str_capacity(mut h, bad.len())
+        bj.value.utf8.sanitize_into(bad.view_of(), mut h.str_bytes)
+    }
     let len = h.str_bytes.len() - off
     h.str_meta.push(StrMeta { off, len })
     Val.Str(h.str_meta.len() - 1)
