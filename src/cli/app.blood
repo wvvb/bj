@@ -1083,18 +1083,32 @@ pub fn run(args: [str]) -> u8 needs {
                 match bj.cli.parallel.run_canonical_identity_files_sequential(opts.files.view_of()) {
                     .Done(rc) => return rc,
                     .Fallback => {}
-                        write_stderr_text("\n")
-                        return JQ_ERROR_SYSTEM.to_u8()
+                    .FallbackAfter(k) => {
+                        skip_values = k
                     }
-                    return 0
                 }
             }
         }
     }
 
-    // Opt-in parallel path: exact output parity for one explicit regular file
-    // and worker-eligible pure programs; everything else falls through to the
+    // Opt-in parallel path: exact output parity for regular files and stdin
+    // (including mixed lists and explicit "-"), raw input, --seq, and
+    // worker-eligible programs (including context builtins when a complete
+    // IoState snapshot is supplied); everything else falls through to the
     // unchanged sequential CLI loop below.
+    let parallel_mode: u8 = if opts.raw_input {
+        bj.cli.parallel.MODE_RAW
+    } else if opts.seq {
+        bj.cli.parallel.MODE_SEQ
+    } else {
+        bj.cli.parallel.MODE_JSON
+    }
+    let stdin_mode: u8 = bj.cli.parallel.STDIN_NONE
+    let stdin_size_hint: u64 = 0
+    let parallel_ok = skip_values == 0 && opts.parallel != 0 && !opts.null_input
+        && !opts.slurp && !opts.stream && !opts.stream_errors
+        && !opts.debug_trace && !opts.unbuffered
+    let has_stdin = opts.files.len() == 0 || {
     let parallel_workers: u64 = 0
     if skip_values == 0 && opts.parallel != 0 && !opts.null_input && !opts.raw_input
         && !opts.slurp && !opts.seq && !opts.stream && !opts.stream_errors
