@@ -399,3 +399,34 @@ cc -std=c11 -O2 -Iinclude app.c -Ltarget/libbj -lbj \
 On Linux, add `-lm` if needed. The header is C11 and C++11 compatible
 (`extern "C"`, size/alignment `_Static_assert`/`static_assert`).
 
+Example: initialize options, compile `map(.id)`, evaluate input, print output,
+stderr, and the jq exit code, then free the program. The generated header is
+authoritative for the exact C parameter and field types. For a valid call,
+passing `(NULL, 0)` for output/error buffers is the size-query form: compile
+reports the primary status with the full `err_len`, and eval reports
+`BJ_ERR_BUFFER_TOO_SMALL` with `info.out_len`/`info.err_len` set.
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+#include "libbj.h"
+
+int main(void) {
+    bj_eval_options opts;
+    if (bj_eval_options_init(&opts) != BJ_OK) return 1;
+    opts.flags |= BJ_EVAL_COMPACT;
+
+    static const uint8_t filter[] = "map(.id)";
+    static const uint8_t filename[] = "example.jq";
+    static const uint8_t config[] = "{}";
+    static const uint8_t input[] = "[{\"id\":1},{\"id\":2}]";
+    uint8_t err[4096];
+    uint64_t err_len = 0;
+    bj_program_t program = 0;
+
+    int32_t rc = bj_program_compile(
+        filter, sizeof filter - 1,
+        filename, sizeof filename - 1,
+        config, sizeof config - 1,
+        &program, err, sizeof err, &err_len);
+    if (rc != BJ_OK) {
