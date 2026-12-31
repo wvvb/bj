@@ -25,3 +25,17 @@
 mod compile;
 mod error;
 mod options;
+mod program;
+mod session;
+
+pub use compile::CompileOptions;
+pub use error::{Error, ErrorKind};
+pub use options::EvalOptions;
+pub use program::{EvalOutput, Program};
+pub use session::{EvalInfo, Session};
+
+/// Returns the C ABI version reported by `bj_abi_version`.
+pub fn abi_version() -> u32 {
+    // SAFETY: `bj_abi_version` takes no arguments and has no preconditions.
+    unsafe { libbj_sys::ffi::bj_abi_version() }
+}
