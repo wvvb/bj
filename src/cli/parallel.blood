@@ -5575,9 +5575,38 @@ priv struct CanonStripeJob {
 
 /// Dedicated sequential canonical stripe reader: one descriptor, one recycled
 /// payload per stripe, preads in file order while compute workers validate.
-/// batch after some output, returns `.FallbackAfter(k)` with the number of
-/// canonical values already written.
-pub fn run_canonical_identity_stream(
+priv fn canon_stripe_reader(
+    path: str,
+    move credit_rx: std.sync.Receiver<std.bytes.Bytes>,
+    move job_sink: std.sync.Sink<CanonStripeJob>,
+    move bounds_sh: std.sync.Shared<Vec<u64>>,
+    stop: std.sync.Atomic<bool>,
+    stripe_cfg: StripeConfig,
+    stripe_count: u64,
+) needs { std.sys.Fs } {
+    let pre = stripe_payload_prealloc(stripe_cfg)
+    let limit = stripe_payload_limit(stripe_cfg)
+    match (try std.sys.Fs.open(path, .Read)) {
+        .Err(_) => {
+            if stripe_count > 0u64 && !stop.load(std.sync.Ordering.Relaxed) {
+                match (try credit_rx.recv()) {
+                    .Ok(tok) => {
+                        if stop.load(std.sync.Ordering.Relaxed) {
+                            let _ = tok
+                        } else {
+                            let job = CanonStripeJob {
+                                seq: 0,
+                                start: 0,
+                                end: 0,
+                                last: stripe_count == 1u64,
+                                ok: false,
+                                payload: tok,
+                            }
+                            match job_sink.send(job) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
