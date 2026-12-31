@@ -1298,3 +1298,21 @@ test "input canonical identity validator accepts strict streams only" {
         assert r3.status == CANON_REJECT
     }
 }
+
+test "input preload_stdin replays prefix before underlying stdin" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let h = bj.value.Heap.new()
+        std.sys.Stdio.Capture.feed_text("z\n")
+        let s = InputState.new(it_raw_config(), [])
+        let pre = std.bytes.Bytes.with_capacity(2)
+        pre.push_str("xy")
+        s.preload_stdin(move pre, false, .None)
+        match s.next(mut h) {
+            .Value(v) => {
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => assert bs == b"xyz",
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
