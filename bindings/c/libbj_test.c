@@ -1530,3 +1530,45 @@ static void test_sessions(void) {
         CHECK(s == 0);
 
         const uint64_t bogus = 999999;
+        uint8_t buf[8];
+        bj_eval_info info;
+        memset(&info, 0xA5, sizeof info);
+
+        /* Zero handle is invalid for every session operation. */
+        CHECK_INT(bj_session_feed(0, (const uint8_t *)"1\n", 2, 0),
+                  BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_pull_out(0, buf, sizeof buf),
+                  -(int64_t)BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_pull_err(0, buf, sizeof buf),
+                  -(int64_t)BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_info(0, &info), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_status(0), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_exit_code(0), -BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_done(0), 0);
+        CHECK_INT(bj_session_free(0), BJ_ERR_INVALID_HANDLE);
+
+        CHECK_INT(bj_session_feed(bogus, (const uint8_t *)"1\n", 2, 0),
+                  BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_pull_out(bogus, buf, sizeof buf),
+                  -(int64_t)BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_pull_err(bogus, buf, sizeof buf),
+                  -(int64_t)BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_pull_out(bogus, NULL, 0),
+                  -(int64_t)BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_pull_err(bogus, NULL, 0),
+                  -(int64_t)BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_info(bogus, &info), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_status(bogus), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_exit_code(bogus), -BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_done(bogus), 0);
+        CHECK_INT(bj_session_free(bogus), BJ_ERR_INVALID_HANDLE);
+
+        /* Double free and operations on a freed session handle. */
+        s = 0;
+        CHECK_INT(bj_session_new(prog, &compact, &s), BJ_OK);
+        CHECK(s != 0);
+        CHECK_INT(bj_session_status(s), BJ_OK);
+        CHECK_INT(bj_session_free(s), BJ_OK);
+        CHECK_INT(bj_session_free(s), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_status(s), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_feed(s, (const uint8_t *)"1\n", 2, 0),
