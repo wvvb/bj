@@ -2211,6 +2211,33 @@ priv fn gc_collect_state(mut st: VmState, mut heap: bj.value.Heap) {
     roots.push(st.fast_input)
 
     let remapped = bj.value.Heap.compact_ephemeral(mut heap, move roots)
+
+    let dy: u64 = 0
+    while dy < st.data_stack.len() {
+        let sr = slot_roots[dy]
+        let slot = st.data_stack[dy]
+        if sr != NONE {
+            st.data_stack[dy] = DataSlot { seq: slot.seq, prev: slot.prev, val: remapped[sr] }
+        } else {
+            st.data_stack[dy] = DataSlot { seq: slot.seq, prev: slot.prev, val: bj.value.Val.Null }
+        }
+        dy += 1
+    }
+    let vy: u64 = 0
+    while vy < st.frame_vars.len() {
+        let vr = var_roots[vy]
+        if vr != NONE {
+            st.frame_vars[vy] = remapped[vr]
+        } else {
+            st.frame_vars[vy] = bj.value.Val.Null
+        }
+        vy += 1
+    }
+    let fy: u64 = 0
+    while fy < st.forks.len() {
+        st.forks[fy].value_at_path = remapped[fork_base + fy]
+        fy += 1
+    }
 /// Shared execution loop for sequential Vm.next and worker exec_next.
 /// `dispatch` performs the full native builtin call (host IO policy); the
 /// engine itself needs only decNumber and Oniguruma.
