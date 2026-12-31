@@ -1406,3 +1406,44 @@ static void test_sessions(void) {
     {
         bj_program_t prog = COMPILE_OK(".", NULL);
         bj_eval_options eso =
+            opts_with_flags(BJ_EVAL_COMPACT | BJ_EVAL_EXIT_STATUS);
+        bj_session_t s = 0;
+        CHECK_INT(bj_session_new(prog, &eso, &s), BJ_OK);
+        bj_eval_info info;
+        memset(&info, 0xA5, sizeof info);
+        CHECK_INT(bj_session_info(s, &info), BJ_OK);
+        CHECK_INT(info.exit_code, 4);
+        CHECK_INT(bj_session_exit_code(s), 4);
+        CHECK_INT(bj_session_feed(s, (const uint8_t *)"true\n", 5, 0), BJ_OK);
+        CHECK_INT(bj_session_exit_code(s), 0);
+        CHECK_INT(bj_session_feed(s, (const uint8_t *)"false\n", 6, 1), BJ_OK);
+        CHECK_INT(bj_session_done(s), 1);
+        CHECK_INT(bj_session_exit_code(s), 1);
+        memset(&info, 0xA5, sizeof info);
+        CHECK_INT(bj_session_info(s, &info), BJ_OK);
+        CHECK_INT(info.exit_code, 1);
+        CHECK_INT(info.out_len, 11);
+        Buf out, err;
+        buf_init(&out);
+        buf_init(&err);
+        uint8_t tmp[32];
+        CHECK_INT(drain_out(s, &out, tmp, sizeof tmp), 0);
+        CHECK_INT(drain_err(s, &err, tmp, sizeof tmp), 0);
+        check_bytes(__FILE__, __LINE__, "session -e out", out.data, out.len,
+                    "true\nfalse\n", 11);
+        CHECK_INT(err.len, 0);
+        buf_free(&out);
+        buf_free(&err);
+        CHECK_INT(bj_session_free(s), BJ_OK);
+        CHECK_INT(bj_program_free(prog), BJ_OK);
+    }
+
+    /* Large stream: 3000 NDJSON docs with .[] -> 60000 outputs (~150 KB). */
+    {
+        const char *doc = "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]\n";
+        const size_t doc_len = strlen(doc);
+        const size_t ndocs = 3000;
+        Buf in;
+        buf_init(&in);
+        for (size_t i = 0; i < ndocs; i++)
+            buf_push(&in, doc, doc_len);
