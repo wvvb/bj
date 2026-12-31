@@ -267,6 +267,26 @@ priv fn pj_is_ws(b: u8) -> bool {
 @inline(always)
 @overflow(wrap)
 priv fn advance_line_col(
+    payload: [u8],
+    from: u64,
+    to: u64,
+    line: u64,
+    col: u64,
+) -> (u64, u64) {
+    if to <= from {
+        return (line, col)
+    }
+    let slice = payload[from..to]
+    let nls = std.bytes.count_byte(slice, '\n')
+    if nls == 0u64 {
+        (line, col + (to - from))
+    } else {
+        let last = match std.bytes.rfind_byte(slice, '\n') {
+            .Some(idx) => from + idx,
+            .None => from,
+        }
+        (line + nls, to - last - 1u64)
+    }
 }
 
 fn clone_parallel_files(files: ParallelFiles) -> ParallelFiles {
@@ -446,6 +466,11 @@ pub struct WorkResult {
     pub last_result: i32,
     /// Parse error, halt, or I/O error: stop the stream after this result.
     pub fatal: bool,
+    /// Stripe kernels only: the whole payload parsed/generated cleanly at a
+    /// natural end with no error/halt/cancel, so it may be emitted.
+    pub clean_end: bool,
+    /// Stripe kernels only: newline count in the payload.
+    pub nl_count: u64,
     pub replay_eof: bool,
     pub replay_err: Option<str>,
     pub flush_out: bool,
@@ -470,6 +495,8 @@ priv fn empty_result(kind: u8) -> WorkResult {
         set_last: false,
         last_result: 0,
         fatal: false,
+        clean_end: false,
+        nl_count: 0,
         replay_eof: false,
         replay_err: .None,
         flush_out: false,
@@ -1106,8 +1133,19 @@ priv fn FramerState.send_batch(
         } else {
             let nl_before = st.src_nl[fi]
             let line_before = st.src_line_start[fi]
-            let nls = std.bytes.count_byte(seg_bytes, '\n')
-            let last_nl_local: u64 = if nls > 0 {
+            // JSON frame slots already carry exact newline count/last offset
+            // over the whole batch; reuse them when this single file segment
+            // covers the batch (BOM bytes contain no newline).
+            let single_json = st.mode == MODE_JSON
+                && pos_abs == start_abs && seg_end_abs == slot.end
+            let nls: u64 = if single_json {
+                slot.nl_count
+            } else {
+                std.bytes.count_byte(seg_bytes, '\n')
+            }
+            let last_abs: u64 = if single_json {
+                slot.last_nl_abs
+            } else if nls > 0 {
                 match std.bytes.rfind_byte(seg_bytes, '\n') {
                     .Some(x) => x,
                     .None => 0u64,
