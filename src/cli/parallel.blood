@@ -1227,3 +1227,30 @@ priv fn canon_find_boundary(
 /// when the file is small, single-line, or a boundary cannot be found.
 pub fn validate_canonical_parallel(
     path: str,
+    workers: u64,
+) -> bj.cli.input.CanonicalCheck needs { std.sys.Fs, std.tasks.Tasks } {
+    if workers <= 1 {
+        return bj.cli.input.validate_canonical_file(path)
+    }
+    let size = match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.len,
+        .Err(_) => {
+            return bj.cli.input.CanonicalCheck {
+                status: bj.cli.input.CANON_IO,
+                needs_final_newline: false,
+            }
+        }
+    }
+    if size < 2097152 {
+        return bj.cli.input.validate_canonical_file(path)
+    }
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            return bj.cli.input.CanonicalCheck {
+                status: bj.cli.input.CANON_IO,
+                needs_final_newline: false,
+            }
+        }
+    }
+    let starts = Vec.with_capacity<u64>(workers + 1)
