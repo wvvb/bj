@@ -348,3 +348,38 @@ test "libbj multi-doc, runtime/parse/halt errors and exit status" {
         // Parse error stops input processing.
         let pp = ct_compile_prog(".")
         let pin = std.bytes.of_str("1\nbogus\n2\n")
+        let rp = eval_program(pp, pin.view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(rp.out) == "1\n"
+        assert ct_text(rp.err) == "jq: parse error: Invalid numeric literal at line 3, column 0\n"
+        assert rp.info.had_parse_error == 1
+        assert rp.info.exit_code == 5
+        assert rp.info.had_runtime_error == 0
+
+        // -e exit status / last_result semantics.
+        let pdot = ct_compile_prog(".")
+        let rt = eval_program(pdot, std.bytes.of_str("true\n").view_of(), ct_opts(FLAG_EXIT_STATUS))
+        assert rt.info.exit_code == 0
+        let rf = eval_program(pdot, std.bytes.of_str("false\n").view_of(), ct_opts(FLAG_EXIT_STATUS))
+        assert rf.info.exit_code == 1
+        let rn = eval_program(pdot, std.bytes.of_str("null\n").view_of(), ct_opts(FLAG_EXIT_STATUS))
+        assert rn.info.exit_code == 1
+        let rtf = eval_program(pdot, std.bytes.of_str("true\nfalse\n").view_of(), ct_opts(FLAG_EXIT_STATUS))
+        assert rtf.info.exit_code == 1
+        let rft = eval_program(pdot, std.bytes.of_str("false\ntrue\n").view_of(), ct_opts(FLAG_EXIT_STATUS))
+        assert rft.info.exit_code == 0
+        let pempty = ct_compile_prog("empty")
+        let re1 = eval_program(pempty, std.bytes.of_str("1\n").view_of(), ct_opts(FLAG_EXIT_STATUS))
+        assert re1.info.exit_code == 4
+        let re0 = eval_program(pempty, std.bytes.of_str("").view_of(), ct_opts(FLAG_EXIT_STATUS))
+        assert re0.info.exit_code == 4
+        let rnoe = eval_program(pempty, std.bytes.of_str("1\n").view_of(), ct_opts(0))
+        assert rnoe.info.exit_code == 0
+
+        // halt and halt_error.
+        let ph = ct_compile_prog("halt")
+        let rh = eval_program(ph, std.bytes.of_str("null\n").view_of(), ct_opts(FLAG_COMPACT))
+        assert rh.info.halted == 1 && rh.info.exit_code == 0
+        assert rh.out.len() == 0 && rh.err.len() == 0
+
+        let phe = ct_compile_prog("\"msg\" | halt_error")
+        let rhe = eval_program(phe, std.bytes.of_str("null\n").view_of(), ct_opts(FLAG_COMPACT))
