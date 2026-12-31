@@ -2261,3 +2261,43 @@ test "input resume_file long lines and >4091 byte chunk positions" {
         while run {
             match sf.next(mut h) {
                 .Value(v) => {
+                    seq_vals.push(it_dump_value(mut h, v)?)
+                    seq_vals.push("\n")
+                    if fi >= 2 {
+                        seq_suffix_pos.push(sf.current_position())
+                        seq_suffix_pos.push("\n")
+                    }
+                    fi += 1
+                }
+                .Eof => run = false,
+                _ => assert false,
+            }
+        }
+        sf.close()
+        assert fi == 4
+
+        let off = long.len() + mid.len()
+        let sr = InputState.new(it_json_config(), ["/resume_long.json"])
+        sr.resume_file(off, 3, 0, 2)
+        assert sr.current_line() == Option.Some(2)
+        let res_vals = ""
+        let res_pos = ""
+        let rr = true
+        while rr {
+            match sr.next(mut h) {
+                .Value(v) => {
+                    res_vals.push(it_dump_value(mut h, v)?)
+                    res_vals.push("\n")
+                    res_pos.push(sr.current_position())
+                    res_pos.push("\n")
+                }
+                .Eof => rr = false,
+                _ => assert false,
+            }
+        }
+        sr.close()
+        assert res_vals == "{\"id\":3}\n{\"id\":4}\n"
+        assert res_pos == seq_suffix_pos
+        // Long-line suffix positions after resume cannot be observed from the
+        // prefix here; add an error-position parity check at a long line.
+        let badlong = long.clone()
