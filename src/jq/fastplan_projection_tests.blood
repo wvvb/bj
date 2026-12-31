@@ -402,3 +402,35 @@ test "projection analyzer pre-body select and regex replace" {
         // Pre-select predicates leak the element root when they consume it
         // whole, so projection stays rejected.
         let p_leak = fptp_proj(".[] | select(.active) | [.]")
+        assert !p_leak.is_eligible()
+        assert p_leak.reject == .IdentityLeak
+        let p_leak2 = fptp_proj(".[] | select(.) | [.id]")
+        assert !p_leak2.is_eligible()
+        assert p_leak2.reject == .IdentityLeak
+
+        let p_gsub = fptp_proj("map(.name | gsub(\"a\"; \"A\"))")
+        assert p_gsub.is_eligible()
+        assert p_gsub.kind == .ArrayElemSparse
+        assert p_gsub.total_keys == 1
+        assert fptp_has_key(p_gsub, 0, b"name")
+        let p_sub = fptp_proj("map(.name | sub(\"[a-z]+\"; \"X\"))")
+        assert p_sub.is_eligible()
+        assert p_sub.kind == .ArrayElemSparse
+        assert p_sub.total_keys == 1
+        assert fptp_has_key(p_sub, 0, b"name")
+        let p_gsub_single = fptp_proj(".name | gsub(\"a\"; \"A\")")
+        assert p_gsub_single.is_eligible()
+        assert p_gsub_single.kind == .ObjectSparse
+        assert p_gsub_single.total_keys == 1
+        assert fptp_has_key(p_gsub_single, 0, b"name")
+        let p_gsub_len = fptp_proj("map(.name | gsub(\"a\"; \"A\") | length)")
+        assert p_gsub_len.is_eligible()
+        assert p_gsub_len.kind == .ArrayElemSparse
+        assert p_gsub_len.total_keys == 1
+        assert fptp_has_key(p_gsub_len, 0, b"name")
+
+        let p_gsub_leak = fptp_proj("gsub(\"a\"; \"A\")")
+        assert !p_gsub_leak.is_eligible()
+        assert p_gsub_leak.reject == .IdentityLeak
+        let p_gsub_map_leak = fptp_proj("map(gsub(\"a\"; \"A\"))")
+        assert !p_gsub_map_leak.is_eligible()
