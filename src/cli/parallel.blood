@@ -4367,6 +4367,38 @@ priv fn general_stripe_worker(
     stripe_count: u64,
 ) needs {
     bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Fs,
+} {
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    let heap = bj.value.Heap.new()
+    let mark: bj.value.HeapMark = std.sync.Shared.with(cp_sh) { cp =>
+        bj.jq.vm.VmState.pin_constants(mut vmst, cp, mut heap)
+    }
+    bj.jq.vm.VmState.set_gc_enabled(mut vmst, true)
+    let scratch = bj.json.DumpScratch.new()
+    let io = std.sync.Shared.with(io_sh) { src => clone_io(src) }
+    let plan = std.sync.Shared.with(proj_sh) { p => clone_projection_plan(p) }
+    let parser = bj.json.Parser.new()
+    let names = Vec.with_capacity<str>(1)
+    names.push(path.clone())
+
+    match (try std.sys.Fs.open(path, .Read)) {
+        .Err(_) => {
+            // Report one unclean token-claimed index so the ordered writer
+            // falls back exactly without out-of-window results.
+            match (try credit_rx.recv()) {
+                .Ok(tok) => {
+                    if stop.load(std.sync.Ordering.Relaxed) {
+                        let _ = tok
+                    } else {
+                        let idx = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                        if idx < stripe_count {
+                            let bad = WorkResult {
+                                kind: RESULT_BATCH,
+                                seq: idx,
+                                set_ret: false,
     }
 }
 
