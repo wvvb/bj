@@ -2076,6 +2076,46 @@ priv fn chain_kind_falsy(kind: ChainKind) -> bool {
     kind == .Missing || kind == .Null || kind == .False
 }
 
+/// Validates and appends the direct-emit bytes for one selected scalar. Returns
+/// false (with `out` untouched) when the canonical serializer must handle it.
+@inline(always)
+@overflow(wrap)
+priv fn emit_chain_value(
+    data: [u8],
+    kind: ChainKind,
+    vs: u64,
+    ve: u64,
+    opts: EmitOptions,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if kind == .Missing || kind == .Null {
+        out.push_bytes(b"null")
+        return true
+    }
+    if kind == .True {
+        out.push_bytes(b"true")
+        return true
+    }
+    if kind == .False {
+        out.push_bytes(b"false")
+        return true
+    }
+    if kind == .Number {
+        out.push_bytes(data[vs..ve])
+        return true
+    }
+    // String: raw content excludes quotes; scan validated no raw quote/control.
+    // Escapes are decoded by the canonical parser only.
+    let content = data[vs + 1..ve - 1]
+    let n = content.len()
+    if std.bytes.find_byte(content, 0, n, '\\') < n {
+        return false
+    }
+    if opts.effective_raw() && !opts.ascii_only {
+        // Raw string bytes: jq emits the sanitized string bytes. Only directly
+        // emit when input bytes are already valid UTF-8 (raw ASCII/UTF-8); DEL
+        // is allowed in raw mode.
+        if !bj.value.utf8.is_valid(content) {
 }
 
 /// Tier 1A entry point: direct scalar emit for a `FieldChain` projection.
