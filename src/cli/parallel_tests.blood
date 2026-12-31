@@ -611,3 +611,35 @@ test "parallel fallback modes, stdin, multi-file and disallowed builtins" {
 }
 
 test "parallel scheduling bounds, ordering and early stop" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // Slow first doc (sort of a large array) while later workers finish
+        // many small docs; ordering and bounded credits must hold.
+        let data = std.bytes.Bytes.with_capacity(400000)
+        data.push_str("{\"v\":[")
+        let k: u64 = 0
+        while k < 20000 {
+            if k > 0 {
+                data.push_byte(',')
+            }
+            data.push_u64(20000 - k)
+            k += 1
+        }
+        data.push_str("]}\n")
+        let i: u64 = 0
+        while i < 4000 {
+            data.push_str("{\"v\":[")
+            data.push_u64(i % 17)
+            data.push_str("]}\n")
+            i += 1
+        }
+        std.sys.Fs.write("/slow.json", std.bytes.Bytes.into_vec(move data))?
+        let rs = pt_compare(["-c", ".v | sort | length", "/slow.json"], 4)
+        assert rs.rc == 0
