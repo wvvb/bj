@@ -122,3 +122,44 @@ static void check_info_zero_flags(const char *file, int line, int exit_code) {
 
 static void expect_ok_at(const char *file, int line, bj_program_t prog,
                          const void *in, size_t in_len,
+                         const bj_eval_options *opts,
+                         const void *want_out, size_t want_out_len) {
+    int rc = eval_once(prog, in, in_len, opts);
+    if (rc != BJ_OK)
+        fail_msg(file, line, "eval status=%d, want BJ_OK", rc);
+    check_bytes(file, line, "out", eval_out, (size_t)eval_info.out_len,
+                want_out, want_out_len);
+    check_bytes(file, line, "err", eval_err, (size_t)eval_info.err_len, "", 0);
+    check_info_zero_flags(file, line, 0);
+}
+
+#define EXPECT_OK_RAW(prog, in_ptr, in_len, opts, out_ptr, out_len)            \
+    expect_ok_at(__FILE__, __LINE__, (prog), (in_ptr), (in_len), (opts),       \
+                 (out_ptr), (out_len))
+#define EXPECT_OK(prog, in_cstr, opts, out_cstr)                               \
+    expect_ok_at(__FILE__, __LINE__, (prog), (in_cstr), strlen(in_cstr),       \
+                 (opts), (out_cstr), strlen(out_cstr))
+
+static int compile_raw(const void *filter, size_t filter_len,
+                       const void *filename, size_t filename_len,
+                       const void *config, size_t config_len,
+                       bj_program_t *out_prog, uint8_t *err, size_t err_cap,
+                       uint64_t *err_len) {
+    return bj_program_compile((const uint8_t *)filter, filter_len,
+                              (const uint8_t *)filename, filename_len,
+                              (const uint8_t *)config, config_len,
+                              out_prog, err, err_cap, err_len);
+}
+
+static bj_program_t compile_ok_at(const char *file, int line,
+                                  const char *filter, const char *config) {
+    bj_program_t prog = 0;
+    uint8_t err[4096];
+    uint64_t elen = 0;
+    int rc = compile_raw(filter, strlen(filter), NULL, 0,
+                         config, config ? strlen(config) : 0, &prog,
+                         err, sizeof err, &elen);
+    if (rc != BJ_OK) {
+        fail_msg(file, line, "compile(%s) status=%d err=%.*s", filter, rc,
+                 (int)(elen < sizeof err ? elen : sizeof err), err);
+        return 0;
