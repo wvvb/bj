@@ -1103,6 +1103,45 @@ priv fn canon_validate_utf8_span(
     allow_partial: bool,
 ) -> CanonUtf8Result {
     if to <= from {
+        return CanonUtf8Result { ok: true, rem: 0, lo: 0x80, hi: 0xBF }
+    }
+    if !allow_partial {
+        if !std.bytes.is_valid_utf8_range(data, from, to) {
+            return canon_utf8_bad()
+        }
+        return CanonUtf8Result { ok: true, rem: 0, lo: 0x80, hi: 0xBF }
+    }
+    let len = to - from
+    let last = data[to - 1]
+    let need1 = canon_utf8_need(last)
+    if need1 >= 2 {
+        let prefix_end = to - 1
+        if from < prefix_end && !std.bytes.is_valid_utf8_range(data, from, prefix_end) {
+            return canon_utf8_bad()
+        }
+        return CanonUtf8Result {
+            ok: true,
+            rem: need1 - 1u8,
+            lo: canon_utf8_first_lo(last),
+            hi: canon_utf8_first_hi(last),
+        }
+    }
+    if len >= 2 {
+        if last >= 0x80 && last <= 0xBF {
+            let lead = data[to - 2]
+            let need2 = canon_utf8_need(lead)
+            if need2 >= 3 && canon_utf8_first_ok(lead, last) {
+                let prefix_end = to - 2
+                if from < prefix_end && !std.bytes.is_valid_utf8_range(data, from, prefix_end) {
+                    return canon_utf8_bad()
+                }
+                return CanonUtf8Result {
+                    ok: true,
+                    rem: need2 - 2u8,
+                    lo: 0x80,
+                    hi: 0xBF,
+                }
+            }
 @overflow(wrap)
 priv fn canon_str_stop(data: [u8], from: u64, end: u64) -> u64 {
     let i = from
