@@ -1194,6 +1194,16 @@ pub fn run(args: [str]) -> u8 needs {
         && bj.jq.vm.CompiledProgram.worker_eligible(cp_seq)
     let bulk_bom: u64 = 0
     if bulk_ok {
+        match bj.cli.parallel.preflight_files(opts.files.view_of()) {
+            .None => bulk_ok = false,
+            .Some(_) => {
+                match bj.cli.bulk.start_bom_len(opts.files[0]) {
+                    .None => bulk_ok = false,
+                    .Some(n) => bulk_bom = n,
+                }
+            }
+        }
+    }
     let vm = bj.jq.vm.Vm.new_compiled(move cp_seq)
     vm.set_debug_trace(opts.debug_trace)
 
@@ -1203,9 +1213,6 @@ pub fn run(args: [str]) -> u8 needs {
         out.push_str(dis)
         out.push_byte('\n')
     }
-    let input_state = bj.cli.input.InputState.new(in_cfg, opts.files.view_of())
-    vm.set_input(move input_state)
-
     let heap = bj.value.Heap.new()
     let const_mark = vm.pin_constants(mut heap)
     // Lazy compacting GC is opt-in for the CLI's long single-document loops.
@@ -1217,6 +1224,16 @@ pub fn run(args: [str]) -> u8 needs {
     let ret: i32 = JQ_OK_NO_OUTPUT
     let last_result: i32 = -1
     let raw_output = out_cfg.raw_output || out_cfg.join_output || out_cfg.raw_output0
+    if bulk_ok {
+        let br = bj.cli.bulk.BulkReader.new(
+            opts.files.view_of(),
+            move program_projection,
+            out_cfg,
+            bulk_bom,
+        )
+        let looping = true
+        while looping {
+            match br.pull(mut heap, mut out.bytes) {
     if opts.null_input {
         ret = process_value(
             mut vm,
