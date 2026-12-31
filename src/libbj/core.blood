@@ -707,3 +707,40 @@ pub fn compile_program(
         main_locfile,
         module_locfiles,
     } = move linked
+    let cargs = build_compile_args(
+        mut consts,
+        config_heap,
+        config.args.view_of(),
+        config.positional.view_of(),
+    )
+    let relinked = bj.jq.linker.LinkedProgram {
+        arena: arena,
+        consts: consts,
+        program: program,
+        errors: errors,
+        main_locfile: main_locfile,
+        module_locfiles: module_locfiles,
+    }
+    let cres = bj.jq.compile.jq_compile_linked(move relinked, cargs)
+    if !cres.is_ok() {
+        let err = std.bytes.Bytes.new()
+        let msgs = cres.messages()
+        let mi: u64 = 0
+        while mi < msgs.len() {
+            err.push_str(msgs[mi])
+            err.push_byte('\n')
+            mi += 1
+        }
+        err.push_str(bj.jq.locfile.summary_line(cres.error_count()))
+        err.push_byte('\n')
+        return CompileOutcome {
+            status: STATUS_COMPILE,
+            program: 0,
+            err: err,
+        }
+    }
+    let compiled_program = cres.program
+    let cp = bj.jq.vm.CompiledProgram.new(move compiled_program)
+    let ps = ProgramState {
+        compiled: cp,
+        search_list: search_list,
