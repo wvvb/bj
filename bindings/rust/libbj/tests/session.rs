@@ -113,3 +113,26 @@ fn session_read_out_chunk_splits_output() {
     assert_eq!(out, b"[1,2]\n");
     assert_eq!(session.info().unwrap().out_len, 6);
     assert_eq!(session.read_out_chunk(0).unwrap(), Vec::<u8>::new());
+}
+
+#[test]
+fn null_input_session_is_done_at_creation() {
+    let program = Program::compile("1").unwrap();
+    let opts = EvalOptions::default().compact().null_input();
+    let mut session = program.session(&opts).unwrap();
+    assert!(session.done());
+
+    let err = session.feed(b"{}").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+    let err = session.finish().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8];
+    loop {
+        let n = session.pull_out(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
