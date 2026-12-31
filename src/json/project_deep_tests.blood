@@ -1,0 +1,306 @@
+namespace bj.json.project
+
+// Deep projection coverage: iterative skipped containers and deep-safe
+// materialization up to the canonical 10000-entry parser stack budget.
+
+priv fn pjd_count_byte(data: [u8], byte: u8) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == byte {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn pjd_rfind_byte(data: [u8], byte: u8) -> u64 {
+    let i = data.len()
+    while i > 0 {
+        i -= 1
+        if data[i] == byte {
+            return i
+        }
+    }
+    u64.MAX
+}
+
+priv fn pjd_arrays(depth: u64, leaf: [u8], pretty: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(depth * 6u64 + leaf.len() + 8)
+    let i: u64 = 0
+    while i < depth {
+        b.push_byte('[')
+        if pretty {
+            b.push_bytes(b"\n  ")
+        }
+        i += 1
+    }
+    b.push_bytes(leaf)
+    i = 0
+    while i < depth {
+        if pretty {
+            b.push_bytes(b"\n  ")
+        }
+        b.push_byte(']')
+        i += 1
+    }
+    b
+}
+
+priv fn pjd_objects(depth: u64, leaf: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(depth * 5u64 + leaf.len() + 8)
+    let i: u64 = 0
+    while i < depth {
+        b.push_bytes(b"{\"n\":")
+        i += 1
+    }
+    b.push_bytes(leaf)
+    i = 0
+    while i < depth {
+        b.push_byte('}')
+        i += 1
+    }
+    b
+}
+
+// Matches bench/gen_huge.blood's alternating deep prefix (levels 2..depth).
+priv fn pjd_alt_deep(depth: u64, leaf: [u8]) -> std.bytes.Bytes {
+    let full_objs = 1u64 + (depth - 1u64) / 2u64
+    let alt_levels = if depth + full_objs <= 9800u64 {
+        depth
+    } else {
+        let allowed = 9800u64 - depth
+        if allowed < 1u64 { 2u64 } else { 2u64 * allowed }
+    }
+    let b = std.bytes.Bytes.with_capacity(depth * 6u64 + leaf.len() + 8)
+    let l: u64 = 2
+    while l <= depth {
+        if l <= alt_levels && l % 2u64 == 1u64 {
+            b.push_bytes(b"{\"n\":")
+        } else {
+            b.push_byte('[')
+        }
+        l += 1
+    }
+    b.push_bytes(leaf)
+    let r = depth
+    while r >= 2u64 {
+        if r <= alt_levels && r % 2u64 == 1u64 {
+            b.push_byte('}')
+        } else {
+            b.push_byte(']')
+        }
+        r -= 1
+    }
+    b
+}
+
+priv fn pjd_doc(before: str, deep: [u8], after: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(before.len() + deep.len() + after.len() + 8)
+    b.push_str(before)
+    b.push_bytes(deep)
+    b.push_str(after)
+    b
+}
+
+test "projection deep skipped siblings arrays and objects" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = EmitOptions.new()
+        let (pid, cid) = pjt_plan_for(".id")
+        let (pobj, cobj) = pjt_plan_for("[.id,.name]")
+        let (pdeep, cdeep) = pjt_plan_for("[.deep]")
+        let (pdeep_fc, cdeep_fc) = pjt_plan_for(".deep")
+        let pdeep_proj = pdeep_fc.projection(cdeep_fc)
+        let (pmap, cmap) = pjt_plan_for("map(.id)")
+        let pretties: [bool; 2] = [false, true]
+        let depths: [u64; 3] = [100u64, 1000u64, 9000u64]
+        for depth in depths {
+            for pretty in pretties {
+                let deep = pjd_arrays(depth, b"0", pretty)
+                let dv = deep.view_of()
+                let d1 = pjd_doc("{\"b\":", dv, ",\"id\":7}")
+                let d2 = pjd_doc("{\"id\":7,\"b\":", dv, "}")
+                pjt_check_emit(".id", d1.view_of(), c, true)
+                pjt_check_emit(".id", d2.view_of(), c, true)
+                assert pjt_check_materialize(pobj, cobj, d1.view_of(), true)
+                assert pjt_check_materialize(pobj, cobj, d2.view_of(), true)
+                let leaf_doc = pjd_doc("{\"deep\":", dv, ",\"x\":1}")
+                assert pjt_check_materialize(pdeep, cdeep, leaf_doc.view_of(), true)
+                // Tier 1A selected container still falls back; output untouched.
+                pjt_check_emit(".deep", leaf_doc.view_of(), c, false)
+                // Direct scanner does not emit a selected deep container.
+                let out = std.bytes.Bytes.new()
+                match scan_field_chain(pdeep_proj, leaf_doc.view_of(), 0, mut out, c) {
+                    .Fallback => {}
+                    _ => assert false,
+                }
+                assert out.len() == 0u64
+            }
+        }
+
+        // Object chains: 100/1000/4000 deep valid, 4999 wrappers fits the
+        // canonical stack budget exactly; 5000 must fall back.
+        let odepths: [u64; 4] = [100u64, 1000u64, 4000u64, 4999u64]
+        for depth in odepths {
+            let deep = pjd_objects(depth, b"0")
+            let dv = deep.view_of()
+            let d1 = pjd_doc("{\"b\":", dv, ",\"id\":7}")
+            let d2 = pjd_doc("{\"id\":7,\"b\":", dv, "}")
+            pjt_check_emit(".id", d1.view_of(), c, true)
+            pjt_check_emit(".id", d2.view_of(), c, true)
+            assert pjt_check_materialize(pobj, cobj, d1.view_of(), true)
+            assert pjt_check_materialize(pobj, cobj, d2.view_of(), true)
+            let leaf_doc = pjd_doc("{\"deep\":", dv, ",\"x\":1}")
+            assert pjt_check_materialize(pdeep, cdeep, leaf_doc.view_of(), true)
+        }
+        let over = pjd_objects(5000u64, b"0")
+        let over_doc = pjd_doc("{\"id\":7,\"b\":", over.view_of(), "}")
+        let (pa, ca) = pjt_plan_for(".id")
+        let proj_a = pa.projection(ca)
+        let out_over = std.bytes.Bytes.new()
+        match scan_field_chain(proj_a, over_doc.view_of(), 0, mut out_over, c) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        assert out_over.len() == 0u64
+        pjt_check_emit(".id", over_doc.view_of(), c, false)
+        assert !pjt_check_materialize(pobj, cobj, over_doc.view_of(), false)
+
+        // Array root element projection skipping deep sibling fields.
+        let map_deep = pjd_arrays(9000u64, b"0", false)
+        let arr = std.bytes.Bytes.with_capacity(16384)
+        arr.push_bytes(b"[{\"id\":1,\"b\":")
+        arr.push_bytes(map_deep.view_of())
+        arr.push_bytes(b"},{\"id\":2,\"b\":")
+        arr.push_bytes(map_deep.view_of())
+        arr.push_bytes(b"}]")
+        assert pjt_check_materialize(pmap, cmap, arr.view_of(), true)
+
+        // Generator-shaped alternating deep prefix (depth 9000, 9800 entries).
+        let alt = pjd_alt_deep(9000u64, b"0")
+        let alt_doc = pjd_doc("{\"a\":1,\"deep\":", alt.view_of(), ",\"id\":7}")
+        pjt_check_emit(".a", alt_doc.view_of(), c, true)
+        pjt_check_emit(".id", alt_doc.view_of(), c, true)
+        assert pjt_check_materialize(pobj, cobj, alt_doc.view_of(), true)
+        let alt_leaf = pjd_doc("{\"deep\":", alt.view_of(), ",\"id\":7}")
+        assert pjt_check_materialize(pdeep, cdeep, alt_leaf.view_of(), true)
+    }
+}
+
+test "projection deep limit boundaries match canonical parser" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = EmitOptions.new()
+        let (pobj, cobj) = pjt_plan_for("[.id]")
+        // Inside a root object, 9998 nested arrays reach the exact 10000-entry
+        // parser budget; 9999 nested arrays must fall back to canonical error.
+        for depth in [9998u64, 9999u64] {
+            let deep = pjd_arrays(depth, b"0", false)
+            let doc = pjd_doc("{\"id\":1,\"b\":", deep.view_of(), "}")
+            pjt_check_emit(".id", doc.view_of(), c, depth == 9998u64)
+            let mat = pjt_check_materialize(pobj, cobj, doc.view_of(), depth == 9998u64)
+            assert mat == (depth == 9998u64)
+        }
+        // Deep malformed tails must never emit/materialize.
+        let base = pjd_arrays(1000u64, b"0", false)
+        let bv = base.view_of()
+        // Drop one closing bracket: final '}' mismatches at depth.
+        let bad_close = std.bytes.Bytes.with_capacity(bv.len() + 32)
+        bad_close.push_bytes(b"{\"id\":1,\"b\":")
+        bad_close.push_bytes(bv[0..bv.len() - 1u64])
+        bad_close.push_byte('}')
+        pjt_check_emit(".id", bad_close.view_of(), c, false)
+        assert !pjt_check_materialize(pobj, cobj, bad_close.view_of(), false)
+
+        // Trailing comma at the deepest array level.
+        let bad_comma = pjd_doc("{\"id\":1,\"b\":", pjd_arrays(1000u64, b"1,", false).view_of(), "}")
+        pjt_check_emit(".id", bad_comma.view_of(), c, false)
+        assert !pjt_check_materialize(pobj, cobj, bad_comma.view_of(), false)
+
+        // Invalid escape in a string nested 1000 arrays deep.
+        let bad_str = pjd_doc("{\"id\":1,\"b\":", pjd_arrays(1000u64, b"\"\\q\"", false).view_of(), "}")
+        pjt_check_emit(".id", bad_str.view_of(), c, false)
+        assert !pjt_check_materialize(pobj, cobj, bad_str.view_of(), false)
+
+        // Truncated deep prefix returns NeedMore, never an emitted value.
+        let trunc = std.bytes.Bytes.with_capacity(2048)
+        trunc.push_bytes(b"{\"id\":1,\"b\":")
+        let k: u64 = 0
+        while k < 9000 {
+            trunc.push_byte('[')
+            k += 1
+        }
+        let (pa, ca) = pjt_plan_for(".id")
+        let proj = pa.projection(ca)
+        let out = std.bytes.Bytes.new()
+        match scan_field_chain(proj, trunc.view_of(), 0, mut out, c) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        assert out.len() == 0u64
+    }
+}
+
+test "projection deep whitespace strings escapes and batch newlines" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let c = EmitOptions.new()
+        let (pid, cid) = pjt_plan_for(".a")
+        let (pobj, cobj) = pjt_plan_for("[.a]")
+        let pretty = pjd_arrays(1000u64, b"0", true)
+        let doc = pjd_doc("{\"a\":1,\"b\":", pretty.view_of(), "}")
+        pjt_check_emit(".a", doc.view_of(), c, true)
+        assert pjt_check_materialize(pobj, cobj, doc.view_of(), true)
+
+        // Batch newline accounting includes newlines inside the skipped deep
+        // pretty container and reports the last one exactly.
+        let proj = pid.projection(cid)
+        let out = std.bytes.Bytes.new()
+        match scan_field_chain_batch(
+            proj, doc.view_of(), 0, mut out, c, 100000u64, u64.MAX, true,
+        ) {
+            .Emitted { count, consumed, newlines, last_nl, .. } => {
+                assert count == 1u64
+                assert consumed == doc.len()
+                assert newlines == pjd_count_byte(doc.view_of(), '\n')
+                assert last_nl == pjd_rfind_byte(doc.view_of(), '\n')
+            }
+            _ => assert false,
+        }
+        assert out.view_of() == b"1\n"
+
+        // Strings, escapes and escaped keys inside skipped deep containers.
+        let sk = std.bytes.Bytes.with_capacity(8192)
+        let n: u64 = 0
+        while n < 100u64 {
+            sk.push_byte('[')
+            n += 1
+        }
+        sk.push_bytes(b"{\"a\\nb\":\"v\",\"s\":\"q\\\"[\\\\]\\n\\u00e9\"}")
+        n = 0
+        while n < 100u64 {
+            sk.push_byte(']')
+            n += 1
+        }
+        let sdoc = pjd_doc("{\"a\":1,\"b\":", sk.view_of(), "}")
+        pjt_check_emit(".a", sdoc.view_of(), c, true)
+        assert pjt_check_materialize(pobj, cobj, sdoc.view_of(), true)
+
+        // Pretty multi-document NDJSON with deep skipped values in each doc.
+        let batch = std.bytes.Bytes.with_capacity(doc.len() * 2u64 + 16u64)
+        batch.push_bytes(doc.view_of())
+        batch.push_byte('\n')
+        batch.push_bytes(doc.view_of())
+        batch.push_byte('\n')
+        let out2 = std.bytes.Bytes.new()
+        match scan_field_chain_batch(
+            proj, batch.view_of(), 0, mut out2, c, 1000000u64, u64.MAX, true,
+        ) {
+            .Emitted { count, consumed, .. } => {
+                assert count == 2u64
+                assert consumed == batch.len() - 1u64
+                assert out2.view_of() == b"1\n1\n"
+            }
+            _ => assert false,
+        }
+    }
+}
