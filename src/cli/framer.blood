@@ -501,39 +501,47 @@ priv fn process_byte(mut f: Framer, b: u8, abs: u64, mut out: Vec<FrameSpan>) {
         } else if b == '\\' {
             f.any_content = true
             check_active_size(mut f, abs + 1u64)
-    }
-    if f.depth > 0u32 {
-        if b == '{' || b == '[' {
-            f.depth += 1u32
-        } else if b == '}' || b == ']' {
-            f.depth -= 1u32
-            if f.depth == 0u32 {
-                complete_doc(mut f, abs + 1u64, mut out)
+            mark_malformed(mut f)
+            consumed = true
+        } else if f.depth > 0u32 {
+            if b == '{' || b == '[' {
+                f.depth += 1u32
+            } else if b == '}' || b == ']' {
+                if f.depth > 0u32 {
+                    f.depth -= 1u32
+                }
+                if f.depth == 0u32 {
+                    f.in_string = false
+                    f.escape_parity = false
+                    complete_top_doc(mut f, abs + 1u64)
+                }
+            } else if b == '"' {
+                f.in_string = true
+                f.escape_parity = false
             }
+            consumed = true
+        } else if f.primitive {
+            if is_json_ws_byte(b) {
+                f.primitive = false
+                complete_top_doc(mut f, abs)
+            } else if b == '"' || b == '{' || b == '[' {
+                f.primitive = false
+                complete_top_doc(mut f, abs)
+            } else if b == ',' || b == ':' || b == '}' || b == ']' {
+                check_active_size(mut f, abs + 1u64)
+                mark_malformed(mut f)
+                consumed = true
+            } else {
+                consumed = true
+            }
+        } else if is_json_ws_byte(b) {
+            consumed = true
         } else if b == '"' {
-            f.in_string = true
-            f.escape_parity = false
-        }
-        check_active_size(mut f, abs + 1u64)
-        return
-    }
-    if f.primitive {
-        if is_json_ws_byte(b) {
-            f.primitive = false
-            complete_doc(mut f, abs, mut out)
-            return
-        }
-        if b == '"' {
-            f.primitive = false
-            complete_doc(mut f, abs, mut out)
             f.any_content = true
             f.in_string = true
             f.escape_parity = false
             f.doc_start_abs = abs
-            check_active_size(mut f, abs + 1u64)
-            return
-        }
-        if b == '{' || b == '[' {
+            consumed = true
             f.primitive = false
             complete_doc(mut f, abs, mut out)
             f.any_content = true
