@@ -88,3 +88,25 @@ impl EvalOptions {
         self.flags |= libbj_sys::BJ_EVAL_RAW0;
         self
     }
+
+    /// Reads all inputs into an array (`-s`).
+    pub fn slurp(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_SLURP;
+        self
+    }
+
+    /// Reads each input line as a string (`-R`).
+    pub fn raw_input(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_RAW_INPUT;
+        self
+    }
+
+    /// Runs the filter once with `null` input (`-n`).
+    pub fn null_input(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_NULL_INPUT;
+        self
+    }
+
+    /// Parses and emits JSON text sequences (`--seq`).
+    pub fn seq(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_SEQ;
