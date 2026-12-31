@@ -100,8 +100,11 @@ crate in [`bindings/rust/`](bindings/rust/) and C/C++ ABI tests in
 ```sh
 scripts/build-libbj.sh
 ```
-`libjq` ABI. See [`docs/libbj.md`](docs/libbj.md) for the API, build steps, and
-current limitations.
+
+Builds `target/libbj/libbj.dylib` (`.so` on Linux), `target/libbj/libbj.a`,
+`target/libbj/libbj.h`, and the committed generated header `include/libbj.h`
+(do not edit). See [`docs/libbj.md`](docs/libbj.md) for the API, build steps,
+and current limitations.
 
 ## Repository layout
 
