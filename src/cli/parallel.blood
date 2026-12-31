@@ -4223,6 +4223,38 @@ priv fn general_stripe_compute_worker(
     bj.jq.vm.VmState.set_gc_enabled(mut vmst, true)
     let scratch = bj.json.DumpScratch.new()
     let io = std.sync.Shared.with(io_sh) { src => clone_io(src) }
+    let plan = std.sync.Shared.with(proj_sh) { p => clone_projection_plan(p) }
+    let parser = bj.json.Parser.new()
+    let names = Vec.with_capacity<str>(1)
+    names.push(path.clone())
+    let running = true
+    while running {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            running = false
+        } else {
+            match (try job_rx.recv()) {
+                .Err(_) => {
+                    running = false
+                }
+                .Ok(job) => {
+                    let GeneralStripeJob {
+                        seq,
+                        start,
+                        end,
+                        last,
+                        ok,
+                        token,
+                    } = move job
+                    let _ = end
+                    if stop.load(std.sync.Ordering.Relaxed) {
+                        let _ = token
+                        running = false
+                    } else if !ok {
+                        let bad = WorkResult {
+                            kind: RESULT_BATCH,
+                            seq: seq,
+                            set_ret: false,
+                            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
     }
 }
 
