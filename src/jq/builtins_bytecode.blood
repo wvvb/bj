@@ -1,0 +1,221 @@
+namespace bj.jq.builtins
+
+pub fn bytecoded_count() -> u64 {
+    5
+}
+
+/// Metadata for a bytecoded jq builtin (`name`, number of formals).
+pub fn bytecoded_info(id: BytecodedBuiltin) -> BytecodedInfo {
+    match id {
+        .Empty => BytecodedInfo { id, name: "empty", nformals: 0 },
+        .Not => BytecodedInfo { id, name: "not", nformals: 0 },
+        .Path => BytecodedInfo { id, name: "path", nformals: 1 },
+        .Last => BytecodedInfo { id, name: "last", nformals: 1 },
+        .Range => BytecodedInfo { id, name: "range", nformals: 2 },
+    }
+}
+
+/// The five bytecoded builtins in registration order.
+pub fn bytecoded_table() -> Vec<BytecodedInfo> {
+    let out = Vec.new<BytecodedInfo>()
+    out.push(bytecoded_info(.Empty))
+    out.push(bytecoded_info(.Not))
+    out.push(bytecoded_info(.Path))
+    out.push(bytecoded_info(.Last))
+    out.push(bytecoded_info(.Range))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bytecoded builtins (ported from builtin.c bind_bytecoded_builtins)
+// ---------------------------------------------------------------------------
+
+priv fn bc_gen_param(mut arena: bj.jq.ir.IrArena, name: str) -> bj.jq.ir.Block {
+    bj.jq.ir.gen_op_unbound(mut arena, .ClosureParam, name)
+}
+
+priv fn bc_gen_call(mut arena: bj.jq.ir.IrArena, name: str, args: bj.jq.ir.Block) -> bj.jq.ir.Block {
+    let b = bj.jq.ir.gen_op_unbound(mut arena, .CallJq, name)
+    bj.jq.ir.set_inst_arglist(mut arena, b.first, args)
+    let nactuals: i32 = 0
+    let cur = args.first
+    while cur != bj.jq.ir.NONE {
+        let op = bj.jq.ir.inst_op(arena, cur)
+        if op == .ClosureCreate || op == .ClosureParam || op == .ClosureCreateC {
+            nactuals += 1
+        }
+        cur = bj.jq.ir.inst_next(arena, cur)
+    }
+    bj.jq.ir.set_inst_nactuals(mut arena, b.first, nactuals)
+    b
+}
+
+priv fn bc_gen_condbranch(
+    mut arena: bj.jq.ir.IrArena,
+    iftrue_in: bj.jq.ir.Block,
+    iffalse: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let iftrue = bj.jq.ir.block_join(mut arena, iftrue_in, bj.jq.ir.gen_op_target(mut arena, .Jump, iffalse))
+    let jf = bj.jq.ir.gen_op_target(mut arena, .JumpF, iftrue)
+    let c = bj.jq.ir.block_join(mut arena, jf, iftrue)
+    bj.jq.ir.block_join(mut arena, c, iffalse)
+}
+
+/// Same as parser's `gen_function` for already-`CLOSURE_PARAM` formals
+/// (bytecoded builtins never use regular `$` parameters).
+priv fn bc_gen_closure(
+    mut arena: bj.jq.ir.IrArena,
+    name: str,
+    formals: bj.jq.ir.Block,
+    body_in: bj.jq.ir.Block,
+) -> bj.jq.ir.Block {
+    let closure = bj.jq.ir.new_inst(mut arena, .ClosureCreate)
+    let body = body_in
+    let nformals: i32 = 0
+    let cur = formals.last
+    while cur != bj.jq.ir.NONE {
+        nformals += 1
+        bj.jq.ir.set_inst_nformals(mut arena, cur, 0)
+        let prev = bj.jq.ir.inst_prev(arena, cur)
+        let _ = bj.jq.bind.block_bind_subblock(
+            mut arena,
+            bj.jq.ir.inst_block(cur),
+            body,
+            bj.jq.ir.OP_IS_CALL_PSEUDO | bj.jq.ir.OP_HAS_BINDING,
+            0,
+        )
+        cur = prev
+    }
+    bj.jq.ir.set_inst_subfn(mut arena, closure, body)
+    bj.jq.ir.set_inst_symbol(mut arena, closure, name)
+    bj.jq.ir.set_inst_any_unbound(mut arena, closure, -1)
+    bj.jq.ir.set_inst_nformals(mut arena, closure, nformals)
+    bj.jq.ir.set_inst_arglist(mut arena, closure, formals)
+    let b = bj.jq.ir.inst_block(closure)
+    let _ = bj.jq.bind.block_bind_subblock(
+        mut arena,
+        b,
+        b,
+        bj.jq.ir.OP_IS_CALL_PSEUDO | bj.jq.ir.OP_HAS_BINDING,
+        0,
+    )
+    b
+}
+
+priv fn gen_last_1(mut arena: bj.jq.ir.IrArena, mut pool: bj.jq.ops.ConstPool) -> bj.jq.ir.Block {
+    let last_var = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "last")
+    let is_empty_var = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "is_empty")
+    let null_slot = pool.add_null()
+    let true_slot = pool.add_bool(true)
+    let false_slot = pool.add_bool(false)
+    let init = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+    let c_null = bj.jq.ir.gen_const(mut arena, null_slot)
+    init = bj.jq.ir.block_join(mut arena, init, c_null)
+    init = bj.jq.ir.block_join(mut arena, init, last_var)
+    init = bj.jq.ir.block_join(mut arena, init, bj.jq.ir.gen_op_simple(mut arena, .Dup))
+    let c_true = bj.jq.ir.gen_const(mut arena, true_slot)
+    init = bj.jq.ir.block_join(mut arena, init, c_true)
+    init = bj.jq.ir.block_join(mut arena, init, is_empty_var)
+
+    let call_arg = bc_gen_call(mut arena, "arg", bj.jq.ir.gen_noop())
+    call_arg = bj.jq.ir.block_join(mut arena, call_arg, bj.jq.ir.gen_op_simple(mut arena, .Dup))
+    let store_last = bj.jq.ir.gen_op_bound(mut arena, .Storev, last_var)
+    call_arg = bj.jq.ir.block_join(mut arena, call_arg, store_last)
+    let c_false = bj.jq.ir.gen_const(mut arena, false_slot)
+    call_arg = bj.jq.ir.block_join(mut arena, call_arg, c_false)
+    let store_empty = bj.jq.ir.gen_op_bound(mut arena, .Storev, is_empty_var)
+    call_arg = bj.jq.ir.block_join(mut arena, call_arg, store_empty)
+    call_arg = bj.jq.ir.block_join(mut arena, call_arg, bj.jq.ir.gen_op_simple(mut arena, .Backtrack))
+
+    let if_empty = bj.jq.ir.gen_op_simple(mut arena, .Backtrack)
+    let fork = bj.jq.ir.gen_op_target(mut arena, .Fork, call_arg)
+    let load_empty = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, is_empty_var)
+    let jf = bj.jq.ir.gen_op_target(mut arena, .JumpF, if_empty)
+    let load_last = bj.jq.ir.gen_op_bound(mut arena, .Loadvn, last_var)
+
+    let out = bj.jq.ir.block_join(mut arena, init, fork)
+    out = bj.jq.ir.block_join(mut arena, out, call_arg)
+    out = bj.jq.ir.block_join(mut arena, out, load_empty)
+    out = bj.jq.ir.block_join(mut arena, out, jf)
+    out = bj.jq.ir.block_join(mut arena, out, if_empty)
+    out = bj.jq.ir.block_join(mut arena, out, load_last)
+    out
+}
+
+priv fn bind_bytecoded_builtins(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    parsed: bj.jq.ir.Block,
+    want_empty: bool,
+    want_not: bool,
+    want_path: bool,
+    want_last: bool,
+    want_range: bool,
+) -> bj.jq.ir.Block {
+    let builtins = bj.jq.ir.gen_noop()
+
+    // empty/0
+    if want_empty {
+        let empty_body = bj.jq.ir.gen_op_simple(mut arena, .Backtrack)
+        let empty_fn = bc_gen_closure(mut arena, "empty", bj.jq.ir.gen_noop(), empty_body)
+        bj.jq.ir.block_append(mut arena, mut builtins, empty_fn)
+    }
+
+    // not/0
+    if want_not {
+        let false_slot = pool.add_bool(false)
+        let true_slot = pool.add_bool(true)
+        let n_false = bj.jq.ir.gen_const(mut arena, false_slot)
+        let n_true = bj.jq.ir.gen_const(mut arena, true_slot)
+        let not_body = bc_gen_condbranch(mut arena, n_false, n_true)
+        let not_fn = bc_gen_closure(mut arena, "not", bj.jq.ir.gen_noop(), not_body)
+        bj.jq.ir.block_append(mut arena, mut builtins, not_fn)
+    }
+
+    // path/1
+    if want_path {
+        let path_formals = bc_gen_param(mut arena, "arg")
+        let pb = bj.jq.ir.gen_op_simple(mut arena, .PathBegin)
+        let arg_call = bc_gen_call(mut arena, "arg", bj.jq.ir.gen_noop())
+        let pe = bj.jq.ir.gen_op_simple(mut arena, .PathEnd)
+        let path_body = bj.jq.ir.block_join(mut arena, pb, arg_call)
+        let path_body2 = bj.jq.ir.block_join(mut arena, path_body, pe)
+        let path_fn = bc_gen_closure(mut arena, "path", path_formals, path_body2)
+        bj.jq.ir.block_append(mut arena, mut builtins, path_fn)
+    }
+
+    // last/1
+    if want_last {
+        let last_formals = bc_gen_param(mut arena, "arg")
+        let last_body = gen_last_1(mut arena, mut pool)
+        let last_fn = bc_gen_closure(mut arena, "last", last_formals, last_body)
+        bj.jq.ir.block_append(mut arena, mut builtins, last_fn)
+    }
+
+    // range/2
+    if want_range {
+        let rangevar = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "rangevar")
+        let rangestart = bj.jq.ir.gen_op_var_fresh(mut arena, .Storev, "rangestart")
+        let range_body = bj.jq.ir.gen_op_simple(mut arena, .Dup)
+        let call_start = bc_gen_call(mut arena, "start", bj.jq.ir.gen_noop())
+        range_body = bj.jq.ir.block_join(mut arena, range_body, call_start)
+        range_body = bj.jq.ir.block_join(mut arena, range_body, rangestart)
+        let call_end = bc_gen_call(mut arena, "end", bj.jq.ir.gen_noop())
+        range_body = bj.jq.ir.block_join(mut arena, range_body, call_end)
+        range_body = bj.jq.ir.block_join(mut arena, range_body, bj.jq.ir.gen_op_simple(mut arena, .Dup))
+        let load_start = bj.jq.ir.gen_op_bound(mut arena, .Loadv, rangestart)
+        range_body = bj.jq.ir.block_join(mut arena, range_body, load_start)
+        range_body = bj.jq.ir.block_join(mut arena, range_body, rangevar)
+        let range_op = bj.jq.ir.gen_op_bound(mut arena, .Range, rangevar)
+        range_body = bj.jq.ir.block_join(mut arena, range_body, range_op)
+        let range_formals = bj.jq.ir.block_join(
+            mut arena,
+            bc_gen_param(mut arena, "start"),
+            bc_gen_param(mut arena, "end"),
+        )
+        let range_fn = bc_gen_closure(mut arena, "range", range_formals, range_body)
+        bj.jq.ir.block_append(mut arena, mut builtins, range_fn)
+    }
+
+    bj.jq.ir.block_join(mut arena, builtins, parsed)
+}
