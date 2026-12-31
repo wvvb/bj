@@ -383,3 +383,38 @@ test "libbj multi-doc, runtime/parse/halt errors and exit status" {
 
         let phe = ct_compile_prog("\"msg\" | halt_error")
         let rhe = eval_program(phe, std.bytes.of_str("null\n").view_of(), ct_opts(FLAG_COMPACT))
+        assert rhe.info.halted == 1
+        assert rhe.info.exit_code == 5
+        assert ct_text(rhe.err) == "msg"
+        assert rhe.out.len() == 0
+
+        let phe7 = ct_compile_prog("\"msg\" | halt_error(7)")
+        let rhe7 = eval_program(phe7, std.bytes.of_str("null\n").view_of(), ct_opts(FLAG_COMPACT))
+        assert rhe7.info.halted == 1
+        assert rhe7.info.exit_code == 7
+        assert ct_text(rhe7.err) == "msg"
+
+        let pheobj = ct_compile_prog("{\"a\":1} | halt_error(9)")
+        let rheobj = eval_program(pheobj, std.bytes.of_str("null\n").view_of(), ct_opts(FLAG_COMPACT))
+        assert rheobj.info.halted == 1
+        assert rheobj.info.exit_code == 9
+        assert ct_text(rheobj.err) == "{\"a\":1}\n"
+
+        // debug / stderr side effects.
+        let pdbg = ct_compile_prog("debug")
+        let rdbg = eval_program(pdbg, std.bytes.of_str("1\n").view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(rdbg.out) == "1\n"
+        assert ct_text(rdbg.err) == "[\"DEBUG:\",1]\n"
+        assert rdbg.info.err_len == 13 && rdbg.info.out_len == 2
+        let pste = ct_compile_prog("stderr")
+        let rste = eval_program(pste, std.bytes.of_str("1\n").view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(rste.err) == "1"
+        let rste2 = eval_program(pste, std.bytes.of_str("\"x\"\n").view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(rste2.err) == "x"
+        let pdbg2 = ct_compile_prog("debug | . + 1")
+        let rdbg2 = eval_program(pdbg2, std.bytes.of_str("1\n").view_of(), ct_opts(FLAG_COMPACT))
+        assert ct_text(rdbg2.out) == "2\n"
+        assert ct_text(rdbg2.err) == "[\"DEBUG:\",1]\n"
+
+        // raw-output0 NUL error (document stops, later documents continue).
+        let pr0 = ct_compile_prog(".")
