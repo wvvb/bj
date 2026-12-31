@@ -1,0 +1,40 @@
+/// Sequential bulk reader tests: lazy line positions, batch scanner framing
+/// and continuation, prefill, multi-file/BOM handling and canonical fallback.
+namespace bj.cli.bulk
+
+struct BtRun {
+    rc: u8,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+priv fn bt_run(args: [str]) -> BtRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = bj.cli.app.run(args)
+    BtRun {
+        rc,
+        out: std.sys.Stdio.Capture.stdout_bytes(),
+        err: std.sys.Stdio.Capture.stderr_bytes(),
+    }
+}
+
+priv fn bt_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+/// Runs the same program on the same file(s) through the bulk reader and the
+/// non-bulk sequential InputState path (`--unbuffered` disables bulk), asserting
+/// identical rc/stdout/stderr.
