@@ -4183,6 +4183,46 @@ priv fn general_stripe_reader(
                                     if !ok || !sent {
                                         running = false
                                     } else {
+                                        seq += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    std.sync.Sink.close(job_sink)
+    std.sync.Sink.release(move job_sink)
+    std.sync.Receiver.release(move credit_rx)
+    std.sync.Shared.release(move bounds_sh)
+}
+
+priv fn general_stripe_compute_worker(
+    path: str,
+    move job_rx: std.sync.Receiver<GeneralStripeJob>,
+    move result_sink: std.sync.Sink<WorkResult>,
+    move cp_sh: std.sync.Shared<bj.jq.vm.CompiledProgram>,
+    cfg: bj.cli.output.OutputConfig,
+    move io_sh: std.sync.Shared<bj.jq.native.IoState>,
+    move proj_sh: std.sync.Shared<bj.json.project.ProjectionPlan>,
+    stop: std.sync.Atomic<bool>,
+    size: u64,
+) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    let heap = bj.value.Heap.new()
+    let mark: bj.value.HeapMark = std.sync.Shared.with(cp_sh) { cp =>
+        bj.jq.vm.VmState.pin_constants(mut vmst, cp, mut heap)
+    }
+    bj.jq.vm.VmState.set_gc_enabled(mut vmst, true)
+    let scratch = bj.json.DumpScratch.new()
+    let io = std.sync.Shared.with(io_sh) { src => clone_io(src) }
     }
 }
 
