@@ -2369,6 +2369,70 @@ priv fn fast_parse_plain(
                 }
                 return fast_pause(pos, line, line_start, depth, false, false, bj.value.Val.Null)
             }
+            let ch = data[pos]
+            if depth > 0 && ch == ']' {
+                let top = p.fast_stack[depth - 1]
+                if top.kind == 0 && p.arr_stage.len() == top.base {
+                    pos += 1
+                    let arr = bj.value.array_from_slice(mut h, p.arr_stage.view_of()[top.base..])
+                    p.arr_stage.truncate(top.base)
+                    depth -= 1
+                    if depth == 0 {
+                        return fast_value(arr, pos, line, line_start)
+                    }
+                    val = arr
+                    pending = true
+                    continue
+                }
+            }
+            if ch == '{' {
+                if depth >= FAST_STACK_MAX {
+                    return fast_anomaly(pos, line, line_start, depth, false, false, bj.value.Val.Null)
+                }
+                p.fast_stack[depth] = FastFrame {
+                    kind: 1, wide: false, base: p.obj_stage.len(), key_idx: 0, bloom: 0,
+                }
+                depth += 1
+                pos += 1
+                need_key = true
+                continue
+            }
+            if ch == '[' {
+                if depth >= FAST_STACK_MAX {
+                    return fast_anomaly(pos, line, line_start, depth, false, false, bj.value.Val.Null)
+                }
+                p.fast_stack[depth] = FastFrame {
+                    kind: 0, wide: false, base: p.arr_stage.len(), key_idx: 0, bloom: 0,
+                }
+                depth += 1
+                pos += 1
+                continue
+            }
+            if ch == '"' {
+                let token_start = pos
+                let fs = fast_parse_string(mut h, data, pos, len)
+                if fs.next == FAST_INCOMPLETE_NEXT {
+                    if eof {
+                        return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                    }
+                    return fast_rewind(token_start, line, line_start, depth, false)
+                }
+                if fs.next == 0 {
+                    return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                }
+                pos = fs.next
+                if depth == 0 {
+                    return fast_value(fs.val, pos, line, line_start)
+                }
+                val = fs.val
+                pending = true
+                continue
+            }
+            // Scalar literal/number token.
+            let token_start = pos
+            if ch == 't' {
+                let st = fast_word_state(data, pos, len, b"true")
+                if st == 0 {
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
