@@ -2380,7 +2380,70 @@ priv fn process_seq_batch(
 ) -> WorkResult needs {
     bj.ffi.decnumber.DecNumber,
     bj.ffi.onig.Onig,
-        at_eof: e.at_eof,
+    bj.ffi.time.Time,
+} {
+    let seq = batch.seq
+    let start_abs = batch.start_abs
+    let base_line = batch.base_line
+    let base_col = batch.base_col
+    let is_final = batch.is_final
+    let flush_out = batch.flush_out
+    let payload = std.mem.replace(mut batch.payload, std.bytes.Bytes.new())
+    let batch_out = std.mem.replace(mut batch.out_buf, std.bytes.Bytes.new())
+    let batch_err = std.mem.replace(mut batch.err_buf, std.bytes.Bytes.new())
+    let segments = std.mem.replace(mut batch.segments, Vec.new<FileSegment>())
+    batch_out.clear()
+    batch_err.clear()
+    let payload_len = payload.len()
+    parser.reset_with_owned_input(bj.json.PARSE_SEQ, move payload)
+    bj.json.Parser.set_retain_input(mut parser, true)
+    if !is_final {
+        parser.feed(b"\x1e")
+    }
+    parser.finish()
+    let total_fed = payload_len + if is_final { 0u64 } else { 1u64 }
+    let lc = LineCache.new()
+    let exec = ExecAcc.new()
+    let running = true
+    let docs_checked: u64 = 0
+    while running {
+        docs_checked += 1
+        if (docs_checked & 63u64) == 0u64 && stop.load(std.sync.Ordering.Relaxed) {
+            running = false
+        } else {
+            bj.value.Heap.reset_to(mut heap, mark)
+            match parser.next(mut heap) {
+                .Eof => {
+                    running = false
+                }
+                .NeedMore => {
+                    running = false
+                }
+                .Error(e) => {
+                    let adj = adjust_parse_error(move e, start_abs, base_line, base_col, 0)
+                    batch_err.push_str("jq: ignoring parse error: ")
+                    batch_err.push_str(adj.jq_message())
+                    batch_err.push_byte('\n')
+                }
+                .Value(v) => {
+                    let rem = bj.json.Parser.remaining(parser)
+                    let consumed_fed = if total_fed >= rem { total_fed - rem } else { 0u64 }
+                    let value_p_abs: u64 = if consumed_fed > 0u64 {
+                        start_abs + consumed_fed - 1u64
+                    } else {
+                        start_abs
+                    }
+                    let (fi, lineval) = lc.position(
+                        start_abs,
+                        bj.json.Parser.buffered_bytes(parser)[0..payload_len],
+                        segments,
+                        value_p_abs,
+                    )
+                    let fi_safe = if fi < names.len() { fi } else { names.len() - 1u64 }
+                    exec_doc(
+                        cp, mut vmst, mut heap, mut io, mut scratch, cfg, v,
+                        names[fi_safe], lineval,
+                        mut batch_out, mut batch_err, needs_pos, stop, mut exec,
         has_position: e.has_position,
         resync: e.resync,
     }
