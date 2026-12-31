@@ -1215,3 +1215,79 @@ pub fn scan_field_chain(
                 falsy = true
             } else if kind == .True {
                 out.push_bytes(b"true")
+            } else if kind == .False {
+                out.push_bytes(b"false")
+                falsy = true
+            } else if kind == .Number {
+                let tok = data[vs..ve]
+                if !number_direct_canonical(tok) {
+                    return .Fallback
+                }
+                out.push_bytes(tok)
+            } else if kind == .String {
+                // Content excludes quotes; scan validated it has no raw quote
+                // or control. Escapes are decoded by canonical parser only.
+                let content = data[vs + 1..ve - 1]
+                let n = content.len()
+                let has_escape = false
+                let bad_del = false
+                let i: u64 = 0
+                while i < n {
+                    let b = content[i]
+                    if b == '\\' {
+                        has_escape = true
+                    }
+                    if b == 0x7F {
+                        bad_del = true
+                    }
+                    i += 1
+                }
+                if has_escape {
+                    return .Fallback
+                }
+                if opts.effective_raw() && !opts.ascii_only {
+                    // Raw string bytes: jq emits the sanitized string bytes.
+                    // Only directly emit when input bytes are already valid
+                    // UTF-8 (raw ASCII/UTF-8); DEL is allowed in raw mode.
+                    if !bj.value.utf8.is_valid(content) {
+                        return .Fallback
+                    }
+                    out.push_bytes(content)
+                } else if opts.ascii_only {
+                    // JSON ASCII dump (also used by -r -a). Any non-ASCII or
+                    // DEL needs escaping; bail.
+                    let i2: u64 = 0
+                    while i2 < n {
+                        let b = content[i2]
+                        if b < 0x20 || b > 0x7E {
+                            return .Fallback
+                        }
+                        i2 += 1
+                    }
+                    out.push_byte('"')
+                    out.push_bytes(content)
+                    out.push_byte('"')
+                } else {
+                    if bad_del {
+                        return .Fallback
+                    }
+                    if !bj.value.utf8.is_valid(content) {
+                        return .Fallback
+                    }
+                    out.push_byte('"')
+                    out.push_bytes(content)
+                    out.push_byte('"')
+                }
+            }
+            let written = out.len() - before
+            .Emitted { consumed: next - start, written, falsy }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1B: sparse object materialization
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum ObjOut {
