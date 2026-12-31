@@ -485,3 +485,43 @@ test "framer strings, escapes and unicode" {
     long.push_bytes(b"\\\\\"") // 2 backslashes + quote (closes)
     let lr = scan_all(long.view_of(), def)
     assert lr.spans.len() == 1
+    ft_assert_span(lr, 0, 0, long.len(), 1)
+    let lwhole = ft_parse_whole(long.view_of())?
+    let lfresh = ft_parse_spans_fresh(long.view_of(), lr.spans)?
+    assert lfresh.values.view_of() == lwhole.values.view_of()
+    assert ft_opt_str_equal(lfresh.error, lwhole.error)
+    }
+}
+
+test "framer BOM handling" {
+    let def = FramerConfig.new()
+    let full = ft_scan(b"\xEF\xBB\xBF1", def)
+    assert full.spans.len() == 1
+    ft_assert_span(full, 0, 0, 4, 1)
+    assert !full.flags.fallback
+    assert !full.flags.malformed
+    assert !full.flags.whitespace_only
+
+    let bom_only = ft_scan(b"\xEF\xBB\xBF", def)
+    assert bom_only.spans.len() == 1
+    ft_assert_span(bom_only, 0, 0, 3, 0)
+    assert bom_only.flags.whitespace_only
+    assert !bom_only.flags.fallback
+    assert !bom_only.flags.malformed
+
+    let bom_ws = ft_scan(b"\xEF\xBB\xBF \n\t", def)
+    ft_assert_span(bom_ws, 0, 0, 6, 0)
+    assert bom_ws.flags.whitespace_only
+
+    // Malformed BOM (prefix mismatch) sets fallback + malformed and keeps bytes.
+    let bad1 = ft_scan(b"\xEF1", def)
+    assert bad1.spans.len() == 1
+    ft_assert_span(bad1, 0, 0, 2, 0)
+    assert bad1.flags.fallback
+    assert bad1.flags.malformed
+    assert !bad1.flags.whitespace_only
+
+    let bad2 = ft_scan(b"\xEF\xBB1", def)
+    assert bad2.spans.len() == 1
+    ft_assert_span(bad2, 0, 0, 3, 0)
+    assert bad2.flags.fallback
