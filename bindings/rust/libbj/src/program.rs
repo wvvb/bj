@@ -116,3 +116,27 @@ impl Program {
             let needed = match usize::try_from(err_len) {
                 Ok(needed) => needed,
                 Err(_) => {
+                    return Err(Error::new(
+                        ErrorKind::Internal,
+                        "compile error length does not fit in usize",
+                    ));
+                }
+            };
+
+            if needed > err_cap && !retried {
+                err_cap = needed;
+                err_buf = vec![0u8; err_cap];
+                retried = true;
+                continue;
+            }
+
+            let Some(kind) = ErrorKind::from_status(status) else {
+                return Err(Error::new(
+                    ErrorKind::Abi,
+                    format!("bj_program_compile: unexpected status {status}"),
+                ));
+            };
+            let written = needed.min(err_cap).min(err_buf.len());
+            let raw_message = String::from_utf8_lossy(&err_buf[..written]).into_owned();
+            if raw_message.is_empty() {
+                return Err(Error::from_status(status, "bj_program_compile"));
