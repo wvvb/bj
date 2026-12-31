@@ -192,3 +192,35 @@ test "parallel direct runner Done and giant single-doc fallback" {
         assert c2.is_ok()
         let cp2 = bj.jq.vm.CompiledProgram.new(move c2.program)
         std.sys.Stdio.Capture.clear_stdout()
+        let opts2 = ParallelOptions { exit_status: false, debug_dump_disasm: false }
+        match run(move cp2, "/big.json", 4, cfg, opts2) {
+            .Done(_) => assert false,
+            .Fallback(cp_back) => {
+                assert bj.jq.vm.CompiledProgram.is_valid(cp_back)
+            }
+        }
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+    }
+}
+
+priv fn pt_varied_file(path: str) needs {
+    std.sys.Fs,
+} fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.with_capacity(400000)
+    let i: u64 = 0
+    while i < 1500 {
+        let s = "Hello World "
+        let line = std.bytes.Bytes.with_capacity(160)
+        line.push_str("{\"a\":")
+        line.push_u64(i)
+        line.push_str(",\"s\":\"")
+        line.push_str(s)
+        let n = i % 7
+        let j: u64 = 0
+        while j < 15 {
+            line.push_byte('a' + ((i + j) % 26).to_u8())
+            j += 1
+        }
+        line.push_str("\",\"arr\":[")
+        let k: u64 = 0
+        while k < n {
