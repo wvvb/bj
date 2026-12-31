@@ -339,3 +339,31 @@ priv fn next_raw(mut s: InputSource, mut h: bj.value.Heap) -> InputPull {
 // ---------------------------------------------------------------------------
 
 priv fn next_json(
+    mut s: InputSource,
+    mut h: bj.value.Heap,
+) -> InputPull needs { bj.ffi.decnumber.DecNumber } {
+    let at_end = false
+    while true {
+        let need_feed = bj.json.Parser.remaining(s.parser) == 0
+        if need_feed {
+            match (pull_chunk(mut s)) {
+                .Chunk(chunk) => {
+                    bj.json.Parser.feed(mut s.parser, chunk.view_of())
+                }
+                .NeedMore => return .NeedMore,
+                .End => {
+                    if !s.parser_finished {
+                        s.parser_finished = true
+                        bj.json.Parser.finish(mut s.parser)
+                    }
+                    at_end = true
+                }
+            }
+        }
+        let outcome = bj.json.Parser.next(mut s.parser, mut h)
+        match outcome {
+            .Value(v) => {
+                if s.config.slurp {
+                    bj.value.ArrayBuilder.push(mut s.slurp_builders[0], v)
+                } else {
+                    return .Value(v)
