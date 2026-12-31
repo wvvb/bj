@@ -3515,6 +3515,14 @@ pub fn run(
     match preflight_files(names.view_of()) {
         .None => .Fallback {
             cp: cp,
+            replay: std.bytes.Bytes.new(),
+            replay_eof: false,
+            replay_err: .None,
+        },
+        .Some(files) => run_files(move cp, files, workers, cfg, options, bj.jq.native.IoState.none()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Canonical identity prevalidation
 // ---------------------------------------------------------------------------
@@ -3684,7 +3692,7 @@ pub fn validate_canonical_parallel(
 // ---------------------------------------------------------------------------
 
 const CANON_STREAM_MIN_BYTES: u64 = 67108864
-const CANON_BATCH_TARGET: u64 = 262144
+const CANON_BATCH_TARGET: u64 = 524288
 
 /// Result of the parallel canonical-identity fast path.
 @derive(Copy, Eq)
@@ -3710,10 +3718,14 @@ priv struct CanonResult {
     payload: std.bytes.Bytes,
 }
 
+priv fn make_canon_token(target: u64) -> std.bytes.Bytes {
+    std.bytes.Bytes.with_capacity(target)
+}
+
 priv fn canon_reader_main(
     path: str,
     move work_sink: std.sync.Sink<CanonBatch>,
-    move credit_rx: std.sync.Receiver<u64>,
+    move credit_rx: std.sync.Receiver<std.bytes.Bytes>,
     stop: std.sync.Atomic<bool>,
     reader_status: std.sync.Atomic<u8>,
 ) needs { std.sys.Fs } {
@@ -3741,11 +3753,12 @@ priv fn canon_reader_main(
                     let cut = idx + 1
                     let total = pending.len()
                     match (try credit_rx.recv()) {
-                        .Ok(_) => {
+                        .Ok(tok) => {
                             if stop.load(std.sync.Ordering.Relaxed) {
                                 aborted = true
                             } else {
-                                let next = std.bytes.Bytes.with_capacity(CANON_BATCH_TARGET)
+                                let next = tok
+                                next.clear()
                                 if cut < total {
                                     next.push_bytes(pending.view_of()[cut..total])
                                 }
@@ -3868,27 +3881,51 @@ priv fn canon_worker_main(
     std.sync.Sink.release(move result_sink)
 }
 
-priv fn canon_write_result(
+priv fn canon_emit(
     mut out: bj.cli.app.OutputBuffer,
-    r: CanonResult,
+    move r: CanonResult,
     written_docs: u64,
+    credit_sink: std.sync.Sink<std.bytes.Bytes>,
 ) -> (bool, bool, u64) needs { std.sys.Stdio } {
     // returns (write_failed, result_failed, written_docs)
-    if r.status != 1 {
+    let CanonResult { seq, kind, status, needs_newline, docs, payload } = r
+    let _ = seq
+    let _ = kind
+    if status != 1 {
         return (false, true, written_docs)
     }
-    out.write_direct(r.payload.view_of())
+    if payload.len() >= WRITE_BUF_BYTES {
+        out.write_direct(payload.view_of())
+    } else if payload.len() > 0 {
+        out.push_bytes(payload.view_of())
+        out.maybe_flush(false)
+    }
     if out.failed {
         return (true, false, written_docs)
     }
-    if r.needs_newline {
-        out.write_direct(b"\n")
+    if needs_newline {
+        out.push_byte('\n')
+        out.maybe_flush(false)
         if out.failed {
             return (true, false, written_docs)
         }
     }
-    let total = written_docs + r.docs
+    let total = written_docs + docs
+    // Return the payload buffer to the reader/worker pool.
+    match credit_sink.try_send(payload) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
     (false, false, total)
+}
+
+priv fn canon_ring_take(mut slots: Vec<Option<CanonResult>>, idx: u64) -> Option<CanonResult> {
+    std.mem.replace(mut slots[idx], .None)
+}
+
+priv fn canon_ring_store(mut slots: Vec<Option<CanonResult>>, idx: u64, move r: CanonResult) {
+    let old = std.mem.replace(mut slots[idx], .Some(r))
+    let _ = old
 }
 
 priv fn run_canonical_core(
@@ -3898,9 +3935,9 @@ priv fn run_canonical_core(
     reader_status: std.sync.Atomic<u8>,
     work_ch: std.sync.Channel<CanonBatch>,
     result_ch: std.sync.Channel<CanonResult>,
-    credit_ch: std.sync.Channel<u64>,
+    credit_ch: std.sync.Channel<std.bytes.Bytes>,
     work_rx: std.sync.Receiver<CanonBatch>,
-    credit_rx: std.sync.Receiver<u64>,
+    credit_rx: std.sync.Receiver<std.bytes.Bytes>,
 ) -> CanonicalParallelRun needs {
     std.sys.Fs,
     std.sys.Stdio,
@@ -3913,6 +3950,7 @@ priv fn run_canonical_core(
     let window = workers * 2 + 4
     let ci: u64 = 0
     while ci < window {
+        let tok = make_canon_token(CANON_BATCH_TARGET)
         match credit_sink.try_send(0) {
             .Ok(_) => {}
             .Err(_) => {}
