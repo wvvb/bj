@@ -1145,6 +1145,13 @@ test "framer block boundary escapes, outside backslashes and depth return" {
         ci += 1
     }
     crlf.push_str("true  \n")
+    cases.push(crlf)
+
+    for data in cases {
+        ft_assert_chunk_invariant(data.view_of(), def)
+        ft_assert_chunk_invariant(data.view_of(), cfg16)
+        ft_assert_stats_chunked(data.view_of(), def)
+    }
 }
 
 test "framer feed chunk invariance on generated documents and thresholds" {
@@ -1386,6 +1393,38 @@ priv fn cfg_for_chunk_test(def: FramerConfig) -> FramerConfig {
     ft_cfg(3u64, def.max_single_doc_bytes)
 }
 
+priv fn ft_push_repeat(mut b: std.bytes.Bytes, byte: u8, n: u64) {
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(byte)
+        i += 1u64
+    }
+}
+
+priv fn ft_pad_to_mod(mut b: std.bytes.Bytes, byte: u8, rem: u64) {
+    while b.len() % 32u64 != rem {
+        b.push_byte(byte)
+    }
+}
+
+test "framer long in-string runs: raw newlines, unicode and chunk invariance" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let def = FramerConfig.new()
+    let b = std.bytes.Bytes.with_capacity(6000u64)
+    b.push_byte('"')
+    let expected_nls: u64 = 0u64
+    let expected_last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 48u64 {
+        ft_push_repeat(mut b, 'a', 37u64)
+        let nl_pos = b.len()
+        b.push_byte('\n')
+        expected_nls += 1u64
+        expected_last = nl_pos
+        b.push_bytes(b"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80")
+        ft_push_repeat(mut b, 'z', 71u64)
+        i += 1u64
+    }
 /// Micro-benchmark: scan ~30 MB of synthetic NDJSON (similar line shape to
 /// bench/data/ndjson.jsonl) through the SIMD framer.
 pub fn bench_framer_scan_ndjson(mut b: std.perf.Bencher) -> u64 {
