@@ -1462,3 +1462,43 @@ test "compact_ephemeral handles large chunked arrays and objects" {
         assert object_get_bytes(h, nd, b"H1000").is_none()
         assert gc_num(object_get_bytes(h, nd, b"H2099") ?? Val.Null) == 2222.0
         let i: u64 = 0
+        while i < 2100 {
+            let key = "H"
+            std.text.push_u64(mut key, i)
+            let got = object_get_bytes(h, no, key) ?? Val.Null
+            if i == 0 {
+                assert gc_num(got) == 1111.0
+            } else if i == 2099 {
+                assert gc_num(got) == 2222.0
+            } else {
+                assert gc_num(got) == i.to_f64()
+            }
+            i += 1
+        }
+        // Mutations after flattening the big chunked snapshots stay persistent.
+        let k5new = string_from_str(mut h, "H5")
+        let mut_obj = object_set(mut h, no, k5new, num(5555.0))?
+        assert gc_num(object_get_bytes(h, no, b"H5") ?? Val.Null) == 5.0
+        assert gc_num(object_get_bytes(h, mut_obj, b"H5") ?? Val.Null) == 5555.0
+        let mut_arr = array_set(mut h, na, 7, num(8888.0))?
+        assert gc_arr_get_num(h, na, 7) == 7777.0
+        assert gc_arr_get_num(h, mut_arr, 7) == 8888.0
+    }
+}
+
+test "compact_ephemeral ephemeral_bytes accounts for every arena vector category" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x2468ACE013579BDF, 0xFDB975310ECA8642)
+        let ps = string_from_str(mut h, "pin")
+        let pin = Heap.pin(mut h)
+        let base_len = Heap.byte_len(h)
+        let roots = Vec.new<Val>()
+        roots.push(ps)
+
+        // Strings, decimals (raw and blob), flat arrays, grow arrays, chunked
+        // arrays, flat objects, chunked objects with chunks/dirs/index.
+        roots.push(string_from_str(mut h, "ephemeral-string"))
+        roots.push(gc_lit(mut h, b"123456")?)
+        roots.push(gc_lit(mut h, b"1.5e500")?)
+        roots.push(gc_arr_nums(mut h, 5))
+        let grow0 = gc_arr_nums(mut h, 2)
