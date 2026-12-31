@@ -206,3 +206,72 @@ test "sortlib min max ties NaN and validation errors" {
         assert st_min("[]") == "null"
         assert st_max("[]") == "null"
         assert st_min("[1,1.0,-0,0]") == "-0"
+        assert st_max("[1,1.0,-0,0]") == "1.0"
+        assert st_min("[\"a\",null,true,[1],{}]") == "null"
+        assert st_max("[\"a\",null,true,[1],{}]") == "{}"
+
+        assert st_min_by(
+            "[{\"k\":1,\"i\":0},{\"k\":1,\"i\":1},{\"k\":1,\"i\":2}]",
+            "[[1],[1],[1]]",
+        ) == "{\"k\":1,\"i\":0}"
+        assert st_max_by(
+            "[{\"k\":1,\"i\":0},{\"k\":1,\"i\":1},{\"k\":1,\"i\":2}]",
+            "[[1],[1],[1]]",
+        ) == "{\"k\":1,\"i\":2}"
+        assert st_min_by("[[4,2,\"a\"],[3,1,\"a\"],[2,4,\"a\"],[1,3,\"a\"]]", "[[2],[1],[4],[3]]")
+            == "[3,1,\"a\"]"
+        assert st_max_by("[[4,2,\"a\"],[3,1,\"a\"],[2,4,\"a\"],[1,3,\"a\"]]", "[[2],[1],[4],[3]]")
+            == "[2,4,\"a\"]"
+        assert st_min_by("[4,2,1]", "[2,4,3]") == "4"
+        assert st_max_by("[4,2,1]", "[2,4,3]") == "2"
+        assert st_min_by("[]", "[]") == "null"
+        assert st_max_by("[]", "[]") == "null"
+
+        // NaN is Less as the left operand (jq's cmp quirk) and never equal.
+        let h = bj.value.Heap.new()
+        let nan = bj.value.Val.Num(std.f64.NAN)
+        let one = st_parse(mut h, "1")
+        let two = st_parse(mut h, "2")
+        let arr_b = bj.value.ArrayBuilder.new()
+        bj.value.ArrayBuilder.push(mut arr_b, nan)
+        bj.value.ArrayBuilder.push(mut arr_b, one)
+        bj.value.ArrayBuilder.push(mut arr_b, two)
+        let arr = bj.value.array_finish(mut h, arr_b)
+        match min_array(h, arr) {
+            .Ok(v) => assert bj.value.num_is_nan(h, v),
+            .Err(_) => assert false,
+        }
+        match max_array(h, arr) {
+            .Ok(v) => assert st_dump(h, v) == "2",
+            .Err(_) => assert false,
+        }
+        let nan_b = bj.value.ArrayBuilder.new()
+        bj.value.ArrayBuilder.push(mut nan_b, nan)
+        bj.value.ArrayBuilder.push(mut nan_b, nan)
+        bj.value.ArrayBuilder.push(mut nan_b, one)
+        let nan_arr = bj.value.array_finish(mut h, nan_b)
+        match unique(mut h, nan_arr) {
+            .Ok(v) => {
+                assert st_dump(h, v) == "[null,null,1]"
+                assert bj.value.num_is_nan(h, bj.value.array_get(h, v, 0) ?? bj.value.Val.Null)
+                assert bj.value.num_is_nan(h, bj.value.array_get(h, v, 1) ?? bj.value.Val.Null)
+                assert st_dump(h, bj.value.array_get(h, v, 2) ?? bj.value.Val.Null) == "1"
+            }
+            .Err(_) => assert false,
+        }
+        match group_by_impl(mut h, nan_arr, nan_arr) {
+            .Ok(v) => assert st_dump(h, v) == "[[null],[null],[1]]",
+            .Err(_) => assert false,
+        }
+        let wrap_b = bj.value.ArrayBuilder.new()
+        let wi: u64 = 0
+        while wi < 3 {
+            let inner = bj.value.ArrayBuilder.new()
+            let raw = if wi < 2 { nan } else { one }
+            bj.value.ArrayBuilder.push(mut inner, raw)
+            bj.value.ArrayBuilder.push(mut wrap_b, bj.value.array_finish(mut h, inner))
+            wi += 1
+        }
+        let wrap_keys = bj.value.array_finish(mut h, wrap_b)
+        match sort_by_impl(mut h, nan_arr, wrap_keys) {
+            .Ok(v) => assert st_dump(h, v) == "[null,null,1]",
