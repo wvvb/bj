@@ -45,183 +45,37 @@ pub fn run_with_stripe_config(
     let AppSetup { opts, cp, out_cfg, in_cfg, io, program_projection } = move setup
 
 
-    // Canonical compact identity (`-c .` on a regular file): validate the
-    // stream is strictly canonical so `-c .` reproduces it byte-for-byte
-    // (plus trailing newline), then stream the file directly. Any non-
-    // canonical byte falls through to the normal parser/formatter unchanged.
-    let skip_values: u64 = 0
-    if canonical_identity_eligible(cp, opts, out_cfg, in_cfg) {
-        let all_explicit = true
-        let fi: u64 = 0
-        while fi < opts.files.len() {
-            if opts.files[fi] == "-" {
-                all_explicit = false
-            }
-            fi += 1
-        }
-        if all_explicit && bj.cli.parallel.preflight_files(opts.files.view_of()).is_some() {
-            let pw = bj.cli.parallel.effective_workers(opts.parallel)
-            if opts.parallel != 0 && pw > 1 {
-                match bj.cli.parallel.run_canonical_identity_files_with_config(
-                    opts.files.view_of(), pw, stripe_cfg
-                ) {
-                    .Done(rc) => return rc,
-                    .Fallback => {}
-                    .FallbackAfter(k) => {
-                        skip_values = k
-                    }
-                }
-            } else {
-                match bj.cli.parallel.run_canonical_identity_files_sequential(opts.files.view_of()) {
-                    .Done(rc) => return rc,
-                    .Fallback => {}
-                    .FallbackAfter(k) => {
-                        skip_values = k
-                    }
-                }
-            }
-        }
+    let plan = match dispatch_parallel_path(
+        move cp,
+        opts,
+        out_cfg,
+        in_cfg,
+        io,
+        move program_projection,
+        stripe_cfg,
+    ) {
+        .Err(code) => return code,
+        .Ok(p) => p,
     }
+    let ParallelPlan {
+        skip_values,
+        cp_seq,
+        program_projection,
+        have_replay,
+        replay_bytes,
+        replay_eof,
+        replay_err,
+        resume_active,
+        resume_offset,
+        resume_parser_line,
+        resume_parser_col,
+        resume_current_line,
+        resume_ret,
+        resume_last_result,
+        bulk_ok,
+        bulk_bom,
+    } = move plan
 
-    // Opt-in parallel path: exact output parity for regular files and stdin
-    // (including mixed lists and explicit "-"), raw input, --seq, and
-    // worker-eligible programs (including context builtins when a complete
-    // IoState snapshot is supplied); everything else falls through to the
-    // unchanged sequential CLI loop below.
-    let parallel_mode: u8 = if opts.raw_input {
-        bj.cli.parallel.MODE_RAW
-    } else if opts.seq {
-        bj.cli.parallel.MODE_SEQ
-    } else {
-        bj.cli.parallel.MODE_JSON
-    }
-    let stdin_mode: u8 = bj.cli.parallel.STDIN_NONE
-    let stdin_size_hint: u64 = 0
-    let parallel_ok = skip_values == 0 && opts.parallel != 0 && !opts.null_input
-        && !opts.slurp && !opts.stream && !opts.stream_errors
-        && !opts.debug_trace && !opts.unbuffered
-    let has_stdin = opts.files.len() == 0 || {
-        let found = false
-        let fi: u64 = 0
-        while fi < opts.files.len() {
-            if opts.files[fi] == "-" {
-                found = true
-            }
-            fi += 1
-        }
-        found
-    }
-    if parallel_ok && has_stdin {
-        if std.sys.Stdio.is_tty(0) {
-            parallel_ok = false
-        } else {
-            match std.sys.Stdio.stdin_stat() {
-                .Some(st) => {
-                    if st.kind == .File {
-                        stdin_mode = bj.cli.parallel.STDIN_DIRECT
-                        stdin_size_hint = st.len
-                    } else {
-                        stdin_mode = bj.cli.parallel.STDIN_POLL
-                    }
-                }
-                .None => {
-                    stdin_mode = bj.cli.parallel.STDIN_DIRECT
-                }
-            }
-        }
-    }
-    let parallel_workers: u64 = 0
-    if parallel_ok {
-        let w = bj.cli.parallel.effective_workers(opts.parallel)
-        if w > 1 && bj.jq.vm.CompiledProgram.worker_eligible_with_context(cp) {
-            parallel_workers = w
-        }
-    }
-    let replay_bytes = std.bytes.Bytes.new()
-    let replay_eof = false
-    let replay_err: Option<str> = .None
-    let have_replay = false
-    let resume_active = false
-    let resume_offset: u64 = 0
-    let resume_parser_line: u64 = 0
-    let resume_parser_col: u64 = 0
-    let resume_current_line: u64 = 0
-    let resume_ret: i32 = JQ_OK_NO_OUTPUT
-    let resume_last_result: i32 = -1
-    let cp_seq = if parallel_workers > 1 {
-        let preflight_res = bj.cli.parallel.preflight_inputs(opts.files.view_of(), stdin_size_hint)
-        match preflight_res {
-            .Some(table) => {
-                let io_tpl = bj.cli.parallel.clone_io(io)
-                io_tpl.attach_process_env()
-                match bj.cli.parallel.run_files_projected_with_stripe_config(
-                    move cp,
-                    table,
-                    parallel_workers,
-                    out_cfg,
-                    bj.cli.parallel.ParallelOptions {
-                        exit_status: opts.exit_status,
-                        debug_dump_disasm: opts.debug_dump_disasm,
-                        mode: parallel_mode,
-                        stdin_mode: stdin_mode,
-                    },
-                    io_tpl,
-                    program_projection,
-                    stripe_cfg,
-                ) {
-                    .Done(rc) => return rc,
-                    .Fallback { cp: cp_back, replay: replay, replay_eof: reeof, replay_err: rerr } => {
-                        replay_bytes = replay
-                        replay_eof = reeof
-                        replay_err = rerr
-                        have_replay = true
-                        cp_back
-                    }
-                    .Resume {
-                        cp: cp_back,
-                        offset,
-                        parser_line,
-                        parser_col,
-                        current_line,
-                        ret: rret,
-                        last_result: rlast,
-                    } => {
-                        resume_active = true
-                        resume_offset = offset
-                        resume_parser_line = parser_line
-                        resume_parser_col = parser_col
-                        resume_current_line = current_line
-                        resume_ret = rret
-                        resume_last_result = rlast
-                        cp_back
-                    }
-                }
-            }
-            .None => cp,
-        }
-    } else {
-        cp
-    }
-    // Sequential bulk path: regular files only, default JSON mode, pure
-    // worker-eligible programs, no replay/color/unbuffered/seq flags and no
-    // malformed BOM. Any rejection leaves the unchanged InputState path.
-    let bulk_ok = skip_values == 0 && !have_replay && !resume_active && opts.files.len() >= 1
-        && !opts.null_input && !opts.raw_input && !opts.slurp && !opts.seq
-        && !opts.stream && !opts.stream_errors && !opts.debug_trace
-        && !opts.unbuffered && !out_cfg.color
-        && bj.jq.vm.CompiledProgram.worker_eligible(cp_seq)
-    let bulk_bom: u64 = 0
-    if bulk_ok {
-        match bj.cli.parallel.preflight_files(opts.files.view_of()) {
-            .None => bulk_ok = false,
-            .Some(_) => {
-                match bj.cli.bulk.start_bom_len(opts.files[0]) {
-                    .None => bulk_ok = false,
-                    .Some(n) => bulk_bom = n,
-                }
-            }
-        }
-    }
     let vm = bj.jq.vm.Vm.new_compiled(move cp_seq)
     vm.set_debug_trace(opts.debug_trace)
 
