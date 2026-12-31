@@ -3505,6 +3505,38 @@ pub fn run_files_projected_with_stripe_config(
     options: ParallelOptions,
     io_template: bj.jq.native.IoState,
     projection: bj.json.project.ProjectionPlan,
+    stripe_cfg: StripeConfig,
+) -> ParallelRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    let needs_pos = !bj.jq.vm.CompiledProgram.worker_eligible(cp)
+    let stripe_eligible = workers > 1u64
+        && files.kinds.len() == 1u64
+        && files.kinds[0] == SRC_FILE
+        && files.sizes.len() == 1u64
+        && files.names.len() == 1u64
+        && options.mode == MODE_JSON
+        && !needs_pos
+        && !options.debug_dump_disasm
+        && files.sizes[0] >= stripe_cfg.min_bytes
+    if stripe_eligible {
+        let path = files.names[0].clone()
+        let size = files.sizes[0]
+        let plan = plan_stripes(path, size, stripe_cfg, workers)
+        if plan.status == STRIPE_PLAN_OK && plan.stripe_count > 0u64 {
+            match run_general_stripe(
+                move cp,
+                path,
+                size,
+                plan,
+                workers,
+                cfg,
     let prefix = std.bytes.Bytes.new()
     if options.debug_dump_disasm {
         prefix.push_str(bj.jq.vm.CompiledProgram.program_disassembly(cp, 0))
