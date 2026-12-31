@@ -19,3 +19,24 @@ fn config_json_encodes_all_fields() {
         .arg_json("obj", r#"{"k":[1,2]}"#)
         .positional("p1")
         .positional_json("42")
+        .library_path("/tmp/lib")
+        .jq_origin("jq:origin")
+        .prog_origin("prog:origin");
+    assert_eq!(
+        opts.config_json(),
+        r#"{"args":{"a":"b","obj":{"k":[1,2]}},"positional":["p1",42],"library_paths":["/tmp/lib"],"jq_origin":"jq:origin","prog_origin":"prog:origin"}"#
+    );
+}
+
+#[test]
+fn config_json_escapes_strings() {
+    let opts = CompileOptions::default().arg("k\"\\", "v\n\t\"\\\u{0001}é");
+    assert_eq!(
+        opts.config_json(),
+        r#"{"args":{"k\"\\":"v\n\t\"\\\u0001é"}}"#
+    );
+}
+
+#[test]
+fn duplicate_named_arg_replaces_and_clone_works() {
+    let opts = CompileOptions::default().arg("x", "a").arg("x", "b");
