@@ -249,6 +249,7 @@ pub fn Framer.complete_docs(f: Framer) -> u64 {
     f.pending_docs
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn prefix_xor32(x: u32) -> u32 {
     let v = x
@@ -268,12 +269,20 @@ priv struct EscResult {
 
 /// Computes the per-byte "preceded by an odd backslash run" mask for a
 /// 16/32-byte block and the trailing parity carried to the next block.
+@inline(always)
 @overflow(wrap)
 priv fn escape_mask(bs: u32, carry_in: bool, width: u32) -> EscResult {
     if bs == 0u32 {
         let esc: u32 = if carry_in { 1u32 } else { 0u32 }
         return EscResult { escaped: esc, carry: false }
     }
+    escape_mask_runs(bs, carry_in, width)
+}
+
+/// Slow path for blocks containing backslashes: marks each byte preceded by
+/// an odd-length backslash run and reports carry parity out of the block.
+@overflow(wrap)
+priv fn escape_mask_runs(bs: u32, carry_in: bool, width: u32) -> EscResult {
     let full: u32 = if width == 32u32 { 0xFFFF_FFFFu32 } else { 0xFFFFu32 }
     let esc: u32 = 0u32
     let par = carry_in
@@ -311,7 +320,7 @@ priv fn escape_mask(bs: u32, carry_in: bool, width: u32) -> EscResult {
     EscResult { escaped: esc, carry: carry_out }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn first_bit_ge(mask: u32, from: u32, width: u32) -> u32 {
     if from >= width {
@@ -324,22 +333,41 @@ priv fn first_bit_ge(mask: u32, from: u32, width: u32) -> u32 {
     from + sh.trailing_zeros()
 }
 
-@inline
+@inline(always)
 priv fn is_json_ws_byte(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
+@inline(always)
 priv fn mark_malformed(mut f: Framer) {
     f.malformed = true
     f.stopped = true
 }
 
-priv fn check_active_size(mut f: Framer, end_abs: u64) {
-    if f.depth > 0u32 || f.in_string || f.primitive {
+@inline(always)
+priv fn check_active_size_state(
+    mut f: Framer,
+    depth: u32,
+    in_string: bool,
+    primitive: bool,
+    end_abs: u64,
+) {
+    if depth > 0u32 || in_string || primitive {
         if end_abs > f.doc_start_abs && end_abs - f.doc_start_abs > f.cfg.max_single_doc_bytes {
             f.single_doc_too_large = true
         }
     }
+}
+
+@inline(always)
+priv fn check_active_size(mut f: Framer, end_abs: u64) {
+    check_active_size_state(
+        mut f,
+        f.depth,
+        f.in_string,
+        f.primitive,
+        end_abs,
+    )
 }
 
 /// Lexically completes the active top-level document. The batch boundary is
