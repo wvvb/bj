@@ -617,3 +617,37 @@ test "gc vm preserves path identity, errors, halt, constants and deep layouts" {
         assert r_off.out == "210"
         assert r_gc.out == r_off.out
         assert r_gc.collections > 5u64
+
+        // Deep value kept live across collections (iterative compaction).
+        let deep = "["
+        let di: u64 = 0
+        while di < 800 {
+            deep.push("[")
+            di += 1
+        }
+        deep.push("1")
+        let dj: u64 = 0
+        while dj < 801 {
+            deep.push("]")
+            dj += 1
+        }
+        let d_src = r#". as $deep | reduce range(30000) as $i (0; {g: ["garbage-0123456789", $i]} | .g | $deep | length)"#
+        let d_off = gcv_run_doc(d_src, deep, false, 16384, true, false)
+        let d_gc = gcv_run_doc(d_src, deep, true, 16384, true, false)
+        assert d_off.out == "1"
+        assert d_gc.out == d_off.out
+        assert d_gc.collections > 0u64
+        assert d_gc.final_ep < 131072u64
+    }
+}
+
+test "gc vm fast plan active does not collect and fallback replays correctly" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let c = gcv_compile("map(. + 1)")
