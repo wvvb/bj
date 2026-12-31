@@ -2497,6 +2497,71 @@ priv fn fast_parse_plain(
                     }
                     return fast_rewind(token_start, line, line_start, 0, false)
                 }
+                if eof {
+                    return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                }
+                return fast_rewind(token_start, line, line_start, depth, false)
+            }
+            if depth == 0 {
+                let d = data[pos]
+                if is_json_ws(d) {
+                    if d == '\n' {
+                        line += 1
+                        line_start = pos + abs_delta + 1
+                    }
+                    pos += 1
+                    return fast_value(val, pos, line, line_start)
+                }
+                return fast_anomaly(token_start, line, line_start, 0, false, false, val)
+            }
+            pending = true
+            continue
+        }
+        // pending value: validate delimiter and attach/propagate/close.
+        while true {
+            if depth == 0 {
+                return fast_value(val, pos, line, line_start)
+            }
+            let fi = depth - 1
+            let fr = p.fast_stack[fi]
+            if fr.kind == 0 {
+                if pos < len {
+                    let c0 = data[pos]
+                    if c0 != ',' && c0 != ']' && is_json_ws(c0) {
+                        let ws = fast_skip_ws(data, FastWs { pos, line, line_start }, len, abs_delta)
+                        pos = ws.pos
+                        line = ws.line
+                        line_start = ws.line_start
+                    }
+                }
+                if pos >= len {
+                    if eof {
+                        return fast_anomaly(pos, line, line_start, depth, false, true, val)
+                    }
+                    return fast_pause(pos, line, line_start, depth, false, true, val)
+                }
+                let d = data[pos]
+                if d == ',' {
+                    p.arr_stage.push(val)
+                    pos += 1
+                    pending = false
+                    break
+                }
+                if d == ']' {
+                    p.arr_stage.push(val)
+                    pos += 1
+                    let arr = bj.value.array_from_slice(mut h, p.arr_stage.view_of()[fr.base..])
+                    p.arr_stage.truncate(fr.base)
+                    depth -= 1
+                    val = arr
+                    if depth == 0 {
+                        return fast_value(arr, pos, line, line_start)
+                    }
+                    continue
+                }
+                return fast_anomaly(pos, line, line_start, depth, false, true, val)
+            }
+            // Object pending key/value.
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
