@@ -1685,8 +1685,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
 priv fn canon_finish(mut cs: CanonState) -> CanonicalCheck {
     let state = cs.state
     if state == CS_NUM_ZERO || state == CS_NUM_INT || state == CS_NUM_FRAC || state == CS_LIT_END {
-        canon_after_value(mut cs)
-        let ns = cs.state
+        let ns = canon_after_state(cs)
         if cs.utf8_rem != 0 || cs.stack.len() != 0 || ns != CS_TOP_AFTER {
             return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
         }
@@ -1702,6 +1701,46 @@ priv fn canon_finish(mut cs: CanonState) -> CanonicalCheck {
         return CanonicalCheck { status: CANON_OK, needs_final_newline: false }
     }
     CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+}
+
+@inline(always)
+priv fn canon_allow_final_newline(
+    check: CanonicalCheck,
+    allow_no_final_newline: bool,
+) -> CanonicalCheck {
+    if check.status == CANON_OK && check.needs_final_newline && !allow_no_final_newline {
+        return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+    }
+    CanonicalCheck {
+        status: check.status,
+        needs_final_newline: check.needs_final_newline && allow_no_final_newline,
+    }
+}
+
+/// Reusable streaming canonical validator. `feed` accepts arbitrary chunk
+/// boundaries (including inside UTF-8 sequences and keys); `finish` applies
+/// the same trailing-newline rule as `validate_canonical_bytes`. `reset`
+/// clears state while retaining buffer capacity for stripe reuse.
+pub struct CanonValidator {
+    cs: CanonState,
+}
+
+pub fn CanonValidator.new() -> CanonValidator {
+    CanonValidator { cs: canon_state_new() }
+}
+
+pub fn CanonValidator.reset(mut v: CanonValidator) {
+    v.cs.state = CS_START
+    v.cs.stack.clear()
+    v.cs.key_bases.clear()
+    v.cs.key_ends_bases.clear()
+    v.cs.keys_buf.clear()
+    v.cs.key_ends.clear()
+    v.cs.key_lens.clear()
+    v.cs.key_hashes.clear()
+    v.cs.in_key = false
+    v.cs.key_start = 0
+    v.cs.key_limit = 0
 }
 
 /// Validates the whole file as a canonical compact JSON stream whose `-c .`
