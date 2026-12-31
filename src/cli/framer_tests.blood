@@ -1297,3 +1297,23 @@ test "line framer batching, EOF and flush_ready" {
     assert s3.len() == 0
     assert f3.empty
 
+    // flush_ready emits completed newline lines while a partial next line is
+    // still pending; finish carries the unterminated tail.
+    let f = LineFramer.new(cfg100)
+    let out = Vec.new<LineSpan>()
+    f.feed(b"a\nb", 0u64, mut out)
+    assert out.len() == 0
+    assert f.flush_ready(mut out)
+    assert out.len() == 1
+    assert out[0] == LineSpan { start: 0, end: 2, docs: 1, newline_terminated: true }
+    assert !f.flush_ready(mut out)
+    let fl2 = f.finish(mut out)
+    assert !fl2.empty
+    assert out.len() == 2
+    assert out[1] == LineSpan { start: 2, end: 3, docs: 1, newline_terminated: false }
+}
+
+test "line framer 4091 chunk/backtrack boundaries and file resets" {
+    let cfg = LineFramerConfig { target_batch_bytes: 100000u64, max_single_line_bytes: 100000u64 }
+    let pre = std.bytes.Bytes.new()
+    let i: u64 = 0
