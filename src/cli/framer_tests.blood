@@ -160,3 +160,44 @@ priv fn ft_parse_whole(data: [u8]) -> ParseSummary needs { bj.ffi.decnumber.DecN
 // since spans partition the stream this must byte-match the whole buffer.
 priv fn ft_parse_spans_joined(data: [u8], spans: Vec<FrameSpan>) -> ParseSummary needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
     let values = std.bytes.Bytes.new()
+    let error: Option<str> = .None
+    let h = bj.value.Heap.new()
+    let p = bj.json.Parser.new()
+    let i: u64 = 0
+    while i < spans.len() {
+        let s = spans[i]
+        p.feed(data[s.start..s.end])
+        i += 1
+    }
+    p.finish()
+    let running = true
+    while running {
+        match p.next(mut h) {
+            .Value(v) => {
+                ft_dump_into(mut h, v, mut values)?
+                values.push_byte('\n')
+            }
+            .Error(e) => {
+                error = .Some(ft_error_key(e, e.line, e.column, e.offset))
+                running = false
+            }
+            .NeedMore => {
+                error = .Some("NEEDMORE_AFTER_FINISH")
+                running = false
+            }
+            .Eof => running = false,
+        }
+    }
+    ParseSummary { values: values, error: error }
+}
+
+// Parses each span with a fresh Parser and adjusts error positions by the
+// span's absolute offset and stream line/column prefix. A later span starting
+// with 0xEF would trigger Parser's stream-start BOM logic, so neutralize that
+// with a leading space and compensate in the position adjustment.
+priv fn ft_parse_spans_fresh(data: [u8], spans: Vec<FrameSpan>) -> ParseSummary needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    let values = std.bytes.Bytes.new()
+    let error: Option<str> = .None
+    let i: u64 = 0
+    let running = true
+    while i < spans.len() && running {
