@@ -3433,3 +3433,68 @@ pub fn Parser.next_from_slice(
                 mut p, mut h, input, pos, p.line, line_start_abs, abs_delta, eof, false,
             )
             if fr.kind == 1 {
+                // For a slice API, consume trailing whitespace in this slice
+                // so the parser position matches the next slice start. If
+                // non-whitespace remains, fall back to buffering the slice in
+                // the canonical parser so trailing values/bytes are retained.
+                let all_ws = true
+                let i = fr.end
+                while i < len {
+                    if !is_json_ws(input[i]) {
+                        all_ws = false
+                        break
+                    }
+                    i += 1
+                }
+                if all_ws {
+                    fast_cleanup_scratch(mut p)
+                    let old_offset = p.offset
+                    let tail = fr.end
+                    let j = fr.end
+                    let end_line = fr.line
+                    let end_line_start = fr.line_start
+                    while j < len {
+                        if input[j] == '\n' {
+                            end_line += 1
+                            end_line_start = old_offset + j + 1
+                        }
+                        j += 1
+                    }
+                    p.bom = 3
+                    p.offset = old_offset + len
+                    p.line = end_line
+                    p.column = p.offset - end_line_start
+                    p.last_ch_was_ws = len > tail
+                    if eof {
+                        p.finished = true
+                    }
+                    return .Value(fr.val)
+                }
+                fast_cleanup_scratch(mut p)
+                let now0 = bj.value.Heap.mark(h)
+                if now0 != mark {
+                    bj.value.Heap.reset_to(mut h, mark)
+                }
+            } else if fr.kind == 2 {
+                fast_cleanup_scratch(mut p)
+                p.bom = 3
+                p.offset = p.offset + fr.end
+                p.line = fr.line
+                p.column = p.offset - fr.line_start
+                p.last_ch_was_ws = true
+                return .NeedMore
+            } else {
+                fast_cleanup_scratch(mut p)
+                let now = bj.value.Heap.mark(h)
+                if now != mark {
+                    bj.value.Heap.reset_to(mut h, mark)
+                }
+            }
+        }
+    }
+    p.feed(input)
+    if eof {
+        p.finish()
+    }
+    p.next(mut h)
+}
