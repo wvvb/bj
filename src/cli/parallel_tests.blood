@@ -1842,3 +1842,35 @@ priv fn pt_run_with_cfg(
     let err = std.sys.Stdio.Capture.stderr_bytes()
     PtRun { rc: rc, out: out, err: err }
 }
+
+/// Runs `args` sequentially and with `--parallel=N` under a tiny stripe
+/// config, asserting exact stdout/stderr/exit parity.
+priv fn pt_compare_stripes(
+    args: [str],
+    workers: u64,
+    cfg: StripeConfig,
+) -> PtRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    let seq = pt_run(args)
+    let pargs = Vec.with_capacity<str>(args.len() + 1)
+    let opt = "--parallel="
+    std.text.push_u64(mut opt, workers)
+    pargs.push(opt)
+    let i: u64 = 0
+    while i < args.len() {
+        pargs.push(args[i].clone())
+        i += 1
+    }
+    let par = pt_run_with_cfg(pargs.view_of(), cfg)
+    pt_assert_same(seq, par)
+    seq
+}
