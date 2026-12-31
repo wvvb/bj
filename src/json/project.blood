@@ -1139,3 +1139,79 @@ priv fn scan_chain_object(
                     res_end = lr.next
                     i = lr.next
                 } else {
+                    return .Fallback
+                }
+            }
+        } else {
+            let sk = skip_value(data, vpos, end, depth)
+            if sk.kind == .NeedMore {
+                return .NeedMore
+            }
+            if sk.kind == .Bad {
+                return .Fallback
+            }
+            i = sk.next
+        }
+        i = skip_ws(data, i, end)
+        if i >= end {
+            return .NeedMore
+        }
+        let sep = data[i]
+        if sep == ',' {
+            i += 1
+            first = false
+            continue
+        }
+        if sep == '}' {
+            i += 1
+            if !found {
+                return .Ok { next: i, kind: .Missing, start: 0, end: 0 }
+            }
+            return .Ok { next: i, kind: res_kind, start: res_start, end: res_end }
+        }
+        return .Fallback
+    }
+    .Fallback
+}
+
+/// Tier 1A entry point: direct scalar emit for a `FieldChain` projection.
+/// Requires `data[start..]` to begin (after optional whitespace) with an
+/// object; non-object roots return `.Fallback` so canonical `.a` error vs
+/// `.a?` empty semantics are preserved. On `.Emitted`, output bytes have been
+/// appended to `out` and `consumed` bytes are consumed from `start`.
+pub fn scan_field_chain(
+    plan: ProjectionPlan,
+    data: [u8],
+    start: u64,
+    mut out: std.bytes.Bytes,
+    opts: EmitOptions,
+) -> ScanOutcome {
+    if !plan.is_eligible() || plan.kind != .FieldChain {
+        return .Fallback
+    }
+    if opts.color {
+        return .Fallback
+    }
+    let end = data.len()
+    if start > end {
+        return .Fallback
+    }
+    let pos = skip_ws(data, start, end)
+    if pos >= end {
+        return .NeedMore
+    }
+    if data[pos] != '{' {
+        return .Fallback
+    }
+    let cr = scan_chain_object(plan, 0, data, pos, end, 1)
+    match cr {
+        .NeedMore => return .NeedMore,
+        .Fallback => return .Fallback,
+        .Ok { next, kind, start: vs, end: ve } => {
+            let before = out.len()
+            let falsy = false
+            if kind == .Missing || kind == .Null {
+                out.push_bytes(b"null")
+                falsy = true
+            } else if kind == .True {
+                out.push_bytes(b"true")
