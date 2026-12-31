@@ -3002,6 +3002,7 @@ priv fn scan_range(
         each_seen,
         each_opt,
         x_seen,
+        pre_select,
     })
 }
 
@@ -3188,7 +3189,7 @@ priv fn parse_reduce_update(
             .Some(x) => x,
             .None => return .None,
         }
-        let opts = ScanOpts { allow_each: false, x_var: .Some(xvar) }
+        let opts = ScanOpts { allow_each: false, x_var: .Some(xvar), allow_pre_select: false }
         let out = match scan_range(p, fid, mut b, start + 1, e_pc, opts) {
             .Some(x) => x,
             .None => return .None,
@@ -3351,7 +3352,7 @@ priv fn match_map_call_root(
         .Some(.Func(x)) => x,
         _ => return .None,
     }
-    let out = match parse_lambda_expr(p, lam, mut b) {
+    let out = match parse_lambda_stream_expr(p, lam, mut b) {
         .Some(x) => x,
         .None => return .None,
     }
@@ -3361,6 +3362,7 @@ priv fn match_map_call_root(
         has_select: sp.has,
         pred: sp.pred,
         body: sp.body,
+        pre_select: out.pre_select,
     })
 }
 
@@ -3566,7 +3568,7 @@ priv fn match_root_collector_stream(
     let elen = b.exprs.len()
     let olen = b.optional.len()
     let alen = b.args.len()
-    let opts = ScanOpts { allow_each: true, x_var: .None }
+    let opts = ScanOpts { allow_each: true, x_var: .None, allow_pre_select: true }
     let out = match scan_range(p, fid, mut b, cl.body_start, cl.body_end, opts) {
         .Some(x) => x,
         .None => return .None,
@@ -3580,6 +3582,15 @@ priv fn match_root_collector_stream(
     }
     let sp = split_select(b, out.expr)
     if has_len {
+        match out.pre_select {
+            .Some(ps) => {
+                if sp.has || !expr_is_identity(b, sp.body) {
+                    return .None
+                }
+                return .Some(PlanKind.CountWhere { opt: out.each_opt, pred: ps })
+            }
+            .None => {}
+        }
         if !sp.has || !expr_is_identity(b, sp.body) {
             return .None
         }
@@ -3590,6 +3601,7 @@ priv fn match_root_collector_stream(
         has_select: sp.has,
         pred: sp.pred,
         body: sp.body,
+        pre_select: out.pre_select,
     })
 }
 
@@ -3637,7 +3649,7 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> FastPlan {
     b.optional.truncate(olen)
     b.args.truncate(alen)
 
-    let opts = ScanOpts { allow_each: true, x_var: .None }
+    let opts = ScanOpts { allow_each: true, x_var: .None, allow_pre_select: true }
     let out = match scan_range(program, root, mut b, start, ret, opts) {
         .Some(x) => x,
         .None => return FastPlan.none(),
@@ -3665,6 +3677,7 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> FastPlan {
             has_select: sp.has,
             pred: sp.pred,
             body: sp.body,
+            pre_select: out.pre_select,
         }
         return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args }
     }
@@ -4322,6 +4335,7 @@ priv fn eval_map_collect(
     has_select: bool,
     pred: u32,
     body: u32,
+    pre_select: Option<u32>,
 ) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
     let container = s.input
     let ck = bj.value.kind(container)
@@ -4341,12 +4355,18 @@ priv fn eval_map_collect(
         } else {
             let elem = container_value(heap, container, ck, idx)
             idx += 1
-            let bout = eval_expr(plan, mut s, mut heap, consts, body, elem)
-            match bout {
-                .Fallback => return .Fallback,
-                .Err(x) => return .Err(x),
-                .Zero => {}
-                .One(bv) => {
+            let keep_elem = true
+            match pre_select {
+                .Some(ps) => {
+                    let pre = eval_expr(plan, mut s, mut heap, consts, ps, elem)
+                    match pre {
+                        .Fallback => return .Fallback,
+                        .Err(x) => return .Err(x),
+                        .Zero => keep_elem = false,
+                        .One(pv) => if !bj.value.is_truthy(pv) {
+                            keep_elem = false
+                        },
+                    }
                     if has_select {
                         let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
                         match pout {
