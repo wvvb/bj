@@ -983,11 +983,43 @@ priv fn process_clean32(
 @overflow(wrap)
 priv fn process_masks(
     mut f: Framer,
+    bc: BlockClass,
+    quote_raw: u32,
+    open_raw: u32,
+    close_raw: u32,
+    ws_raw: u32,
+    other_raw: u32,
+    nl_raw: u32,
+    width: u32,
+    width_mask: u32,
+    abs_base: u64,
+    mut out: Vec<FrameSpan>,
+) {
+    let unesc_quotes = bc.unesc_quotes
+    let inside_after = bc.inside_after
+    let outside = bc.outside
+    let open_active = bc.open_active
+    let close_active = bc.close_active
+    let outside_bs = bc.outside_bs
+    let brackets = bc.brackets
+    let esc_carry = bc.esc_carry
+    let other_active = (other_raw & width_mask) & outside
     let ws_bits = ws_raw & width_mask
     let nl_bits = nl_raw & width_mask
     let non_ws = (~ws_bits) & width_mask
-    let struct_raw = (open_raw | close_raw | colon_raw | comma_raw) & width_mask
-    let bad_struct = (close_active | colon_active | comma_active) & outside
+    let struct_raw = (open_raw | close_raw | other_raw) & width_mask
+    let bad_struct = close_active | other_active
+    let quote_bits = quote_raw & width_mask
+
+    // Keep the hot state-machine fields in locals across cursor strides and
+    // write them back once before returning.
+    let after_doc = f.after_doc
+    let depth = f.depth
+    let in_string = f.in_string
+    let primitive = f.primitive
+    let stopped = f.stopped
+    let any_content = f.any_content
+    let esc_parity = f.escape_parity
 
     // All-whitespace idle block: no state changes, no cursor loop.
     if !f.after_doc && !f.primitive && f.depth == 0u32 && !f.in_string && non_ws == 0u32 {
