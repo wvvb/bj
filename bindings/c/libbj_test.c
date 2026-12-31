@@ -1199,3 +1199,44 @@ static void test_input_modes(void) {
               "[[\"a\",0],1]\n[[\"a\",1],2]\n[[\"a\",1]]\n[[\"a\"]]\n");
 
     CHECK_INT(bj_program_free(dot), BJ_OK);
+}
+
+/* ----------------------------------------------------------------------- */
+/* 8. Sessions                                                             */
+/* ----------------------------------------------------------------------- */
+
+static void test_sessions(void) {
+    bj_eval_options compact = opts_with_flags(BJ_EVAL_COMPACT);
+
+    /* Incremental byte-at-a-time feed, pulls before EOF, info, compare. */
+    {
+        bj_program_t prog = COMPILE_OK(".[]", NULL);
+        bj_session_t s = 0;
+        CHECK_INT(bj_session_new(prog, &compact, &s), BJ_OK);
+        CHECK(s != 0);
+        CHECK_INT(bj_session_status(s), BJ_OK);
+        CHECK_INT(bj_session_done(s), 0);
+        CHECK_INT(bj_session_exit_code(s), 0);
+
+        const char *src = "[1,2]\n{\"a\":3}\n";
+        size_t src_len = strlen(src);
+        Buf out, err;
+        buf_init(&out);
+        buf_init(&err);
+        uint8_t tmp[64];
+        for (size_t i = 0; i < src_len; i++) {
+            CHECK_INT(bj_session_feed(s, (const uint8_t *)src + i, 1, 0),
+                      BJ_OK);
+            CHECK_INT(drain_out(s, &out, tmp, sizeof tmp), 0);
+            CHECK_INT(drain_err(s, &err, tmp, sizeof tmp), 0);
+            if (i == 5) { /* complete first document before EOF */
+                check_bytes(__FILE__, __LINE__, "early session out",
+                            out.data, out.len, "1\n2\n", 4);
+                CHECK_INT(bj_session_done(s), 0);
+            }
+        }
+        check_bytes(__FILE__, __LINE__, "session out", out.data, out.len,
+                    "1\n2\n3\n", 6);
+        CHECK_INT(err.len, 0);
+        CHECK_INT(bj_session_done(s), 0);
+
