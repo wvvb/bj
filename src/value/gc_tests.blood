@@ -1304,3 +1304,43 @@ test "compact_ephemeral randomized values preserve semantics and sharing" {
                     let vb = roots[aj]
                     if identical(h, va, vb) { ids.push(1) } else { ids.push(0) }
                     let eqv = match (try equal(h, va, vb)) {
+                        .Ok(b) => if b { 1 } else { 0 },
+                        .Err(_) => 0,
+                    }
+                    eqs.push(eqv)
+                    let cv: u8 = match (try cmp(h, va, vb)) {
+                        .Ok(.Less) => 1,
+                        .Ok(.Equal) => 2,
+                        .Ok(.Greater) => 3,
+                        .Err(_) => 4,
+                    }
+                    cmps.push(cv)
+                    aj += 1
+                }
+                ai += 1
+            }
+            let before_len = Heap.byte_len(h)
+            let out = Heap.compact_ephemeral(mut h, move roots)
+            let after_len = Heap.byte_len(h)
+            assert after_len < before_len
+            assert after_len == base_len + Heap.ephemeral_bytes(h)
+            assert Heap.pin_mark(h) == pin
+            assert gc_str(h, pk) == "pinned-key"
+            assert gc_num(object_get(h, object_set(mut h, object_new(mut h), pk, pv)?, pk) ?? Val.Null) == 4242.0
+            let ri2: u64 = 0
+            while ri2 < out.len() {
+                assert gc_dump(h, out[ri2]) == (dumps.get_cloned(ri2) ?? "")
+                assert array_offset(h, out[ri2]) == (offs.get_cloned(ri2) ?? 0u64)
+                ri2 += 1
+            }
+            let bidx: u64 = 0
+            let bi2: u64 = 0
+            while bi2 < out.len() {
+                let bj2: u64 = 0
+                while bj2 < out.len() {
+                    let va = out[bi2]
+                    let vb = out[bj2]
+                    let want_id = (ids.get_cloned(bidx) ?? 0u8) == 1u8
+                    assert identical(h, va, vb) == want_id
+                    let eqv = match (try equal(h, va, vb)) {
+                        .Ok(b) => if b { 1 } else { 0 },
