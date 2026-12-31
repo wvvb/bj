@@ -2304,6 +2304,71 @@ priv fn fast_parse_plain(
                         return fast_value(val, pos, line, line_start)
                     }
                     pending = true
+                    continue
+                }
+                if ch != '"' {
+                    return fast_anomaly(pos, line, line_start, depth, true, false, bj.value.Val.Null)
+                }
+                let key_start = pos
+                let key_line = line
+                let key_line_start = line_start
+                let fs = fast_parse_string(mut h, data, pos, len)
+                if fs.next == FAST_INCOMPLETE_NEXT {
+                    if eof {
+                        return fast_anomaly(key_start, key_line, key_line_start, depth, true, false, bj.value.Val.Null)
+                    }
+                    return fast_rewind(key_start, key_line, key_line_start, depth, true)
+                }
+                if fs.next == 0 {
+                    return fast_anomaly(key_start, key_line, key_line_start, depth, true, false, bj.value.Val.Null)
+                }
+                let kidx = match fs.val {
+                    .Str(x) => x,
+                    _ => 0,
+                }
+                pos = fs.next
+                let colon_ok = false
+                if pos < len && data[pos] == ':' {
+                    colon_ok = true
+                } else if pos < len && is_json_ws(data[pos]) {
+                    let ws = fast_skip_ws(data, FastWs { pos, line, line_start }, len, abs_delta)
+                    pos = ws.pos
+                    line = ws.line
+                    line_start = ws.line_start
+                    if pos < len && data[pos] == ':' {
+                        colon_ok = true
+                    } else if pos >= len && !eof {
+                        return fast_rewind(key_start, key_line, key_line_start, depth, true)
+                    }
+                } else if pos >= len && !eof {
+                    return fast_rewind(key_start, key_line, key_line_start, depth, true)
+                }
+                if !colon_ok {
+                    return fast_anomaly(key_start, key_line, key_line_start, depth, true, false, bj.value.Val.Null)
+                }
+                pos += 1
+                p.fast_stack[fi].key_idx = kidx
+                need_key = false
+            }
+            // Parse a value (after any object key/colon above).
+            if pos < len && is_json_ws(data[pos]) {
+                let ws = fast_skip_ws(data, FastWs { pos, line, line_start }, len, abs_delta)
+                pos = ws.pos
+                line = ws.line
+                line_start = ws.line_start
+            }
+            if pos >= len {
+                if depth == 0 {
+                    if !eof {
+                        return fast_ws_only(pos, line, line_start)
+                    }
+                    return fast_anomaly(pos, line, line_start, 0, false, false, bj.value.Val.Null)
+                }
+                if eof {
+                    return fast_anomaly(pos, line, line_start, depth, false, false, bj.value.Val.Null)
+                }
+                return fast_pause(pos, line, line_start, depth, false, false, bj.value.Val.Null)
+            }
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
