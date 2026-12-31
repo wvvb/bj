@@ -6071,6 +6071,46 @@ priv fn run_canonical_stripe_core(
         let zi: u64 = 0
         while zi < window {
             slots.push(.None)
+            zi += 1
+        }
+        let next_seq: u64 = 0
+        let unclean = false
+        let write_failed = false
+        let writer_running = true
+        while writer_running && next_seq < stripe_count {
+            match (try result_ch.recv()) {
+                .Err(_) => {
+                    writer_running = false
+                }
+                .Ok(msg) => {
+                    if msg.seq == next_seq {
+                        if !msg.clean {
+                            unclean = true
+                            writer_running = false
+                        } else {
+                            // Advance before recycling the token so workers
+                            // cannot outrun the result ring boundary.
+                            next_seq += 1u64
+                            if !canon_stripe_emit(mut ws, move msg, credit_sink) {
+                                write_failed = true
+                                writer_running = false
+                            } else {
+                                let draining = true
+                                while draining && next_seq < stripe_count {
+                                    let idx = next_seq % window
+                                    match canon_stripe_ring_take(mut slots, idx) {
+                                        .Some(r) => {
+                                            if !r.clean {
+                                                unclean = true
+                                                draining = false
+                                                writer_running = false
+                                            } else {
+                                                next_seq += 1u64
+                                                if !canon_stripe_emit(
+                                                    mut ws, move r, credit_sink
+                                                ) {
+                                                    write_failed = true
+                                                    draining = false
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
