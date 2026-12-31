@@ -80,6 +80,35 @@ pub enum ParallelRun {
         replay_eof: bool,
         replay_err: Option<str>,
     }
+    /// Clean prefix stripes were already written; continue this single JSON
+    /// file sequentially from `offset` with the returned parser/input line
+    /// state and accumulated exit-status state.
+    Resume {
+        cp: bj.jq.vm.CompiledProgram,
+        offset: u64,
+        parser_line: u64,
+        parser_col: u64,
+        current_line: u64,
+        ret: i32,
+        last_result: i32,
+    }
+}
+
+/// Line-aligned stripe sizing for single regular JSON files. Production uses
+/// the defaults; tests inject tiny values through the config entry points.
+@derive(Copy)
+pub struct StripeConfig {
+    pub stripe_bytes: u64,
+    pub max_search: u64,
+    pub min_bytes: u64,
+}
+
+pub fn StripeConfig.default() -> StripeConfig {
+    StripeConfig {
+        stripe_bytes: 262144,
+        max_search: 65536,
+        min_bytes: 4194304,
+    }
 }
 
 /// Writer-facing CLI options needed by the parallel path.
@@ -231,6 +260,13 @@ priv fn clone_projection_plan(src: bj.json.project.ProjectionPlan) -> bj.json.pr
 
 priv fn pj_is_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Advances a batch-relative `(line, column)` cursor across `payload[from..to]`
+/// once; ranges advance monotonically so the total scan over a batch is linear.
+@inline(always)
+@overflow(wrap)
+priv fn advance_line_col(
 }
 
 fn clone_parallel_files(files: ParallelFiles) -> ParallelFiles {
