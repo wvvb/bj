@@ -383,3 +383,30 @@ test "vm worker eligibility classifies builtins" {
         assert !CompiledProgram.worker_eligible(cp_inp)
         assert !CompiledProgram.worker_eligible_with_context(cp_inp)
 
+        let dbg = vwt_compile("debug")
+        assert dbg.is_ok()
+        let cp_dbg = CompiledProgram.new(move dbg.program)
+        assert !CompiledProgram.worker_eligible(cp_dbg)
+
+        let se = vwt_compile("stderr")
+        assert se.is_ok()
+        let cp_se = CompiledProgram.new(move se.program)
+        assert !CompiledProgram.worker_eligible(cp_se)
+
+        let mm = vwt_compile("\"x\" | modulemeta")
+        assert mm.is_ok()
+        let cp_mm = CompiledProgram.new(move mm.program)
+        assert !CompiledProgram.worker_eligible(cp_mm)
+        assert !CompiledProgram.worker_eligible_with_context(cp_mm)
+    }
+}
+
+test "vm worker API runs on shared compiled program across PoolTasks" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.tasks.PoolTasks,
+    } {
+        let prog = "[ (map(. * 2) | sort | reduce .[] as $$x (0; . + $$x)), (if (\"abc123\" | test(\"[0-9]+\")) then 1 else 0 end), (0 | gmtime | .[0]) ]"
