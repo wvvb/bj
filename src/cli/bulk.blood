@@ -745,3 +745,71 @@ priv fn fallback_parse_doc(
                     let end_pos = doc_pos + consumed
                     let fi = file_at(r, end_pos - 1u64)
                     r.pos = end_pos
+                    item = BulkItem.Value { value: value, file_idx: fi }
+                    running = false
+                }
+                .Error(e) => {
+                    item = BulkItem.ParseError(e.jq_message())
+                    running = false
+                }
+                .Eof => {
+                    item = BulkItem.Eof
+                    running = false
+                }
+                .NeedMore => {
+                    if eof {
+                        let now = bj.value.Heap.mark(heap)
+                        if now != doc_mark {
+                            bj.value.Heap.reset_to(mut heap, doc_mark)
+                        }
+                        item = BulkItem.Eof
+                        running = false
+                    } else {
+                        let now = bj.value.Heap.mark(heap)
+                        if now != doc_mark {
+                            bj.value.Heap.reset_to(mut heap, doc_mark)
+                        }
+                        if doc_pos > 0 {
+                            compact_to(mut r, doc_pos)
+                            r.pos = 0
+                        }
+                        if r.buf.len() >= 65536u64 && !r.eof_stream {
+                            grow_doc_complete(mut r)
+                        } else {
+                            let _ = bulk_read_more(mut r)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    item
+}
+
+priv fn pull_fieldchain(
+    mut r: BulkReader,
+    mut heap: bj.value.Heap,
+    mut out: std.bytes.Bytes,
+) -> BulkItem needs { std.sys.Fs, bj.ffi.decnumber.DecNumber } {
+    let agg_count: u64 = 0
+    let agg_ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+    let agg_last: i32 = -1
+    let running = true
+    let result: BulkItem = BulkItem.Eof
+    while running {
+        match r.io_err {
+            .Some(msg) => {
+                if agg_count > 0 {
+                    result = BulkItem.Emitted {
+                        ret: agg_ret,
+                        last_result: agg_last,
+                        count: agg_count,
+                    }
+                } else {
+                    let m = msg.clone()
+                    r.io_err = .None
+                    result = BulkItem.IoError(m)
+                }
+                running = false
+            }
+            .None => {}
