@@ -4036,18 +4036,12 @@ priv fn run_canonical_core(
                 let idx = next_seq % window
                 match canon_ring_take(mut slots, idx) {
                     .Some(r) => {
-                        let (wf, rf, wd) = canon_write_result(mut out, r, written_docs)
+                        let (wf, rf, wd) = canon_emit(mut out, move r, written_docs, credit_sink)
                         write_failed = wf
                         failed = rf
                         written_docs = wd
-                        if failed || write_failed {
-                            draining = false
-                        } else {
+                        if !failed && !write_failed {
                             next_seq += 1
-                            match credit_sink.try_send(0) {
-                                .Ok(_) => {}
-                                .Err(_) => {}
-                            }
                         }
                     }
                     .None => draining = false,
@@ -4109,7 +4103,7 @@ pub fn run_canonical_identity_stream(
     let window = workers * 2 + 4
     let work_ch = std.sync.Channel.new<CanonBatch>(window)
     let result_ch = std.sync.Channel.new<CanonResult>(window)
-    let credit_ch = std.sync.Channel.new<u64>(window)
+    let credit_ch = std.sync.Channel.new<std.bytes.Bytes>(window)
     let outcome = credit_ch.with_receiver { credit_rx =>
         work_ch.with_receiver { work_rx =>
             run_canonical_core(
@@ -4163,3 +4157,56 @@ pub fn run_canonical_identity(
     }
     run_canonical_identity_stream(path, workers)
 }
+
+/// Multi-file canonical identity fast path. Validates every file first (in
+/// parallel across files), rejecting to the general path unless all non-final
+/// non-empty files end with `\n`; then copies files in order, adding a final
+/// newline only when the last file needs one.
+pub fn run_canonical_identity_files(
+    files: [str],
+    workers: u64,
+) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let n = files.len()
+    if n == 0 {
+        return CanonicalParallelRun.Fallback
+    }
+    if n == 1 {
+        return run_canonical_identity(files[0].clone(), workers)
+    }
+    let checks = if workers > 1 {
+        std.tasks.par_map(files, { path: str => bj.cli.input.validate_canonical_file(path) })
+    } else {
+        let out = Vec.with_capacity<bj.cli.input.CanonicalCheck>(n)
+        let i: u64 = 0
+        while i < n {
+            out.push(bj.cli.input.validate_canonical_file(files[i].clone()))
+            i += 1
+        }
+        out
+    }
+    let rejected = false
+    let needs_nl = false
+    let ci: u64 = 0
+    while ci < checks.len() {
+        let c = checks[ci]
+        if c.status != bj.cli.input.CANON_OK {
+            rejected = true
+        }
+        if ci + 1 < checks.len() && c.needs_final_newline {
+            // Non-final non-empty canonical stream without a trailing newline.
+            rejected = true
+        }
+        if ci + 1 == checks.len() {
+            needs_nl = c.needs_final_newline
+        }
+        ci += 1
+    }
+    if rejected {
+        return CanonicalParallelRun.Fallback
+    }
+    let out = bj.cli.app.OutputBuffer.new()
+    let ii: u64 = 0
+    let ok = true
+    while ii < n && ok {
+        let add_nl = ii + 1 == n && needs_nl
+        if !bj.cli.app.copy_file_canonical(files[ii].clone(), add_nl, mut out) {
