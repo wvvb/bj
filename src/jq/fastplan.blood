@@ -85,8 +85,8 @@ pub enum FastExpr {
 pub enum PlanKind {
     None,
     Single { expr: u32 },
-    EachStream { opt: bool, has_select: bool, pred: u32, body: u32 },
-    MapCollect { opt: bool, has_select: bool, pred: u32, body: u32 },
+    EachStream { opt: bool, has_select: bool, pred: u32, body: u32, pre_select: Option<u32> },
+    MapCollect { opt: bool, has_select: bool, pred: u32, body: u32, pre_select: Option<u32> },
     CountWhere { opt: bool, pred: u32 },
     ReduceEach { opt: bool, init_slot: u64, op: FastBinOp, elem_expr: u32, defer_binop_err: bool },
     KeyedArrayOp { kind: KeyAggKind, key_expr: u32 },
@@ -1783,6 +1783,7 @@ priv fn decode_regex_call(
 priv struct ScanOpts {
     allow_each: bool,
     x_var: Option<u64>,
+    allow_pre_select: bool,
 }
 
 @derive(Copy)
@@ -1792,6 +1793,7 @@ priv struct ScanOut {
     each_seen: bool,
     each_opt: bool,
     x_seen: bool,
+    pre_select: Option<u32>,
 }
 
 @derive(Copy)
@@ -2063,7 +2065,7 @@ priv fn parse_if_expr_at(
         }
         cond_id = b_add(mut b, .Const { slot }, false)
     } else {
-        let opts = ScanOpts { allow_each: false, x_var: .None }
+        let opts = ScanOpts { allow_each: false, x_var: .None, allow_pre_select: false }
         let co = match scan_range(p, fid, mut b, layout.cond_start, layout.cond_end, opts) {
             .Some(x) => x,
             .None => return .None,
@@ -2095,7 +2097,7 @@ priv fn parse_if_expr_at(
         then_id = 0
         then_opt = false
     } else {
-        let opts = ScanOpts { allow_each: false, x_var: .None }
+        let opts = ScanOpts { allow_each: false, x_var: .None, allow_pre_select: false }
         let to = match scan_range(p, fid, mut b, layout.then_start, layout.then_end, opts) {
             .Some(x) => x,
             .None => return .None,
@@ -2109,7 +2111,7 @@ priv fn parse_if_expr_at(
         else_id = 0
         else_opt = false
     } else {
-        let opts = ScanOpts { allow_each: false, x_var: .None }
+        let opts = ScanOpts { allow_each: false, x_var: .None, allow_pre_select: false }
         let eo = match scan_range(p, fid, mut b, layout.else_start, layout.else_end, opts) {
             .Some(x) => x,
             .None => return .None,
@@ -2129,7 +2131,7 @@ priv fn parse_expr_region(
     start: u64,
     end: u64,
 ) -> Option<ScanOut> {
-    let opts = ScanOpts { allow_each: false, x_var: .None }
+    let opts = ScanOpts { allow_each: false, x_var: .None, allow_pre_select: false }
     scan_range(p, fid, mut b, start, end, opts)
 }
 
@@ -2268,10 +2270,11 @@ priv fn parse_tuple_body(
     .Some(id)
 }
 
-priv fn parse_lambda_expr(
+priv fn parse_lambda_expr_opts(
     p: bj.jq.bytecode.Program,
     fid: u64,
     mut b: Build,
+    allow_pre_select: bool,
 ) -> Option<ScanOut> {
     if func_params_len(p, fid) != 0 || func_nclosures(p, fid) != 0 {
         return .None
@@ -2283,8 +2286,26 @@ priv fn parse_lambda_expr(
     if code_at(p, fid, clen - 1) != OP_RET {
         return .None
     }
-    let opts = ScanOpts { allow_each: false, x_var: .None }
+    let opts = ScanOpts { allow_each: false, x_var: .None, allow_pre_select }
     scan_range(p, fid, mut b, 0, clen - 1, opts)
+}
+
+priv fn parse_lambda_expr(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    mut b: Build,
+) -> Option<ScanOut> {
+    parse_lambda_expr_opts(p, fid, mut b, false)
+}
+
+/// Lambda body of `map(f)`: allow a leading `select(pred)` to be lifted into
+/// `pre_select` so body collectors/formatting are not rejected as optional.
+priv fn parse_lambda_stream_expr(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    mut b: Build,
+) -> Option<ScanOut> {
+    parse_lambda_expr_opts(p, fid, mut b, true)
 }
 
 /// Returns a new expression equivalent to `id` with every Identity leaf
