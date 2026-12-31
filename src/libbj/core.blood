@@ -893,3 +893,40 @@ priv fn append_err_byte(mut e: Engine, b: u8) {
 
 priv fn update_io_input(mut e: Engine) {
     if e.opts.null_input {
+        e.io.has_input_filename = false
+        e.io.input_filename = ""
+        e.io.has_input_line_number = true
+        e.io.input_line_number = 0
+    } else {
+        if e.input.input_started() {
+            e.io.has_input_filename = true
+            e.io.input_filename = "<stdin>"
+        } else {
+            e.io.has_input_filename = false
+            e.io.input_filename = ""
+        }
+        e.io.has_input_line_number = true
+        e.io.input_line_number = e.input.current_line_value()
+    }
+}
+
+priv fn drain_side_effects(mut e: Engine) needs { bj.ffi.decnumber.DecNumber } {
+    let running = true
+    while running {
+        match bj.jq.vm.VmState.take_side_effect(mut e.vm) {
+            .Some(se) => {
+                let buf = std.bytes.Bytes.new()
+                if se.kind == 0 {
+                    bj.cli.output.append_debug(
+                        mut buf,
+                        e.heap,
+                        se.value,
+                        e.opts.out_cfg.print,
+                        e.opts.out_cfg.color,
+                        e.opts.out_cfg.palette,
+                    )
+                } else if se.kind == 1 {
+                    bj.cli.output.append_stderr_value(mut buf, e.heap, se.value)
+                } else {
+                    match bj.value.string_bytes(e.heap, se.value) {
+                        .Some(bytes) => buf.push_bytes(bytes),
