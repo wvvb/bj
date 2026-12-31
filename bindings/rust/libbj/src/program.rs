@@ -187,3 +187,27 @@ impl Drop for Program {
             // SAFETY: `self.handle` is an owned program handle freed once.
             let _ = unsafe { ffi::bj_program_free(self.handle) };
         }
+    }
+}
+
+#[allow(dead_code)]
+fn assert_program_send_sync() {
+    fn assert<T: Send + Sync>() {}
+    assert::<Program>();
+}
+
+fn slice_ptr(bytes: &[u8]) -> *const u8 {
+    if bytes.is_empty() {
+        std::ptr::null()
+    } else {
+        bytes.as_ptr()
+    }
+}
+
+fn mut_slice_ptr(bytes: &mut [u8]) -> *mut u8 {
+    if bytes.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        bytes.as_mut_ptr()
+    }
+}
