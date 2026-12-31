@@ -2189,7 +2189,70 @@ priv fn exec_doc(
                             if eb.len() > 0 {
                                 err.push_bytes(eb.view_of())
                             }
-        line: adj_line,
+                        }
+                        .None => {}
+                    }
+                    doc_halted = true
+                    ev_running = false
+                }
+            }
+        }
+    }
+    acc.set_ret = true
+    acc.ret = doc_ret
+    if doc_ret <= 0 && doc_ret != bj.cli.app.JQ_OK_NO_OUTPUT {
+        acc.set_last = true
+        acc.last_result = if doc_ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
+    }
+    if doc_halted {
+        acc.fatal = true
+        acc.stop_now = true
+    }
+    if cancelled {
+        acc.stop_now = true
+    }
+}
+
+priv fn raw_append_sanitized(mut acc: std.bytes.Bytes, bytes: [u8]) {
+    if bj.value.utf8.is_valid(bytes) {
+        acc.push_bytes(bytes)
+    } else {
+        let tmp = Vec.new<u8>()
+        bj.value.utf8.sanitize_into(bytes, mut tmp)
+        acc.push_bytes(tmp.view_of())
+    }
+}
+
+priv fn process_raw_batch(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    mark: bj.value.HeapMark,
+    mut scratch: bj.json.DumpScratch,
+    mut io: bj.jq.native.IoState,
+    mut batch: WorkBatch,
+    cfg: bj.cli.output.OutputConfig,
+    names: [str],
+    needs_pos: bool,
+    stop: std.sync.Atomic<bool>,
+) -> WorkResult needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let seq = batch.seq
+    let is_final = batch.is_final
+    let flush_out = batch.flush_out
+    let payload = std.mem.replace(mut batch.payload, std.bytes.Bytes.new())
+    let batch_out = std.mem.replace(mut batch.out_buf, std.bytes.Bytes.new())
+    let batch_err = std.mem.replace(mut batch.err_buf, std.bytes.Bytes.new())
+    let segments = std.mem.replace(mut batch.segments, Vec.new<FileSegment>())
+    batch_out.clear()
+    batch_err.clear()
+    let pv = payload.view_of()
+    let acc_bytes = std.bytes.Bytes.with_capacity(4096)
+    let have_acc = false
+    let exec = ExecAcc.new()
         column: adj_col,
         offset: batch.start_abs + e.offset,
         at_eof: e.at_eof,
