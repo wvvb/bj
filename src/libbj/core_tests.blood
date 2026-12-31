@@ -523,3 +523,38 @@ test "libbj input modes: slurp, raw, null, line numbering" {
         assert ct_text(slurp_empty.out) == "[]\n"
         let json_empty = eval_program(pdot, empty.view_of(), ct_opts(FLAG_COMPACT))
         assert json_empty.status == STATUS_OK && json_empty.out.len() == 0 && json_empty.err.len() == 0
+        assert json_empty.info.exit_code == 0
+
+        // Raw input lines and trailing newline behavior.
+        let pempty = ct_compile_prog("empty")
+        let raw = eval_program(pdot, in12.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_RAW))
+        assert raw.out.view_of() == b"1\n2\n"
+        let rin = std.bytes.of_str("a\nb\n")
+        let raw1 = eval_program(pdot, rin.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_RAW))
+        assert raw1.out.view_of() == b"a\nb\n"
+        let rin2 = std.bytes.of_str("a\nb")
+        let raw2 = eval_program(pdot, rin2.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_RAW))
+        assert raw2.out.view_of() == b"a\nb\n"
+        let rin3 = std.bytes.of_str("a\n\n")
+        let raw3 = eval_program(pdot, rin3.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_RAW))
+        assert raw3.out.view_of() == b"a\n\n"
+        let rq = eval_program(pdot, rin.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_COMPACT))
+        assert ct_text(rq.out) == "\"a\"\n\"b\"\n"
+
+        // CR and NUL bytes are preserved.
+        let crnul = std.bytes.Bytes.new()
+        crnul.push_bytes(b"a\r\nb\x00c\n")
+        let rawcr = eval_program(pdot, crnul.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_RAW))
+        assert rawcr.out.view_of() == b"a\r\nb\x00c\n"
+
+        // Raw slurp: empty input yields "", bytes are concatenated.
+        let rs_e = eval_program(pdot, empty.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_SLURP | FLAG_COMPACT))
+        assert ct_text(rs_e.out) == "\"\"\n"
+        let rs_in = std.bytes.of_str("a\nb")
+        let rs = eval_program(pdot, rs_in.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_SLURP | FLAG_COMPACT))
+        assert ct_text(rs.out) == "\"a\\nb\"\n"
+        let rs_raw = eval_program(pdot, rs_in.view_of(), ct_opts(FLAG_RAW_INPUT | FLAG_SLURP | FLAG_RAW))
+        assert rs_raw.out.view_of() == b"a\nb\n"
+
+        // fgets 4091-byte boundaries and UTF-8 completion.
+        let plen = ct_compile_prog("length")
