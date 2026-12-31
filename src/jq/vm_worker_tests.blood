@@ -626,3 +626,22 @@ test "vm faststart pinned reuse toggles fallbacks and side effects" {
         assert cs.is_ok()
         let cps = CompiledProgram.new(move cs.program)
         let exprs = Vec.new<bj.jq.fastplan.FastExpr>()
+        exprs.push(bj.jq.fastplan.FastExpr.Identity)
+        exprs.push(bj.jq.fastplan.FastExpr.Const { slot: 999 })
+        cps.fast_plan = bj.jq.fastplan.FastPlan {
+            kind: bj.jq.fastplan.PlanKind.Single { expr: 1 },
+            exprs,
+            arg_exprs: Vec.new<u32>(),
+        }
+        let sts = VmState.new_for_worker()
+        let hs = bj.value.Heap.new()
+        let ms = VmState.pin_constants(mut sts, cps, mut hs)
+        let ios = bj.jq.native.IoState.none()
+        let docs: [str; 3] = ["42", "[1,2]", "\"x\""]
+        let di: u64 = 0
+        while di < 3 {
+            let input = vwt_parse(mut hs, docs[di])
+            VmState.start(mut sts, cps, input)
+            assert VmState.fast_plan_active(sts)
+            assert vwt_drain_current(cps, mut sts, mut hs, mut ios) == docs[di]
+            assert !VmState.fast_plan_active(sts)
