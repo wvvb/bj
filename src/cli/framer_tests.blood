@@ -1537,6 +1537,44 @@ test "framer long in-string runs: thresholds, malformed stops and EOF" {
     // run consumed by the fast in-string scanner.
     let small = ft_cfg(100u64, 100u64)
     let f = Framer.new(small)
+    let spans = Vec.new<FrameSpan>()
+    f.feed(b.view_of()[0..64], 0u64, mut spans)
+    assert !Framer.flags(f).single_doc_too_large
+    f.feed(b.view_of()[64..b.len()], 64u64, mut spans)
+    assert Framer.flags(f).single_doc_too_large
+    let fl = f.finish(mut spans)
+    assert fl.single_doc_too_large
+    assert !fl.malformed
+    assert !fl.incomplete_tail
+    assert !fl.fallback
+    assert spans.len() == 1u64
+    ft_assert_span(FramerResult { spans: spans, flags: fl }, 0, 0, b.len(), 1)
+    assert !scan_all(b.view_of(), ft_cfg(100u64, 10000u64)).flags.single_doc_too_large
+    ft_assert_chunk_invariant(b.view_of(), small)
+    ft_assert_chunk_invariant(b.view_of(), ft_cfg(64u64, 10000u64))
+    ft_assert_stats_chunked(b.view_of(), small)
+
+    // Malformed structural byte after a long clean string doc.
+    let bad = std.bytes.Bytes.with_capacity(400u64)
+    bad.push_byte('"')
+    ft_push_repeat(mut bad, 'm', 200u64)
+    bad.push_byte('"')
+    bad.push_byte('\n')
+    bad.push_byte(']')
+    let br = scan_all(bad.view_of(), def)
+    assert br.flags.malformed
+    assert !br.flags.incomplete_tail
+    assert !br.flags.fallback
+    ft_assert_chunk_invariant(bad.view_of(), def)
+    ft_assert_stats_chunked(bad.view_of(), def)
+    ft_assert_differential(bad.view_of(), def)?
+
+    // Outside backslash after a long clean string doc stops framing; bytes
+    // after the stop still feed line stats chunk-invariantly.
+    let bad2 = std.bytes.Bytes.with_capacity(400u64)
+    bad2.push_byte('"')
+    ft_push_repeat(mut bad2, 'n', 200u64)
+    bad2.push_byte('"')
 /// Micro-benchmark: scan ~30 MB of synthetic NDJSON (similar line shape to
 /// bench/data/ndjson.jsonl) through the SIMD framer.
 pub fn bench_framer_scan_ndjson(mut b: std.perf.Bencher) -> u64 {
