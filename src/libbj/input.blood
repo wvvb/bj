@@ -140,3 +140,31 @@ pub fn InputSource.is_eof(s: InputSource) -> bool {
 
 /// Pulls one value/event/error, or `NeedMore` when more input must be fed.
 pub fn InputSource.next(
+    mut s: InputSource,
+    mut h: bj.value.Heap,
+) -> InputPull needs { bj.ffi.decnumber.DecNumber } {
+    if s.all_done {
+        return .Eof
+    }
+    if s.config.raw_input {
+        return next_raw(mut s, mut h)
+    }
+    next_json(mut s, mut h)
+}
+
+// ---------------------------------------------------------------------------
+// Logical chunk extraction (util.c fgets + UTF-8 backtrack on a byte feed)
+// ---------------------------------------------------------------------------
+
+/// Missing bytes in the final UTF-8 sequence of `bytes`, mirroring
+/// `jvp_utf8_backtrack(end - 1, buf, &len)` but returning 0 when jq would
+/// return NULL/0. Single-byte buffers return 0 like the `min == start` early
+/// return in jq.
+priv fn utf8_missing_at_end(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n <= 1 {
+        return 0
+    }
+    let idx = n - 1
+    let seen: u64 = 1
+    let length = utf8_coding_length(bytes[idx])
