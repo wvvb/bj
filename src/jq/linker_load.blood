@@ -1,0 +1,398 @@
+// jq 1.8.2 module linker: dependency metadata and iterative library loading.
+
+namespace bj.jq.linker
+
+// ---------------------------------------------------------------------------
+// Dependency metadata extraction
+// ---------------------------------------------------------------------------
+
+priv struct DepMeta {
+    relpath: str
+    as_name: str
+    is_data: bool
+    raw: bool
+    optional: bool
+    search_missing: bool
+    search_paths: Vec<str>
+}
+
+priv struct LibEntry {
+    name: str
+    def: bj.jq.ir.Block
+    loading: bool
+}
+
+priv fn is_true(v: bj.value.Val) -> bool {
+    match v {
+        .True => true,
+        _ => false,
+    }
+}
+
+priv fn val_as_str(h: bj.value.Heap, v: bj.value.Val) -> Option<str> {
+    match bj.value.string_bytes(h, v) {
+        .Some(b) => .Some(std.text.from_utf8_lossy(b)),
+        .None => .None,
+    }
+}
+
+priv fn extract_deps(pool: bj.jq.ops.ConstPool, slot: u64) -> Vec<DepMeta> {
+    let out = Vec.new<DepMeta>()
+    let arr = match pool.const_val(slot) {
+        .Some(v) => v,
+        .None => bj.value.Val.Null,
+    }
+    let n = match bj.value.array_len(pool.heap, arr) {
+        .Some(x) => x,
+        .None => 0,
+    }
+    let i: u64 = 0
+    while i < n {
+        let dep = match bj.value.array_get(pool.heap, arr, i) {
+            .Some(v) => v,
+            .None => bj.value.Val.Null,
+        }
+        let relpath = match bj.value.object_get_bytes(pool.heap, dep, b"relpath") {
+            .Some(rv) => match val_as_str(pool.heap, rv) {
+                .Some(s) => s,
+                .None => "",
+            },
+            .None => "",
+        }
+        let as_name = match bj.value.object_get_bytes(pool.heap, dep, b"as") {
+            .Some(av) => match val_as_str(pool.heap, av) {
+                .Some(s) => s,
+                .None => "",
+            },
+            .None => "",
+        }
+        let is_data = match bj.value.object_get_bytes(pool.heap, dep, b"is_data") {
+            .Some(v) => is_true(v),
+            .None => false,
+        }
+        let raw = match bj.value.object_get_bytes(pool.heap, dep, b"raw") {
+            .Some(v) => is_true(v),
+            .None => false,
+        }
+        let optional = match bj.value.object_get_bytes(pool.heap, dep, b"optional") {
+            .Some(v) => is_true(v),
+            .None => false,
+        }
+        let search_paths = Vec.new<str>()
+        let search_missing = true
+        match bj.value.object_get_bytes(pool.heap, dep, b"search") {
+            .Some(sv) => {
+                search_missing = false
+                match bj.value.kind(sv) {
+                    .Array => {
+                        let sn = bj.value.array_len(pool.heap, sv) ?? 0
+                        let si: u64 = 0
+                        while si < sn {
+                            match bj.value.array_get(pool.heap, sv, si) {
+                                .Some(item) => match val_as_str(pool.heap, item) {
+                                    .Some(s) => search_paths.push(s),
+                                    .None => {}
+                                },
+                                .None => {}
+                            }
+                            si += 1
+                        }
+                    }
+                    _ => match val_as_str(pool.heap, sv) {
+                        .Some(s) => search_paths.push(s),
+                        .None => {}
+                    },
+                }
+            }
+            .None => {}
+        }
+        out.push(DepMeta {
+            relpath,
+            as_name,
+            is_data,
+            raw,
+            optional,
+            search_missing,
+            search_paths,
+        })
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Iterative linker (process_dependencies / load_library / load_program)
+// ---------------------------------------------------------------------------
+
+priv struct LinkFrame {
+    deps: Vec<DepMeta>
+    bk: bj.jq.ir.Block
+    origin: Option<str>
+    lib_idx: u64
+    nerrors: i32
+    force_result: i32
+    has_wait: bool
+    wait_as: str
+}
+
+priv fn link_block(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    mut module_locfiles: Vec<bj.jq.locfile.LocFile>,
+    start_program: bj.jq.ir.Block,
+    opts: LinkOptions,
+) -> (bj.jq.ir.Block, i32) needs { bj.ffi.decnumber.DecNumber, std.sys.Fs, std.sys.Env } {
+    let program_work = start_program
+    let deps_slot = match bj.jq.bind.block_take_imports(mut arena, mut program_work, mut pool) {
+        .Ok(s) => s,
+        .Err(_) => {
+            errors.push("jq: error: Deps constant missing\n")
+            return (bj.jq.ir.gen_noop(), 1)
+        }
+    }
+    let base_paths = Vec.new<str>()
+    let bi: u64 = 0
+    while bi < opts.library_paths.len() {
+        base_paths.push(opts.library_paths.get_cloned(bi) ?? "")
+        bi += 1
+    }
+    let jq_origin: Option<str> = opts.jq_origin.clone()
+    let prog_origin: Option<str> = opts.prog_origin.clone()
+    let entries = Vec.new<LibEntry>()
+    let frames = Vec.new<LinkFrame>()
+    frames.push(LinkFrame {
+        deps: extract_deps(pool, deps_slot),
+        bk: program_work,
+        origin: prog_origin,
+        lib_idx: bj.jq.ir.NONE,
+        nerrors: 0,
+        force_result: -1,
+        has_wait: false,
+        wait_as: "",
+    })
+    let top_bk = bj.jq.ir.gen_noop()
+    let top_result: i32 = 0
+    let running = true
+    while running {
+        let fi = frames.len() - 1
+        let deps_empty = frames[fi].deps.is_empty()
+        if deps_empty {
+            let frame = match (try frames.pop()) {
+                .Ok(f) => f,
+                .Err(_) => break,
+            }
+            let result = frame.nerrors
+            if frame.force_result >= 0 {
+                result = frame.force_result
+            }
+            let bound_def = frame.bk
+            if frame.lib_idx != bj.jq.ir.NONE {
+                bound_def = bj.jq.bind.block_bind_self(mut arena, bound_def, bj.jq.ir.OP_IS_CALL_PSEUDO)
+                entries[frame.lib_idx].def = bound_def
+                entries[frame.lib_idx].loading = false
+            }
+            if frames.len() == 0 {
+                top_bk = bound_def
+                top_result = result
+                running = false
+            } else {
+                let pi = frames.len() - 1
+                frames[pi].nerrors += result
+                if frames[pi].has_wait {
+                    if frames[pi].nerrors == 0 {
+                        let as_name = frames[pi].wait_as.clone()
+                        let newbk = bj.jq.bind.block_bind_library(
+                            mut arena,
+                            bound_def,
+                            frames[pi].bk,
+                            bj.jq.ir.OP_IS_CALL_PSEUDO,
+                            as_name,
+                        )
+                        frames[pi].bk = newbk
+                    }
+                    frames[pi].has_wait = false
+                }
+            }
+            continue
+        }
+        let dep = match (try frames[fi].deps.pop()) {
+            .Ok(d) => d,
+            .Err(_) => continue,
+        }
+        let DepMeta { relpath, as_name, is_data, raw, optional, search_missing, search_paths } = dep
+        let search = Vec.new<str>()
+        if search_missing {
+            search.push(".")
+            let bi2: u64 = 0
+            while bi2 < base_paths.len() {
+                search.push(base_paths.get_cloned(bi2) ?? "")
+                bi2 += 1
+            }
+        } else {
+            let si: u64 = 0
+            while si < search_paths.len() {
+                search.push(search_paths.get_cloned(si) ?? "")
+                si += 1
+            }
+        }
+        match validate_relpath(relpath) {
+            .Err(vmsg) => {
+                if optional {
+                    continue
+                }
+                errors.push("jq: error: ${vmsg}\n")
+                frames[fi].force_result = 1
+                frames[fi].deps.clear()
+                continue
+            }
+            .Ok(_) => {}
+        }
+        let suffix = if is_data { ".json" } else { ".jq" }
+        let resolved = match find_lib(relpath, search, suffix, jq_origin, frames[fi].origin) {
+            .Ok(p) => p,
+            .Err(emsg) => {
+                if optional {
+                    continue
+                }
+                errors.push("jq: error: ${emsg}\n")
+                frames[fi].force_result = 1
+                frames[fi].deps.clear()
+                continue
+            }
+        }
+        if is_data {
+            match load_data_slot(resolved, raw, mut pool) {
+                .Err(dmsg) => {
+                    if !optional {
+                        errors.push("jq: error loading data file ${resolved}: ${dmsg}\n")
+                        frames[fi].nerrors += 1
+                    }
+                }
+                .Ok(slot) => {
+                    let block = bj.jq.ir.gen_const_global(mut arena, slot, as_name)
+                    entries.push(LibEntry { name: resolved.clone(), def: block, loading: false })
+                    if frames[fi].nerrors == 0 {
+                        let bk1 = bj.jq.bind.block_bind_library(
+                            mut arena,
+                            block,
+                            frames[fi].bk,
+                            bj.jq.ir.OP_IS_CALL_PSEUDO,
+                            as_name,
+                        )
+                        let bk2 = bj.jq.bind.block_bind_library(
+                            mut arena,
+                            block,
+                            bk1,
+                            bj.jq.ir.OP_IS_CALL_PSEUDO,
+                            "",
+                        )
+                        frames[fi].bk = bk2
+                    }
+                }
+            }
+            continue
+        }
+        // Code import: look up the canonical resolved path in lib_state.
+        let found: i64 = -1
+        let ei: u64 = 0
+        while ei < entries.len() {
+            if entries[ei].name == resolved {
+                found = ei.to_i64()
+                break
+            }
+            ei += 1
+        }
+        if found >= 0 {
+            let idx = found.to_u64()
+            if entries[idx].loading {
+                errors.push("jq: error: circular import of ${resolved}\n")
+                frames[fi].force_result = 1
+                frames[fi].deps.clear()
+                continue
+            }
+            let def = entries[idx].def
+            let newbk = bj.jq.bind.block_bind_library(
+                mut arena,
+                def,
+                frames[fi].bk,
+                bj.jq.ir.OP_IS_CALL_PSEUDO,
+                as_name,
+            )
+            frames[fi].bk = newbk
+            continue
+        }
+        // New code module: read, parse, register loading, then recurse
+        // iteratively via a fresh frame.
+        match read_raw_bytes(resolved) {
+            .Err(fmsg) => {
+                if !optional {
+                    errors.push("jq: error loading data file ${resolved}: ${fmsg}\n")
+                    frames[fi].nerrors += 1
+                }
+                continue
+            }
+            .Ok(raw_bytes) => {
+                let src = bj.value.utf8.sanitize_bytes(raw_bytes.view_of())
+                let id = (module_locfiles.len() + 2).to_i64()
+                let lf = bj.jq.locfile.LocFile.new(resolved, src.view_of())
+                let before = errors.count()
+                let parsed_prog = bj.jq.parse.parse_into(
+                    mut arena,
+                    mut pool,
+                    mut errors,
+                    lf,
+                    true,
+                    id,
+                )
+                let parse_errs = errors.count() - before
+                if parse_errs > 0 {
+                    frames[fi].nerrors += parse_errs.to_i32()
+                    continue
+                }
+                module_locfiles.push(lf)
+                let child_bk = parsed_prog
+                let child_deps_slot = match bj.jq.bind.block_take_imports(mut arena, mut child_bk, mut pool) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        errors.push("jq: error: Deps constant missing\n")
+                        frames[fi].nerrors += 1
+                        continue
+                    }
+                }
+                let entry_idx = entries.len()
+                entries.push(LibEntry {
+                    name: resolved.clone(),
+                    def: bj.jq.ir.gen_noop(),
+                    loading: true,
+                })
+                frames[fi].has_wait = true
+                frames[fi].wait_as = as_name.clone()
+                frames.push(LinkFrame {
+                    deps: extract_deps(pool, child_deps_slot),
+                    bk: child_bk,
+                    origin: .Some(dirname(resolved)),
+                    lib_idx: entry_idx,
+                    nerrors: 0,
+                    force_result: -1,
+                    has_wait: false,
+                    wait_as: "",
+                })
+            }
+        }
+    }
+    if top_result != 0 {
+        return (bj.jq.ir.gen_noop(), top_result)
+    }
+    let libs = bj.jq.ir.gen_noop()
+    let ei: u64 = 0
+    while ei < entries.len() {
+        let def = entries[ei].def
+        if !bj.jq.ir.block_is_const(arena, def) {
+            libs = bj.jq.ir.block_join(mut arena, libs, def)
+        }
+        ei += 1
+    }
+    let joined = bj.jq.ir.block_join(mut arena, libs, top_bk)
+    (bj.jq.bind.block_drop_unreferenced(mut arena, joined), 0)
+}
