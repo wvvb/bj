@@ -1,13 +1,21 @@
 /// jq 1.8.2 backtracking bytecode VM (`execute.c` / `exec_stack.h`).
 ///
 /// Public API (namespace `bj.jq.vm`):
-/// * `Vm.new(program)`: owns the compiled program (and its constant heap).
-/// * `Vm.start(input)`: resets execution state and begins a document with
-///   `input` (a value from the caller's document heap). Clears the lazy
-///   per-document constant materialization cache unless constants were pinned
-///   with `Vm.pin_constants`; call after `Heap.reset`/`Heap.reset_to` when
-///   switching documents. Starts the recognized FastPlan when enabled and
-///   tracing is off, otherwise (or after a safe fallback) the canonical VM.
+/// * `CompiledProgram`: immutable compiled jq program (bytecode + flattened
+///   dispatch cache + FastPlan). Built once via `CompiledProgram.new(program)`;
+///   structural `Portable + Shareable`, so worker callers wrap it in
+///   `std.sync.Shared<CompiledProgram>` and borrow it through
+///   `Shared.with(sh) { cp => ... }` without copying per worker.
+/// * `VmState`: per-execution mutable state (stacks/frames/forks/path vars,
+///   error/halt/exit, labels, const cache, regex cache, FastState, side effects,
+///   optional sequential input cursor). `VmState.new()` / `new_for_worker()`,
+///   `VmState.start(compiled, input)`, `VmState.pin_constants(compiled, heap)`,
+///   `VmState.clear_regex_cache()`, `VmState.set_fast_plan_enabled(compiled,
+///   enabled)`, `VmState.set_debug_trace(compiled, enabled)`, plus getters
+///   `is_halted`, `exit_code`, `error_message`, `fast_plan_active`,
+///   `take_side_effect`, `take_trace`. States are never shared across workers.
+/// * `exec_next(compiled, mut st, mut heap, mut io) -> Next`: worker-safe
+///   execution step needing only `{DecNumber, Onig, Time}` (all shareable); no
 /// * `Vm.next(mut vm, mut heap, mut io) -> Next`: runs until the next output
 ///   value (`Value`), exhaustion (`Done`), error (`Error(VmError{payload,
 ///   wrap})`), or halt (`Halted`).
