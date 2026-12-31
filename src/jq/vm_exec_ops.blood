@@ -1,0 +1,372 @@
+/// jq VM stack, value and index opcode handlers (namespace `bj.jq.vm`).
+namespace bj.jq.vm
+
+@inline(always)
+@overflow(wrap)
+priv fn op_errork(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow {
+    let imm = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+    cur.pc += 1
+    let v = materialize(cp, mut st, mut heap, cur.op_func, imm) ?? bj.value.Val.Null
+    set_error(mut st, v)
+    Flow.Backtrack
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_loadk(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow {
+    let imm = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+    cur.pc += 1
+    let v = materialize(cp, mut st, mut heap, cur.op_func, imm) ?? bj.value.Val.Null
+    if stack_top_physical(st) {
+        let li = st.data_stack.len() - 1
+        st.data_stack[li].val = v
+    } else {
+        let _ = stack_pop(mut st)
+        stack_push(mut st, v)
+    }
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_genlabel(
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow {
+    let old_label = st.next_label
+    if st.next_label < 0xFFFFFFFFFFFFFFFF {
+        st.next_label += 1
+    }
+    let ob = bj.value.ObjectBuilder.new()
+    let key = bj.value.string_from_str(mut heap, "__jq")
+    let lv = bj.value.Val.Num(old_label.to_f64())
+    match (try bj.value.object_builder_set(mut ob, heap, key, lv)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let obj = bj.value.object_finish(mut heap, ob)
+    stack_push(mut st, obj)
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_dup(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow needs { bj.ffi.decnumber.DecNumber } {
+    let fast: Option<(Flow, u64)> = if !cur.tracing && (cur.raw_t & FAST_TAG_BIT) != 0 {
+        let fi = cp.cache.fast_code[cur.base + cur.op_index]
+        fast_dup_insn(cp, mut st, mut heap, cur.base, cur.flen, cur.op_index, fi)
+    } else {
+        Option.None
+    }
+    match fast {
+        .Some((fflow, fpc)) => {
+            cur.pc = fpc
+            fflow
+        }
+        .None => {
+            if stack_top_physical(st) {
+                let v = st.data_stack[st.data_stack.len() - 1].val
+                stack_push(mut st, v)
+            } else {
+                let v = stack_pop(mut st)
+                stack_push(mut st, v)
+                stack_push(mut st, v)
+            }
+            Flow.Continue
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_dupn(
+    mut st: VmState,
+) -> Flow {
+    let v = stack_popn(mut st)
+    stack_push(mut st, v)
+    stack_push(mut st, v)
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_dup2(
+    mut st: VmState,
+) -> Flow {
+    if stack_top2_physical(st) {
+        let v = st.data_stack[st.data_stack.len() - 2].val
+        stack_push(mut st, v)
+    } else {
+        let keep = stack_pop(mut st)
+        let v = stack_pop(mut st)
+        stack_push(mut st, v)
+        stack_push(mut st, keep)
+        stack_push(mut st, v)
+    }
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_subexp_begin(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow needs { bj.ffi.decnumber.DecNumber } {
+    let fast: Option<(Flow, u64)> = if !cur.tracing && (cur.raw_t & FAST_TAG_BIT) != 0 {
+        let fi = cp.cache.fast_code[cur.base + cur.op_index]
+        if fi.tag == FOP_SUBEXP_LOADV_UNDER {
+            if stack_peek(st) is .None {
+                Option.None
+            } else {
+                let v = get_local(
+                    st,
+                    code_at(cp.cache, cur.base, cur.flen, cur.op_index + 2).to_u32(),
+                    code_at(cp.cache, cur.base, cur.flen, cur.op_index + 3).to_u32(),
+                )
+                stack_push_under(mut st, v)
+                Option.Some((Flow.Continue, cur.op_index + fi.len.to_u64()))
+            }
+        } else {
+            fast_subexp_insn(cp, mut st, mut heap, cur.base, cur.flen, cur.op_index, fi)
+        }
+    } else {
+        Option.None
+    }
+    match fast {
+        .Some((fflow, fpc)) => {
+            cur.pc = fpc
+            fflow
+        }
+        .None => {
+            if stack_top_physical(st) {
+                let v = st.data_stack[st.data_stack.len() - 1].val
+                stack_push(mut st, v)
+            } else {
+                let v = stack_pop(mut st)
+                stack_push(mut st, v)
+                stack_push(mut st, v)
+            }
+            if st.subexp_nest < 0xFFFFFFFF {
+                st.subexp_nest += 1
+            }
+            Flow.Continue
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_subexp_end(
+    mut st: VmState,
+) -> Flow {
+    if st.subexp_nest > 0 {
+        st.subexp_nest -= 1
+    }
+    if stack_top2_physical(st) {
+        let li = st.data_stack.len() - 1
+        let a = st.data_stack[li].val
+        let b = st.data_stack[li - 1].val
+        st.data_stack[li].val = b
+        st.data_stack[li - 1].val = a
+    } else {
+        let a = stack_pop(mut st)
+        let b = stack_pop(mut st)
+        stack_push(mut st, a)
+        stack_push(mut st, b)
+    }
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_pushk_under(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow needs { bj.ffi.decnumber.DecNumber } {
+    let fast: Option<(Flow, u64)> = if !cur.tracing && (cur.raw_t & FAST_TAG_BIT) != 0 {
+        let fi = cp.cache.fast_code[cur.base + cur.op_index]
+        fast_pushk_insn(cp, mut st, mut heap, cur.base, cur.flen, cur.op_index, fi)
+    } else {
+        Option.None
+    }
+    match fast {
+        .Some((fflow, fpc)) => {
+            cur.pc = fpc
+            fflow
+        }
+        .None => {
+            let imm = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+            cur.pc += 1
+            let v = materialize(cp, mut st, mut heap, cur.op_func, imm) ?? bj.value.Val.Null
+            if stack_top_physical(st) {
+                let li = st.data_stack.len() - 1
+                let v2 = st.data_stack[li].val
+                st.data_stack[li].val = v
+                stack_push(mut st, v2)
+            } else {
+                let v2 = stack_pop(mut st)
+                stack_push(mut st, v)
+                stack_push(mut st, v2)
+            }
+            Flow.Continue
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_pop(
+    mut st: VmState,
+) -> Flow {
+    let _ = stack_pop(mut st)
+    Flow.Continue
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_append(
+    cp: CompiledProgram,
+    mut cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow {
+    let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+    let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+    cur.pc += 2
+    let v = stack_pop(mut st)
+    let idx = local_index(st, lraw, vraw)
+    let arr = if idx != NONE && idx < st.frame_vars.len() {
+        st.frame_vars[idx]
+    } else {
+        bj.value.Val.Null
+    }
+    match (try bj.value.array_push(mut heap, arr, v)) {
+        .Ok(na) => {
+            if idx != NONE && idx < st.frame_vars.len() {
+                st.frame_vars[idx] = na
+            }
+            Flow.Continue
+        }
+        .Err(_) => {
+            set_error_msg(mut st, mut heap, "Array index too large")
+            Flow.Backtrack
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_insert(
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow needs { bj.ffi.decnumber.DecNumber } {
+    let stktop = stack_pop(mut st)
+    let v = stack_pop(mut st)
+    let k = stack_pop(mut st)
+    let objv = stack_pop(mut st)
+    if match k {
+        .Str(_) => true,
+        _ => false,
+    } {
+        match (try bj.value.object_set(mut heap, objv, k, v)) {
+            .Ok(no) => {
+                stack_push(mut st, no)
+                stack_push(mut st, stktop)
+                Flow.Continue
+            }
+            .Err(_) => {
+                set_error_msg(mut st, mut heap, "Object too big")
+                Flow.Backtrack
+            }
+        }
+    } else {
+        let kname = bj.value.type_name(k)
+        let kd = bj.jq.ops.dump_trunc(heap, k, 30)
+        set_error_msg(mut st, mut heap, "Cannot use ${kname} (${kd}) as object key")
+        Flow.Backtrack
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_index(
+    cur: OpCursor,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+) -> Flow needs { bj.ffi.decnumber.DecNumber } {
+    let opt = cur.raw == OP_INDEX_OPT
+    let t = stack_pop(mut st)
+    let k = stack_pop(mut st)
+    if !path_intact(st, heap, t) {
+        let kd = bj.jq.ops.dump_trunc(heap, k, 30)
+        let td = bj.jq.ops.dump_trunc(heap, t, 30)
+        set_error_msg(
+            mut st,
+            mut heap,
+            "Invalid path expression near attempt to access element ${kd} of ${td}",
+        )
+        Flow.Backtrack
+    } else {
+        let fast_opt: Option<bj.value.Val> = match t {
+            .Obj(_) => match k {
+                .Str(_) => match bj.value.object_get(heap, t, k) {
+                    .Some(v) => Option.Some(v),
+                    .None => Option.Some(bj.value.Val.Null),
+                },
+                _ => Option.None,
+            },
+            .Null => match k {
+                .Str(_) | .Num(_) | .Dec(_) | .Obj(_) => Option.Some(bj.value.Val.Null),
+                _ => Option.None,
+            },
+            .Arr(_) => match k {
+                .Num(x) => fast_array_index_get(heap, t, x),
+                _ => Option.None,
+            },
+            _ => Option.None,
+        }
+        match fast_opt {
+            .Some(v) => {
+                path_append(mut st, k, v)
+                stack_push(mut st, v)
+                Flow.Continue
+            }
+            .None => match bj.jq.vops.jv_get(mut heap, t, k) {
+                .Ok(v) => {
+                    path_append(mut st, k, v)
+                    stack_push(mut st, v)
+                    Flow.Continue
+                }
+                .Err(e) => {
+                    if opt {
+                        Flow.Backtrack
+                    } else {
+                        let ev = bj.value.string_from_str(mut heap, e)
+                        set_error(mut st, ev)
+                        Flow.Backtrack
+                    }
+                }
+            }
+        }
+    }
+}
+

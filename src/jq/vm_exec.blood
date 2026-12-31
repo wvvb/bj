@@ -1,0 +1,725 @@
+/// jq VM execution engine loop and opcode cursor (namespace `bj.jq.vm`).
+namespace bj.jq.vm
+
+/// Mutable per-instruction forward-execution cursor threaded through opcode
+/// handlers: current PC/opcode, cached function window and GC tick state.
+priv struct OpCursor {
+    pc: u64,
+    op_index: u64,
+    raw: u16,
+    raw_t: u16,
+    op_func: u64,
+    base: u64,
+    flen: u64,
+    tracing: bool,
+    gc_on: bool,
+    gc_ticks: u32,
+}
+
+/// Shared execution loop for sequential Vm.next and worker exec_next.
+/// `dispatch` performs the full native builtin call (host IO policy); the
+/// engine itself needs only decNumber and Oniguruma.
+@overflow(wrap)
+priv fn next_engine(
+    cp: CompiledProgram,
+    mut st: VmState,
+    mut heap: bj.value.Heap,
+    mut io: bj.jq.native.IoState,
+    dispatch: (
+        mut VmState,
+        mut bj.value.Heap,
+        bj.jq.builtins.NativeBuiltin,
+        bj.value.Val,
+        [bj.value.Val],
+        bj.jq.native.NativeCtx,
+        mut bj.jq.native.IoState,
+    ) -> bj.jq.native.NativeOutcome from {},
+) -> Next needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let first_pc = stack_restore(mut st)
+    if first_pc == NONE {
+        if st.has_error {
+            let e = VmError { payload: st.err_value, wrap: st.err_wrap }
+            clear_error(mut st)
+            return .Error(e)
+        }
+        if st.halted {
+            return .Halted
+        }
+        return .Done
+    }
+    let backtracking = !st.initial_execution
+    st.initial_execution = false
+    if st.halted {
+        if st.debug_trace {
+            st.trace_buf.push_str("\t<halted>\n")
+        }
+        return .Halted
+    }
+    let cur = OpCursor {
+        pc: first_pc,
+        op_index: 0,
+        raw: 0,
+        raw_t: 0,
+        op_func: 0,
+        base: 0,
+        flen: 0,
+        tracing: false,
+        gc_on: st.gc_enabled,
+        gc_ticks: st.gc_check_ticks,
+    }
+    if backtracking && cur.gc_on {
+        cur.gc_ticks = gc_safepoint_boundary(mut st, mut heap, cur.gc_ticks)
+    }
+    cur.tracing = st.debug_trace
+    cur.op_func = current_func(st)
+    cur.base = if cur.op_func < cp.cache.func_base.len() {
+        cp.cache.func_base[cur.op_func]
+    } else {
+        0
+    }
+    cur.flen = if cur.op_func < cp.cache.func_len.len() {
+        cp.cache.func_len[cur.op_func].to_u64()
+    } else {
+        0
+    }
+
+    loop {
+        let flow = if st.phys_count >= MAX_STACK_SLOTS_U32 {
+            set_error_msg(mut st, mut heap, "Stack overflow")
+            Flow.Backtrack
+        } else {
+            cur.op_index = cur.pc
+            cur.raw_t = code_at(cp.cache, cur.base, cur.flen, cur.op_index)
+            cur.raw = cur.raw_t & FAST_OP_MASK
+            let is_bt = backtracking
+            if is_bt {
+                backtracking = false
+            }
+            if cur.tracing {
+                let line = trace_line(cp, st, heap, cur.op_func, cur.op_index, is_bt)
+                st.trace_buf.push_str(line)
+            }
+            cur.pc = cur.op_index + 1
+            if is_bt {
+                let raising = st.has_error
+                match cur.raw {
+                    OP_STOREVN => {
+                        let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+                        let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+                        cur.pc += 2
+                        set_local(mut st, lraw, vraw, bj.value.Val.Null)
+                        Flow.Backtrack
+                    }
+                    OP_EACH | OP_EACH_OPT => {
+                        let opt = cur.raw == OP_EACH_OPT
+                        let idx_v = stack_pop(mut st)
+                        let container = stack_pop(mut st)
+                        let idx_f = num_to_f64(heap, idx_v)
+                        let prev_idx: i64 = if idx_f < -2147483648.0 {
+                            -2147483648
+                        } else if idx_f > 2147483647.0 {
+                            2147483647
+                        } else {
+                            idx_f.to_i64()
+                        }
+                        each_step(mut st, mut heap, container, prev_idx, false, opt, raising, cur.op_index)
+                    }
+                    OP_FORK => {
+                        if raising {
+                            Flow.Backtrack
+                        } else {
+                            let off = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+                            cur.pc += 1 + off
+                            Flow.Continue
+                        }
+                    }
+                    OP_DESTRUCTURE_ALT => {
+                        if !st.has_error {
+                            let _ = stack_pop(mut st)
+                            Flow.Backtrack
+                        } else {
+                            let off = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+                            cur.pc += 1 + off
+                            clear_error(mut st)
+                            Flow.Continue
+                        }
+                    }
+                    OP_TRY_BEGIN => {
+                        if !raising {
+                            let _ = stack_pop(mut st)
+                            Flow.Backtrack
+                        } else if st.has_error && st.err_wrap >= 2 {
+                            st.err_wrap -= 1
+                            Flow.Backtrack
+                        } else {
+                            let off = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+                            cur.pc += 1 + off
+                            let payload = st.err_value
+                            let _ = stack_pop(mut st)
+                            stack_push(mut st, payload)
+                            clear_error(mut st)
+                            Flow.Continue
+                        }
+                    }
+                    OP_TRY_END => {
+                        if raising && st.has_error {
+                            if st.err_wrap < 0xFFFFFFFF {
+                                st.err_wrap += 1
+                            }
+                        }
+                        Flow.Backtrack
+                    }
+                    OP_RANGE => {
+                        let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+                        let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+                        cur.pc += 2
+                        let var_v = get_local(st, lraw, vraw)
+                        let max_v = stack_pop(mut st)
+                        if raising {
+                            Flow.Backtrack
+                        } else if !is_number_val(var_v) || !is_number_val(max_v) {
+                            set_error_msg(mut st, mut heap, "Range bounds must be numeric")
+                            Flow.Backtrack
+                        } else {
+                            let vf = num_to_f64(heap, var_v)
+                            let mf = num_to_f64(heap, max_v)
+                            if vf >= mf {
+                                Flow.Backtrack
+                            } else {
+                                set_local(mut st, lraw, vraw, bj.value.Val.Num(vf + 1.0))
+                                let sp_data = st.data_top
+                                let sp_frame = st.curr_frame
+                                stack_push(mut st, bj.value.Val.Num(mf))
+                                stack_save(mut st, cur.op_index, sp_data, sp_frame)
+                                stack_push(mut st, var_v)
+                                Flow.Continue
+                            }
+                        }
+                    }
+                    OP_PATH_BEGIN | OP_PATH_END => {
+                        let old_path = stack_pop(mut st)
+                        restore_path(mut st, heap, old_path)
+                        Flow.Backtrack
+                    }
+                    OP_RET => Flow.Backtrack,
+                    _ => Flow.Backtrack,
+                }
+            } else {
+                match cur.raw {
+                    OP_TOP => Flow.Continue,
+                    OP_ERRORK => op_errork(cp, mut cur, mut st, mut heap),
+                    OP_LOADK => op_loadk(cp, mut cur, mut st, mut heap),
+                    OP_GENLABEL => op_genlabel(mut st, mut heap),
+                    OP_DUP => op_dup(cp, mut cur, mut st, mut heap),
+                    OP_DUPN => op_dupn(mut st),
+                    OP_DUP2 => op_dup2(mut st),
+                    OP_SUBEXP_BEGIN => op_subexp_begin(cp, mut cur, mut st, mut heap),
+                    OP_SUBEXP_END => op_subexp_end(mut st),
+                    OP_PUSHK_UNDER => op_pushk_under(cp, mut cur, mut st, mut heap),
+                    OP_POP => op_pop(mut st),
+                    OP_APPEND => op_append(cp, mut cur, mut st, mut heap),
+                    OP_INSERT => op_insert(mut st, mut heap),
+                    OP_INDEX | OP_INDEX_OPT => op_index(cur, mut st, mut heap),
+                    OP_JUMP => {
+                        let off = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+                        cur.pc += 1 + off
+                        Flow.Continue
+                    }
+                    OP_JUMP_F => {
+                        if !cur.tracing && (cur.raw_t & FAST_TAG_BIT) != 0 {
+                            let fi = cp.cache.fast_code[cur.base + cur.op_index]
+                            if fi.tag == FOP_JUMPF_POP {
+                                let t = stack_pop(mut st)
+                                if !is_truthy_val(t) {
+                                    cur.pc = fi.ext.to_u64()
+                                } else {
+                                    cur.pc = cur.op_index + fi.len.to_u64()
+                                }
+                                Flow.Continue
+                            } else {
+                                let off = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+                                cur.pc += 1
+                                if stack_top_physical(st) {
+                                    let t = st.data_stack[st.data_stack.len() - 1].val
+                                    if !is_truthy_val(t) {
+                                        cur.pc += off
+                                    }
+                                } else {
+                                    let t = stack_pop(mut st)
+                                    if !is_truthy_val(t) {
+                                        cur.pc += off
+                                    }
+                                    stack_push(mut st, t)
+                                }
+                                Flow.Continue
+                            }
+                        } else {
+                            let off = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+                            cur.pc += 1
+                            if stack_top_physical(st) {
+                                let t = st.data_stack[st.data_stack.len() - 1].val
+                                if !is_truthy_val(t) {
+                                    cur.pc += off
+                                }
+                            } else {
+                                let t = stack_pop(mut st)
+                                if !is_truthy_val(t) {
+                                    cur.pc += off
+                                }
+                                stack_push(mut st, t)
+                            }
+                            Flow.Continue
+                        }
+                    }
+                    OP_EACH | OP_EACH_OPT => {
+                        let opt = cur.raw == OP_EACH_OPT
+                        let container = stack_pop(mut st)
+                        if !path_intact(st, heap, container) {
+                            let d = bj.jq.ops.dump_trunc(heap, container, 30)
+                            set_error_msg(
+                                mut st,
+                                mut heap,
+                                "Invalid path expression near attempt to iterate through ${d}",
+                            )
+                            Flow.Backtrack
+                        } else {
+                            each_step(mut st, mut heap, container, -1, true, opt, false, cur.op_index)
+                        }
+                    }
+                    OP_RANGE => {
+                        let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+                        let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+                        cur.pc += 2
+                        let var_v = get_local(st, lraw, vraw)
+                        let max_v = stack_pop(mut st)
+                        if !is_number_val(var_v) || !is_number_val(max_v) {
+                            set_error_msg(mut st, mut heap, "Range bounds must be numeric")
+                            Flow.Backtrack
+                        } else {
+                            let vf = num_to_f64(heap, var_v)
+                            let mf = num_to_f64(heap, max_v)
+                            if vf >= mf {
+                                Flow.Backtrack
+                            } else {
+                                set_local(mut st, lraw, vraw, bj.value.Val.Num(vf + 1.0))
+                                let sp_data = st.data_top
+                                let sp_frame = st.curr_frame
+                                stack_push(mut st, bj.value.Val.Num(mf))
+                                stack_save(mut st, cur.op_index, sp_data, sp_frame)
+                                stack_push(mut st, var_v)
+                                Flow.Continue
+                            }
+                        }
+                    }
+                    OP_LOADV => {
+                        let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+                        let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+                        cur.pc += 2
+                        let val = get_local(st, lraw, vraw)
+                        if stack_top_physical(st) {
+                            let li = st.data_stack.len() - 1
+                            st.data_stack[li].val = val
+                        } else {
+                            let _ = stack_pop(mut st)
+                            stack_push(mut st, val)
+                        }
+                        Flow.Continue
+                    }
+                    OP_LOADVN => {
+                        let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+                        let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+                        cur.pc += 2
+                        let _ = stack_popn(mut st)
+                        let val = get_local(st, lraw, vraw)
+                        stack_push(mut st, val)
+                        set_local(mut st, lraw, vraw, bj.value.Val.Null)
+                        Flow.Continue
+                    }
+                    OP_STOREV => {
+                        let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+                        let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+                        cur.pc += 2
+                        let val = stack_pop(mut st)
+                        set_local(mut st, lraw, vraw, val)
+                        Flow.Continue
+                    }
+                    OP_STOREVN => {
+                        let sp_data = st.data_top
+                        let sp_frame = st.curr_frame
+                        stack_save(mut st, cur.op_index, sp_data, sp_frame)
+                        let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+                        let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+                        cur.pc += 2
+                        let val = stack_pop(mut st)
+                        set_local(mut st, lraw, vraw, val)
+                        Flow.Continue
+                    }
+                    OP_STORE_GLOBAL => {
+                        let imm = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+                        let lraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+                        let vraw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 2).to_u32()
+                        cur.pc += 3
+                        let val = materialize(cp, mut st, mut heap, cur.op_func, imm) ?? bj.value.Val.Null
+                        set_local(mut st, lraw, vraw, val)
+                        Flow.Continue
+                    }
+                    OP_PATH_BEGIN => {
+                        let v = stack_pop(mut st)
+                        let old_path = path_as_val(mut heap, st)
+                        stack_push(mut st, old_path)
+                        let sp_data = st.data_top
+                        let sp_frame = st.curr_frame
+                        stack_save(mut st, cur.op_index, sp_data, sp_frame)
+                        let nest_v = bj.value.Val.Num(st.subexp_nest.to_f64())
+                        let old_value_at_path = st.value_at_path
+                        stack_push(mut st, nest_v)
+                        stack_push(mut st, old_value_at_path)
+                        stack_push(mut st, v)
+                        st.path_is_array = true
+                        st.path.clear()
+                        st.value_at_path = v
+                        st.subexp_nest = 0
+                        Flow.Continue
+                    }
+                    OP_PATH_END => {
+                        let v = stack_pop(mut st)
+                        if !path_intact(st, heap, v) {
+                            let d = bj.jq.ops.dump_trunc(heap, v, 30)
+                            set_error_msg(mut st, mut heap, "Invalid path expression with result ${d}")
+                            Flow.Backtrack
+                        } else {
+                            let old_value = stack_pop(mut st)
+                            let old_nest_v = stack_pop(mut st)
+                            let old_nest_f = num_to_f64(heap, old_nest_v)
+                            let old_nest: u32 = if old_nest_f < 0.0 {
+                                0
+                            } else if old_nest_f > 4294967295.0 {
+                                4294967295
+                            } else {
+                                old_nest_f.to_u32()
+                            }
+                            let path_val = path_as_val(mut heap, st)
+                            let old_path = stack_pop(mut st)
+                            restore_path(mut st, heap, old_path)
+                            let sp_data = st.data_top
+                            let sp_frame = st.curr_frame
+                            stack_push(mut st, path_val)
+                            stack_save(mut st, cur.op_index, sp_data, sp_frame)
+                            stack_push(mut st, path_val)
+                            st.subexp_nest = old_nest
+                            st.value_at_path = old_value
+                            Flow.Continue
+                        }
+                    }
+                    OP_TRY_BEGIN => {
+                        let sp_data = st.data_top
+                        let sp_frame = st.curr_frame
+                        stack_save(mut st, cur.op_index, sp_data, sp_frame)
+                        cur.pc += 1
+                        Flow.Continue
+                    }
+                    OP_TRY_END => {
+                        let sp_data = st.data_top
+                        let sp_frame = st.curr_frame
+                        stack_save(mut st, cur.op_index, sp_data, sp_frame)
+                        Flow.Continue
+                    }
+                    OP_FORK | OP_DESTRUCTURE_ALT => {
+                        let sp_data = st.data_top
+                        let sp_frame = st.curr_frame
+                        stack_save(mut st, cur.op_index, sp_data, sp_frame)
+                        cur.pc += 1
+                        Flow.Continue
+                    }
+                    OP_BACKTRACK => Flow.Backtrack,
+                    OP_CALL_BUILTIN => {
+                        let nargs_u = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+                        let cidx = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u64()
+                        cur.pc += 2
+                        let nargs = nargs_u.to_u64()
+                        if nargs < 1 || nargs > 4 {
+                            set_error_msg(mut st, mut heap, "Invalid call arity")
+                            Flow.Backtrack
+                        } else {
+                            let n = nargs
+                            let dlen = st.data_stack.len()
+                            let done = false
+                            if dlen >= n &&
+                                st.data_top != NONE32 &&
+                                st.data_top.to_u64() + 1 == dlen &&
+                                st.data_stack[dlen - 1].seq + 1 == st.phys_count &&
+                                st.data_stack[dlen - n].seq.to_u64() + n == st.phys_count.to_u64() {
+                                match cache_cfunc_native(cp.cache, cidx) {
+                                    .Some(id) => {
+                                        let iv0 = st.data_stack[dlen - 1].val
+                                        let iv1 = if n >= 2 { st.data_stack[dlen - 2].val } else { bj.value.Val.Null }
+                                        let iv2 = if n >= 3 { st.data_stack[dlen - 3].val } else { bj.value.Val.Null }
+                                        let fres: Option<bj.value.Val> = if nargs == 2 && id == .Getpath {
+                                            match bj.jq.vops.jv_getpath(mut heap, iv0, iv1) {
+                                                .Ok(v) => {
+                                                    if st.subexp_nest == 0 && st.path_is_array
+                                                        && bj.value.identical(heap, iv0, st.value_at_path) {
+                                                        path_extend(mut st, heap, iv1, v)
+                                                    }
+                                                    Option.Some(v)
+                                                }
+                                                .Err(_) => Option.None,
+                                            }
+                                        } else if nargs == 3 {
+                                            match fast_binop3_inline(heap, id, iv1, iv2) {
+                                                .Some(v) => Option.Some(v),
+                                                .None => fast_builtin_result(mut heap, id, nargs, iv0, iv1, iv2),
+                                            }
+                                        } else {
+                                            fast_builtin_result(mut heap, id, nargs, iv0, iv1, iv2)
+                                        }
+                                        match fres {
+                                            .Some(res) => {
+                                                let base_i = dlen - n
+                                                st.data_stack[base_i].val = res
+                                                if n > 1 {
+                                                    st.data_stack.truncate(base_i + 1)
+                                                    st.phys_count -= (n - 1).to_u32()
+                                                    st.data_top = base_i.to_u32()
+                                                }
+                                                done = true
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            if done {
+                                Flow.Continue
+                            } else {
+                            if cur.gc_on {
+                                cur.gc_ticks = gc_safepoint_boundary(mut st, mut heap, cur.gc_ticks)
+                            }
+                            let v0 = stack_pop(mut st)
+                            let v1 = if nargs >= 2 { stack_pop(mut st) } else { bj.value.Val.Null }
+                            let v2 = if nargs >= 3 { stack_pop(mut st) } else { bj.value.Val.Null }
+                            let v3 = if nargs >= 4 { stack_pop(mut st) } else { bj.value.Val.Null }
+                            match cache_cfunc_native(cp.cache, cidx) {
+                                .None => {
+                                    set_error_msg(mut st, mut heap, "Invalid builtin")
+                                    Flow.Backtrack
+                                }
+                                .Some(id) => {
+                                    if id == .MatchImpl {
+                                        match bj.jq.regex.match_impl_cached(mut heap, mut st.regex_cache, v0, v1, v2, v3) {
+                                            .Ok(v) => {
+                                                stack_push(mut st, v)
+                                                Flow.Continue
+                                            }
+                                            .Err(e) => {
+                                                let ev = bj.value.string_from_str(mut heap, e)
+                                                set_error(mut st, ev)
+                                                Flow.Backtrack
+                                            }
+                                        }
+                                    } else {
+                                    match try_fast_builtin(mut st, mut heap, id, nargs, v0, v1, v2) {
+                                        .Some(f) => f,
+                                        .None => {
+                                            let buf: [bj.value.Val; 3] = [v1, v2, v3]
+                                            let argc = nargs - 1
+                                            let ctx = bj.jq.native.NativeCtx {
+                                                path_active: st.subexp_nest == 0 && st.path_is_array,
+                                                value_at_path: st.value_at_path,
+                                                input_available: io.has_input && input_active(st),
+                                            }
+                                            let out = dispatch(
+                                                mut st,
+                                                mut heap,
+                                                id,
+                                                v0,
+                                                buf[0..argc],
+                                                ctx,
+                                                mut io,
+                                            )
+                                            match out.result {
+                                                .Value(v) => {
+                                                    match out.path_update {
+                                                        .None => {}
+                                                        .Extend { path: p, value: pv } => {
+                                                            path_extend(mut st, heap, p, pv)
+                                                        }
+                                                    }
+                                                    stack_push(mut st, v)
+                                                    Flow.Continue
+                                                }
+                                                .Empty => Flow.Backtrack,
+                                                .Error(payload) => {
+                                                    set_error(mut st, payload)
+                                                    Flow.Backtrack
+                                                }
+                                                .Halt { code: hc, has_code, msg: hm, has_msg } => {
+                                                    st.halted = true
+                                                    st.has_exit_code = has_code
+                                                    st.exit_code = hc
+                                                    st.has_error_message = has_msg
+                                                    st.error_message = hm
+                                                    stack_push(mut st, bj.value.Val.True)
+                                                    Flow.Halted
+                                                }
+                                            }
+                                        }
+                                    }
+                                    }
+                                }
+                            }
+                            }
+                        }
+                    }
+                    OP_CALL_JQ | OP_TAIL_CALL_JQ => {
+                        let is_tail = cur.raw == OP_TAIL_CALL_JQ
+                        let input = stack_pop(mut st)
+                        let nclosures = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u64()
+                        cur.pc += 1
+                        let retaddr_calc = cur.pc + 2 + nclosures * 2
+                        let sp_retdata = st.data_top
+                        let callee_level = code_at(cp.cache, cur.base, cur.flen, cur.pc).to_u32()
+                        let callee_raw = code_at(cp.cache, cur.base, cur.flen, cur.pc + 1).to_u32()
+                        let callee = make_closure(cp, mut st, callee_level, callee_raw)
+                        let arg_pc = cur.pc + 2
+                        let new_retaddr = retaddr_calc
+                        let new_retdata: u64 = sp_retdata.to_u64()
+                        if is_tail {
+                            let cf = st.curr_frame
+                            if cf != NONE32 && cf.to_u64() < st.frames.len() {
+                                let cf_slot = st.frames[cf.to_u64()]
+                                if cf_slot.func != NONE32 {
+                                    new_retaddr = cf_slot.retaddr.to_u64()
+                                    new_retdata = cf_slot.retdata.to_u64()
+                                }
+                            }
+                            frame_pop(mut st)
+                        }
+                        let pushed = frame_push(cp, mut st, callee, cur.base, cur.flen, arg_pc, nclosures, new_retdata, new_retaddr)
+                        if !pushed {
+                            set_error_msg(mut st, mut heap, "Stack overflow")
+                            Flow.Backtrack
+                        } else {
+                            cur.pc = 0
+                            stack_push(mut st, input)
+                            cur.op_func = callee.func.to_u64()
+                            cur.base = if cur.op_func < cp.cache.func_base.len() {
+                                cp.cache.func_base[cur.op_func]
+                            } else {
+                                0
+                            }
+                            cur.flen = if cur.op_func < cp.cache.func_len.len() {
+                                cp.cache.func_len[cur.op_func].to_u64()
+                            } else {
+                                0
+                            }
+                            if cur.gc_on {
+                                cur.gc_ticks = gc_safepoint_boundary(mut st, mut heap, cur.gc_ticks)
+                            }
+                            Flow.Continue
+                        }
+                    }
+                    OP_RET => {
+                        let value = stack_pop(mut st)
+                        let cf = st.curr_frame
+                        let has_frame = cf != NONE32 && cf.to_u64() < st.frames.len()
+                        let retaddr: u32 = if has_frame { st.frames[cf.to_u64()].retaddr } else { NONE32 }
+                        let has_func = has_frame && st.frames[cf.to_u64()].func != NONE32
+                        if has_func {
+                            if retaddr != NONE32 {
+                                cur.pc = retaddr.to_u64()
+                                frame_pop(mut st)
+                                stack_push(mut st, value)
+                                cur.op_func = current_func(st)
+                                cur.base = if cur.op_func < cp.cache.func_base.len() {
+                                    cp.cache.func_base[cur.op_func]
+                                } else {
+                                    0
+                                }
+                                cur.flen = if cur.op_func < cp.cache.func_len.len() {
+                                    cp.cache.func_len[cur.op_func].to_u64()
+                                } else {
+                                    0
+                                }
+                                    Flow.Continue
+                            } else {
+                                let sp_data = st.data_top
+                                let sp_frame = st.curr_frame
+                                stack_push(mut st, bj.value.Val.Null)
+                                stack_save(mut st, cur.op_index, sp_data, sp_frame)
+                                Flow.Yield(value)
+                            }
+                        } else {
+                            Flow.Yield(value)
+                        }
+                    }
+                    OP_DEPS | OP_MODULEMETA => {
+                        set_error_msg(mut st, mut heap, "Module instructions not supported")
+                        Flow.Backtrack
+                    }
+                    OP_CLOSURE_PARAM | OP_CLOSURE_REF | OP_CLOSURE_CREATE
+                    | OP_CLOSURE_CREATE_C | OP_CLOSURE_PARAM_REGULAR => {
+                        set_error_msg(mut st, mut heap, "Invalid bytecode instruction")
+                        Flow.Backtrack
+                    }
+                    _ => Flow.Backtrack,
+                }
+            }
+        };
+        match flow {
+            .Continue => {}
+            .Yield(v) => {
+                if cur.gc_on {
+                    st.gc_check_ticks = cur.gc_ticks
+                }
+                return .Value(v)
+            }
+            .Halted => {
+                if cur.gc_on {
+                    st.gc_check_ticks = cur.gc_ticks
+                }
+                if st.debug_trace {
+                    st.trace_buf.push_str("\t<halted>\n")
+                }
+                return .Halted
+            }
+            .Backtrack => {
+                let np = fast_restore_fork(mut st)
+                if np != NONE {
+                    cur.pc = np
+                    backtracking = true
+                    cur.op_func = current_func(st)
+                    cur.base = if cur.op_func < cp.cache.func_base.len() {
+                        cp.cache.func_base[cur.op_func]
+                    } else {
+                        0
+                    }
+                    cur.flen = if cur.op_func < cp.cache.func_len.len() {
+                        cp.cache.func_len[cur.op_func].to_u64()
+                    } else {
+                        0
+                    }
+                    if cur.gc_on {
+                        cur.gc_ticks = gc_safepoint_boundary(mut st, mut heap, cur.gc_ticks)
+                    }
+                } else {
+                    if cur.gc_on {
+                        st.gc_check_ticks = cur.gc_ticks
+                    }
+                    if st.has_error {
+                        let e = VmError { payload: st.err_value, wrap: st.err_wrap }
+                        clear_error(mut st)
+                        return .Error(e)
+                    }
+                    if st.halted {
+                        return .Halted
+                    }
+                    return .Done
+                }
+            }
+        }
+    }
+    .Done
+}
+
