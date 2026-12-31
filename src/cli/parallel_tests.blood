@@ -547,3 +547,35 @@ test "parallel fallback modes, stdin, multi-file and disallowed builtins" {
         let rs1 = pt_run(["-c", ".a", "/f1.json"])
         let rp1 = pt_run(["--parallel=1", "-c", ".a", "/f1.json"])
         pt_assert_same(rs1, rp1)
+
+        // Stdin and explicit "-" fall back with exact stream semantics.
+        let inp = "{\"a\":1}\n{\"a\":2}\n"
+        let rseq = pt_run_input(["-c", ".a"], inp)
+        let rpar = pt_run_input(["--parallel=4", "-c", ".a"], inp)
+        pt_assert_same(rseq, rpar)
+        let rdseq = pt_run_input(["-c", ".a", "-"], inp)
+        let rdpar = pt_run_input(["--parallel=4", "-c", ".a", "-"], inp)
+        pt_assert_same(rdseq, rdpar)
+
+        // Disallowed builtins / context-dependent builtins fall back exactly.
+        let progs: [str; 9] = [
+            "env.BJ_TEST",
+            "input",
+            "debug",
+            "stderr",
+            "input_filename",
+            "input_line_number",
+            "get_search_list",
+            "\"x\" | modulemeta",
+            "inputs",
+        ]
+        let pi: u64 = 0
+        while pi < 9 {
+            let args = Vec.with_capacity<str>(4)
+            args.push("-c")
+            args.push(progs[pi].clone())
+            args.push("/f1.json")
+            let r = pt_compare(args.view_of(), 4)
+            let _ = r
+            pi += 1
+        }
