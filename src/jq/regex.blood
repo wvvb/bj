@@ -770,3 +770,22 @@ pub fn literal_replace(
     }
     .Some(bj.value.string_from_valid_utf8(mut h, out.view_of()))
 }
+
+/// General constant-replacement path for jq `sub`/`gsub` backed by the
+/// Oniguruma cache. `flags` uses jq's `g/i/x/m/s/p/l/n` modifier mapping and
+/// `global` is the caller-resolved global flag (gsub always sets it). The jq
+/// `sub` replacement is inserted verbatim: no `$1` or backslash expansion.
+/// `None` means "fall back to the canonical VM" for non-string input, an empty
+/// pattern, invalid flags/pattern, a search error, or any zero-width match
+/// (jq's zero-width advancement is handled canonically).
+pub fn replace_regex(
+    mut h: bj.value.Heap,
+    mut cache: RegexCache,
+    input: bj.value.Val,
+    pattern: [u8],
+    flags: [u8],
+    replacement: [u8],
+    global: bool,
+) -> Option<bj.value.Val> needs { bj.ffi.onig.Onig } {
+    if bj.value.kind(input) != .String || pattern.len() == 0 {
+        return .None
