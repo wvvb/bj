@@ -1000,3 +1000,38 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                     utf8_rem -= 1
                     utf8_lo = 0x80
                     utf8_hi = 0xBF
+                    if in_key {
+                        if cs.keys_buf.len() + 1 > key_limit
+                            || cs.keys_buf.len() + 1 > CANON_TOTAL_KEYS_MAX {
+                            return false
+                        }
+                        cs.keys_buf.push_byte(b)
+                    }
+                    i += 1
+                    continue
+                }
+                let stop = canon_str_stop(data, i, end)
+                if stop > i {
+                    if in_key {
+                        let add = stop - i
+                        if cs.keys_buf.len() + add > key_limit
+                            || cs.keys_buf.len() + add > CANON_TOTAL_KEYS_MAX {
+                            return false
+                        }
+                        cs.keys_buf.push_bytes(data[i..stop])
+                    }
+                    i = stop
+                    if i >= end {
+                        break
+                    }
+                }
+                let b = data[i]
+                if b == '"' {
+                    i += 1
+                    if in_key {
+                        if !canon_key_complete(mut cs, key_start) {
+                            return false
+                        }
+                        in_key = false
+                        state = CS_OBJ_COLON
+                    } else {
