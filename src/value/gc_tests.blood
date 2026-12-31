@@ -1146,3 +1146,42 @@ test "compact_ephemeral repeated grow compact cycles and ephemeral accounting" {
             let before_ep = Heap.ephemeral_bytes(h)
             assert before_ep == before_len - base_len
             assert before_len > base_len
+            let roots = Vec.new<Val>()
+            roots.push(root)
+            let out = Heap.compact_ephemeral(mut h, move roots)
+            root = out[0]
+            let after_len = Heap.byte_len(h)
+            assert after_len < before_len
+            assert after_len == base_len + Heap.ephemeral_bytes(h)
+            assert Heap.byte_cap(h) >= after_len
+            assert Heap.pin_mark(h) == pin
+            assert (array_len(h, root) ?? 0u64) == (cycle + 1u64) * 2u64
+            assert gc_arr_get_num(h, root, cycle * 2u64) == cycle.to_f64()
+            let expected_s = "cycle-"
+            std.text.push_u64(mut expected_s, cycle)
+            assert gc_str(h, array_get(h, root, cycle * 2u64 + 1u64) ?? Val.Null) == expected_s
+            cycle += 1
+        }
+        // Verify all retained live entries across cycles.
+        let k: u64 = 0
+        while k < 12 {
+            assert gc_arr_get_num(h, root, k * 2u64) == k.to_f64()
+            let expected_s = "cycle-"
+            std.text.push_u64(mut expected_s, k)
+            assert gc_str(h, array_get(h, root, k * 2u64 + 1u64) ?? Val.Null) == expected_s
+            k += 1
+        }
+        // Dropping the final root reclaims everything back to pinned.
+        let none = Vec.new<Val>()
+        let dropped = Heap.compact_ephemeral(mut h, move none)
+        assert dropped.len() == 0u64
+        assert Heap.byte_len(h) == base_len
+        assert Heap.ephemeral_bytes(h) == 0u64
+        assert gc_str(h, pstr) == "pinned"
+    }
+}
+
+test "compact_ephemeral randomized values preserve semantics and sharing" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let seed_base: u64 = 0x9E3779B97F4A7C15
+        let round: u64 = 0
