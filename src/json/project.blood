@@ -2221,9 +2221,42 @@ pub fn scan_field_chain(
                 return .Fallback
             }
             let written = out.len() - before
+            let falsy = chain_kind_falsy(kind)
             .Emitted { consumed: next - start, written, falsy }
         }
     }
+}
+
+/// Result of a batched Tier 1A field-chain scan. `.Emitted` reports how many
+/// complete documents were appended (with caller-owned framing when requested),
+/// total bytes consumed from `start`, newlines inside the consumed bytes, the
+/// local index of the last newline (or `u64.MAX` when none), and whether the
+/// last emitted value was falsy.
+@derive(Copy)
+pub enum BatchOutcome {
+    Emitted {
+        count: u64,
+        consumed: u64,
+        newlines: u64,
+        last_nl: u64,
+        last_falsy: bool,
+    },
+    NeedMore,
+    Fallback,
+}
+
+/// Batched Tier 1A scanner: hoists plan/root-key/options resolution once and
+/// scans consecutive top-level documents separated by JSON whitespace. Stops
+/// after `max_docs` documents or once `out.len() >= out_limit` (always emitting
+/// at least one complete document), or before a fallback/partial document.
+/// With `frame == true` appends the bulk caller's line/NUL framing after each
+/// emitted value (`join_output`/`raw_output0` suppress LF; `raw_output0` adds
+/// NUL). `out` is untouched when zero documents are emitted.
+pub fn scan_field_chain_batch(
+    plan: ProjectionPlan,
+    data: [u8],
+    start: u64,
+    mut out: std.bytes.Bytes,
 }
 
 // ---------------------------------------------------------------------------
