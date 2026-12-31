@@ -451,8 +451,69 @@ priv fn read_chunk_for(target: u64) -> u64 {
 
 priv fn payload_cap_limit(target: u64) -> u64 {
     let want = target * 4u64
-        out: std.bytes.Bytes.new(),
-        err: std.bytes.Bytes.new(),
+    let floor = READ_CHUNK_BYTES + 65536u64
+    let x = if want > floor { want } else { floor }
+    if x > MAX_POOL_CAP { MAX_POOL_CAP } else { x }
+}
+
+priv fn out_prealloc(target: u64) -> u64 {
+    if target < 65536u64 {
+        65536u64
+    } else if target > WRITE_BUF_BYTES {
+        WRITE_BUF_BYTES
+    } else {
+        target
+    }
+}
+
+priv fn out_cap_limit(target: u64) -> u64 {
+    let want = target * 4u64
+    let floor = 262144u64
+    let x = if want > floor { want } else { floor }
+    if x > MAX_POOL_CAP { MAX_POOL_CAP } else { x }
+}
+
+priv fn make_token(target: u64) -> BufferToken {
+    BufferToken {
+        payload: std.bytes.Bytes.with_capacity(payload_prealloc(target)),
+        out: std.bytes.Bytes.with_capacity(out_prealloc(target)),
+        err: std.bytes.Bytes.with_capacity(ERR_PREALLOC),
+        segments: Vec.with_capacity<FileSegment>(4),
+    }
+}
+
+/// Clears recycled buffers and drops any buffer that grew past the pool cap
+/// so a huge document cannot pin memory across batches.
+priv fn normalize_token(mut tok: BufferToken, target: u64) {
+    if tok.payload.cap() > payload_cap_limit(target) {
+        tok.payload = std.bytes.Bytes.with_capacity(payload_prealloc(target))
+    } else {
+        tok.payload.clear()
+    }
+    if tok.out.cap() > out_cap_limit(target) {
+        tok.out = std.bytes.Bytes.with_capacity(out_prealloc(target))
+    } else {
+        tok.out.clear()
+    }
+    if tok.err.cap() > ERR_CAP_LIMIT {
+        tok.err = std.bytes.Bytes.with_capacity(ERR_PREALLOC)
+    } else {
+        tok.err.clear()
+    }
+    tok.segments.clear()
+}
+
+/// Clones an immutable `IoState` context template for a worker.
+pub fn clone_io(src: bj.jq.native.IoState) -> bj.jq.native.IoState {
+    let search = Vec.with_capacity<str>(src.search_list.len())
+    let si: u64 = 0
+    while si < src.search_list.len() {
+        search.push(src.search_list.get_cloned(si) ?? "")
+        si += 1
+    }
+    let env = Vec.with_capacity<str>(src.env_entries.len())
+    let ei: u64 = 0
+    while ei < src.env_entries.len() {
     }
 }
 
