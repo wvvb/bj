@@ -1106,3 +1106,43 @@ test "compact_ephemeral keeps pinned chunked prefixes and reset_to semantics" {
         assert gc_str(h, pstr) == "pin"
         assert gc_num(object_get(h, pco, pkeys[0]) ?? Val.Null) == 111.0
         assert gc_arr_get_num(h, pca, 5) == 555.0
+
+        // Ephemeral allocation after reset resumes beyond the pinned prefix.
+        let after = string_from_str(mut h, "after-reset")
+        assert Heap.ephemeral_bytes(h) > 0u64
+        let again = Vec.new<Val>()
+        again.push(after)
+        let out2 = Heap.compact_ephemeral(mut h, move again)
+        assert gc_str(h, out2[0]) == "after-reset"
+        assert Heap.mark(h).str_meta == pin.str_meta + 1u64
+        assert Heap.byte_len(h) == base_len + Heap.ephemeral_bytes(h)
+    }
+}
+
+test "compact_ephemeral repeated grow compact cycles and ephemeral accounting" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let pstr = string_from_str(mut h, "pinned")
+        let pin = Heap.pin(mut h)
+        let base_len = Heap.byte_len(h)
+        assert Heap.ephemeral_bytes(h) == 0u64
+
+        let root = array_new(mut h)
+        let cycle: u64 = 0
+        while cycle < 12 {
+            // Unreachable garbage each cycle.
+            let gi: u64 = 0
+            while gi < 160 {
+                let _gs = string_from_str(mut h, "garbage-garbage-garbage-garbage-garbage-garbage-garbage")
+                let _ga = array_from_slice(mut h, [num(1.0), num(2.0), _gs])
+                gi += 1
+            }
+            let name = "cycle-"
+            std.text.push_u64(mut name, cycle)
+            let live_s = string_from_str(mut h, name)
+            root = array_push(mut h, root, num(cycle.to_f64()))?
+            root = array_push(mut h, root, live_s)?
+            let before_len = Heap.byte_len(h)
+            let before_ep = Heap.ephemeral_bytes(h)
+            assert before_ep == before_len - base_len
+            assert before_len > base_len
