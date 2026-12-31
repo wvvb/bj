@@ -11,3 +11,17 @@
 //!         "[$name, .[] | . * 2]",
 //!         &CompileOptions::default().arg("name", "demo"),
 //!     )?;
+//!     let out = program.eval_str("[1, 2, 3]", &EvalOptions::default().compact())?;
+//!     assert_eq!(out.exit_code, 0);
+//!     print!("{}", out.stdout_lossy());
+//!     Ok(())
+//! }
+//! ```
+//!
+//! The native archive is located via `LIBBJ_LIB_DIR` or
+//! `<repo_root>/target/libbj`; see the crate README for build and linking
+//! details. `cargo check` works before the archive exists.
+
+mod compile;
+mod error;
+mod options;
