@@ -557,3 +557,41 @@ priv fn str_has_nul(s: str) -> bool {
 }
 
 priv fn build_compile_args(
+    mut pool: bj.jq.ops.ConstPool,
+    config_heap: bj.value.Heap,
+    args: [ConfigArg],
+    positional: [bj.value.Val],
+) -> bj.jq.compile.CompileArgs {
+    let user_names = Vec.new<str>()
+    let user_slots = Vec.new<u64>()
+    let ai: u64 = 0
+    while ai < args.len() {
+        let name = args[ai].name.clone()
+        let raw = args[ai].value
+        let v = bj.value.clone_into(config_heap, raw, mut pool.heap)
+        let slot = pool.add(v)
+        user_names.push(name)
+        user_slots.push(slot)
+        ai += 1
+    }
+    let pos_slots = Vec.new<u64>()
+    let pi: u64 = 0
+    while pi < positional.len() {
+        let raw = positional[pi]
+        let v = bj.value.clone_into(config_heap, raw, mut pool.heap)
+        let slot = pool.add(v)
+        pos_slots.push(slot)
+        pi += 1
+    }
+    let pos_slot = match pool.add_array_ids(pos_slots.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => pool.add_null(),
+    }
+    let named_slot = match pool.add_object_ids(user_names.view_of(), user_slots.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => pool.add_null(),
+    }
+    let args_keys = Vec.new<str>()
+    args_keys.push("positional")
+    args_keys.push("named")
+    let args_ids: [u64; 2] = [pos_slot, named_slot]
