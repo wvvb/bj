@@ -17,3 +17,22 @@ fn runtime_error_sets_exit_code_and_continues_ndjson() {
     assert!(single.stderr_lossy().contains("jq: error (at <stdin>:"));
 
     let out = program.eval(b"\"x\"\n1\n\"y\"\n", &compact()).unwrap();
+    assert_eq!(out.stdout, b"2\n");
+    assert_eq!(out.exit_code, 5);
+    assert!(out.had_runtime_error);
+    assert!(!out.had_parse_error);
+    assert!(!out.halted);
+    let stderr = out.stderr_lossy();
+    assert_eq!(
+        stderr.matches("jq: error (at <stdin>:").count(),
+        2,
+        "stderr: {stderr:?}"
+    );
+}
+
+#[test]
+fn parse_error_stops_and_sets_exit_code() {
+    let program = Program::compile(".").unwrap();
+    let out = program.eval(b"1\nnot json\n2\n", &compact()).unwrap();
+    assert_eq!(out.stdout, b"1\n");
+    assert_eq!(out.exit_code, 5);
