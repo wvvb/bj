@@ -1011,3 +1011,23 @@ test "parallel multi-file missing/directory fallback and canonical paths" {
         let rc = pt_compare([
             "-c", ".",
             "/c1.json", "/empty.json", "/c2.json", "/empty.json", "/c3.json", "/empty.json",
+        ], 4)
+        assert rc.rc == 0
+        assert std.text.from_utf8_lossy(rc.out.view_of()) ==
+            "{\"a\":1}\n[1,2]\n\"x\"\n3\n"
+
+        // Non-final missing newline or spliced tokens reject the canonical
+        // fast path and are parsed by the general multi-file stream path.
+        pt_write("/n1.json", "1")?
+        pt_write("/n2.json", "\n2\n")?
+        let rn = pt_compare(["-c", ".", "/n1.json", "/n2.json"], 4)
+        assert rn.rc == 0
+        assert std.text.from_utf8_lossy(rn.out.view_of()) == "1\n2\n"
+        pt_write("/s1.json", "12")?
+        pt_write("/s2.json", "34\n")?
+        let rs = pt_compare(["-c", ".", "/s1.json", "/s2.json"], 4)
+        assert rs.rc == 0
+        assert std.text.from_utf8_lossy(rs.out.view_of()) == "1234\n"
+        pt_write("/t1.json", "{\"a\":1}")?
+        pt_write("/t2.json", "{\"a\":2}\n")?
+        let rt = pt_compare(["-c", ".", "/t1.json", "/t2.json"], 4)
