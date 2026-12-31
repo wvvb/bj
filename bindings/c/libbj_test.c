@@ -80,3 +80,45 @@ static void check_bytes(const char *file, int line, const char *label,
     fputc('\n', stderr);
 }
 
+/* ----------------------------------------------------------------------- */
+/* Shared scratch for convenience eval checks                              */
+/* ----------------------------------------------------------------------- */
+
+static uint8_t eval_out[1u << 20];
+static uint8_t eval_err[1u << 20];
+static bj_eval_info eval_info;
+
+static int eval_once(bj_program_t prog, const void *input, size_t input_len,
+                     const bj_eval_options *opts) {
+    memset(&eval_info, 0xA5, sizeof eval_info);
+    return bj_program_eval(prog, (const uint8_t *)input, input_len, opts,
+                           eval_out, sizeof eval_out, eval_err, sizeof eval_err,
+                           &eval_info);
+}
+
+#define CHECK_OUT(want, want_len)                                              \
+    check_bytes(__FILE__, __LINE__, "out", eval_out,                          \
+                (size_t)eval_info.out_len, (want), (want_len))
+#define CHECK_OUT_LIT(lit) CHECK_OUT((lit), sizeof(lit) - 1)
+#define CHECK_OUT_STR(s) CHECK_OUT((s), strlen(s))
+#define CHECK_ERR(want, want_len)                                              \
+    check_bytes(__FILE__, __LINE__, "err", eval_err,                          \
+                (size_t)eval_info.err_len, (want), (want_len))
+#define CHECK_ERR_LIT(lit) CHECK_ERR((lit), sizeof(lit) - 1)
+#define CHECK_ERR_STR(s) CHECK_ERR((s), strlen(s))
+
+static void check_info_zero_flags(const char *file, int line, int exit_code) {
+    if (eval_info.exit_code != exit_code || eval_info.halted != 0 ||
+        eval_info.had_runtime_error != 0 || eval_info.had_parse_error != 0 ||
+        eval_info.had_output_error != 0 || eval_info.reserved != 0) {
+        fail_msg(file, line,
+                 "info mismatch: exit=%d (want %d) halted=%u runtime=%u "
+                 "parse=%u output=%u reserved=%" PRIu64,
+                 eval_info.exit_code, exit_code, eval_info.halted,
+                 eval_info.had_runtime_error, eval_info.had_parse_error,
+                 eval_info.had_output_error, eval_info.reserved);
+    }
+}
+
+static void expect_ok_at(const char *file, int line, bj_program_t prog,
+                         const void *in, size_t in_len,
