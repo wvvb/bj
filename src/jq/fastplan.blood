@@ -2906,6 +2906,13 @@ priv fn scan_range(
                             pat_slot: dec.pat_slot,
                             rep_slot: dec.rep_slot,
                             flags_slot: dec.flags_slot,
+                            flags_present: dec.flags_present,
+                            global: dec.global,
+                            literal: dec.literal,
+                        },
+                        arg_opt,
+                    )
+                    stack.push(.E(eid))
                 } else {
                     return .None
                 }
@@ -2927,6 +2934,73 @@ priv fn scan_range(
     if pc != end {
         return .None
     }
+    if stack.len() != 1 {
+        return .None
+    }
+    let top = stack.get_cloned(0) ?? return .None
+    let id = match tok_expr(p, mut b, top) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some(ScanOut {
+        expr: id,
+        optional: b_opt(b, id),
+        each_seen,
+        each_opt,
+        x_seen,
+    })
+}
+
+
+// ---------------------------------------------------------------------------
+// Top-level plan recognition
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SplitSel {
+    has: bool,
+    pred: u32,
+    body: u32,
+}
+
+priv fn split_select(b: Build, id: u32) -> SplitSel {
+    match b.exprs.get_cloned(id.to_u64()) {
+        .Some(.Select { pred, base }) => SplitSel { has: true, pred, body: base },
+        _ => SplitSel { has: false, pred: 0, body: id },
+    }
+}
+
+priv fn expr_is_identity(b: Build, id: u32) -> bool {
+    match b.exprs.get_cloned(id.to_u64()) {
+        .Some(.Identity) => true,
+        _ => false,
+    }
+}
+
+priv fn is_scalar_key_expr(
+    p: bj.jq.bytecode.Program,
+    b: Build,
+    id: u32,
+) -> bool {
+    match b.exprs.get_cloned(id.to_u64()) {
+        .Some(.Identity) => true,
+        .Some(.Const { slot }) => match p.consts.const_val(slot) {
+            .Some(v) => match bj.value.kind(v) {
+                .Null | .Boolean | .Number | .String => true,
+                _ => false,
+            },
+            .None => false,
+        },
+        .Some(.FieldStr { .. }) => true,
+        .Some(.FieldIdx { base, .. }) => is_scalar_key_expr(p, b, base),
+        .Some(.Unary { .. }) => true,
+        .Some(.Binary { .. }) => true,
+        .Some(.Format { .. }) => true,
+        .Some(.RegexReplace { .. }) => true,
+        .Some(.ArrayLit { .. }) => false,
+        .Some(.Select { .. }) => false,
+        .Some(.IfElse { then, alt, .. }) => is_scalar_key_expr(p, b, then) && is_scalar_key_expr(p, b, alt),
+        .None => false,
     if stack.len() != 1 {
         return .None
     }
