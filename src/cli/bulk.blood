@@ -541,3 +541,71 @@ priv fn position_at(mut r: BulkReader, p_local: u64) -> (u64, u64) needs { std.s
             if r.lc_seg != si || p_local < r.lc_local_pos {
                 r.lc_seg = si
                 r.lc_local_pos = seg.buf_off
+                r.lc_nl = 0
+                r.lc_last_nl_local = u64.MAX
+            }
+            if p_local > r.lc_local_pos {
+                let added = pv[r.lc_local_pos..p_local]
+                let n = std.bytes.count_byte(added, '\n')
+                if n > 0u64 {
+                    match std.bytes.rfind_byte(added, '\n') {
+                        .Some(idx) => r.lc_last_nl_local = r.lc_local_pos + idx,
+                        .None => {}
+                    }
+                    r.lc_nl += n
+                }
+                r.lc_local_pos = p_local
+            }
+            let lines_before = seg.nl_before + r.lc_nl
+            let line_start = seg.line_start_before
+            if r.lc_last_nl_local != u64.MAX {
+                line_start = seg.file_abs_start + (r.lc_last_nl_local - seg.buf_off) + 1u64
+            }
+            let p_eff = seg.file_abs_start + rel_end
+            let offset_in_line: u64 = if p_eff >= line_start { p_eff - line_start } else { 0 }
+            let offset_in_chunk = offset_in_line % BULK_LOOKAHEAD
+            let chunk_start = p_eff - offset_in_chunk
+            let window_end = chunk_start + BULK_LOOKAHEAD
+            if seg.file_done {
+                let file_end = seg.file_abs_start + seg.len
+                let lim_abs = if window_end < file_end { window_end } else { file_end }
+                let local_end = seg.buf_off + (lim_abs - seg.file_abs_start)
+                let has_nl = false
+                if local_end > p_local {
+                    let pv2 = r.buf.view_of()
+                    let hit = std.bytes.find_byte(pv2, p_local, local_end, '\n')
+                    if hit < local_end {
+                        has_nl = true
+                    }
+                }
+                out_file = seg.file_idx
+                out_line = lines_before + if has_nl { 1u64 } else { 0u64 }
+                running = false
+            } else {
+                let need_local = seg.buf_off + (window_end - seg.file_abs_start)
+                if r.buf.len() >= need_local {
+                    let local_end = if need_local < r.buf.len() { need_local } else { r.buf.len() }
+                    let has_nl = false
+                    if local_end > p_local {
+                        let pv2 = r.buf.view_of()
+                        let hit = std.bytes.find_byte(pv2, p_local, local_end, '\n')
+                        if hit < local_end {
+                            has_nl = true
+                        }
+                    }
+                    out_file = seg.file_idx
+                    out_line = lines_before + if has_nl { 1u64 } else { 0u64 }
+                    running = false
+                } else {
+                    let got = bulk_read_more(mut r)
+                    match r.io_err {
+                        .Some(_) => {
+                            out_file = seg.file_idx
+                            out_line = lines_before
+                            running = false
+                        }
+                        .None => {}
+                    }
+                    if !got && running {
+                        // Segment/file EOF or I/O error resolves on the next
+                        // iteration (mark_seg_done / io_err).
