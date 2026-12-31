@@ -661,3 +661,43 @@ test "app CLI sequential bulk projection, fallbacks and flags" {
         assert std.sys.Stdio.Capture.stdout_text()? == "[{\"a\":1},\"/bulk_m1\"]\n[{\"a\":2},\"/bulk_m2\"]\n"
     }
 }
+
+test "app parallel stripe resume parity via injected config" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = bj.cli.parallel.StripeConfig {
+            stripe_bytes: 32,
+            max_search: 8,
+            min_bytes: 1,
+        }
+        let clean = ""
+        let i: u64 = 0
+        while i < 30 {
+            clean.push("{\"a\":")
+            std.text.push_u64(mut clean, i)
+            clean.push("}\n")
+            i += 1
+        }
+        let mixed = ""
+        mixed.push(clean)
+        mixed.push("{\n  \"a\": 99\n}\n")
+        mixed.push("{\"a\":100}\n")
+        std.sys.Fs.write("/app_stripe.json", std.bytes.of_str(mixed))?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let seq = run(["-c", ".a", "/app_stripe.json"])
+        let seq_out = std.sys.Stdio.Capture.stdout_bytes()
+        let seq_err = std.sys.Stdio.Capture.stderr_bytes()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let par = run_with_stripe_config(
