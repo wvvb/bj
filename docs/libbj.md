@@ -121,3 +121,34 @@ Flag precedence and details:
 
 ### Eval info
 
+`bj_eval_info` is 32 bytes. One-shot calls fill it completely; session calls
+report cumulative counters.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `out_len` | `uint64_t` | Total stdout bytes required/produced |
+| `err_len` | `uint64_t` | Total stderr bytes required/produced |
+| `exit_code` | `int32_t` | jq CLI-style exit code (`0..255`) |
+| `halted` | `uint8_t` | Non-zero if `halt`/`halt_error` halted execution |
+| `had_runtime_error` | `uint8_t` | Non-zero if a runtime error was reported |
+| `had_parse_error` | `uint8_t` | Non-zero if an input parse error was reported |
+| `had_output_error` | `uint8_t` | Non-zero if output failed (for example NUL under `--raw-output0`) |
+| `reserved` | `uint64_t` | Reserved; zeroed by the library |
+
+## Compiling a program
+
+```c
+int32_t bj_program_compile(const uint8_t *filter_ptr, size_t filter_len,
+                           const uint8_t *filename_ptr, size_t filename_len,
+                           const uint8_t *config_ptr, size_t config_len,
+                           uint64_t *out_program,
+                           uint8_t *err_buf_ptr, size_t err_buf_len,
+                           uint64_t *err_len);
+```
+
+- On success returns `BJ_OK` and writes a valid `bj_program_t` to
+  `*out_program`.
+- Compile errors return `BJ_ERR_COMPILE`, set `*out_program = 0`, and copy
+  jq-formatted diagnostics (source carets and the final
+  `jq: N compile error(s)` line) to the error buffer.
+- `BJ_ERR_INVALID_ARGUMENT` is returned for invalid configuration JSON, a
