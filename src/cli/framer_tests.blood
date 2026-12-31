@@ -1213,6 +1213,26 @@ test "framer inline newline stats and chunk invariance" {
     let st = Framer.line_stats(f)
     assert st.nl_count == 3u64
     assert st.has_nl
+    assert st.last_nl_abs == 15u64
+    let empty = Framer.new(def)
+    let es = Framer.line_stats(empty)
+    assert es.nl_count == 0u64
+    assert !es.has_nl
+    assert es.last_nl_abs == 0u64
+    // Newline stats also count bytes after a malformed stop chunk-invariantly.
+    let b = Framer.new(def)
+    let bs = Vec.new<FrameSpan>()
+    b.feed(b"1,2\n3\n", 0u64, mut bs)
+    let _ = b.finish(mut bs)
+    let bst = Framer.line_stats(b)
+    assert bst.nl_count == 2u64
+    assert bst.last_nl_abs == 5u64
+}
+
+priv fn cfg_for_chunk_test(def: FramerConfig) -> FramerConfig {
+    ft_cfg(3u64, def.max_single_doc_bytes)
+}
+
 /// Micro-benchmark: scan ~30 MB of synthetic NDJSON (similar line shape to
 /// bench/data/ndjson.jsonl) through the SIMD framer.
 pub fn bench_framer_scan_ndjson(mut b: std.perf.Bencher) -> u64 {
