@@ -1,0 +1,206 @@
+namespace bj.jq.fastplan
+
+priv fn out_to_next(mut s: FastState, mut heap: bj.value.Heap, out: Out) -> FastNext {
+    match out {
+        .One(v) => {
+            s.emitted = true
+            .Value(v)
+        }
+        .Zero => .Done,
+        .Err(e) => .Error(e),
+        .Fallback => {
+            if s.emitted {
+                .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
+            } else {
+                .Fallback
+            }
+        }
+    }
+}
+
+pub fn FastState.next(
+    mut s: FastState,
+    plan: FastPlan,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+) -> FastNext needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    match plan.kind {
+        .None => .Fallback,
+        .Single { expr } => {
+            if s.done {
+                return .Done
+            }
+            let inp = s.input
+            let out = eval_expr(plan, mut s, mut heap, consts, expr, inp)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .MapCollect { opt, has_select, pred, body, pre_select } => {
+            if s.done {
+                return .Done
+            }
+            let out = eval_map_collect(plan, mut s, mut heap, consts, opt, has_select, pred, body, pre_select)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .CountWhere { opt, pred } => {
+            if s.done {
+                return .Done
+            }
+            let out = eval_count_where(plan, mut s, mut heap, consts, opt, pred)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .ReduceEach { opt, init_slot, op, elem_expr, defer_binop_err } => {
+            if s.done {
+                return .Done
+            }
+            let out = eval_reduce_each(plan, mut s, mut heap, consts, opt, init_slot, op, elem_expr, defer_binop_err)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .KeyedArrayOp { kind, key_expr } => {
+            if s.done {
+                return .Done
+            }
+            let out = eval_keyed(plan, mut s, mut heap, consts, kind, key_expr)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .ToEntries => {
+            if s.done {
+                return .Done
+            }
+            let out = eval_to_entries(mut heap, s.input)
+            s.done = true
+            out_to_next(mut s, mut heap, out)
+        }
+        .EachStream { opt, has_select, pred, body, pre_select } => {
+            if s.done {
+                return .Done
+            }
+            let container = s.input
+            let ck = bj.value.kind(container)
+            if ck != .Array && ck != .Object {
+                s.done = true
+                if opt {
+                    return .Done
+                }
+                return .Error(cannot_iterate_val(mut heap, container))
+            }
+            let looping = true
+            while looping {
+                let len = container_len(heap, container, ck)
+                if s.cursor >= len {
+                    s.done = true
+                    looping = false
+                } else {
+                    let idx = s.cursor
+                    s.cursor = idx + 1
+                    let elem = container_value(heap, container, ck, idx)
+                    let keep_elem = true
+                    match pre_select {
+                        .Some(ps) => {
+                            let pre = eval_expr(plan, mut s, mut heap, consts, ps, elem)
+                            match pre {
+                                .Fallback => {
+                                    if !s.emitted {
+                                        s.done = true
+                                        return .Fallback
+                                    }
+                                    s.done = true
+                                    return .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
+                                }
+                                .Err(x) => {
+                                    s.done = true
+                                    return .Error(x)
+                                }
+                                .Zero => keep_elem = false,
+                                .One(pv) => if !bj.value.is_truthy(pv) {
+                                    keep_elem = false
+                                },
+                            }
+                        }
+                        .None => {}
+                    }
+                    if keep_elem {
+                        let bout = eval_expr(plan, mut s, mut heap, consts, body, elem)
+                        match bout {
+                            .Fallback => {
+                                if !s.emitted {
+                                    s.done = true
+                                    return .Fallback
+                                }
+                                s.done = true
+                                return .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
+                            }
+                            .Err(x) => {
+                                s.done = true
+                                return .Error(x)
+                            }
+                            .Zero => {}
+                            .One(bv) => {
+                                if has_select {
+                                    let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
+                                    match pout {
+                                        .Fallback => {
+                                            if !s.emitted {
+                                                s.done = true
+                                                return .Fallback
+                                            }
+                                            s.done = true
+                                            return .Error(bj.value.string_from_str(mut heap, "Invalid fast plan"))
+                                        }
+                                        .Err(x) => {
+                                            s.done = true
+                                            return .Error(x)
+                                        }
+                                        .Zero => {}
+                                        .One(pv) => {
+                                            if bj.value.is_truthy(pv) {
+                                                s.emitted = true
+                                                return .Value(bv)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    s.emitted = true
+                                    return .Value(bv)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Done
+        }
+    }
+}
+
+/// Direct Single-plan evaluation driver for callers that dispatch one
+/// document themselves instead of streaming through `FastState.next`. Returns
+/// `.Fallback` for non-Single plans. Uses `state`'s constant cache (and keeps
+/// it) so a caller can pair it with `reset_keep_consts`.
+pub fn FastPlan.eval_single(
+    p: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    input: bj.value.Val,
+) -> FastNext needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    match p.kind {
+        .Single { expr } => {
+            let out = eval_expr(p, mut s, mut heap, consts, expr, input)
+            match out {
+                .One(v) => {
+                    s.emitted = true
+                    .Value(v)
+                }
+                .Zero => .Done,
+                .Err(e) => .Error(e),
+                .Fallback => .Fallback,
+            }
+        }
+        _ => .Fallback,
+    }
+}
