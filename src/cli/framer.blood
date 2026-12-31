@@ -873,6 +873,46 @@ priv fn process_clean32(
                 cursor = 32u32
                 break
             }
+            let qp = cursor + rem.trailing_zeros()
+            in_string = false
+            record_top_doc(mut f, abs_base + qp.to_u64() + 1u64)
+            after_doc = true
+            cursor = qp + 1u32
+            continue
+        }
+        if primitive {
+            let ws_raw = ws_mask32(data, at)
+            let other_raw = other_mask32(data, at)
+            let delim = ws_raw | ((open_raw | close_raw | other_raw) & mask) | quotes
+            let dp = first_bit_ge(delim, cursor, 32u32)
+            if dp == 32u32 {
+                cursor = 32u32
+                break
+            }
+            let bit = 1u32 << dp
+            if ((close_active | (other_raw & outside)) & bit) != 0u32 {
+                check_active_size_state(
+                    mut f, depth, in_string, primitive, abs_base + dp.to_u64() + 1u64,
+                )
+                f.malformed = true
+                f.stopped = true
+                stopped = true
+                break
+            }
+            primitive = false
+            record_top_doc(mut f, abs_base + dp.to_u64())
+            after_doc = true
+            cursor = dp
+            continue
+        }
+        // depth == 0, outside string, no pending after-doc or primitive.
+        let bit = 1u32 << cursor
+        if (open_active & bit) != 0u32 {
+            any_content = true
+            depth = 1u32
+            f.doc_start_abs = abs_base + cursor.to_u64()
+            cursor += 1u32
+            continue
     let ws_bits = ws_raw & width_mask
     let nl_bits = nl_raw & width_mask
     let non_ws = (~ws_bits) & width_mask
