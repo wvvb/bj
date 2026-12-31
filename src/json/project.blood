@@ -366,18 +366,50 @@ priv fn high_bits16(d: [u8], at: u64) -> u32 {
     high.bitmask()
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn str_stop_in32(d: [u8], at: u64) -> u64 {
+    let lo = str_stop_bits16(d, at)
+    if lo != 0u32 {
+        at + lo.trailing_zeros().to_u64()
+    } else {
+        let hi = str_stop_bits16(d, at + 16u64)
+        at + 16u64 + hi.trailing_zeros().to_u64()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn key_stop_in32(d: [u8], at: u64) -> u64 {
+    let lo = key_stop_bits16(d, at)
+    if lo != 0u32 {
+        at + lo.trailing_zeros().to_u64()
+    } else {
+        let hi = key_stop_bits16(d, at + 16u64)
+        at + 16u64 + hi.trailing_zeros().to_u64()
+    }
+}
+
+// ASCII token-delimiter bitsets: whitespace, quote, and JSON structural bytes.
+priv const DELIM_LO: u64 = (1u64 << 9u64) | (1u64 << 10u64) | (1u64 << 13u64)
+    | (1u64 << 32u64) | (1u64 << 34u64) | (1u64 << 44u64) | (1u64 << 58u64)
+priv const DELIM_HI: u64 = (1u64 << 27u64) | (1u64 << 29u64)
+    | (1u64 << 59u64) | (1u64 << 61u64)
+
+@inline(always)
 priv fn is_digit(c: u8) -> bool {
     c >= '0' && c <= '9'
 }
 
-@inline
+@inline(always)
 priv fn is_json_ws(c: u8) -> bool {
     c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
 /// Token delimiters of jq's byte scanner (`classify`): whitespace, quote, and
 /// JSON structural bytes. A scalar token must end at one of these or slice end.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn is_token_delim(c: u8) -> bool {
     c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '['
         || c == ']' || c == '{' || c == '}' || c == ':' || c == ','
