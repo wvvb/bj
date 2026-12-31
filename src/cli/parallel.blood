@@ -1667,33 +1667,60 @@ priv fn framer_main(
                                         if aborted {
                                             running = false
                                         }
-                                eof = true
+                                    }
+                                }
+                                .Err(e) => {
+                                    st.stdin_err = .Some(bj.cli.app.io_reason(e.kind))
+                                    if st.sent_batches == 0 {
+                                        framer_send_fallback(mut st, result_sink)
+                                    } else {
+                                        let line = "jq: error: ${bj.cli.app.io_reason(e.kind)}"
+                                        framer_send_io_error(result_sink, credit_rx, stop, st.seq, line)
+                                    }
+                                    aborted = true
+                                    running = false
+                                }
                             }
                         }
                     }
                 }
             }
-            if running && eof {
-                spans.clear()
-                let fl = framer.finish(mut spans)
-                let scount = spans.len()
-                let si: u64 = 0
-                while si < scount {
-                    st.add_span(spans[si], true)
-                    si += 1
+            st.end_source(si)
+            if !aborted && st.mode == MODE_RAW {
+                lspans.clear()
+                st.raw_framer.end_file(st.total_read, mut lspans)
+                let sc = lspans.len()
+                let xi: u64 = 0
+                while xi < sc {
+                    st.add_simple_span(lspans[xi].start, lspans[xi].end)
+                    xi += 1
                 }
-                if st.sent_batches == 0
-                    && (fl.fallback || fl.malformed || fl.incomplete_tail
-                        || fl.single_doc_too_large || fl.whitespace_only) {
-                    framer_send_fallback(result_sink)
-                } else {
-                    let ok = st.flush(work_sink, credit_rx, stop, true)
-                    if ok && st.sent_batches == 0 {
-                        framer_send_fallback(result_sink)
-                    }
+                lspans.clear()
+                let fl = bj.cli.framer.LineFramer.flags(st.raw_framer)
+                if st.sent_batches == 0 && fl.single_line_too_large {
+                    framer_send_fallback(mut st, result_sink)
+                    aborted = true
+                } else if !st.flush(work_sink, credit_rx, stop, false) {
+                    aborted = true
                 }
             }
-            match (try std.sys.Fs.close(move fd)) {
+        }
+        if !aborted {
+            si += 1
+        }
+    }
+
+    if !aborted && !stop.load(std.sync.Ordering.Relaxed) {
+        if st.mode == MODE_JSON {
+            spans.clear()
+            let fl = st.json_framer.finish(mut spans)
+            let sc = spans.len()
+            let xi: u64 = 0
+            while xi < sc {
+                st.add_json_span(spans[xi], true)
+                xi += 1
+            }
+            spans.clear()
                 .Ok(_) => {}
                 .Err(_) => {}
             }
