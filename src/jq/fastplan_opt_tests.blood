@@ -1,0 +1,59 @@
+// Tests for M5 FastPlan optimizations: scalar keyed sorting, inline numerics,
+// format pre-resolution, literal gsub/sub fast path, to_entries and direct
+// eval helpers.
+namespace bj.jq.fastplan
+
+priv fn fpo_compile(src: str) -> bj.jq.compile.CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let parsed = bj.jq.parse.parse_str(src, "<top-level>")
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(move parsed, args)
+}
+
+priv fn fpo_json(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let bytes = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(bytes.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.Null,
+    }
+}
+
+priv fn fpo_payload(h: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    bj.jq.ops.dump_compact(h, v)
+}
+
+priv fn fpo_run_mode(
+    mut vm: bj.jq.vm.Vm,
+    input_json: str,
+    fast: bool,
+) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let heap = bj.value.Heap.new()
+    let input = fpo_json(mut heap, input_json)
+    vm.set_fast_plan_enabled(fast)
+    vm.start(input)
+    let io = bj.jq.native.IoState.none()
+    let out = ""
+    let steps: u64 = 0
+    let running = true
+    while running && steps < 2000 {
+        steps += 1
+        match vm.next(mut heap, mut io) {
+            .Value(v) => {
+                out.push("V:")
+                out.push(fpo_payload(heap, v))
+                out.push("|")
+            }
+            .Done => {
+                out.push("D|")
+                running = false
+            }
