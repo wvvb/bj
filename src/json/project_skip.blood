@@ -234,10 +234,10 @@ priv fn scan_scalar_known(data: [u8], at: u64, c: u8) -> u64 {
 }
 
 /// Validates one JSON value starting at `start` (leading whitespace skipped).
-/// Scalar values stay inline; containers enter the bounded flat/deep skipper.
+/// Scalar values stay inline; containers enter the iterative skipper.
 @inline(always)
 @overflow(wrap)
-priv fn skip_value(data: [u8], start: u64, base_depth: u64) -> SkipScan {
+priv fn skip_value(data: [u8], start: u64, base_entries: u64) -> SkipScan {
     let end = data.len()
     let i = start
     let nl: u64 = 0
@@ -247,7 +247,7 @@ priv fn skip_value(data: [u8], start: u64, base_depth: u64) -> SkipScan {
     }
     let c = data[i]
     if c == '{' || c == '[' {
-        return skip_container(data, i, base_depth, nl)
+        return skip_container(data, i, base_entries, nl)
     }
     let tk = scan_scalar_known(data, i, c)
     if tk >= SCAN_BAD {
@@ -257,188 +257,4 @@ priv fn skip_value(data: [u8], start: u64, base_depth: u64) -> SkipScan {
         return SkipScan { kind: .Bad, next: i, nl }
     }
     SkipScan { kind: .Ok, next: tk, nl }
-}
-
-/// Fast container skipper: arrays/objects whose values are all scalars resolve
-/// in a tight flat loop; nested containers recurse with the depth counter
-/// (bounded at 64, so recursion cannot exceed the JSON nesting limit) and
-/// continue the outer flat loop without rescanning.
-@overflow(wrap)
-priv fn skip_container(
-    data: [u8],
-    at: u64,
-    base_depth: u64,
-    initial_nl: u64,
-) -> SkipScan {
-    if base_depth >= SKIP_MAX_DEPTH {
-        return SkipScan { kind: .Bad, next: at, nl: initial_nl }
-    }
-    let d = data
-    let end = d.len()
-    let c0 = d[at]
-    let i = at + 1
-    let nl = initial_nl
-    if c0 == '[' {
-        skip_ws_count(d, mut i, mut nl)
-        if i >= end {
-            return SkipScan { kind: .NeedMore, next: end, nl }
-        }
-        if d[i] == ']' {
-            return SkipScan { kind: .Ok, next: i + 1u64, nl }
-        }
-        while true {
-            if i >= end {
-                return SkipScan { kind: .NeedMore, next: end, nl }
-            }
-            let c = d[i]
-            if c == '{' || c == '[' {
-                let sub = skip_container(d, i, base_depth + 1u64, 0u64)
-                if sub.kind == .NeedMore {
-                    return SkipScan { kind: .NeedMore, next: end, nl: nl + sub.nl }
-                }
-                if sub.kind == .Bad {
-                    return SkipScan { kind: .Bad, next: sub.next, nl: nl + sub.nl }
-                }
-                i = sub.next
-                nl += sub.nl
-            } else {
-                let tk = scan_scalar_known(d, i, c)
-                if tk >= SCAN_BAD {
-        if tk == SCAN_NEEDMORE {
-            return SkipScan { kind: .NeedMore, next: end, nl }
-        }
-        return SkipScan { kind: .Bad, next: i, nl }
-    }
-                i = tk
-            }
-            if i >= end {
-                return SkipScan { kind: .NeedMore, next: end, nl }
-            }
-            let sep = d[i]
-            if sep == ',' {
-                i += 1
-                skip_ws_count(d, mut i, mut nl)
-                continue
-            }
-            if sep == ']' {
-                return SkipScan { kind: .Ok, next: i + 1u64, nl }
-            }
-            if sep > 0x20u8 {
-                return SkipScan { kind: .Bad, next: i, nl }
-            }
-            skip_ws_count(d, mut i, mut nl)
-            if i >= end {
-                return SkipScan { kind: .NeedMore, next: end, nl }
-            }
-            let sep2 = d[i]
-            if sep2 == ',' {
-                i += 1
-                skip_ws_count(d, mut i, mut nl)
-                continue
-            }
-            if sep2 == ']' {
-                return SkipScan { kind: .Ok, next: i + 1u64, nl }
-            }
-            return SkipScan { kind: .Bad, next: i, nl }
-        }
-    }
-    skip_ws_count(d, mut i, mut nl)
-    if i >= end {
-        return SkipScan { kind: .NeedMore, next: end, nl }
-    }
-    if d[i] == '}' {
-        return SkipScan { kind: .Ok, next: i + 1u64, nl }
-    }
-    while true {
-        if i >= end {
-            return SkipScan { kind: .NeedMore, next: end, nl }
-        }
-        if d[i] != '"' {
-            return SkipScan { kind: .Bad, next: i, nl }
-        }
-        let kr = scan_json_string(d, i)
-        if kr == SCAN_NEEDMORE {
-            return SkipScan { kind: .NeedMore, next: end, nl }
-        }
-        if kr == SCAN_BAD {
-            return SkipScan { kind: .Bad, next: i, nl }
-        }
-        i = kr
-        if i >= end {
-            return SkipScan { kind: .NeedMore, next: end, nl }
-        }
-        if d[i] != ':' {
-            if d[i] > 0x20u8 {
-                return SkipScan { kind: .Bad, next: i, nl }
-            }
-            skip_ws_count(d, mut i, mut nl)
-            if i >= end {
-                return SkipScan { kind: .NeedMore, next: end, nl }
-            }
-            if d[i] != ':' {
-                return SkipScan { kind: .Bad, next: i, nl }
-            }
-        }
-        i += 1
-        if i >= end {
-            return SkipScan { kind: .NeedMore, next: end, nl }
-        }
-        if d[i] <= 0x20u8 {
-            skip_ws_count(d, mut i, mut nl)
-            if i >= end {
-                return SkipScan { kind: .NeedMore, next: end, nl }
-            }
-        }
-        let cv = d[i]
-        if cv == '{' || cv == '[' {
-            let sub = skip_container(d, i, base_depth + 1u64, 0u64)
-            if sub.kind == .NeedMore {
-                return SkipScan { kind: .NeedMore, next: end, nl: nl + sub.nl }
-            }
-            if sub.kind == .Bad {
-                return SkipScan { kind: .Bad, next: sub.next, nl: nl + sub.nl }
-            }
-            i = sub.next
-            nl += sub.nl
-        } else {
-            let tk = scan_scalar_known(d, i, cv)
-            if tk >= SCAN_BAD {
-        if tk == SCAN_NEEDMORE {
-            return SkipScan { kind: .NeedMore, next: end, nl }
-        }
-        return SkipScan { kind: .Bad, next: i, nl }
-    }
-            i = tk
-        }
-        if i >= end {
-            return SkipScan { kind: .NeedMore, next: end, nl }
-        }
-        let sep = d[i]
-        if sep == ',' {
-            i += 1
-            skip_ws_count(d, mut i, mut nl)
-            continue
-        }
-        if sep == '}' {
-            return SkipScan { kind: .Ok, next: i + 1u64, nl }
-        }
-        if sep > 0x20u8 {
-            return SkipScan { kind: .Bad, next: i, nl }
-        }
-        skip_ws_count(d, mut i, mut nl)
-        if i >= end {
-            return SkipScan { kind: .NeedMore, next: end, nl }
-        }
-        let sep2 = d[i]
-        if sep2 == ',' {
-            i += 1
-            skip_ws_count(d, mut i, mut nl)
-            continue
-        }
-        if sep2 == '}' {
-            return SkipScan { kind: .Ok, next: i + 1u64, nl }
-        }
-        return SkipScan { kind: .Bad, next: i, nl }
-    }
-    SkipScan { kind: .Bad, next: i, nl }
 }

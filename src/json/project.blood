@@ -4,7 +4,8 @@
 /// `bj.jq.fastplan` imports the projection schema types from here, and the
 /// sequential / parallel input pipelines call the scanners on borrowed input
 /// slices. All scanners are conservative: every malformed, exotic, deeply
-/// nested (> 64 containers), or unsupported input returns `.Fallback` (or
+/// nested beyond the canonical parser stack budget, or unsupported input
+/// returns `.Fallback` (or
 /// `.NeedMore` when the slice ends inside an otherwise valid prefix), never a
 /// guessed value. Callers must save a `bj.value.Heap.mark` before a call and
 /// `Heap.reset_to(mark)` on `.NeedMore` / `.Fallback` before re-running the
@@ -22,13 +23,13 @@
 ///   string/escape/container). The caller may feed more bytes and retry the
 ///   scanner from `start`, or hand the bytes to the canonical parser.
 /// * `.Fallback`: any syntax anomaly, jq-only number/literal quirk, escaped
-///   key at a projected object level, >64 nested containers, unsupported
-///   selected leaf type, or non-object root where the schema requires an
-///   object. No output byte is appended and no returned value is valid; reset
+///   key at a projected object level, nesting beyond the canonical 10000-entry
+///   parser stack budget, unsupported selected leaf type, or non-object root
+///   where the schema requires an object. No output byte is appended and no returned value is valid; reset
 ///   the heap mark and let the canonical parser produce the exact value/error.
 /// * Tier 1A (`scan_field_chain` / `scan_field_chain_batch`) performs zero heap
-///   allocations: scalar tokens are scanned inline, containers use a bounded
-///   depth-limited skipper, and scalar output is appended only after the whole
+///   allocations: scalar tokens are scanned inline, containers use the
+///   iterative depth-tracked skipper, and scalar output is appended only after the whole
 ///   root object has been validated. `out` is untouched on NeedMore/Fallback
 ///   when no documents were emitted; the batch variant stops before a bad doc.
 ///   The single-doc scanner emits only value bytes (newline / NUL / RS framing
@@ -50,7 +51,10 @@ namespace bj.json.project
 pub const PROJ_MAX_KEYS_PER_NODE: u64 = 16
 pub const PROJ_MAX_SCHEMA_DEPTH: u64 = 8
 pub const PROJ_MAX_NODES: u64 = 16
-pub const SKIP_MAX_DEPTH: u64 = 64
+/// Mirrors the canonical parser's 10000-entry stack budget (array = 1 entry,
+/// object = 2 with pending key) so deep docs are accepted exactly as far as
+/// canonical parsing accepts them.
+pub const SKIP_MAX_DEPTH: u64 = 10000
 pub const MAX_NUMBER_TOKEN_BYTES: u64 = 64
 pub const MAX_EXPONENT_DIGITS: u64 = 4
 pub const PROJ_NO_SLOT: u64 = 0xFFFFFFFFFFFFFFFF

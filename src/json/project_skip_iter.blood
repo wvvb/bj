@@ -1,0 +1,287 @@
+namespace bj.json.project
+
+// Explicit frame stack for the iterative skipper: shallow nesting stays in the
+// inline buffer with zero heap allocation; only >64 frames touch the spill Vec.
+priv const SK_A_START: u8 = 0
+priv const SK_A_VALUE: u8 = 1
+priv const SK_A_AFTER: u8 = 2
+priv const SK_O_START: u8 = 3
+priv const SK_O_KEY: u8 = 4
+priv const SK_O_AFTER: u8 = 5
+priv const SK_INLINE_FRAMES: u64 = 64
+
+priv struct SkipFrames {
+    small: [u8; 64],
+    spill: Vec<u8>,
+    depth: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn SkipFrames.push(mut f: SkipFrames, state: u8) {
+    if f.depth < SK_INLINE_FRAMES {
+        f.small[f.depth] = state
+    } else {
+        f.spill.push(state)
+    }
+    f.depth += 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn SkipFrames.pop(mut f: SkipFrames) {
+    f.depth -= 1
+    if f.depth >= SK_INLINE_FRAMES {
+        f.spill.truncate(f.depth - SK_INLINE_FRAMES)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn SkipFrames.top(f: SkipFrames) -> u8 {
+    if f.depth <= SK_INLINE_FRAMES {
+        f.small[f.depth - 1]
+    } else {
+        f.spill[f.depth - SK_INLINE_FRAMES - 1]
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn SkipFrames.set_top(mut f: SkipFrames, state: u8) {
+    if f.depth <= SK_INLINE_FRAMES {
+        f.small[f.depth - 1] = state
+    } else {
+        f.spill[f.depth - SK_INLINE_FRAMES - 1] = state
+    }
+}
+
+/// Iterative container skipper for arrays/objects of arbitrary depth. Uses an
+/// inline frame stack plus a lazily grown spill Vec so shallow NDJSON/arrays
+/// stay allocation-free. Depth accounting matches the canonical parser's
+/// 10000-entry stack budget (array = 1 entry, object = 2 with pending key):
+/// exceeding it returns `.Bad` so the caller falls back for the exact parser
+/// depth-limit error. Closing/string/escape/number validation matches the old
+/// recursive scanner byte for byte.
+@overflow(wrap)
+priv fn skip_container(
+    data: [u8],
+    at: u64,
+    base_entries: u64,
+    initial_nl: u64,
+) -> SkipScan {
+    if base_entries >= SKIP_MAX_DEPTH {
+        return SkipScan { kind: .Bad, next: at, nl: initial_nl }
+    }
+    let d = data
+    let end = d.len()
+    let c0 = d[at]
+    let i = at + 1u64
+    let nl = initial_nl
+    let entries = base_entries + if c0 == '[' { 1u64 } else { 2u64 }
+    let frames = SkipFrames {
+        small: [0u8; 64],
+        spill: Vec.new<u8>(),
+        depth: 0,
+    }
+    frames.push(if c0 == '[' { SK_A_START } else { SK_O_START })
+    while true {
+        let top = frames.top()
+        if top == SK_A_START || top == SK_A_VALUE {
+            skip_ws_count(d, mut i, mut nl)
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
+            }
+            if d[i] == ']' {
+                if top != SK_A_START {
+                    return SkipScan { kind: .Bad, next: i, nl }
+                }
+                i += 1
+                frames.pop()
+                entries -= 1u64
+                if frames.depth == 0u64 {
+                    return SkipScan { kind: .Ok, next: i, nl }
+                }
+                continue
+            }
+            let c = d[i]
+            if c == '{' || c == '[' {
+                frames.set_top(SK_A_AFTER)
+                if entries >= SKIP_MAX_DEPTH {
+                    return SkipScan { kind: .Bad, next: i, nl }
+                }
+                frames.push(if c == '[' { SK_A_START } else { SK_O_START })
+                entries += if c == '[' { 1u64 } else { 2u64 }
+                i += 1
+                continue
+            }
+            let tk = scan_scalar_known(d, i, c)
+            if tk >= SCAN_BAD {
+                if tk == SCAN_NEEDMORE {
+                    return SkipScan { kind: .NeedMore, next: end, nl }
+                }
+                return SkipScan { kind: .Bad, next: i, nl }
+            }
+            i = tk
+            frames.set_top(SK_A_AFTER)
+        } else if top == SK_A_AFTER {
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
+            }
+            let sep = d[i]
+            if sep == ',' {
+                i += 1
+                frames.set_top(SK_A_VALUE)
+                continue
+            }
+            if sep == ']' {
+                i += 1
+                frames.pop()
+                entries -= 1u64
+                if frames.depth == 0u64 {
+                    return SkipScan { kind: .Ok, next: i, nl }
+                }
+                continue
+            }
+            if sep > 0x20u8 {
+                return SkipScan { kind: .Bad, next: i, nl }
+            }
+            skip_ws_count(d, mut i, mut nl)
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
+            }
+            let sep2 = d[i]
+            if sep2 == ',' {
+                i += 1
+                frames.set_top(SK_A_VALUE)
+                continue
+            }
+            if sep2 == ']' {
+                i += 1
+                frames.pop()
+                entries -= 1u64
+                if frames.depth == 0u64 {
+                    return SkipScan { kind: .Ok, next: i, nl }
+                }
+                continue
+            }
+            return SkipScan { kind: .Bad, next: i, nl }
+        } else if top == SK_O_START || top == SK_O_KEY {
+            skip_ws_count(d, mut i, mut nl)
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
+            }
+            if d[i] == '}' {
+                if top != SK_O_START {
+                    return SkipScan { kind: .Bad, next: i, nl }
+                }
+                i += 1
+                frames.pop()
+                entries -= 2u64
+                if frames.depth == 0u64 {
+                    return SkipScan { kind: .Ok, next: i, nl }
+                }
+                continue
+            }
+            if d[i] != '"' {
+                return SkipScan { kind: .Bad, next: i, nl }
+            }
+            let kr = scan_json_string(d, i)
+            if kr >= SCAN_BAD {
+                if kr == SCAN_NEEDMORE {
+                    return SkipScan { kind: .NeedMore, next: end, nl }
+                }
+                return SkipScan { kind: .Bad, next: i, nl }
+            }
+            i = kr
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
+            }
+            if d[i] != ':' {
+                if d[i] > 0x20u8 {
+                    return SkipScan { kind: .Bad, next: i, nl }
+                }
+                skip_ws_count(d, mut i, mut nl)
+                if i >= end {
+                    return SkipScan { kind: .NeedMore, next: end, nl }
+                }
+                if d[i] != ':' {
+                    return SkipScan { kind: .Bad, next: i, nl }
+                }
+            }
+            i += 1
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
+            }
+            if d[i] <= 0x20u8 {
+                skip_ws_count(d, mut i, mut nl)
+                if i >= end {
+                    return SkipScan { kind: .NeedMore, next: end, nl }
+                }
+            }
+            let cv = d[i]
+            if cv == '{' || cv == '[' {
+                frames.set_top(SK_O_AFTER)
+                if entries >= SKIP_MAX_DEPTH {
+                    return SkipScan { kind: .Bad, next: i, nl }
+                }
+                frames.push(if cv == '[' { SK_A_START } else { SK_O_START })
+                entries += if cv == '[' { 1u64 } else { 2u64 }
+                i += 1
+                continue
+            }
+            let tk = scan_scalar_known(d, i, cv)
+            if tk >= SCAN_BAD {
+                if tk == SCAN_NEEDMORE {
+                    return SkipScan { kind: .NeedMore, next: end, nl }
+                }
+                return SkipScan { kind: .Bad, next: i, nl }
+            }
+            i = tk
+            frames.set_top(SK_O_AFTER)
+        } else {
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
+            }
+            let sep = d[i]
+            if sep == ',' {
+                i += 1
+                frames.set_top(SK_O_KEY)
+                continue
+            }
+            if sep == '}' {
+                i += 1
+                frames.pop()
+                entries -= 2u64
+                if frames.depth == 0u64 {
+                    return SkipScan { kind: .Ok, next: i, nl }
+                }
+                continue
+            }
+            if sep > 0x20u8 {
+                return SkipScan { kind: .Bad, next: i, nl }
+            }
+            skip_ws_count(d, mut i, mut nl)
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
+            }
+            let sep2 = d[i]
+            if sep2 == ',' {
+                i += 1
+                frames.set_top(SK_O_KEY)
+                continue
+            }
+            if sep2 == '}' {
+                i += 1
+                frames.pop()
+                entries -= 2u64
+                if frames.depth == 0u64 {
+                    return SkipScan { kind: .Ok, next: i, nl }
+                }
+                continue
+            }
+            return SkipScan { kind: .Bad, next: i, nl }
+        }
+    }
+    SkipScan { kind: .Bad, next: i, nl }
+}

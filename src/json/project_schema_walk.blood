@@ -14,7 +14,7 @@ priv fn scan_schema_value(
     at: u64,
     end: u64,
     mut heap: bj.value.Heap,
-    depth: u64,
+    base_entries: u64,
     mut parser: bj.json.Parser,
 ) -> ValueOut needs { bj.ffi.decnumber.DecNumber } {
     if at >= end {
@@ -23,9 +23,12 @@ priv fn scan_schema_value(
     let c = data[at]
     if child >= 0 {
         if c == '{' {
+            if base_entries >= SKIP_MAX_DEPTH {
+                return .Fallback
+            }
             return match scan_object_node(
                 plan, child.to_u32(), filters, root_keys, use_intern,
-                data, at, end, mut heap, depth + 1, mut parser,
+                data, at, end, mut heap, base_entries + 2u64, mut parser,
             ) {
                 .Ok { next, value } => .Ok { next, value },
                 .NeedMore => .NeedMore,
@@ -50,7 +53,7 @@ priv fn scan_schema_value(
             if ls == SCAN_NEEDMORE {
                 return .NeedMore
             }
-            return parse_leaf_cold(mut heap, mut parser, data, at, end, depth)
+            return parse_leaf_cold(mut heap, mut parser, data, at, end, base_entries)
         }
         let non_ascii = (ls & SCAN_NONASCII) != 0u64
         let next = ls & SCAN_NEXT_MASK
@@ -97,10 +100,10 @@ priv fn scan_schema_value(
         if nr.ok {
             return .Ok { next: nr.end, value: nr.value }
         }
-        return parse_leaf_cold(mut heap, mut parser, data, at, end, depth)
+        return parse_leaf_cold(mut heap, mut parser, data, at, end, base_entries)
     }
     if c == '{' || c == '[' {
-        return parse_leaf_cold(mut heap, mut parser, data, at, end, depth)
+        return parse_leaf_cold(mut heap, mut parser, data, at, end, base_entries)
     }
     .Fallback
 }
@@ -115,12 +118,9 @@ priv fn scan_object_node(
     at: u64,
     end: u64,
     mut heap: bj.value.Heap,
-    depth: u64,
+    base_entries: u64,
     mut parser: bj.json.Parser,
 ) -> ObjOut needs { bj.ffi.decnumber.DecNumber } {
-    if depth > SKIP_MAX_DEPTH {
-        return .Fallback
-    }
     if at >= end {
         return .NeedMore
     }
@@ -194,7 +194,7 @@ priv fn scan_object_node(
             }
             let vr = scan_schema_value(
                 plan, child, filters, root_keys, use_intern,
-                d, vpos, end, mut heap, depth, mut parser,
+                d, vpos, end, mut heap, base_entries, mut parser,
             )
             match vr {
                 .NeedMore => return .NeedMore,
@@ -227,7 +227,7 @@ priv fn scan_object_node(
                 }
             }
         } else {
-            let sk = skip_value(d, vpos, depth)
+            let sk = skip_value(d, vpos, base_entries)
             if sk.kind == .NeedMore {
                 return .NeedMore
             }
@@ -304,7 +304,7 @@ priv fn scan_array_root(
         }
         let r = scan_object_node(
             plan, 0, filters, root_keys, use_intern,
-            d, i, end, mut heap, 2, mut parser,
+            d, i, end, mut heap, 3, mut parser,
         )
         match r {
             .NeedMore => return .NeedMore,
