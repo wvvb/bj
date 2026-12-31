@@ -2433,6 +2433,70 @@ priv fn fast_parse_plain(
             if ch == 't' {
                 let st = fast_word_state(data, pos, len, b"true")
                 if st == 0 {
+                    return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                }
+                if st == 2 {
+                    if eof {
+                        return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                    }
+                    return fast_rewind(token_start, line, line_start, depth, false)
+                }
+                pos += 4
+                val = bj.value.Val.True
+            } else if ch == 'f' {
+                let st = fast_word_state(data, pos, len, b"false")
+                if st == 0 {
+                    return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                }
+                if st == 2 {
+                    if eof {
+                        return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                    }
+                    return fast_rewind(token_start, line, line_start, depth, false)
+                }
+                pos += 5
+                val = bj.value.Val.False
+            } else if ch == 'n' {
+                let st = fast_word_state(data, pos, len, b"null")
+                if st == 0 {
+                    return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                }
+                if st == 2 {
+                    if eof {
+                        return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                    }
+                    return fast_rewind(token_start, line, line_start, depth, false)
+                }
+                pos += 4
+                val = bj.value.Val.Null
+            } else if ch == '-' || is_digit_byte(ch) {
+                let ft = fast_parse_number(mut h, data, pos, len)
+                if ft.end == 0 {
+                    // If the token runs to the slice end it may be an
+                    // incomplete canonical number (e.g. split after '.');
+                    // rewind and wait for more bytes. Tokens that already hit
+                    // a delimiter/term within this slice fall back to slow.
+                    let j = pos
+                    while j < len && !is_json_token_term(data[j]) {
+                        j += 1
+                    }
+                    if j >= len && !eof {
+                        return fast_rewind(token_start, line, line_start, depth, false)
+                    }
+                    return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+                }
+                pos = ft.end
+                val = ft.val
+            } else {
+                return fast_anomaly(token_start, line, line_start, depth, false, false, bj.value.Val.Null)
+            }
+            if pos >= len {
+                if depth == 0 {
+                    if eof {
+                        return fast_value(val, pos, line, line_start)
+                    }
+                    return fast_rewind(token_start, line, line_start, 0, false)
+                }
 @inline
 @overflow(wrap)
 priv fn advance_char(mut p: Parser, ch: u8) {
