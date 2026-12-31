@@ -246,3 +246,44 @@ static int64_t drain_out(bj_session_t s, Buf *out, uint8_t *tmp, size_t cap) {
 }
 
 static int64_t drain_err(bj_session_t s, Buf *err, uint8_t *tmp, size_t cap) {
+    for (;;) {
+        int64_t n = bj_session_pull_err(s, tmp, cap);
+        if (n < 0)
+            return n;
+        if (n == 0)
+            return 0;
+        buf_push(err, tmp, (size_t)n);
+    }
+}
+
+/* ----------------------------------------------------------------------- */
+/* 1. ABI version, options init and validation                             */
+/* ----------------------------------------------------------------------- */
+
+static void test_abi_and_options(void) {
+    CHECK_INT(bj_abi_version(), BJ_ABI_VERSION);
+    CHECK_INT(bj_abi_version(), 1);
+    CHECK_INT(BJ_EVAL_OPTIONS_SIZE, 16);
+    CHECK_INT(BJ_EVAL_INFO_SIZE, 32);
+
+    bj_eval_options o;
+    memset(&o, 0xA5, sizeof o);
+    CHECK_INT(bj_eval_options_init(&o), BJ_OK);
+    CHECK_INT(o.struct_size, 16);
+    CHECK_INT(o.flags, 0);
+    CHECK_INT(o.indent, 2);
+    CHECK_INT(o.reserved, 0);
+
+    bj_program_t prog = COMPILE_OK(".", NULL);
+
+    const char *invalid_options_err = "libbj: invalid options\n";
+
+    /* struct_size 0 is rejected at eval and session_new. */
+    bj_eval_options bad = opts_with_flags(0);
+    bad.struct_size = 0;
+    memset(&eval_info, 0x5A, sizeof eval_info);
+    int rc = bj_program_eval(prog, (const uint8_t *)"1\n", 2, &bad, NULL, 0,
+                             NULL, 0, &eval_info);
+    CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+    CHECK_INT(eval_info.out_len, 0);
+    CHECK_INT(eval_info.err_len, strlen(invalid_options_err));
