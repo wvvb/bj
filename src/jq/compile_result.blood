@@ -1,0 +1,213 @@
+// jq 1.8.2 compile stage: compile result and jq_compile entry points.
+
+namespace bj.jq.compile
+
+// ---------------------------------------------------------------------------
+// Compile result and jq_compile entry point
+// ---------------------------------------------------------------------------
+
+pub struct CompileResult {
+    pub program: bj.jq.bytecode.Program
+    pub errors: bj.jq.locfile.CompileErrors
+    pub locfile: bj.jq.locfile.LocFile
+}
+
+pub fn CompileResult.error_count(r: CompileResult) -> u64 {
+    r.errors.count()
+}
+
+pub fn CompileResult.is_ok(r: CompileResult) -> bool {
+    r.errors.is_empty() && r.program.is_valid()
+}
+
+pub fn CompileResult.messages(r: CompileResult) -> [str] {
+    r.errors.messages()
+}
+
+pub fn CompileResult.summary(r: CompileResult) -> str {
+    r.errors.summary()
+}
+
+/// jq 1.8.2 `jq_compile` / `jq_compile_args` equivalent for module-free
+/// programs. Takes a parsed program, preserves its parse errors, applies
+/// top-level dead-code pruning, binds builtins (embedded prelude + bytecoded
+/// + C table), compiles bytecode iteratively and runs TCO optimize.
+/// The final `jq: N compile error(s)` summary is not appended here.
+pub fn jq_compile(
+    move parsed: bj.jq.parse.ParseResult,
+    args: CompileArgs,
+) -> CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let bj.jq.parse.ParseResult { arena, consts, program, errors, locfile } = move parsed
+    if errors.count() > 0 {
+        let prog = bj.jq.bytecode.Program {
+            funcs: Vec.new<bj.jq.bytecode.Bytecode>(),
+            root: bj.jq.ir.NONE,
+            cfuncs: Vec.new<bj.jq.bytecode.CFunc>(),
+            consts,
+        }
+        return CompileResult { program: prog, errors, locfile }
+    }
+    if !bj.jq.bind.block_has_main(arena, program) {
+        errors.report_unknown(locfile, "Top-level program not given (try \".\")")
+        let prog = bj.jq.bytecode.Program {
+            funcs: Vec.new<bj.jq.bytecode.Bytecode>(),
+            root: bj.jq.ir.NONE,
+            cfuncs: Vec.new<bj.jq.bytecode.CFunc>(),
+            consts,
+        }
+        return CompileResult { program: prog, errors, locfile }
+    }
+    let pruned = bj.jq.bind.block_drop_unreferenced(mut arena, program)
+    let bj.jq.builtins.BuiltinsBind {
+        program: bound,
+        locfile: builtin_lf,
+        prelude_loaded: _,
+        builtins_list_built: _,
+    } = bj.jq.builtins.builtins_bind_outcome(mut arena, mut consts, mut errors, pruned)
+    if errors.count() > 0 {
+        let prog = bj.jq.bytecode.Program {
+            funcs: Vec.new<bj.jq.bytecode.Bytecode>(),
+            root: bj.jq.ir.NONE,
+            cfuncs: Vec.new<bj.jq.bytecode.CFunc>(),
+            consts,
+        }
+        return CompileResult { program: prog, errors, locfile }
+    }
+    let locfiles = Vec.new<bj.jq.locfile.LocFile>()
+    locfiles.push(locfile.clone())
+    match builtin_lf {
+        .Some(lf) => locfiles.push(lf),
+        .None => {}
+    }
+    let funcs = Vec.new<bj.jq.bytecode.Bytecode>()
+    let cfuncs = Vec.new<bj.jq.bytecode.CFunc>()
+    let added = compile_tree(
+        mut arena,
+        mut consts,
+        mut errors,
+        locfiles,
+        args,
+        bound,
+        mut funcs,
+        mut cfuncs,
+    )
+    let ok = added == 0 && errors.is_empty()
+    if ok {
+        let prog = bj.jq.bytecode.Program {
+            funcs,
+            root: 0,
+            cfuncs,
+            consts,
+        }
+        let optimized = prog
+        optimize_program(mut optimized)
+        CompileResult { program: optimized, errors, locfile }
+    } else {
+        let funcs_clear = funcs
+        funcs_clear.clear()
+        let prog = bj.jq.bytecode.Program {
+            funcs: funcs_clear,
+            root: bj.jq.ir.NONE,
+            cfuncs,
+            consts,
+        }
+        CompileResult { program: prog, errors, locfile }
+    }
+}
+
+/// Linked-program variant of `jq_compile`: the linker has already produced
+/// the module-bound, unreferenced-pruned program and its module locfiles
+/// (locfile ids 2..). Runs `builtins_bind`, bytecode compile and TCO optimize
+/// exactly like `jq_compile` / `jq_compile_args`.
+pub fn jq_compile_linked(
+    move linked: bj.jq.linker.LinkedProgram,
+    args: CompileArgs,
+) -> CompileResult needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let bj.jq.linker.LinkedProgram {
+        arena,
+        consts,
+        program,
+        errors,
+        main_locfile,
+        module_locfiles,
+    } = move linked
+    if errors.count() > 0 {
+        let prog = bj.jq.bytecode.Program {
+            funcs: Vec.new<bj.jq.bytecode.Bytecode>(),
+            root: bj.jq.ir.NONE,
+            cfuncs: Vec.new<bj.jq.bytecode.CFunc>(),
+            consts,
+        }
+        return CompileResult { program: prog, errors, locfile: main_locfile }
+    }
+    let bj.jq.builtins.BuiltinsBind {
+        program: bound,
+        locfile: builtin_lf,
+        prelude_loaded: _,
+        builtins_list_built: _,
+    } = bj.jq.builtins.builtins_bind_outcome(mut arena, mut consts, mut errors, program)
+    if errors.count() > 0 {
+        let prog = bj.jq.bytecode.Program {
+            funcs: Vec.new<bj.jq.bytecode.Bytecode>(),
+            root: bj.jq.ir.NONE,
+            cfuncs: Vec.new<bj.jq.bytecode.CFunc>(),
+            consts,
+        }
+        return CompileResult { program: prog, errors, locfile: main_locfile }
+    }
+    let locfiles = Vec.new<bj.jq.locfile.LocFile>()
+    locfiles.push(main_locfile.clone())
+    match builtin_lf {
+        .Some(lf) => locfiles.push(lf),
+        .None => {
+            // Module locfile ids start at 2; keep index 1 occupied when a
+            // module list follows (no <builtin> instructions exist in the
+            // lazy-skip path, so the placeholder is never formatted).
+            if module_locfiles.len() > 0 {
+                locfiles.push(bj.jq.locfile.LocFile.from_str("<builtin>", ""))
+            }
+        }
+    }
+    let mi: u64 = 0
+    while mi < module_locfiles.len() {
+        match module_locfiles.get_cloned(mi) {
+            .Some(lf) => locfiles.push(lf),
+            .None => locfiles.push(bj.jq.locfile.LocFile.from_str("", "")),
+        }
+        mi += 1
+    }
+    let funcs = Vec.new<bj.jq.bytecode.Bytecode>()
+    let cfuncs = Vec.new<bj.jq.bytecode.CFunc>()
+    let added = compile_tree(
+        mut arena,
+        mut consts,
+        mut errors,
+        locfiles,
+        args,
+        bound,
+        mut funcs,
+        mut cfuncs,
+    )
+    let ok = added == 0 && errors.is_empty()
+    if ok {
+        let prog = bj.jq.bytecode.Program {
+            funcs,
+            root: 0,
+            cfuncs,
+            consts,
+        }
+        let optimized = prog
+        optimize_program(mut optimized)
+        CompileResult { program: optimized, errors, locfile: main_locfile }
+    } else {
+        let funcs_clear = funcs
+        funcs_clear.clear()
+        let prog = bj.jq.bytecode.Program {
+            funcs: funcs_clear,
+            root: bj.jq.ir.NONE,
+            cfuncs,
+            consts,
+        }
+        CompileResult { program: prog, errors, locfile: main_locfile }
+    }
+}
