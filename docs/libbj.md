@@ -430,3 +430,33 @@ int main(void) {
         config, sizeof config - 1,
         &program, err, sizeof err, &err_len);
     if (rc != BJ_OK) {
+        size_t n = err_len < sizeof err ? (size_t)err_len : sizeof err;
+        fwrite(err, 1, n, stderr);
+        return 1;
+    }
+
+    uint8_t out[4096];
+    uint8_t eval_err[4096];
+    bj_eval_info info;
+
+    rc = bj_program_eval(
+        program, input, sizeof input - 1, &opts,
+        out, sizeof out, eval_err, sizeof eval_err, &info);
+    if (rc == BJ_ERR_BUFFER_TOO_SMALL) {
+        fprintf(stderr, "need %llu stdout bytes and %llu stderr bytes\n",
+                (unsigned long long)info.out_len,
+                (unsigned long long)info.err_len);
+        bj_program_free(program);
+        return 1;
+    }
+    if (rc != BJ_OK) {
+        fprintf(stderr, "eval failed: status %d\n", rc);
+        bj_program_free(program);
+        return 1;
+    }
+
+    size_t out_n = (size_t)(info.out_len < sizeof out ? info.out_len : sizeof out);
+    size_t err_n = (size_t)(info.err_len < sizeof eval_err ? info.err_len : sizeof eval_err);
+    fwrite(out, 1, out_n, stdout);
+    fwrite(eval_err, 1, err_n, stderr);
+    fprintf(stderr, "exit_code=%u\n", (unsigned)info.exit_code);
