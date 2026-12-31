@@ -3911,3 +3911,31 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                 })
                 maps.arr_map[rel] = new_idx
             }
+            _ => {}
+        }
+    }
+
+    // Objects were mapped as placeholders in pass 1; fill canonical flat
+    // entries/indexes now that every reachable string/dec mapping exists.
+    let oi: u64 = 0
+    while oi < reach_objs.len() {
+        let old_idx = reach_objs[oi]
+        let rel = old_idx - pin.obj_nodes
+        let new_idx = maps.obj_map[rel]
+        let old_node = match object_node_at(h, old_idx) {
+            .Some(n) => n,
+            .None => ObjectNode {
+                entry_off: 0, len: 0, index_off: 0, index_len: 0,
+                chunked: false, dir_off: 0,
+            },
+        }
+        let entry_off = dst.obj_entries.len()
+        let j: u64 = 0
+        while j < old_node.len {
+            let e = object_entry_rel(h, old_node, j)
+            let nk = compact_remap(pin, maps, e.key)
+            let nv = compact_remap(pin, maps, e.value)
+            let hash = hash_bytes(dst, str_bytes_or_empty(dst, nk))
+            dst.obj_entries.push(Entry { key: nk, value: nv, hash })
+            j += 1
+        }
