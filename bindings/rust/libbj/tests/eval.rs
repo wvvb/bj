@@ -113,3 +113,26 @@ fn input_mode_options() {
     // raw_input + slurp reads the whole input as one string
     let out = dot.eval(b"a\nb\n", &compact.raw_input().slurp()).unwrap();
     assert_eq!(out.stdout, b"\"a\\nb\\n\"\n");
+    assert_eq!(out.exit_code, 0);
+
+    // null_input ignores the input bytes entirely
+    let one = Program::compile("1").unwrap();
+    let out = one.eval(b"not json at all", &compact.null_input()).unwrap();
+    assert_eq!(out.stdout, b"1\n");
+    assert_eq!(out.exit_code, 0);
+    assert!(!out.had_parse_error);
+    assert!(out.stderr.is_empty());
+
+    // inputs yields empty (unsupported by the C ABI)
+    let inputs = Program::compile("[inputs]").unwrap();
+    let out = inputs.eval(b"1\n2\n", &compact.null_input()).unwrap();
+    assert_eq!(out.stdout, b"[]\n");
+    assert_eq!(out.exit_code, 0);
+
+    // seq parses and emits RS-prefixed JSON sequence
+    let out = dot.eval(b"\x1e1\n\x1e2\n", &compact.seq()).unwrap();
+    assert_eq!(out.stdout, b"\x1e1\n\x1e2\n");
+    assert_eq!(out.exit_code, 0);
+}
+
+#[test]
