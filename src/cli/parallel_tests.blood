@@ -1698,3 +1698,35 @@ test "parallel framer single-segment batches, BOM and mixed segments" {
                 look.push_str("{\"a\":")
                 look.push_u64(doc_i)
                 look.push_str("} ")
+                doc_i += 1
+                k += 1
+            }
+            look.push_byte('\n')
+            g += 1
+        }
+        pt_write_bytes("/fb_look.json", std.bytes.Bytes.into_vec(move look))?
+        let rl1 = pt_compare(["-c", "[input_line_number, .a]", "/fb_look.json"], 4)
+        assert rl1.rc == 0
+        let rl2 = pt_compare(["-c", ".a | .x", "/fb_look.json"], 4)
+        assert rl2.rc == 5
+    }
+}
+
+test "parallel projected fallback mixed docs and exact positions" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // Many mixed projected-emit and fallback documents (escaped key
+        // forces FieldChain fallback; long arrays/multiline objects exercise
+        // fallback positions). If fallback copied/rescanned the tail per doc
+        // this would be quadratic.
+        let many = std.bytes.Bytes.with_capacity(800000)
+        let reps: u64 = 6000
+        let i: u64 = 0
