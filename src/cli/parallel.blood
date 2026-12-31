@@ -874,3 +874,39 @@ priv fn run_core(
     prefix: std.bytes.Bytes,
     stop: std.sync.Atomic<bool>,
     work_ch: std.sync.Channel<WorkBatch>,
+    result_ch: std.sync.Channel<WorkResult>,
+    credit_ch: std.sync.Channel<u64>,
+    work_rx: std.sync.Receiver<WorkBatch>,
+    credit_rx: std.sync.Receiver<u64>,
+) -> WriterOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let outcome = WriterOutcome { exit_code: 0, fallback: false }
+    let work_sink = work_ch.sink()
+    let result_sink = result_ch.sink()
+    let credit_sink = credit_ch.sink()
+    let window = workers * 2 + 4
+    let ci: u64 = 0
+    while ci < window {
+        match credit_sink.try_send(0) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        ci += 1
+    }
+    let scope_res: u8 = scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let ft = fork {
+            framer_main(
+                filename,
+                move work_sink.share(),
+                move result_sink.share(),
+                move credit_rx.share(),
+                stop,
+            )
+        }
