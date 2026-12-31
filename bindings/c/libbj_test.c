@@ -826,3 +826,44 @@ static void test_eval_buffer_protocol(void) {
     CHECK_INT(rc, BJ_ERR_BUFFER_TOO_SMALL);
     CHECK_INT(info.out_len, 4);
     CHECK_INT(info.err_len, 0);
+    check_bytes(__FILE__, __LINE__, "trunc out", trunc, 2, "1\n", 2);
+    CHECK_INT(trunc[2], 0xAA);
+    CHECK_INT(trunc[3], 0xAA);
+    uint8_t full_out[4];
+    rc = bj_program_eval(iter, (const uint8_t *)iter_in, strlen(iter_in),
+                         &compact, full_out, sizeof full_out, NULL, 0, &info);
+    CHECK_INT(rc, BJ_OK);
+    CHECK_INT(info.out_len, 4);
+    check_bytes(__FILE__, __LINE__, "full out", full_out, 4, "1\n2\n", 4);
+
+    /* Error buffer too small: eval itself succeeded, runtime error reported. */
+    bj_program_t errprog = COMPILE_OK("error(\"boom\")", NULL);
+    const char *want_err = "jq: error (at <stdin>:1): boom\n";
+    uint8_t err_trunc[8];
+    memset(err_trunc, 0xBB, sizeof err_trunc);
+    memset(&info, 0xA5, sizeof info);
+    rc = bj_program_eval(errprog, one, 2, &compact, NULL, 0, err_trunc, 4,
+                         &info);
+    CHECK_INT(rc, BJ_ERR_BUFFER_TOO_SMALL);
+    CHECK_INT(info.out_len, 0);
+    CHECK_INT(info.err_len, strlen(want_err));
+    CHECK_INT(info.exit_code, 5);
+    CHECK_INT(info.had_runtime_error, 1);
+    check_bytes(__FILE__, __LINE__, "trunc err", err_trunc, 4, want_err, 4);
+    for (size_t i = 4; i < sizeof err_trunc; i++)
+        CHECK_INT(err_trunc[i], 0xBB);
+    uint8_t full_err[64];
+    memset(&info, 0xA5, sizeof info);
+    rc = bj_program_eval(errprog, one, 2, &compact, NULL, 0, full_err,
+                         sizeof full_err, &info);
+    CHECK_INT(rc, BJ_OK);
+    CHECK_INT(info.out_len, 0);
+    CHECK_INT(info.err_len, strlen(want_err));
+    CHECK_INT(info.exit_code, 5);
+    CHECK_INT(info.had_runtime_error, 1);
+    check_bytes(__FILE__, __LINE__, "full err", full_err, (size_t)info.err_len,
+                want_err, strlen(want_err));
+
+    /* Both buffers too small: debug writes stdout and stderr. */
+    bj_program_t dbg = COMPILE_OK("debug", NULL);
+    memset(&info, 0xA5, sizeof info);
