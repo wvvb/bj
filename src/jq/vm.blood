@@ -2274,6 +2274,25 @@ priv fn fast_order_values(
         (.Num(x), .Num(y)) => {
             if std.f64.is_nan(x) {
                 return .Some(.Less)
+            }
+            if std.f64.is_nan(y) {
+                return .Some(.Greater)
+            }
+            if x < y {
+                return .Some(.Less)
+            }
+            if x == y {
+                return .Some(.Equal)
+            }
+            return .Some(.Greater)
+        }
+        (.Str(_), .Str(_)) => {
+            let ab = bj.value.string_bytes(heap, a) ?? b""
+            let bb = bj.value.string_bytes(heap, b) ?? b""
+            return .Some(std.bytes.cmp(ab, bb))
+        }
+        _ => {}
+    }
     let ra = fast_rank_val(a)
     let rb = fast_rank_val(b)
     if ra != rb {
@@ -2312,11 +2331,21 @@ priv fn fast_order_values(
 
 /// Exact `jv_equal` for scalars/numbers/strings; `None` falls back for
 /// arrays/objects or blob-only literals.
+@inline(always)
 priv fn fast_equal_values(
     heap: bj.value.Heap,
     a: bj.value.Val,
     b: bj.value.Val,
 ) -> Option<bool> {
+    match (a, b) {
+        (.Num(x), .Num(y)) => return .Some(x == y),
+        (.Str(_), .Str(_)) => {
+            let ab = bj.value.string_bytes(heap, a) ?? b""
+            let bb = bj.value.string_bytes(heap, b) ?? b""
+            return .Some(std.bytes.cmp(ab, bb) == .Equal)
+        }
+        _ => {}
+    }
     let ra = fast_rank_val(a)
     let rb = fast_rank_val(b)
     if ra != rb {
@@ -2339,6 +2368,49 @@ priv fn fast_equal_values(
     .None
 }
 
+/// Inline scalar fast path for the common 3-value binary builtins (numbers
+/// and string comparisons); falls back to `fast_builtin_result` for all other
+/// shapes and errors.
+@inline(always)
+priv fn fast_binop3_inline(
+    heap: bj.value.Heap,
+    id: bj.jq.builtins.NativeBuiltin,
+    a0: bj.value.Val,
+    a1: bj.value.Val,
+) -> Option<bj.value.Val> {
+    match (a0, a1) {
+        (.Num(x), .Num(y)) => match id {
+            .Plus => .Some(bj.value.Val.Num(x + y)),
+            .Minus => .Some(bj.value.Val.Num(x - y)),
+            .Multiply => .Some(bj.value.Val.Num(x * y)),
+            .Divide => if y == 0.0 { .None } else { .Some(bj.value.Val.Num(x / y)) },
+            .Mod => {
+                if std.f64.is_nan(x) || std.f64.is_nan(y) {
+                    return .Some(bj.value.Val.Num(std.f64.NAN))
+                }
+                let bi = y.to_i64()
+                if bi == 0 {
+                    return .None
+                }
+                let ai = x.to_i64()
+                let r: i64 = if bi == -1 { 0 } else { ai % bi }
+                .Some(bj.value.Val.Num(r.to_f64()))
+            }
+            .Equal => .Some(fast_bool_val(x == y)),
+            .Notequal => .Some(fast_bool_val(x != y)),
+            .Less => {
+                if std.f64.is_nan(x) { return .Some(bj.value.Val.True) }
+                if std.f64.is_nan(y) { return .Some(bj.value.Val.False) }
+                .Some(fast_bool_val(x < y))
+            }
+            .Lesseq => {
+                if std.f64.is_nan(x) { return .Some(bj.value.Val.True) }
+                if std.f64.is_nan(y) { return .Some(bj.value.Val.False) }
+                .Some(fast_bool_val(x <= y))
+            }
+            .Greater => {
+                if std.f64.is_nan(x) { return .Some(bj.value.Val.False) }
+                if std.f64.is_nan(y) { return .Some(bj.value.Val.True) }
 @inline(always)
 priv fn fast_bool_val(b: bool) -> bj.value.Val {
     if b {
