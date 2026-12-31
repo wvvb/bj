@@ -1,0 +1,304 @@
+namespace bj.json
+
+// ---------------------------------------------------------------------------
+// Streaming / seq helpers
+// ---------------------------------------------------------------------------
+
+priv fn path_copy(src: Vec<PathElem>) -> Vec<PathElem> {
+    let out = Vec.new<PathElem>()
+    let i: u64 = 0
+    while i < src.len() {
+        let e = src.get_cloned(i) ?? PathElem.Null
+        out.push(e)
+        i += 1
+    }
+    out
+}
+
+priv fn materialize_path(mut h: bj.value.Heap, path: Vec<PathElem>) -> bj.value.Val {
+    let b = bj.value.ArrayBuilder.new()
+    let i: u64 = 0
+    while i < path.len() {
+        let e = path.get_cloned(i) ?? PathElem.Null
+        match e {
+            PathElem.Index(n) => {
+                bj.value.ArrayBuilder.push(mut b, bj.value.num(n.to_f64()))
+            }
+            PathElem.Key(k) => {
+                bj.value.ArrayBuilder.push(mut b, bj.value.string_from_str(mut h, k))
+            }
+            PathElem.Null => {
+                bj.value.ArrayBuilder.push(mut b, bj.value.Val.Null)
+            }
+        }
+        i += 1
+    }
+    bj.value.array_finish(mut h, b)
+}
+
+priv fn emit_path_value(mut h: bj.value.Heap, path: Vec<PathElem>, val: bj.value.Val) -> bj.value.Val {
+    let pv = materialize_path(mut h, path)
+    let b = bj.value.ArrayBuilder.new()
+    bj.value.ArrayBuilder.push(mut b, pv)
+    bj.value.ArrayBuilder.push(mut b, val)
+    bj.value.array_finish(mut h, b)
+}
+
+priv fn emit_path_only(mut h: bj.value.Heap, path: Vec<PathElem>) -> bj.value.Val {
+    let pv = materialize_path(mut h, path)
+    let b = bj.value.ArrayBuilder.new()
+    bj.value.ArrayBuilder.push(mut b, pv)
+    bj.value.array_finish(mut h, b)
+}
+
+priv fn emit_error_event(mut h: bj.value.Heap, msg: str, path: Vec<PathElem>) -> bj.value.Val {
+    let pv = materialize_path(mut h, path)
+    let ms = bj.value.string_from_str(mut h, msg)
+    let b = bj.value.ArrayBuilder.new()
+    bj.value.ArrayBuilder.push(mut b, ms)
+    bj.value.ArrayBuilder.push(mut b, pv)
+    bj.value.array_finish(mut h, b)
+}
+
+priv fn is_top_num(p: Parser) -> bool {
+    if (p.flags & PARSE_STREAMING) != 0 {
+        if p.path.len() != 0 {
+            return false
+        }
+    } else {
+        if stack_pos(p) != 0 {
+            return false
+        }
+    }
+    if !p.have_next {
+        return false
+    }
+    bj.value.kind(p.next_val) == .Number
+}
+
+priv fn path_top_is_num(p: Parser) -> bool {
+    let n = p.path.len()
+    if n == 0 {
+        return false
+    }
+    let e = p.path.get_cloned(n - 1) ?? PathElem.Null
+    match e {
+        PathElem.Index(_) => true,
+        _ => false,
+    }
+}
+
+priv fn path_top_elem(p: Parser) -> PathElem {
+    let n = p.path.len()
+    if n == 0 {
+        return PathElem.Null
+    }
+    p.path.get_cloned(n - 1) ?? PathElem.Null
+}
+
+/// Streaming token handler (port of `stream_token`).
+priv fn stream_token(mut p: Parser, mut h: bj.value.Heap, ch: u8) -> Option<ParseError> {
+    if ch == '[' {
+        if p.have_next {
+            return .Some(parse_error(p, "Expected a separator between values", false))
+        }
+        if p.last_seen == LastSeen.OpenObject {
+            return .Some(parse_error(p, "Expected string key after '{', not '['", false))
+        }
+        if p.last_seen == LastSeen.Comma {
+            if !path_top_is_num(p) {
+                return .Some(parse_error(p, "Expected string key after ',' in object, not '['", false))
+            }
+        }
+        p.path.push(PathElem.Index(0))
+        p.last_seen = LastSeen.OpenArray
+        return .None
+    }
+    if ch == '{' {
+        if p.last_seen == LastSeen.Value {
+            return .Some(parse_error(p, "Expected a separator between values", false))
+        }
+        if p.last_seen == LastSeen.OpenObject {
+            return .Some(parse_error(p, "Expected string key after '{', not '{'", false))
+        }
+        if p.last_seen == LastSeen.Comma {
+            if !path_top_is_num(p) {
+                return .Some(parse_error(p, "Expected string key after ',' in object, not '{'", false))
+            }
+        }
+        p.path.push(PathElem.Null)
+        p.last_seen = LastSeen.OpenObject
+        return .None
+    }
+    if ch == ':' {
+        if p.path.len() == 0 || path_top_is_num(p) {
+            return .Some(parse_error(p, "':' not as part of an object", false))
+        }
+        if !p.have_next || p.last_seen == LastSeen.None {
+            return .Some(parse_error(p, "Expected string key before ':'", false))
+        }
+        let is_str = match p.next_val {
+            .Str(_) => true,
+            _ => false,
+        }
+        if !is_str {
+            return .Some(parse_error(p, "Object keys must be strings", false))
+        }
+        if p.last_seen != LastSeen.Value {
+            return .Some(parse_error(p, "':' should follow a key", false))
+        }
+        p.last_seen = LastSeen.Colon
+        let ks = match (try bj.value.string_to_str(h, p.next_val)) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let ti = p.path.len() - 1
+        p.path[ti] = PathElem.Key(ks)
+        p.have_next = false
+        p.next_val = bj.value.Val.Null
+        return .None
+    }
+    if ch == ',' {
+        if p.last_seen != LastSeen.Value {
+            return .Some(parse_error(p, "Expected value before ','", false))
+        }
+        if p.path.len() == 0 {
+            return .Some(parse_error(p, "',' not as part of an object or array", false))
+        }
+        let top = path_top_elem(p)
+        match top {
+            PathElem.Index(idx) => {
+                if p.have_next {
+                    p.out_path = path_copy(p.path)
+                    p.out_kind = 2
+                    p.out_val = p.next_val
+                    p.have_next = false
+                    p.next_val = bj.value.Val.Null
+                }
+                let ti = p.path.len() - 1
+                p.path[ti] = PathElem.Index(idx + 1)
+                p.last_seen = LastSeen.Comma
+                return .None
+            }
+            PathElem.Key(_) => {
+                if p.have_next {
+                    p.out_path = path_copy(p.path)
+                    p.out_kind = 2
+                    p.out_val = p.next_val
+                    p.have_next = false
+                    p.next_val = bj.value.Val.Null
+                }
+                let ti = p.path.len() - 1
+                p.path[ti] = PathElem.Null
+                p.last_seen = LastSeen.Comma
+                return .None
+            }
+            PathElem.Null => {
+                return .Some(parse_error(p, "Objects must consist of key:value pairs", false))
+            }
+        }
+    }
+    if ch == ']' {
+        if p.path.len() == 0 {
+            return .Some(parse_error(p, "Unmatched ']' at the top-level", false))
+        }
+        if p.last_seen == LastSeen.Comma {
+            return .Some(parse_error(p, "Expected another array element", false))
+        }
+        let top = path_top_elem(p)
+        match top {
+            PathElem.Index(_) => {}
+            _ => {
+                return .Some(parse_error(p, "Unmatched ']' in the middle of an object", false))
+            }
+        }
+        let was_open_array = p.last_seen == LastSeen.OpenArray
+        if p.have_next {
+            p.out_path = path_copy(p.path)
+            p.out_kind = 3
+            p.out_val = p.next_val
+            p.have_next = false
+            p.next_val = bj.value.Val.Null
+        } else if !was_open_array {
+            p.out_path = path_copy(p.path)
+            p.out_kind = 1
+        }
+        let n = p.path.len()
+        p.path.truncate(n - 1)
+        if was_open_array {
+            p.out_path = path_copy(p.path)
+            p.out_kind = 2
+            p.out_val = bj.value.array_new(mut h)
+        }
+        if p.path.len() == 0 {
+            p.last_seen = LastSeen.None
+        } else {
+            p.last_seen = LastSeen.Value
+        }
+        return .None
+    }
+    if ch == '}' {
+        if p.path.len() == 0 {
+            return .Some(parse_error(p, "Unmatched '}' at the top-level", false))
+        }
+        if p.last_seen == LastSeen.Comma {
+            return .Some(parse_error(p, "Expected another key:value pair", false))
+        }
+        let top = path_top_elem(p)
+        match top {
+            PathElem.Index(_) => {
+                return .Some(parse_error(p, "Unmatched '}' in the middle of an array", false))
+            }
+            _ => {}
+        }
+        let k_is_string = match top {
+            PathElem.Key(_) => true,
+            _ => false,
+        }
+        let was_open_object = p.last_seen == LastSeen.OpenObject
+        let had_next = p.have_next
+        if had_next {
+            if !k_is_string {
+                return .Some(parse_error(p, "Objects must consist of key:value pairs", false))
+            }
+            p.out_path = path_copy(p.path)
+            p.out_kind = 3
+            p.out_val = p.next_val
+            p.have_next = false
+            p.next_val = bj.value.Val.Null
+        } else {
+            if p.last_seen == LastSeen.Colon {
+                return .Some(parse_error(p, "Missing value in key:value pair", false))
+            }
+            if p.last_seen == LastSeen.Comma {
+                return .Some(parse_error(p, "Expected another key-value pair", false))
+            }
+            if p.last_seen == LastSeen.OpenArray {
+                return .Some(parse_error(p, "Unmatched '}' in the middle of an array", false))
+            }
+            if p.last_seen != LastSeen.Value && !was_open_object {
+                return .Some(parse_error(p, "Unmatched '}'", false))
+            }
+            if !was_open_object {
+                p.out_path = path_copy(p.path)
+                p.out_kind = 1
+            }
+        }
+        let n = p.path.len()
+        p.path.truncate(n - 1)
+        p.have_next = false
+        p.next_val = bj.value.Val.Null
+        if was_open_object {
+            p.out_path = path_copy(p.path)
+            p.out_kind = 2
+            p.out_val = bj.value.object_new(mut h)
+        }
+        if p.path.len() == 0 {
+            p.last_seen = LastSeen.None
+        } else {
+            p.last_seen = LastSeen.Value
+        }
+        return .None
+    }
+    .None
+}
