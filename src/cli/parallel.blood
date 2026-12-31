@@ -2507,6 +2507,71 @@ priv fn process_json_projected_batch(
         raw_output: cfg.raw_output,
         ascii_only: cfg.print.ascii_only,
         join_output: cfg.join_output,
+        raw_output0: cfg.raw_output0,
+        color: cfg.color,
+    }
+    let no_lf = cfg.join_output || cfg.raw_output0
+    let lc = LineCache.new()
+    let acc = ExecAcc.new()
+    let off: u64 = 0
+    let n: u64 = pv.len()
+    let running = true
+    let docs_checked: u64 = 0
+    while running {
+        docs_checked += 1
+        if (docs_checked & 63u64) == 0u64 && stop.load(std.sync.Ordering.Relaxed) {
+            acc.stop_now = true
+            running = false
+        } else {
+            // Skip inter-document JSON whitespace; the slice ends at a batch
+            // boundary after trailing whitespace.
+            while off < n && pj_is_ws(pv[off]) {
+                off += 1
+            }
+            if off >= n {
+                running = false
+            } else {
+                bj.value.Heap.reset_to(mut heap, mark)
+                let doc_done = false
+                if plan.kind == bj.json.project.ProjRootKind.FieldChain {
+                    match bj.json.project.scan_field_chain(plan, pv, off, mut batch_out, emit_opts) {
+                        .Emitted { consumed, written, falsy } => {
+                            let _ = written
+                            if !no_lf {
+                                batch_out.push_byte('\n')
+                            }
+                            if cfg.raw_output0 {
+                                batch_out.push_byte(0)
+                            }
+                            let doc_ret: i32 = if falsy {
+                                bj.cli.app.JQ_OK_NULL_KIND
+                            } else {
+                                bj.cli.app.JQ_OK
+                            }
+                            acc.set_ret = true
+                            acc.ret = doc_ret
+                            if doc_ret <= 0 && doc_ret != bj.cli.app.JQ_OK_NO_OUTPUT {
+                                acc.set_last = true
+                                acc.last_result = if doc_ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
+                            }
+                            off = off + consumed
+                            doc_done = true
+                        }
+                        .Fallback | .NeedMore | .Value { .. } => {
+                            doc_done = false
+                        }
+                    }
+                } else {
+                    match bj.json.project.materialize(plan, pv, off, mut heap) {
+                        .Value { consumed, value } => {
+                            let new_off = off + consumed
+                            let p_abs = start_abs + new_off - 1
+                            let (fi, lineval) = lc.position(start_abs, pv, segments, p_abs)
+                            let fi_safe = if fi < names.len() { fi } else { names.len() - 1 }
+                            exec_doc(
+                                cp, mut vmst, mut heap, mut io, mut scratch, cfg, value,
+                                names[fi_safe], lineval,
+                                mut batch_out, mut batch_err, needs_pos, stop, mut acc,
         resync: e.resync,
     }
 }
