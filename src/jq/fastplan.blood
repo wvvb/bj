@@ -4230,49 +4230,46 @@ priv fn eval_to_entries(
     } else {
         bj.value.array_len(heap, input) ?? 0
     }
-    let sp = split_select(b, out.expr)
-    if has_len {
-        if !sp.has || !expr_is_identity(b, sp.body) {
-            return .None
+    let outer = bj.value.ArrayBuilder.new()
+    let ob = bj.value.ObjectBuilder.new()
+    let key_k = bj.value.string_from_str(mut heap, "key")
+    let val_k = bj.value.string_from_str(mut heap, "value")
+    let i: u64 = 0
+    while i < n {
+        let kv = if k == .Object {
+            bj.value.object_entry_at(heap, input, i) ?? (bj.value.Val.Null, bj.value.Val.Null)
+        } else {
+            (
+                bj.value.num(i.to_f64()),
+                bj.value.array_get(heap, input, i) ?? bj.value.Val.Null,
+            )
         }
-        return .Some(PlanKind.CountWhere { opt: out.each_opt, pred: sp.pred })
+        match (try bj.value.object_builder_set(mut ob, heap, key_k, kv.0)) {
+            .Ok(_) => {}
+            .Err(_) => return .Fallback,
+        }
+        match (try bj.value.object_builder_set(mut ob, heap, val_k, kv.1)) {
+            .Ok(_) => {}
+            .Err(_) => return .Fallback,
+        }
+        let entry = bj.value.object_finish_reuse(mut heap, mut ob)
+        bj.value.ArrayBuilder.push(mut outer, entry)
+        i += 1
     }
-    .Some(PlanKind.MapCollect {
-        opt: out.each_opt,
-        has_select: sp.has,
-        pred: sp.pred,
-        body: sp.body,
-    })
+    .One(bj.value.array_finish(mut heap, outer))
 }
 
-pub fn recognize(program: bj.jq.bytecode.Program) -> FastPlan {
-    if !program.is_valid() {
-        return FastPlan.none()
-    }
-    if !program_guard(program) {
-        return FastPlan.none()
-    }
-    let root = program.root
-    let clen = code_len(program, root)
-    if clen < 2 {
-        return FastPlan.none()
-    }
-    let start: u64 = if code_at(program, root, 0) == OP_TOP { 1 } else { 0 }
-    let ret = clen - 1
-    if code_at(program, root, ret) != OP_RET || ret < start {
-        return FastPlan.none()
-    }
-    let b = Build.new()
-
-    let red = match_explicit_reduce_root(program, root, start, ret, mut b)
-    match red {
-        .Some(kind) => return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args },
-        .None => {}
-    }
-
-    let special = match_root_call_special(program, root, start, ret, mut b)
-    match special {
-        .Some(kind) => return FastPlan { kind, exprs: b.exprs, arg_exprs: b.args },
+priv fn eval_map_collect(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    opt: bool,
+    has_select: bool,
+    pred: u32,
+    body: u32,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let container = s.input
         .None => {}
     }
 
