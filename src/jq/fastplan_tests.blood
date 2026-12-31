@@ -334,7 +334,7 @@ test "fastplan recognizes stream map count reduce keyed shapes" {
     provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
         let p = fpt_plan(".[]")
         match p.kind {
-            .EachStream { opt, has_select, pred: _, body } => {
+            .EachStream { opt, has_select, pred: _, body, .. } => {
                 assert !opt
                 assert !has_select
                 match p.exprs.get_cloned(body.to_u64()) {
@@ -1155,3 +1155,43 @@ test "fastplan general gsub/sub and regex cache clear" {
         vmz.clear_regex_cache()
     }
 }
+
+
+test "fastplan pre-body select plans truthiness and error order" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let p = fpt_plan(".[] | select(.active) | [.id, .name, .score] | @csv")
+        match p.kind {
+            .EachStream { has_select, pred: _, body, pre_select, .. } => {
+                assert !has_select
+                match pre_select {
+                    .Some(ps) => match p.exprs.get_cloned(ps.to_u64()) {
+                        .Some(.FieldStr { .. }) => assert true,
+                        _ => assert false,
+                    },
+                    .None => assert false,
+                }
+                match p.exprs.get_cloned(body.to_u64()) {
+                    .Some(.Format { .. }) => assert true,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let pm = fpt_plan("map(select(.active) | [.id, .name])")
+        match pm.kind {
+            .MapCollect { has_select, pre_select, body, .. } => {
+                assert !has_select
+                assert pre_select is .Some(_)
+                match pm.exprs.get_cloned(body.to_u64()) {
+                    .Some(.ArrayLit { .. }) => assert true,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
