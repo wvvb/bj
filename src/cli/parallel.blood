@@ -6303,6 +6303,27 @@ pub fn run_canonical_identity_with_config(
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let size = match (try std.sys.Fs.stat(path)) {
         .Ok(st) => st.len,
+        .Err(_) => return CanonicalParallelRun.Fallback,
+    }
+    if workers > 1u64 && size > 0u64 && size >= stripe_cfg.min_bytes {
+        return run_canonical_stripe(path, size, workers, stripe_cfg)
+    }
+    let check = validate_canonical_parallel(path, workers)
+    if check.status != bj.cli.input.CANON_OK {
+        return CanonicalParallelRun.Fallback
+    }
+    let out = bj.cli.app.OutputBuffer.new()
+    if !bj.cli.app.copy_file_canonical(path, check.needs_final_newline, mut out) {
+        return CanonicalParallelRun.Fallback
+    }
+    out.flush()
+    if out.failed {
+        write_stderr_text("jq: error: writing output failed: ")
+        write_stderr_text(out.error)
+        write_stderr_text("\n")
+        return CanonicalParallelRun.Done(2)
+    }
+    CanonicalParallelRun.Done(0)
 }
 
 /// Multi-file canonical identity fast path. Validates every file first (in
@@ -6313,12 +6334,22 @@ pub fn run_canonical_identity_files(
     files: [str],
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    run_canonical_identity_files_with_config(
+        files, workers, StripeConfig.default()
+    )
+}
+
+pub fn run_canonical_identity_files_with_config(
+    files: [str],
+    workers: u64,
+    stripe_cfg: StripeConfig,
+) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let n = files.len()
     if n == 0 {
         return CanonicalParallelRun.Fallback
     }
     if n == 1 {
-        return run_canonical_identity(files[0].clone(), workers)
+        return run_canonical_identity_with_config(files[0].clone(), workers, stripe_cfg)
     }
     let checks = if workers > 1 {
         std.tasks.par_map(files, { path: str => bj.cli.input.validate_canonical_file(path) })
