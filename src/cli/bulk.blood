@@ -344,15 +344,8 @@ priv fn compact_to(mut r: BulkReader, keep_from: u64) {
         si += 1
     }
     r.segs = newsegs
-    r.lc_seg = u64.MAX
-    r.lc_local_pos = 0
-    r.lc_nl = 0
-    r.lc_last_nl_local = u64.MAX
-    r.gs_local_pos = 0
-    r.gs_nl = 0
-    r.gs_last_nl_local = u64.MAX
     r.buf.consume(keep_from)
-    r.buf_stream_abs = old_base + keep_from
+    r.buf_stream_abs = new_base
     if r.pos >= keep_from {
         r.pos = r.pos - keep_from
     } else {
@@ -421,16 +414,24 @@ priv fn advance_to_doc(mut r: BulkReader) -> bool needs { std.sys.Fs } {
     false
 }
 
-priv fn global_seed(mut r: BulkReader, i: u64) -> (u64, u64, u64) {
-    if i < r.gs_local_pos {
-        r.gs_local_pos = 0
-        r.gs_nl = 0
-        r.gs_last_nl_local = u64.MAX
+/// Counts newlines in `path[from..to)` and returns `(count, last_newline_abs)`
+/// with `u64.MAX` when none. Used only on error-position lookups.
+priv fn file_count_nl(path: str, from: u64, to: u64) -> (u64, u64) needs { std.sys.Fs } {
+    if to <= from {
+        return (0u64, u64.MAX)
     }
-    if i > r.gs_local_pos {
-        let pv = r.buf.view_of()
-        let added = pv[r.gs_local_pos..i]
-        let n = std.bytes.count_byte(added, '\n')
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return (0u64, u64.MAX),
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let nl: u64 = 0
+    let last: u64 = u64.MAX
+    let pos = from
+    let running = true
+    while running && pos < to {
+        let rem = to - pos
+        let want = if rem < 65536u64 { rem } else { 65536u64 }
         if n > 0u64 {
             match std.bytes.rfind_byte(added, '\n') {
                 .Some(idx) => r.gs_last_nl_local = r.gs_local_pos + idx,
