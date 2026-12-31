@@ -3369,3 +3369,67 @@ pub fn parse_one_fast(
         return parse_one_canonical(mut h, input, eof)
     }
     let mark = bj.value.Heap.mark(h)
+    let fr = fast_parse_plain(mut p, mut h, input, pos, 1, pos, 0, eof, false)
+    if fr.kind == 1 {
+        fast_cleanup_scratch(mut p)
+        return .Value(fr.val)
+    }
+    if fr.kind == 2 {
+        fast_cleanup_scratch(mut p)
+        return .NeedMore
+    }
+    fast_cleanup_scratch(mut p)
+    let now = bj.value.Heap.mark(h)
+    if now != mark {
+        bj.value.Heap.reset_to(mut h, mark)
+    }
+    parse_one_canonical(mut h, input, eof)
+}
+
+/// Parses one value from a borrowed slice on a clean top-level plain parser,
+/// avoiding a buffer copy when the fast path succeeds. The parser's stream
+/// position (offset/line/column/BOM/EOF/error state) advances exactly as if
+/// the bytes were fed and `Parser.next` returned the same outcome. On any
+/// non-fast path the bytes are fed into the parser and the canonical
+/// `Parser.next` runs (buffered incremental state is preserved). Callers must
+/// pass a clean parser with no buffered unread bytes; otherwise this falls
+/// back to `feed` + `Parser.next`.
+pub fn Parser.next_from_slice(
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    input: [u8],
+    eof: bool,
+) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    if !p.dead && !p.eof_done && !p.fast_active &&
+        (p.flags & (PARSE_SEQ | PARSE_STREAMING)) == 0 &&
+        p.bom != BOM_STATE_MALFORMED && p.input.len() == 0 && p.head == 0 &&
+        fast_state_clean(p) {
+        let len = input.len()
+        let bom = p.bom
+        let pos: u64 = 0
+        let bom_ok = true
+        while bom < 3 && pos < len && bom_ok {
+            let want: u8 = if bom == 0 {
+                0xEF
+            } else if bom == 1 {
+                0xBB
+            } else {
+                0xBF
+            }
+            if input[pos] == want {
+                pos += 1
+                bom += 1
+            } else if bom == 0 {
+                bom = 3
+            } else {
+                bom_ok = false
+            }
+        }
+        if bom_ok && bom == 3 {
+            let mark = bj.value.Heap.mark(h)
+            let abs_delta = p.offset
+            let line_start_abs = (p.offset + pos) - p.column
+            let fr = fast_parse_plain(
+                mut p, mut h, input, pos, p.line, line_start_abs, abs_delta, eof, false,
+            )
+            if fr.kind == 1 {
