@@ -1443,3 +1443,79 @@ priv fn scan_object_node(
         if edge is .Some(ki) {
             let child = match plan.key_children.get_cloned(ki.to_u64()) {
                 .Some(x) => x,
+                .None => return .Fallback,
+            }
+            let vr = scan_schema_value(plan, child, data, vpos, end, mut heap, depth)
+            match vr {
+                .NeedMore => return .NeedMore,
+                .Fallback => return .Fallback,
+                .Ok { next, value } => {
+                    let kname = match plan.key_names.get_view(ki.to_u64()) {
+                        .Some(x) => x,
+                        .None => return .Fallback,
+                    }
+                    let keyv = bj.value.string_from_str(mut heap, kname)
+                    match (try bj.value.object_builder_set(mut builder, heap, keyv, value)) {
+                        .Ok(_) => {}
+                        .Err(_) => return .Fallback,
+                    }
+                    i = next
+                }
+            }
+        } else {
+            let sk = skip_value(data, vpos, end, depth)
+            if sk.kind == .NeedMore {
+                return .NeedMore
+            }
+            if sk.kind == .Bad {
+                return .Fallback
+            }
+            i = sk.next
+        }
+        i = skip_ws(data, i, end)
+        if i >= end {
+            return .NeedMore
+        }
+        let sep = data[i]
+        if sep == ',' {
+            i += 1
+            first = false
+            continue
+        }
+        if sep == '}' {
+            i += 1
+            let obj = bj.value.object_finish(mut heap, builder)
+            return .Ok { next: i, value: obj }
+        }
+        return .Fallback
+    }
+    .Fallback
+}
+
+priv fn scan_array_root(
+    plan: ProjectionPlan,
+    data: [u8],
+    start: u64,
+    mut heap: bj.value.Heap,
+    pos: u64,
+    end: u64,
+) -> ScanOutcome needs { bj.ffi.decnumber.DecNumber } {
+    if pos >= end {
+        return .NeedMore
+    }
+    if data[pos] != '[' {
+        return .Fallback
+    }
+    let builder = bj.value.ArrayBuilder.new()
+    let i = pos + 1
+    let first = true
+    while true {
+        i = skip_ws(data, i, end)
+        if i >= end {
+            return .NeedMore
+        }
+        if data[i] == ']' {
+            if !first {
+                return .Fallback
+            }
+            i += 1
