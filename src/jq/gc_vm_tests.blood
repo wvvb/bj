@@ -861,3 +861,23 @@ test "gc vm faststart pinned consts survive compaction and canonical gc" {
         assert bj.value.Heap.byte_len(heap) == pinned_len
         // Fast cache was reset by GC; next doc must re-seed from const_cache.
         let input2 = gcv_parse(mut heap, "\"b\"")
+        VmState.start(mut st, cp, input2)
+        assert VmState.fast_plan_active(st)
+        match exec_next(cp, mut st, mut heap, mut io) {
+            .Value(v) => assert gcv_dump(heap, v) == "\"b!\"",
+            _ => assert false,
+        }
+        match exec_next(cp, mut st, mut heap, mut io) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        bj.value.Heap.reset_to(mut heap, mark)
+        assert bj.value.Heap.byte_len(heap) == pinned_len
+        VmState.clear_regex_cache(mut st)
+
+        // Canonical GC run (fast disabled) then fast plan re-enabled reuses
+        // the pinned prefix safely after compaction.
+        let cm = gcv_compile("map(. + 1)")
+        assert cm.is_ok()
+        let cpm = CompiledProgram.new(move cm.program)
+        assert CompiledProgram.has_fast_plan(cpm)
