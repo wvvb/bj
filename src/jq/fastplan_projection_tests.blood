@@ -88,6 +88,34 @@ priv fn fptp_check_materialize(
                 .Value { consumed, value } => {
                     assert consumed <= doc.len()
                     let proj_out = fptp_eval_all(plan, c.program.consts, value, mut hs)
+                    assert proj_out == canon
+                    return true
+                }
+                .NeedMore => {
+                    assert !require_value
+                    return false
+                }
+                .Fallback => {
+                    assert !require_value
+                    bj.value.Heap.reset_to(mut hs, mark)
+                    return false
+                }
+                .Emitted { .. } => {
+                    assert false
+                    return false
+                }
+            }
+        }
+        .None => {}
+    }
+    // Canonical parse failed: the scanner must not materialize a value.
+    let hs = bj.value.Heap.new()
+    match bj.json.project.materialize(proj, doc, 0, mut hs) {
+        .Value { .. } => assert false,
+        _ => {}
+    }
+    assert !require_value
+    false
 }
 
 test "projection analyzer field chain and object sparse shapes" {
@@ -334,3 +362,11 @@ test "projection analyzer rejects leaks unsupported and limits" {
         assert p_8.max_schema_depth == 7
     }
 }
+
+
+test "projection analyzer pre-body select and regex replace" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty } {
+        let p_csv = fptp_proj(".[] | select(.active) | [.id, .name, .score] | @csv")
+        assert p_csv.is_eligible()
+        assert p_csv.kind == .ArrayElemSparse
+        assert p_csv.has_select
