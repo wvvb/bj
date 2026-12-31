@@ -113,7 +113,8 @@ and current limitations.
   (differential CLI cases).
 - `bench/` — benchmark harness, workloads, and reference baseline.
 - `vendor/` — vendored Oniguruma and decNumber; `time/` is bj's libc shim.
-- `bindings/` — Rust wrapper crate for libbj.
+- `bindings/` — `libbj` bindings: Rust crates (`rust/libbj-sys`, `rust/libbj`)
+  and C/C++ ABI tests (`c/`).
 - `docs/` — architecture ([`ARCH.md`](docs/ARCH.md)), milestones
   ([`PLAN.md`](docs/PLAN.md)), and libbj docs.
 - `scripts/` — upstream test runner, CLI diff harness, case generators.
