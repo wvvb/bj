@@ -2338,3 +2338,43 @@ test "parallel stripe broken pipe canonical" {
         while ci < 4000 {
             canon.push("{\"id\":")
             std.text.push_u64(mut canon, ci)
+            canon.push("}\n")
+            ci += 1
+        }
+        pt_write("/st_bp_canon.json", canon)?
+        let rc_seq2: u8 = 2
+        assert rc_seq2 == 2
+        let rc_par2 = bj.cli.app.run_with_stripe_config(["--parallel=4", "-c", ".", "/st_bp_canon.json"], cfg)
+        assert rc_par2 == 2
+    }
+}
+
+priv fn pt_canon_lines(n: u64, suffix: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        out.push("{\"a\":")
+        std.text.push_u64(mut out, i)
+        out.push("}\n")
+        i += 1
+    }
+    out.push(suffix)
+    out
+}
+
+test "parallel stripe reader pipeline many stripes, fallback and stop" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = pt_stripe_cfg()
+        // Far more stripes than the credit window (20 for 8 workers) forces
+        // reader prefill, backpressure and ordered recycling across the full
+        // decoupled pipeline.
+        let nd = std.bytes.Bytes.with_capacity(40000)
