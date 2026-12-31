@@ -1,0 +1,228 @@
+// jq 1.8.2 compile stage: call argument expansion and diagnostic helpers.
+
+namespace bj.jq.compile
+
+priv fn loc_at(locfiles: Vec<bj.jq.locfile.LocFile>, id: i64) -> bj.jq.locfile.LocFile {
+    let idx = if id > 0 { id.to_u64() } else { 0 }
+    match locfiles.get_cloned(idx) {
+        .Some(lf) => lf,
+        .None => match locfiles.get_cloned(0) {
+            .Some(lf) => lf,
+            .None => bj.jq.locfile.LocFile.from_str("", ""),
+        },
+    }
+}
+
+priv fn report_at(
+    mut errors: bj.jq.locfile.CompileErrors,
+    locfiles: Vec<bj.jq.locfile.LocFile>,
+    locfile_id: i64,
+    loc: bj.jq.locfile.Location,
+    msg: str,
+) {
+    let lf = loc_at(locfiles, locfile_id)
+    errors.push_located(lf, loc, msg)
+}
+
+// ---------------------------------------------------------------------------
+// expand_call_arglist (iterative over argument-closure recursion)
+// ---------------------------------------------------------------------------
+
+priv struct ExpandFrame {
+    phase: u8, // 0 = block instructions, 1 = pending CALL_BUILTIN args
+    src: bj.jq.ir.Block,
+    out: bj.jq.ir.Block,
+    call: u64,
+    arglist: bj.jq.ir.Block,
+    prelude: bj.jq.ir.Block,
+    actual_args: i32,
+    errs: i32,
+}
+
+priv fn new_expand_frame(src: bj.jq.ir.Block) -> ExpandFrame {
+    ExpandFrame {
+        phase: 0,
+        src,
+        out: bj.jq.ir.gen_noop(),
+        call: bj.jq.ir.NONE,
+        arglist: bj.jq.ir.gen_noop(),
+        prelude: bj.jq.ir.gen_noop(),
+        actual_args: 0,
+        errs: 0,
+    }
+}
+
+/// Port of `compile.c expand_call_arglist` without Blood recursion. Returns
+/// `(expanded_block, errors_added)`; errors are appended to `errors`.
+priv fn expand_block(
+    mut arena: bj.jq.ir.IrArena,
+    mut pool: bj.jq.ops.ConstPool,
+    mut errors: bj.jq.locfile.CompileErrors,
+    locfiles: Vec<bj.jq.locfile.LocFile>,
+    args: CompileArgs,
+    mut env_cache: EnvCache,
+    root_block: bj.jq.ir.Block,
+) -> (bj.jq.ir.Block, i32) needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let frames = Vec.new<ExpandFrame>()
+    frames.push(new_expand_frame(root_block))
+    let have_child = false
+    let child_result = bj.jq.ir.gen_noop()
+    let child_errs: i32 = 0
+    let running = true
+    let result_block = bj.jq.ir.gen_noop()
+    let result_errs: i32 = 0
+    while running {
+        if have_child {
+            // Deliver a completed argument-block expansion to the pending
+            // CALL_BUILTIN argument list (right-to-left prelude assembly).
+            let fi = frames.len() - 1
+            let gs = bj.jq.ir.gen_subexp(mut arena, child_result)
+            let prelude = frames[fi].prelude
+            frames[fi].prelude = bj.jq.ir.block_join(mut arena, gs, prelude)
+            frames[fi].actual_args += 1
+            frames[fi].errs += child_errs
+            have_child = false
+            continue
+        }
+        let fi = frames.len() - 1
+        let phase = frames[fi].phase
+        if phase == 0 {
+            let src = frames[fi].src
+            let cur = bj.jq.ir.block_take(mut arena, mut src)
+            frames[fi].src = src
+            if cur == bj.jq.ir.NONE {
+                let done_out = frames[fi].out
+                let done_errs = frames[fi].errs
+                frames.truncate(fi)
+                if frames.len() == 0 {
+                    result_block = done_out
+                    result_errs = done_errs
+                    running = false
+                    continue
+                }
+                child_result = done_out
+                child_errs = done_errs
+                have_child = true
+                continue
+            }
+            let op = bj.jq.ir.inst_op(arena, cur)
+            let flags = bj.jq.ir.op_flags(op)
+            let bound = bj.jq.ir.inst_bound_by(arena, cur)
+            if (flags & bj.jq.ir.OP_HAS_BINDING) != 0 && bound == bj.jq.ir.NONE {
+                let sym = bj.jq.ir.inst_symbol(arena, cur)
+                if op == .Loadv && sym == "ENV" {
+                    if !env_cache.built {
+                        match args.env_slot {
+                            .Some(slot) => env_cache.slot = slot,
+                            .None => {
+                                if args.process_env {
+                                    env_cache.slot = make_env_slot(mut pool)
+                                } else {
+                                    env_cache.slot = make_empty_object_slot(mut pool)
+                                }
+                            }
+                        }
+                        env_cache.built = true
+                    }
+                    bj.jq.ir.set_inst_op(mut arena, cur, .Loadk)
+                    bj.jq.ir.set_inst_constant(mut arena, cur, env_cache.slot)
+                } else if op == .Loadv && arg_lookup(args, sym).is_some() {
+                    let slot = arg_lookup(args, sym) ?? env_cache.slot
+                    bj.jq.ir.set_inst_op(mut arena, cur, .Loadk)
+                    bj.jq.ir.set_inst_constant(mut arena, cur, slot)
+                } else {
+                    let loc = bj.jq.ir.inst_location(arena, cur)
+                    let locfile_id = bj.jq.ir.inst_locfile_id(arena, cur)
+                    if sym.len() == 2 && sym.byte(0) == '*' && sym.byte(1) >= '1' && sym.byte(1) <= '3' {
+                        report_at(mut errors, locfiles, locfile_id, loc, "jq: error: break used outside labeled control structure")
+                    } else if op == .Loadv {
+                        report_at(mut errors, locfiles, locfile_id, loc, "jq: error: $$${sym} is not defined")
+                    } else {
+                        let nactuals = bj.jq.ir.inst_nactuals(arena, cur)
+                        report_at(mut errors, locfiles, locfile_id, loc, "jq: error: ${sym}/${nactuals} is not defined")
+                    }
+                    let out = frames[fi].out
+                    bj.jq.ir.block_append(mut arena, mut out, bj.jq.ir.inst_block(cur))
+                    frames[fi].out = out
+                    frames[fi].errs += 1
+                    continue
+                }
+            }
+            let prelude = bj.jq.ir.gen_noop()
+            if op == .CallJq {
+                let binder = bj.jq.ir.inst_bound_by(arena, cur)
+                let bop = if binder == bj.jq.ir.NONE {
+                    op
+                } else {
+                    bj.jq.ir.inst_op(arena, binder)
+                }
+                if bop == .ClosureCreate || bop == .ClosureParam {
+                    let callargs = bj.jq.ir.gen_noop()
+                    let arg_work = bj.jq.ir.inst_arglist(arena, cur)
+                    let actual: i32 = 0
+                    let arg_running = true
+                    while arg_running {
+                        let iid = bj.jq.ir.block_take(mut arena, mut arg_work)
+                        if iid == bj.jq.ir.NONE {
+                            arg_running = false
+                        } else {
+                            let iop = bj.jq.ir.inst_op(arena, iid)
+                            let ib = bj.jq.ir.inst_block(iid)
+                            if iop == .ClosureRef {
+                                bj.jq.ir.block_append(mut arena, mut callargs, ib)
+                            } else if iop == .ClosureCreate {
+                                bj.jq.ir.block_append(mut arena, mut prelude, ib)
+                                let refb = bj.jq.ir.gen_op_bound(mut arena, .ClosureRef, ib)
+                                bj.jq.ir.block_append(mut arena, mut callargs, refb)
+                            } else {
+                                bj.jq.ir.block_append(mut arena, mut callargs, ib)
+                            }
+                            actual += 1
+                        }
+                    }
+                    bj.jq.ir.set_inst_intval(mut arena, cur, actual)
+                    bj.jq.ir.set_inst_arglist(mut arena, cur, callargs)
+                } else if bop == .ClosureCreateC {
+                    frames[fi].phase = 1
+                    frames[fi].call = cur
+                    frames[fi].arglist = bj.jq.ir.inst_arglist(arena, cur)
+                    bj.jq.ir.set_inst_arglist(mut arena, cur, bj.jq.ir.gen_noop())
+                    frames[fi].prelude = bj.jq.ir.gen_noop()
+                    frames[fi].actual_args = 0
+                    continue
+                }
+            }
+            let out = frames[fi].out
+            if prelude.first != bj.jq.ir.NONE {
+                bj.jq.ir.block_append(mut arena, mut out, prelude)
+            }
+            bj.jq.ir.block_append(mut arena, mut out, bj.jq.ir.inst_block(cur))
+            frames[fi].out = out
+        } else {
+            // (phase == 1) Process the next CLOSURE_CREATE argument of a
+            // pending CALL_BUILTIN, or finish the call when none remain.
+            let arglist = frames[fi].arglist
+            let next_arg = bj.jq.ir.block_take(mut arena, mut arglist)
+            frames[fi].arglist = arglist
+            if next_arg != bj.jq.ir.NONE {
+                let body = bj.jq.ir.inst_subfn(arena, next_arg)
+                bj.jq.ir.set_inst_subfn(mut arena, next_arg, bj.jq.ir.gen_noop())
+                frames.push(new_expand_frame(body))
+                continue
+            }
+            let call = frames[fi].call
+            bj.jq.ir.set_inst_op(mut arena, call, .CallBuiltin)
+            let actual = frames[fi].actual_args + 1
+            bj.jq.ir.set_inst_intval(mut arena, call, actual)
+            let out = frames[fi].out
+            let prelude = frames[fi].prelude
+            if prelude.first != bj.jq.ir.NONE {
+                bj.jq.ir.block_append(mut arena, mut out, prelude)
+            }
+            bj.jq.ir.block_append(mut arena, mut out, bj.jq.ir.inst_block(call))
+            frames[fi].out = out
+            frames[fi].phase = 0
+        }
+    }
+    (result_block, result_errs)
+}
