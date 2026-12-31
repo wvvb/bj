@@ -277,3 +277,104 @@ test "bulk array sparse prefill and mixed fallback flags" {
             "jq: error (at /bt_nul:2): Cannot dump a string containing NUL with --raw-output0 option\n"
     }
 }
+
+priv fn bt_big_array(n: u64, newlines: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n * 14u64 + 8u64)
+    b.push_byte('[')
+    let i: u64 = 0
+    while i < n {
+        if i > 0 {
+            b.push_byte(',')
+        }
+        if newlines {
+            b.push_byte('\n')
+        }
+        b.push_str("{\"id\":")
+        b.push_u64(i)
+        b.push_byte('}')
+        i += 1
+    }
+    b.push_byte(']')
+    b
+}
+
+test "bulk single-document cap falls back to streaming InputState" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Env.Test.set("BJ_BULK_MAX_DOC_BYTES", "65536")
+        // >256 KiB single doc (also > injected 64 KiB cap): exercises the
+        // buffered prefix -> InputState.resume_file fallback.
+        let arr = bt_big_array(24000u64, false)
+        bt_write("/cap_arr", arr.view_of())?
+        let r1 = bt_compare(["/cap_arr"], ["-c", "."])
+        assert r1.rc == 0u8
+        assert r1.err.len() == 0u64
+        let r2 = bt_compare(["/cap_arr"], ["-c", "map(.id)"])
+        assert r2.rc == 0u8
+        let r3 = bt_compare(["/cap_arr"], ["-c", ".[-1].id"])
+        assert r3.rc == 0u8
+        assert bt_text(r3.out) == "23999\n"
+
+        // Multi-doc: small prefix emitted by bulk, oversized middle doc via
+        // fallback, tail continues in order with exact runtime positions.
+        let multi = std.bytes.Bytes.with_capacity(arr.len() + 80u64)
+        multi.push_str("{\"a\":1}\n{\"a\":")
+        multi.push_bytes(arr.view_of())
+        multi.push_str("}\n{\"a\":2}\n")
+        bt_write("/cap_multi", multi.view_of())?
+        let rm = bt_compare(["/cap_multi"], ["-c", ".a"])
+        assert rm.rc == 0u8
+        assert rm.err.len() == 0u64
+        assert bt_text(rm.out).starts_with("1\n[")
+        assert bt_text(rm.out).ends_with("]\n2\n")
+
+        // Multi-file: oversized doc starts in file 1 and finishes in file 2.
+        let f1 = std.bytes.Bytes.with_capacity(60000u64)
+        f1.push_str("{\"a\":1}\n{\"a\":")
+        let mid = arr.len() / 2u64
+        f1.push_bytes(arr.view_of()[0..mid])
+        let f2 = std.bytes.Bytes.with_capacity(arr.len() - mid + 32u64)
+        f2.push_bytes(arr.view_of()[mid..])
+        f2.push_str("}\n{\"a\":2}\n")
+        bt_write("/cap_f1", f1.view_of())?
+        bt_write("/cap_f2", f2.view_of())?
+        let rf = bt_compare(["/cap_f1", "/cap_f2"], ["-c", ".a"])
+        assert rf.rc == 0u8
+        assert rf.err.len() == 0u64
+        assert bt_text(rf.out).starts_with("1\n[")
+        assert bt_text(rf.out).ends_with("]\n2\n")
+
+        // BOM at stream start + oversized doc and runtime error line numbers.
+        let bom_arr = bt_big_array(24000u64, true)
+        let bom_obj = std.bytes.Bytes.with_capacity(bom_arr.len() + 16u64)
+        bom_obj.push_bytes(b"\xef\xbb\xbf")
+        bom_obj.push_str("{\n \"a\":")
+        bom_obj.push_bytes(bom_arr.view_of())
+        bom_obj.push_str("\n}\n")
+        bt_write("/cap_bom", bom_obj.view_of())?
+        let rb = bt_compare(["/cap_bom"], ["-c", ".a | .x"])
+        assert rb.rc == 5u8
+        assert rb.out.len() == 0u64
+        assert bt_text(rb.err).starts_with("jq: error (at /cap_bom:")
+
+        // Late parse error inside oversized doc: exact rc/stdout/stderr.
+        let bad = std.bytes.Bytes.with_capacity(arr.len() + 32u64)
+        bad.push_str("{\"a\":1}\n{\"a\":")
+        bad.push_bytes(arr.view_of())
+        bad.push_str(",\n}")
+        bt_write("/cap_bad", bad.view_of())?
+        let rbe = bt_compare(["/cap_bad"], ["-c", ".a"])
+        assert rbe.rc == 5u8
+        assert rbe.out == std.bytes.of_str("1\n")
+        assert bt_text(rbe.err).contains("jq: parse error:")
+        std.sys.Env.Test.unset("BJ_BULK_MAX_DOC_BYTES")
+    }
+}

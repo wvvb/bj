@@ -1,0 +1,112 @@
+namespace bj.cli.bulk
+
+/// Resolves the display file index of the current fallback InputState file.
+priv fn fb_file_index(r: BulkReader, name: str) -> u64 {
+    let i = r.fb_file_start
+    while i < r.files.len() {
+        if r.files[i] == name {
+            return i
+        }
+        i += 1
+    }
+    r.fb_file_start
+}
+
+/// Switches the reader from buffered single-document sizing to a streaming
+/// InputState seeded at the exact stream offset `doc_pos` (local to `r.buf`).
+/// Drops the oversized buffer and reopens the file list from that document's
+/// file so no value is lost, duplicated, or reordered.
+priv fn enter_fallback(mut r: BulkReader, doc_pos: u64) needs { std.sys.Fs } {
+    if r.fb_active {
+        return
+    }
+    if r.cur_file_open {
+        let fd = std.os.from_raw(r.cur_fd_raw)
+        std.sys.Fs.close_quiet(move fd)
+        r.cur_fd_raw = -1
+        r.cur_file_open = false
+    }
+    let seg_i = seg_for_seed(r, doc_pos)
+    let fi: u64 = 0
+    let file_abs: u64 = 0
+    if seg_i >= 0 {
+        let seg = r.segs[seg_i.to_u64()]
+        if doc_pos >= seg.buf_off {
+            file_abs = seg.file_abs_start + (doc_pos - seg.buf_off)
+        }
+        fi = seg.file_idx
+    }
+    if fi >= r.files.len() && r.files.len() > 0 {
+        fi = r.files.len() - 1
+    }
+    let seed = stream_seed_at(mut r, doc_pos)
+    let parser_line = seed.0
+    let parser_col = seed.1
+    let cur_line: u64 = if fi < r.files.len() && file_abs > 0 {
+        file_count_nl(r.files[fi], 0, file_abs).0
+    } else {
+        0
+    }
+    let rem = Vec.with_capacity<str>(r.files.len() - fi)
+    let j = fi
+    while j < r.files.len() {
+        rem.push(r.files[j].clone())
+        j += 1
+    }
+    let fb = bj.cli.input.InputState.new(bj.cli.input.InputConfig.new(), rem)
+    fb.resume_file(file_abs, parser_line, parser_col, cur_line)
+    r.fb = fb
+    r.fb_file_start = fi
+    r.fb_line = cur_line
+    r.fb_pending_err = .None
+    r.fb_active = true
+    r.fb_request = false
+    r.buf = std.bytes.Bytes.new()
+    r.segs = Vec.new<BulkSeg>()
+    r.parser = bj.json.Parser.new()
+}
+
+/// Pulls one document/error from the streaming InputState continuation.
+priv fn pull_fallback(mut r: BulkReader, mut heap: bj.value.Heap) -> BulkItem needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    match r.fb_pending_err {
+        .Some(msg) => {
+            let m = msg.clone()
+            r.fb_pending_err = .None
+            return BulkItem.IoError(m)
+        }
+        .None => {}
+    }
+    let outcome = r.fb.next(mut heap)
+    let next_err = r.fb.take_error()
+    match next_err {
+        .Some(msg) => {
+            match outcome {
+                .Eof => return BulkItem.IoError(msg),
+                _ => {
+                    r.fb_pending_err = .Some(msg)
+                }
+            }
+        }
+        .None => {}
+    }
+    match outcome {
+        .Value(v) => {
+            r.fb_line = r.fb.current_line() ?? 0
+            let name = r.fb.current_filename() ?? ""
+            let fi = fb_file_index(r, name)
+            BulkItem.Value { value: v, file_idx: fi }
+        }
+        .ParseError(msg) => BulkItem.ParseError(msg),
+        .IgnoredParseError(msg) => BulkItem.ParseError(msg),
+        .Eof => BulkItem.Eof,
+    }
+}
+
+/// `current_line` for documents produced by the fallback InputState.
+pub fn BulkReader.fallback_line(r: BulkReader) -> u64 {
+    r.fb_line
+}

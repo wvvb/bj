@@ -29,10 +29,21 @@ priv fn fallback_parse_doc(
                 1u64, 0u64, 0u64,
             ) {
                 .Value { value, consumed } => {
-                    let end_pos = doc_pos + consumed
-                    let fi = file_at(r, end_pos - 1u64)
-                    r.pos = end_pos
-                    item = BulkItem.Value { value: value, file_idx: fi }
+                    if consumed > r.max_doc_bytes {
+                        let _ = value
+                        let now = bj.value.Heap.mark(heap)
+                        if now != doc_mark {
+                            bj.value.Heap.reset_to(mut heap, doc_mark)
+                        }
+                        r.fb_request = true
+                        r.fb_doc_pos = doc_pos
+                        item = BulkItem.Eof
+                    } else {
+                        let end_pos = doc_pos + consumed
+                        let fi = file_at(r, end_pos - 1u64)
+                        r.pos = end_pos
+                        item = BulkItem.Value { value: value, file_idx: fi }
+                    }
                     running = false
                 }
                 .Error(e) => {
@@ -50,10 +61,21 @@ priv fn fallback_parse_doc(
                     ) {
                         .Error(e2) => item = BulkItem.ParseError(e2.jq_message()),
                         .Value { value, consumed } => {
-                            let end_pos = doc_pos + consumed
-                            let fi = file_at(r, end_pos - 1u64)
-                            r.pos = end_pos
-                            item = BulkItem.Value { value: value, file_idx: fi }
+                            if consumed > r.max_doc_bytes {
+                                let _ = value
+                                let now = bj.value.Heap.mark(heap)
+                                if now != doc_mark {
+                                    bj.value.Heap.reset_to(mut heap, doc_mark)
+                                }
+                                r.fb_request = true
+                                r.fb_doc_pos = doc_pos
+                                item = BulkItem.Eof
+                            } else {
+                                let end_pos = doc_pos + consumed
+                                let fi = file_at(r, end_pos - 1u64)
+                                r.pos = end_pos
+                                item = BulkItem.Value { value: value, file_idx: fi }
+                            }
                         }
                         .NeedMore => {}
                         .Eof => {}
@@ -81,10 +103,31 @@ priv fn fallback_parse_doc(
                             compact_to(mut r, doc_pos)
                             r.pos = 0
                         }
-                        if r.buf.len() >= 65536u64 && !r.eof_stream {
-                            grow_doc_complete(mut r)
+                        if r.buf.len() >= r.max_doc_bytes {
+                            r.fb_request = true
+                            r.fb_doc_pos = 0
+                            item = BulkItem.Eof
+                            running = false
+                        } else if r.buf.len() >= 65536u64 && !r.eof_stream {
+                            if grow_doc_complete(mut r) == BULK_GROW_OVERFLOW {
+                                r.fb_request = true
+                                r.fb_doc_pos = 0
+                                item = BulkItem.Eof
+                                running = false
+                            }
                         } else {
                             let _ = bulk_read_more(mut r)
+                            match r.io_err {
+                                .Some(_) => {}
+                                .None => {
+                                    if r.buf.len() > r.max_doc_bytes {
+                                        r.fb_request = true
+                                        r.fb_doc_pos = 0
+                                        item = BulkItem.Eof
+                                        running = false
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -113,11 +156,20 @@ priv fn pull_fieldchain(
         }
         if running {
             let start = r.pos
+            let out_before = out.len()
             match bj.json.project.scan_field_chain_batch(
                 r.plan, r.buf.view_of(), start, mut out, r.emit_opts,
                 BULK_FLUSH_CHARS, u64.MAX, true,
             ) {
                 .Emitted { count, consumed, newlines, last_nl, last_falsy } => {
+                    if count == 1u64 && consumed > r.max_doc_bytes {
+                        out.truncate(out_before)
+                        r.fb_request = true
+                        r.fb_doc_pos = start
+                        result = BulkItem.Eof
+                        running = false
+                        continue
+                    }
                     checkpoint_from_batch(mut r, start, consumed, newlines, last_nl)
                     r.pos = start + consumed
                     let doc_ret: i32 = if last_falsy {
@@ -145,10 +197,31 @@ priv fn pull_fieldchain(
                             compact_to(mut r, r.pos)
                             r.pos = 0
                         }
-                        if r.buf.len() >= 65536u64 {
-                            grow_doc_complete(mut r)
+                        if r.buf.len() >= r.max_doc_bytes {
+                            r.fb_request = true
+                            r.fb_doc_pos = 0
+                            result = BulkItem.Eof
+                            running = false
+                        } else if r.buf.len() >= 65536u64 {
+                            if grow_doc_complete(mut r) == BULK_GROW_OVERFLOW {
+                                r.fb_request = true
+                                r.fb_doc_pos = 0
+                                result = BulkItem.Eof
+                                running = false
+                            }
                         } else {
                             let _ = bulk_read_more(mut r)
+                            match r.io_err {
+                                .Some(_) => {}
+                                .None => {
+                                    if r.buf.len() > r.max_doc_bytes {
+                                        r.fb_request = true
+                                        r.fb_doc_pos = 0
+                                        result = BulkItem.Eof
+                                        running = false
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -207,33 +280,66 @@ priv fn pull_general(
                 if !pre_grown {
                     pre_grown = true
                     // For a single large projected document, fill the current
-                    // file suffix up to the 64 MiB streaming threshold before
-                    // the first parse attempt instead of scanning a 256 KiB
-                    // prefix, resetting the heap and growing afterwards.
+                    // file suffix up to the single-document cap before the
+                    // first parse attempt; larger docs switch to streaming
+                    // InputState from this document's exact start offset.
                     if doc_pos < r.buf.len() && r.cur_file_open
                         && r.cur_file_size != u64.MAX
-                        && r.cur_file_size >= r.cur_file_read_pos
-                        && r.cur_file_size - r.cur_file_read_pos + r.buf.len() <= 67108864u64 {
+                        && r.cur_file_size >= r.cur_file_read_pos {
                         let first = r.buf.view_of()[doc_pos]
                         let kind_match = (r.plan.kind == bj.json.project.ProjRootKind.ArrayElemSparse
                             && first == '[')
                             || (r.plan.kind == bj.json.project.ProjRootKind.ObjectSparse
                             && first == '{')
                         if kind_match && r.cur_file_read_pos < r.cur_file_size {
-                            grow_doc_complete(mut r)
+                            let rem = r.cur_file_size - r.cur_file_read_pos
+                            let doc_len = r.buf.len() - doc_pos
+                            if doc_len + rem > r.max_doc_bytes
+                                || doc_len + rem > 67108864u64 {
+                                r.fb_request = true
+                                r.fb_doc_pos = doc_pos
+                                item = BulkItem.Eof
+                                running = false
+                            } else {
+                                if doc_pos > 0 {
+                                    compact_to(mut r, doc_pos)
+                                    r.pos = 0
+                                    doc_pos = 0
+                                }
+                                if grow_doc_complete(mut r) == BULK_GROW_OVERFLOW {
+                                    r.fb_request = true
+                                    r.fb_doc_pos = 0
+                                    item = BulkItem.Eof
+                                    running = false
+                                }
+                            }
                         }
                     }
+                }
+                if !running {
+                    continue
                 }
                 match bj.json.project.materialize_with_parser(
                     r.plan, r.buf.view_of(), doc_pos, mut heap, mut r.parser,
                 ) {
                     .Value { consumed, value } => {
-                        let end_pos = doc_pos + consumed
-                        let fi = file_at(r, end_pos - 1u64)
-                        r.pos = end_pos
-                        item = BulkItem.Value {
-                            value: value,
-                            file_idx: fi,
+                        if consumed > r.max_doc_bytes {
+                            let _ = value
+                            let now = bj.value.Heap.mark(heap)
+                            if now != doc_mark {
+                                bj.value.Heap.reset_to(mut heap, doc_mark)
+                            }
+                            r.fb_request = true
+                            r.fb_doc_pos = doc_pos
+                            item = BulkItem.Eof
+                        } else {
+                            let end_pos = doc_pos + consumed
+                            let fi = file_at(r, end_pos - 1u64)
+                            r.pos = end_pos
+                            item = BulkItem.Value {
+                                value: value,
+                                file_idx: fi,
+                            }
                         }
                         running = false
                     }
@@ -262,10 +368,31 @@ priv fn pull_general(
                                 compact_to(mut r, doc_pos)
                                 r.pos = 0
                             }
-                            if r.buf.len() >= 65536u64 && !r.eof_stream {
-                                grow_doc_complete(mut r)
+                            if r.buf.len() >= r.max_doc_bytes {
+                                r.fb_request = true
+                                r.fb_doc_pos = 0
+                                item = BulkItem.Eof
+                                running = false
+                            } else if r.buf.len() >= 65536u64 && !r.eof_stream {
+                                if grow_doc_complete(mut r) == BULK_GROW_OVERFLOW {
+                                    r.fb_request = true
+                                    r.fb_doc_pos = 0
+                                    item = BulkItem.Eof
+                                    running = false
+                                }
                             } else {
                                 let _ = bulk_read_more(mut r)
+                                match r.io_err {
+                                    .Some(_) => {}
+                                    .None => {
+                                        if r.buf.len() > r.max_doc_bytes {
+                                            r.fb_request = true
+                                            r.fb_doc_pos = 0
+                                            item = BulkItem.Eof
+                                            running = false
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

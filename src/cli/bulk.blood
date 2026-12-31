@@ -13,6 +13,11 @@ namespace bj.cli.bulk
 pub const BULK_READ_SIZE: u64 = 262144
 pub const BULK_LOOKAHEAD: u64 = 4091
 pub const BULK_FLUSH_CHARS: u64 = 262144
+/// Default cap on bytes buffered for one unfinished top-level document; larger
+/// documents switch to the streaming InputState path at the exact offset.
+pub const BULK_MAX_DOC_BYTES: u64 = 16777216
+priv const BULK_GROW_OK: u8 = 0
+priv const BULK_GROW_OVERFLOW: u8 = 1
 
 pub enum BulkItem {
     Emitted { ret: i32, last_result: i32, count: u64 },
@@ -63,6 +68,16 @@ pub struct BulkReader {
     line_abs: u64,
     line_nl: u64,
     line_last: u64,
+    max_doc_bytes: u64,
+    // Streaming InputState continuation used once a document outgrows the
+    // single-document buffer cap. `fb` is inert until `fb_active` is set.
+    fb_active: bool,
+    fb: bj.cli.input.InputState,
+    fb_file_start: u64,
+    fb_line: u64,
+    fb_pending_err: Option<str>,
+    fb_request: bool,
+    fb_doc_pos: u64,
 }
 
 priv fn bulk_reason_of(k: std.sys.IoKind) -> str {
@@ -110,11 +125,57 @@ pub fn start_bom_len(path: str) -> Option<u64> needs { std.sys.Fs } {
     .None
 }
 
+priv fn bulk_parse_limit(s: str) -> u64 {
+    if s.len() == 0 {
+        return 0
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return 0
+        }
+        let d = (c - '0').to_u64()
+        if v > (u64.MAX - d) / 10 {
+            return 0
+        }
+        v = v * 10 + d
+        i += 1
+    }
+    v
+}
+
+priv fn bulk_default_max_doc() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("BJ_BULK_MAX_DOC_BYTES") {
+        .Some(s) => {
+            let v = bulk_parse_limit(s)
+            if v > 0 {
+                v
+            } else {
+                BULK_MAX_DOC_BYTES
+            }
+        }
+        .None => BULK_MAX_DOC_BYTES,
+    }
+}
+
 pub fn BulkReader.new(
     files: [str],
     move plan: bj.json.project.ProjectionPlan,
     cfg: bj.cli.output.OutputConfig,
     bom_len: u64,
+) -> BulkReader needs { std.sys.Env } {
+    let limit = bulk_default_max_doc()
+    BulkReader.new_with_limit(files, move plan, cfg, bom_len, limit)
+}
+
+pub fn BulkReader.new_with_limit(
+    files: [str],
+    move plan: bj.json.project.ProjectionPlan,
+    cfg: bj.cli.output.OutputConfig,
+    bom_len: u64,
+    max_doc_bytes: u64,
 ) -> BulkReader {
     let fs = Vec.with_capacity<str>(files.len())
     let i: u64 = 0
@@ -156,6 +217,14 @@ pub fn BulkReader.new(
         line_abs: 0,
         line_nl: 0,
         line_last: u64.MAX,
+        max_doc_bytes: max_doc_bytes,
+        fb_active: false,
+        fb: bj.cli.input.InputState.new(bj.cli.input.InputConfig.new(), []),
+        fb_file_start: 0,
+        fb_line: 0,
+        fb_pending_err: .None,
+        fb_request: false,
+        fb_doc_pos: 0,
     }
 }
 
@@ -166,6 +235,7 @@ pub fn BulkReader.close(mut r: BulkReader) needs { std.sys.Fs } {
         r.cur_fd_raw = -1
         r.cur_file_open = false
     }
+    r.fb.close()
 }
 
 /// Pulls the next document/emitted batch. Tier 1A field chains are batched
@@ -174,7 +244,10 @@ pub fn BulkReader.pull(
     mut r: BulkReader,
     mut heap: bj.value.Heap,
     mut out: std.bytes.Bytes,
-) -> BulkItem needs { std.sys.Fs, bj.ffi.decnumber.DecNumber } {
+) -> BulkItem needs { std.sys.Fs, std.sys.Stdio, bj.ffi.decnumber.DecNumber } {
+    if r.fb_active {
+        return pull_fallback(mut r, mut heap)
+    }
     match r.io_err {
         .Some(msg) => {
             let m = msg.clone()
@@ -198,9 +271,17 @@ pub fn BulkReader.pull(
             }
         }
     }
-    if r.plan.is_eligible() && r.plan.kind == bj.json.project.ProjRootKind.FieldChain {
-        return pull_fieldchain(mut r, mut heap, mut out)
+    let item = if r.plan.is_eligible() && r.plan.kind == bj.json.project.ProjRootKind.FieldChain {
+        pull_fieldchain(mut r, mut heap, mut out)
+    } else {
+        pull_general(mut r, mut heap, mut out)
     }
-    pull_general(mut r, mut heap, mut out)
+    if r.fb_request {
+        let doc_pos = r.fb_doc_pos
+        r.fb_request = false
+        enter_fallback(mut r, doc_pos)
+        return pull_fallback(mut r, mut heap)
+    }
+    item
 }
 
