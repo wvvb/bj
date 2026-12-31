@@ -21,3 +21,28 @@ if ! command -v blood >/dev/null 2>&1; then
         exit 1
     fi
 fi
+
+OUT=target/libbj
+mkdir -p "$OUT" include
+
+case "$(uname -s)" in
+    Darwin) LIB="$OUT/libbj.dylib" ;;
+    Linux) LIB="$OUT/libbj.so" ;;
+    *)
+        echo "build-libbj: unsupported operating system: $(uname -s)" >&2
+        exit 1
+        ;;
+esac
+
+echo "[libbj] building $LIB"
+blood build bj --release --emit cdylib \
+    --emit-header "$OUT/libbj.generated.h" -o "$LIB"
+
+echo "[libbj] building $OUT/libbj.a"
+blood build bj --release --emit staticlib -o "$OUT/libbj.a"
+
+raw="$OUT/libbj.generated.h"
+norm="$OUT/libbj.header.tmp"
+sed -e 's/bj_libbj_bj_eval_options/bj_eval_options/g' \
+    -e 's/bj_libbj_bj_eval_info/bj_eval_info/g' \
+    "$raw" > "$norm"
