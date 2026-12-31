@@ -1362,3 +1362,30 @@ priv struct CanonBatch {
 
 priv struct CanonResult {
     seq: u64,
+    kind: u8,
+    status: u8,
+    needs_newline: bool,
+    docs: u64,
+    payload: std.bytes.Bytes,
+}
+
+priv fn canon_reader_main(
+    path: str,
+    move work_sink: std.sync.Sink<CanonBatch>,
+    move credit_rx: std.sync.Receiver<u64>,
+    stop: std.sync.Atomic<bool>,
+    reader_status: std.sync.Atomic<u8>,
+) needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => {
+            reader_status.store(2u8, std.sync.Ordering.Relaxed)
+            std.sync.Sink.close(work_sink)
+            std.sync.Sink.release(move work_sink)
+            std.sync.Receiver.release(move credit_rx)
+            return
+        }
+    }
+    let pending = std.bytes.Bytes.with_capacity(CANON_BATCH_TARGET)
+    let seq: u64 = 0
+    let eof = false
