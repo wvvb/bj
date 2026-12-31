@@ -1055,3 +1055,43 @@ test "tier1a batch scanner parity framing and limits" {
         // -j framing implies raw strings and no LF.
         let join = EmitOptions {
             raw_output: false, ascii_only: false, join_output: true, raw_output0: false, color: false,
+        }
+        out.clear()
+        match scan_field_chain_batch(proj, data, 0, mut out, join, 100000u64, u64.MAX, true) {
+            .Emitted { count, .. } => assert count == 5u64,
+            _ => assert false,
+        }
+        assert out.view_of() == b"1xnulltruefalse"
+
+        // --raw-output0 framing implies raw strings and NUL terminators.
+        let raw0 = EmitOptions {
+            raw_output: false, ascii_only: false, join_output: false, raw_output0: true, color: false,
+        }
+        out.clear()
+        match scan_field_chain_batch(proj, data, 0, mut out, raw0, 100000u64, u64.MAX, true) {
+            .Emitted { count, .. } => assert count == 5u64,
+            _ => assert false,
+        }
+        assert out.view_of() == b"1\x00x\x00null\x00true\x00false\x00"
+
+        // Output cap stops after a complete document; resuming drains all docs.
+        out.clear()
+        let start: u64 = 0
+        let total: u64 = 0
+        let rounds: u64 = 0
+        let draining = true
+        while draining && rounds < 20u64 {
+            match scan_field_chain_batch(
+                proj, data, start, mut out, c, 3u64, u64.MAX, true,
+            ) {
+                .Emitted { count, consumed, .. } => {
+                    assert count > 0u64
+                    total += count
+                    start += consumed
+                    rounds += 1
+                }
+                .NeedMore => {
+                    draining = false
+                }
+                .Fallback => {
+                    assert false
