@@ -785,3 +785,44 @@ static void test_eval_buffer_protocol(void) {
     rc = bj_program_eval(0, one, 2, &pretty, NULL, 0, NULL, 0, &info);
     CHECK_INT(rc, BJ_ERR_INVALID_HANDLE);
     CHECK_INT(info.out_len, 0);
+    CHECK_INT(info.err_len, strlen(invalid_handle_msg));
+    CHECK_INT(info.exit_code, 0);
+    uint8_t errbuf[64];
+    memset(errbuf, 0xEE, sizeof errbuf);
+    memset(&info, 0xA5, sizeof info);
+    rc = bj_program_eval(0, one, 2, &pretty, NULL, 0, errbuf, sizeof errbuf,
+                         &info);
+    CHECK_INT(rc, BJ_ERR_INVALID_HANDLE);
+    CHECK_INT(info.err_len, strlen(invalid_handle_msg));
+    check_bytes(__FILE__, __LINE__, "invalid handle err", errbuf,
+                (size_t)info.err_len, invalid_handle_msg,
+                strlen(invalid_handle_msg));
+
+    /* Invalid options: primary status wins over small buffers. */
+    bj_eval_options badopts = opts_with_flags(0);
+    badopts.struct_size = 0;
+    const char *invalid_opts_msg = "libbj: invalid options\n";
+    memset(&info, 0xA5, sizeof info);
+    rc = bj_program_eval(dot, one, 2, &badopts, NULL, 0, NULL, 0, &info);
+    CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+    CHECK_INT(info.out_len, 0);
+    CHECK_INT(info.err_len, strlen(invalid_opts_msg));
+    memset(errbuf, 0xEE, sizeof errbuf);
+    rc = bj_program_eval(dot, one, 2, &badopts, NULL, 0, errbuf, sizeof errbuf,
+                         &info);
+    CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+    check_bytes(__FILE__, __LINE__, "invalid opts err", errbuf,
+                (size_t)info.err_len, invalid_opts_msg,
+                strlen(invalid_opts_msg));
+
+    /* Output buffer too small still copies the truncated prefix. */
+    bj_program_t iter = COMPILE_OK(".[]", NULL);
+    const char *iter_in = "[1,2]\n";
+    uint8_t trunc[4];
+    memset(trunc, 0xAA, sizeof trunc);
+    memset(&info, 0xA5, sizeof info);
+    rc = bj_program_eval(iter, (const uint8_t *)iter_in, strlen(iter_in),
+                         &compact, trunc, 2, NULL, 0, &info);
+    CHECK_INT(rc, BJ_ERR_BUFFER_TOO_SMALL);
+    CHECK_INT(info.out_len, 4);
+    CHECK_INT(info.err_len, 0);
