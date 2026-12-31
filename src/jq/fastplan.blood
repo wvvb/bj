@@ -2770,81 +2770,8 @@ priv fn scan_range(
                 pc += 1
             }
             .CallBuiltin => {
-                if pc + 3 > end {
+                if !scan_builtin_call(p, fid, mut b, mut stack, pc, end) {
                     return .None
-                }
-                let nargs = code_at(p, fid, pc + 1).to_u64()
-                let cidx = code_at(p, fid, pc + 2).to_u64()
-                let id = match p.cfuncs.get_view(cidx) {
-                    .Some(c) => match c.native {
-                        .Some(n) => n,
-                        .None => return .None,
-                    },
-                    .None => return .None,
-                }
-                match id {
-                    .Plus | .Minus | .Multiply | .Divide | .Mod | .Equal | .Notequal
-                    | .Less | .Lesseq | .Greater | .Greatereq => {
-                        if nargs != 3 || stack.len() < 3 {
-                            return .None
-                        }
-                        let _v0 = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
-                        let vt1 = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
-                        let vt2 = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
-                        let lhs = match tok_expr(p, mut b, vt1) { .Some(x) => x, .None => return .None }
-                        let rhs = match tok_expr(p, mut b, vt2) { .Some(x) => x, .None => return .None }
-                        if b_opt(b, lhs) || b_opt(b, rhs) {
-                            return .None
-                        }
-                        let bop = match binop_from_native(id) { .Some(x) => x, .None => return .None }
-                        let eid = b_add(mut b, .Binary { op: bop, lhs: lhs, rhs: rhs }, false)
-                        stack.push(.E(eid))
-                    }
-                    .Negate | .Length | .Utf8bytelength | .Type | .Tostring => {
-                        if nargs != 1 || stack.len() < 1 {
-                            return .None
-                        }
-                        let vt = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
-                        let arg = match tok_expr(p, mut b, vt) { .Some(x) => x, .None => return .None }
-                        let arg_opt = tok_opt(b, vt)
-                        let uop: FastUnOp = match id {
-                            .Negate => FastUnOp.Negate,
-                            .Length => FastUnOp.Length,
-                            .Utf8bytelength => FastUnOp.Utf8ByteLength,
-                            .Type => FastUnOp.TypeName,
-                            .Tostring => FastUnOp.ToString,
-                            _ => return .None,
-                        }
-                        let eid = b_add(mut b, .Unary { op: uop, arg: arg }, arg_opt)
-                        stack.push(.E(eid))
-                    }
-                    .Format => {
-                        if nargs != 2 || stack.len() < 2 {
-                            return .None
-                        }
-                        let varg = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
-                        let vfmt = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
-                        let arg = match tok_expr(p, mut b, varg) { .Some(x) => x, .None => return .None }
-                        let arg_opt = tok_opt(b, varg)
-                        let fslot = match vfmt {
-                            .Raw(slot) => {
-                                let fv = match p.consts.const_val(slot) { .Some(v) => v, .None => return .None }
-                                if bj.value.kind(fv) != .String {
-                                    return .None
-                                }
-                                slot
-                            }
-                            .E(_) => return .None,
-                        }
-                        let fv = p.consts.const_val(fslot) ?? return .None
-                        let fb = bj.value.string_bytes(p.consts.heap, fv) ?? b""
-                        let fmt = bj.jq.formats.detect_format(fb)
-                        let eid = b_add(mut b, .Format { arg: arg, fmt_slot: fslot, fmt }, arg_opt)
-                        stack.push(.E(eid))
-                    }
-                    _ => {
-                        return .None
-                    }
                 }
                 pc += 3
             }
