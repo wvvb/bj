@@ -1,0 +1,244 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Identity-preserving ephemeral compaction
+// ---------------------------------------------------------------------------
+
+priv const COMPACT_NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+@derive(Copy)
+priv struct CompactCoverNode {
+    start: u64,
+    end: u64,
+    next: u64,
+}
+
+@derive(Copy)
+priv struct CompactCoverRange {
+    start: u64,
+    end: u64,
+}
+
+// Forwarding tables map an old ephemeral handle `idx` to its new handle via
+// slot `idx - pin.<kind>`. COMPACT_NONE means not discovered/reachable.
+priv struct CompactMaps {
+    str_map: Vec<u64>,
+    dec_map: Vec<u64>,
+    obj_map: Vec<u64>,
+    arr_map: Vec<u64>,
+    backing_map: Vec<u64>,
+}
+
+// Per old array backing coverage: sorted disjoint intervals of logical
+// positions reachable from at least one reachable array node.
+priv struct CompactCover {
+    heads: Vec<u64>,
+    max_end: Vec<u64>,
+    nodes: Vec<CompactCoverNode>,
+}
+
+priv fn compact_delta(n: u64, base: u64) -> u64 {
+    if n > base {
+        n - base
+    } else {
+        0
+    }
+}
+
+/// Logical bytes currently allocated beyond the pinned prefix (the part that
+/// compaction may reclaim). Uses the same per-vector accounting as `byte_len`.
+pub fn Heap.ephemeral_bytes(h: Heap) -> u64 {
+    let total: u64 = 0
+    total = std.u64.saturating_add(total, compact_delta(h.str_bytes.len(), h.pin.str_bytes))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.str_meta.len(), h.pin.str_meta), std.mem.size_of<StrMeta>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.array_nodes.len(), h.pin.array_nodes), std.mem.size_of<ArrayNode>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.array_backings.len(), h.pin.array_backings), std.mem.size_of<ArrayBacking>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.array_vals.len(), h.pin.array_vals), std.mem.size_of<Val>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.array_grow.len(), h.pin.array_grow), std.mem.size_of<Val>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.array_chunks.len(), h.pin.array_chunks), std.mem.size_of<Val>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.array_dirs.len(), h.pin.array_dirs), std.mem.size_of<u64>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.obj_nodes.len(), h.pin.obj_nodes), std.mem.size_of<ObjectNode>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.obj_entries.len(), h.pin.obj_entries), std.mem.size_of<Entry>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.obj_chunks.len(), h.pin.obj_chunks), std.mem.size_of<Entry>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.obj_dirs.len(), h.pin.obj_dirs), std.mem.size_of<u64>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.obj_index.len(), h.pin.obj_index), std.mem.size_of<u64>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.dec_meta.len(), h.pin.dec_meta), std.mem.size_of<DecMeta>(),
+    ))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(
+        compact_delta(h.dec_words.len(), h.pin.dec_words), std.mem.size_of<u32>(),
+    ))
+    total = std.u64.saturating_add(total, compact_delta(h.dec_raw.len(), h.pin.dec_raw))
+    total
+}
+
+priv fn compact_copy_prefix<T: Clone>(src: Vec<T>, mut dst: Vec<T>, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        match src.get_cloned(i) {
+            .Some(x) => dst.push(x),
+            .None => {}
+        }
+        i += 1
+    }
+}
+
+priv fn compact_needs(h: Heap, v: Val) -> bool {
+    match v {
+        .Str(idx) => idx >= h.pin.str_meta,
+        .Dec(idx) => idx >= h.pin.dec_meta,
+        .Arr(idx) => idx >= h.pin.array_nodes,
+        .Obj(idx) => idx >= h.pin.obj_nodes,
+        _ => false,
+    }
+}
+
+priv fn compact_enqueue_range(
+    h: Heap,
+    old_backing: ArrayBacking,
+    start: u64,
+    end: u64,
+    mut work: Vec<Val>,
+) {
+    let p = start
+    while p < end {
+        match array_backing_get(h, old_backing, p) {
+            .Some(v) => {
+                if compact_needs(h, v) {
+                    work.push(v)
+                }
+            }
+            .None => {}
+        }
+        p += 1
+    }
+}
+
+// Extends the covered interval set for one old backing and enqueues only the
+// newly covered positions, so overlapping slices sharing a backing traverse
+// each reachable slot once.
+priv fn compact_cover_range(
+    h: Heap,
+    old_backing: ArrayBacking,
+    pin_backings: u64,
+    old_backing_idx: u64,
+    s: u64,
+    e: u64,
+    mut cov: CompactCover,
+    mut work: Vec<Val>,
+) {
+    if e <= s || old_backing_idx < pin_backings {
+        return
+    }
+    let brel = old_backing_idx - pin_backings
+    if brel >= cov.heads.len() {
+        return
+    }
+    if e > cov.max_end[brel] {
+        cov.max_end[brel] = e
+    }
+    let list = Vec.new<CompactCoverRange>()
+    let cur = cov.heads[brel]
+    while cur != COMPACT_NONE {
+        match cov.nodes.get_cloned(cur) {
+            .Some(c) => {
+                list.push(CompactCoverRange { start: c.start, end: c.end })
+                cur = c.next
+            }
+            .None => cur = COMPACT_NONE,
+        }
+    }
+    let pos = s
+    let li: u64 = 0
+    let had_new = false
+    while li < list.len() && pos < e {
+        let r = list[li]
+        if r.end <= pos {
+            li += 1
+            continue
+        }
+        if r.start >= e {
+            break
+        }
+        if r.start > pos {
+            let gend = if r.start < e { r.start } else { e }
+            compact_enqueue_range(h, old_backing, pos, gend, mut work)
+            had_new = true
+            pos = gend
+        }
+        if r.end > pos {
+            pos = r.end
+        }
+        li += 1
+    }
+    if pos < e {
+        compact_enqueue_range(h, old_backing, pos, e, mut work)
+        had_new = true
+    }
+    if !had_new {
+        return
+    }
+    let merged = Vec.new<CompactCoverRange>()
+    let ns = s
+    let ne = e
+    let inserted = false
+    let mi: u64 = 0
+    while mi < list.len() {
+        let r = list[mi]
+        if r.end < ns {
+            merged.push(r)
+        } else if r.start > ne {
+            if !inserted {
+                merged.push(CompactCoverRange { start: ns, end: ne })
+                inserted = true
+            }
+            merged.push(r)
+        } else {
+            if r.start < ns {
+                ns = r.start
+            }
+            if r.end > ne {
+                ne = r.end
+            }
+        }
+        mi += 1
+    }
+    if !inserted {
+        merged.push(CompactCoverRange { start: ns, end: ne })
+    }
+    let head = COMPACT_NONE
+    let k = merged.len()
+    while k > 0 {
+        k -= 1
+        let rr = merged[k]
+        let idx = cov.nodes.len()
+        cov.nodes.push(CompactCoverNode { start: rr.start, end: rr.end, next: head })
+        head = idx
+    }
+    cov.heads[brel] = head
+}
+
