@@ -1613,3 +1613,45 @@ static void test_sessions(void) {
         CHECK_INT(bj_session_new(p2, &compact, &s2), BJ_OK);
         CHECK_INT(bj_session_status(s2), BJ_OK);
         CHECK_INT(bj_program_free(p2), BJ_OK);
+        CHECK_INT(bj_session_status(s2), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_feed(s2, (const uint8_t *)"1\n", 2, 0),
+                  BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_pull_out(s2, buf, sizeof buf),
+                  -(int64_t)BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_pull_err(s2, buf, sizeof buf),
+                  -(int64_t)BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_info(s2, &info), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_exit_code(s2), -BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_done(s2), 0);
+        CHECK_INT(bj_session_free(s2), BJ_OK);
+        CHECK_INT(bj_session_free(s2), BJ_ERR_INVALID_HANDLE);
+
+        /* Freed program handle errors on eval and double free. */
+        memset(&info, 0xA5, sizeof info);
+        CHECK_INT(bj_program_eval(p2, (const uint8_t *)"1\n", 2, &compact,
+                                  NULL, 0, NULL, 0, &info),
+                  BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(info.err_len, strlen("libbj: invalid handle\n"));
+        CHECK_INT(bj_program_free(p2), BJ_ERR_INVALID_HANDLE);
+
+        CHECK_INT(bj_program_free(prog), BJ_OK);
+    }
+}
+
+int main(void) {
+    test_abi_and_options();
+    test_basics();
+    test_compile_config_and_errors();
+    test_eval_buffer_protocol();
+    test_multidoc_and_parse_errors();
+    test_runtime_errors_and_exit_status();
+    test_input_modes();
+    test_sessions();
+
+    if (failures != 0) {
+        fprintf(stderr, "libbj_test: %d failure(s)\n", failures);
+        return 1;
+    }
+    printf("libbj_test: all checks passed\n");
+    return 0;
+}
