@@ -163,3 +163,30 @@ priv fn vwt_worker_errors(sh: std.sync.Shared<CompiledProgram>, idx: u64) -> str
     bj.ffi.decnumber.DecNumber,
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
+} {
+    let docs: [str; 3] = ["-1", "4", "-7"]
+    let doc: str = docs[idx % 3]
+    std.sync.Shared.with(sh) { cp => vwt_run_one(cp, doc) }
+}
+
+priv fn vwt_worker_env(sh: std.sync.Shared<CompiledProgram>) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    std.sync.Shared.with(sh) { cp =>
+        let st = VmState.new_for_worker()
+        let heap = bj.value.Heap.new()
+        let io = bj.jq.native.IoState.none()
+        io.has_env = true
+        io.env_entries.push("A=hello")
+        io.env_entries.push("B=x=y")
+        io.env_entries.push("C")
+        let input = vwt_parse(mut heap, "null")
+        VmState.start(mut st, cp, input)
+        let out = "ERR"
+        loop {
+            match exec_next(cp, mut st, mut heap, mut io) {
+                .Value(v) => {
+                    out = bj.jq.ops.dump_compact(heap, v)
+                    break
