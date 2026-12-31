@@ -1465,6 +1465,38 @@ test "framer long in-string runs: escapes, parity and block-edge quotes" {
     let def = FramerConfig.new()
     let b = std.bytes.Bytes.with_capacity(1200u64)
     b.push_byte('"')
+    ft_push_repeat(mut b, 'a', 126u64)
+    // Odd one-backslash run: backslash at the last byte of one block, escaped
+    // quote at the first byte of the next (escape parity carries into a clean
+    // block with no backslash).
+    b.push_byte('\\')
+    b.push_byte('"')
+    ft_push_repeat(mut b, 'b', 170u64)
+    // Odd three-backslash run ending at a block boundary; the quote on the
+    // first byte of the next block is escaped.
+    ft_pad_to_mod(mut b, 'c', 29u64)
+    b.push_byte('\\')
+    b.push_byte('\\')
+    b.push_byte('\\')
+    b.push_byte('"')
+    ft_push_repeat(mut b, 'd', 170u64)
+    // Even two-backslash run straddling a block boundary; the following quote
+    // closes the string (even parity).
+    ft_pad_to_mod(mut b, 'e', 31u64)
+    b.push_byte('\\')
+    b.push_byte('\\')
+    b.push_byte('"')
+    let nl_pos = b.len()
+    b.push_byte('\n')
+
+    let r = scan_all(b.view_of(), def)
+    assert !r.flags.malformed
+    assert !r.flags.fallback
+    assert !r.flags.incomplete_tail
+    assert !r.flags.single_doc_too_large
+    assert r.spans.len() == 1u64
+    ft_assert_span(r, 0, 0, b.len(), 1)
+    assert r.spans[0].nl_count == 1u64
 /// Micro-benchmark: scan ~30 MB of synthetic NDJSON (similar line shape to
 /// bench/data/ndjson.jsonl) through the SIMD framer.
 pub fn bench_framer_scan_ndjson(mut b: std.perf.Bencher) -> u64 {
