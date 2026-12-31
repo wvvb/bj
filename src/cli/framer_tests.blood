@@ -1356,3 +1356,23 @@ test "line framer 4091 chunk/backtrack boundaries and file resets" {
     f.end_file(9u64, mut out)
     let fl = f.finish(mut out)
     assert !fl.empty
+    assert out.len() == 1
+    assert out[0] == LineSpan { start: 0, end: 9, docs: 1, newline_terminated: true }
+
+    // Oversized single line latches the fallback flag.
+    let tiny = LineFramerConfig { target_batch_bytes: 100000u64, max_single_line_bytes: 8u64 }
+    let (_, small_fl) = lft_collect(tiny, [b"123456789\n"])
+    assert small_fl.single_line_too_large
+}
+
+priv fn sft_collect(cfg: SeqFramerConfig, data: [u8]) -> (Vec<SeqSpan>, SeqFramerFlags) {
+    let f = SeqFramer.new(cfg)
+    let out = Vec.new<SeqSpan>()
+    f.feed(data, 0u64, mut out)
+    let fl = f.finish(mut out)
+    (out, fl)
+}
+
+test "seq framer RS batching, BOM and fallbacks" {
+    let cfg = SeqFramerConfig { target_batch_bytes: 4u64, max_single_record_bytes: 64u64 }
+    let (spans, fl) = sft_collect(cfg, b"\x1e1 \x1e2 ")
