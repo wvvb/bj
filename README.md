@@ -1,54 +1,121 @@
 # bj
 
-Blood-language reimplementation of **jq 1.8.2**, targeting a drop-in `jq` CLI
-(CLI + jq language; no `libjq` C ABI).
+> **Experimental.** bj is pre-alpha software under active development.
+> Behavior, flags, output, performance, and APIs may change without notice.
+> It is not ready for production use.
 
-## Status: M1b JSON layers (CLI still M0 stub)
+bj is a native reimplementation of the [jq 1.8.2](https://github.com/jqlang/jq)
+CLI written in [Blood](https://github.com/anomalyco/blood), a systems
+programming language. It is a drop-in replacement for the `jq` command: the
+same filter language, flags, error messages, exit codes, and JSON output,
+compiled to a single binary.
 
-- Blood package `bj` builds a placeholder `jq` binary:
-  `./jq --version` prints `jq-1.8.2` (exit 0); other invocations currently fail
-  with exit 2 and a stub message.
-- M1a value layer (`src/value/`): arena values, literal-preserving decNumber
-  numbers, UTF-8 helpers and differential corpus tests.
-- M1b JSON layer (`src/json/`): resumable strict JSON parser matching jq
-  1.8.2 acceptance/errors/positions and iterative serializer with compact,
-  pretty/indent/tab, sorted-key and ASCII options; differential corpus plus
-  targeted depth/edge tests.
-- Vendored Oniguruma (jq-1.8.2 submodule commit
-  `4ef89209a239c1aea328cf13c05a2807e5c146d1`) and decNumber (copied from
-  jq-1.8.2 `vendor/decNumber`) compile statically through Blood FFI.
-  `blood test` exercises `onig_new`/`onig_search` and
-  `decNumberFromString`/`decNumberAdd`/`decNumberToString`.
-- Upstream jq 1.8.2 tests copied verbatim to `tests/upstream/`;
-  `scripts/run-upstream-tests.sh` stages and runs all 9 upstream suites with
-  `JQ=<binary>`. It reports 0/9 pass with the M0 stub (expected) and 9/9 pass
-  when pointed at the reference jq 1.8.2 binary.
-- Reference jq 1.8.2 binary: `.ref/jq-1.8.2` (gitignored).
-- Upstream jq-1.8.2 source checkout: `/tmp/jq-1.8.2` (tag `jq-1.8.2`).
+Performance comes from a SIMD JSON parser/serializer, arena-allocated values,
+fused execution plans (FastPlan), and optional parallel document processing.
+The same engine is available as `libbj`, a native C ABI library with a Rust
+wrapper crate.
 
-## Commands
+## Install
+
+**No Homebrew formula yet — coming soon.** For now, build from source.
+
+Prerequisites: the Blood toolchain and Clang 16+ on macOS 15+ (arm64) or Linux
+(x86_64-v3 or arm64).
 
 ```sh
+# install Blood
+curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood check
-blood test
+
+# clone and build
+git clone https://github.com/wvvb/bj && cd bj
 blood build -o jq
 ./jq --version
-scripts/run-upstream-tests.sh              # against ./jq
-JQ=.ref/jq-1.8.2 scripts/run-upstream-tests.sh  # validates harness
 ```
 
-## Layout
+This is all a dev needs: there are no runtime dependencies beyond
+libc/libSystem (Oniguruma and decNumber are compiled statically into the
+binary).
 
-- `package.blood` — Blood package manifest, FFI symbols, C sources/flags.
-- `src/main.blood` — M0 placeholder CLI.
-- `src/value/` — M1a value arena, numbers, UTF-8 helpers, value corpus/tests.
-- `src/json/` — M1b incremental JSON parser, jq-compatible serializer, tests.
-- `src/ffi/onig.blood`, `src/ffi/decnumber.blood` — FFI bindings + smoke tests.
-- `vendor/oniguruma/`, `vendor/decNumber/` — pinned vendored C dependencies.
-- `tests/upstream/` — verbatim jq 1.8.2 test tree.
-- `scripts/run-upstream-tests.sh` — upstream suite runner.
-- `scripts/gen-value-cases.sh`, `scripts/gen-json-cases.sh` — regenerate the
-  committed value/JSON differential corpora from `.ref/jq-1.8.2`.
-- `docs/PLAN.md` — locked decisions, milestones, test inventory/mechanics.
-- `docs/ARCH.md` — target Blood architecture.
+## Usage
+
+```sh
+./jq '.users[] | .name' data.json
+echo '{"a":[1,2,3]}' | ./jq -c '.a | add'
+./jq --parallel=8 -c '.' big.ndjson > out.ndjson
+```
+
+`--parallel` is opt-in (`--parallel` or `--parallel=N`) and currently applies
+to a single explicit multi-document file; other modes use the sequential path.
+
+## Compatibility
+
+bj targets jq 1.8.2 semantics byte for byte:
+
+- **9/9** upstream jq 1.8.2 test suites pass unchanged, including `jq.test`,
+  `man.test`, `shtest`, and the UTF-8, regex, base64, and URI suites.
+- **199/199** curated CLI differential cases match jq 1.8.2 stdout, stderr, and
+  exit codes.
+- **370+** Blood tests cover the parser, numbers, objects, VM, module linker,
+  regex, date/time, parallel pipeline, and memory pinning.
+
+## Performance
+
+Measured against jq 1.8.2 on an Apple M2 (8 cores, 8 GB RAM):
+
+| Workload | jq 1.8.2 | bj |
+|---|---:|---:|
+| 30 MB NDJSON, `-c .` | 1534 ms | **42.9 ms** sequential (36×) |
+| 30 MB NDJSON, `--parallel=8 -c .` | 1534 ms | **14.1 ms** (109×) |
+| 20.5 MB JSON array, `-c .` | 1049 ms | **30.4 ms** (34.5×) |
+| 3 GiB NDJSON, `-c .` | ~165 s (extrapolated) | **9.46 s** sequential · **1.98 s** `--parallel` auto (~83×) |
+| 24-workload geometric mean | — | **~7.1×** (before latest fast paths) |
+
+- jq's 3 GiB figure is extrapolated from its measured ~19.4 MB/s.
+- Peak RSS stays around 3–12 MB on the 3 GiB NDJSON workload.
+- These identity/JSON numbers use a strict canonical-JSON fast path; general
+  filters are slower but typically 4–14× faster (e.g. `sort_by` ~10×,
+  `map`/`select`/`reduce` ~4×).
+
+## Development
+
+```sh
+blood check
+blood test
+blood lint
+scripts/run-upstream-tests.sh   # 9 upstream jq 1.8.2 suites
+scripts/diff-cli.sh             # 199 CLI differential cases vs jq 1.8.2
+
+# benchmarks
+python3 bench/gen_data.py
+./bench/run.sh --engine both
+```
+
+## libbj
+
+`libbj` exposes the same engine as a native C ABI library with a Rust wrapper
+crate in [`bindings/rust/`](bindings/rust/). It is a new `bj_*` ABI, not jq's
+`libjq` ABI. See [`docs/libbj.md`](docs/libbj.md) for the API, build steps, and
+current limitations.
+
+## Repository layout
+
+- `src/` — Blood implementation (`value/`, `json/`, `jq/`, `cli/`).
+- `tests/` — `upstream/` (jq 1.8.2 suites copied verbatim) and `cli/`
+  (differential CLI cases).
+- `bench/` — benchmark harness, workloads, and reference baseline.
+- `vendor/` — vendored Oniguruma and decNumber; `time/` is bj's libc shim.
+- `bindings/` — Rust wrapper crate for libbj.
+- `docs/` — architecture ([`ARCH.md`](docs/ARCH.md)), milestones
+  ([`PLAN.md`](docs/PLAN.md)), and libbj docs.
+- `scripts/` — upstream test runner, CLI diff harness, case generators.
+
+## License
+
+bj is released under the [MIT License](LICENSE).
+
+Third-party components and licenses are listed in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md): jq 1.8.2 test suite and
+documentation examples (MIT / CC BY 3.0), Oniguruma (BSD-2-Clause), and
+decNumber (ICU License). Building from source also requires the Blood toolchain,
+which is not bundled with bj.
