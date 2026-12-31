@@ -724,3 +724,76 @@ test "projection exact fallback and needmore sentinels" {
             .Fallback => {}
             _ => assert false,
         }
+        match scan_field_chain(proj_a, b"{\"a\":1", 0, mut out, c) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        match scan_field_chain(proj_a, b"{\"a\":\"unterminated", 0, mut out, c) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        assert out.len() == 0
+
+        let (pm, cm) = pjt_plan_for("map(.id)")
+        let proj_m = pm.projection(cm)
+        let hm = bj.value.Heap.new()
+        match materialize(proj_m, b"[{\"id\":1},2]", 0, mut hm) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        match materialize(proj_m, b"[{\"id\":1},null]", 0, mut hm) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        match materialize(proj_m, b"[{\"id\":1,\"bad\":}]", 0, mut hm) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        match materialize(proj_m, b"[{\"id\":1}", 0, mut hm) {
+            .NeedMore => {}
+            _ => assert false,
+        }
+        // Fallback on primitive/object root for array-element projection.
+        match materialize(proj_m, b"{\"id\":1}", 0, mut hm) {
+            .Fallback => {}
+            _ => assert false,
+        }
+    }
+}
+
+test "tier1b partial chunks and heap rollback" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let (plan, consts) = pjt_plan_for("[.id,.name]")
+        let proj = plan.projection(consts)
+        let doc = b"{\"id\":1,\"name\":\"x\",\"extra\":{\"a\":[1,2]}}"
+        let k: u64 = 0
+        while k < doc.len() {
+            let hs = bj.value.Heap.new()
+            let mark = bj.value.Heap.mark(hs)
+            let r = materialize(proj, doc[0..k], 0, mut hs)
+            match r {
+                .Value { .. } => assert false,
+                _ => {}
+            }
+            bj.value.Heap.reset_to(mut hs, mark)
+            assert hs.byte_len() == 0
+            k += 1
+        }
+
+        // Rollback after a Fallback that happened after partial allocation.
+        let bad = b"{\"id\":[1,2,3],\"name\":\"x\",\"bad\":}"
+        let hb = bj.value.Heap.new()
+        let m = bj.value.Heap.mark(hb)
+        let r = materialize(proj, bad, 0, mut hb)
+        match r {
+            .Fallback => {}
+            _ => assert false,
+        }
+        bj.value.Heap.reset_to(mut hb, m)
+        assert hb.byte_len() == 0
+        // Heap remains usable after reset (canonical parse into same heap).
+        let pv = pjt_parse_ok(mut hb, b"{\"ok\":1}")
+        assert pv is .Some(_)
+
+        // Final partial slice returns NeedMore; full returns Value.
+        let hc = bj.value.Heap.new()
