@@ -235,3 +235,43 @@ test "compact_ephemeral reclaims large garbage and keeps live values" {
         assert gc_str(h, out_key) == "live"
         let out_live = object_get(h, out[2], out_key) ?? Val.Null
         assert gc_arr_get_num(h, out_live, 0) == 11.0
+        assert gc_str(h, ps) == "prefix"
+        assert Heap.pin_mark(h) == pin
+        // The live string is shared between live_s and live_a[1].
+        assert identical(h, out[0], array_get(h, out[1], 1) ?? Val.Null)
+    }
+}
+
+test "compact_ephemeral preserves shared handles and distinct equal handles" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let s1 = string_from_str(mut h, "shared")
+        let s1b = s1
+        let s2 = string_from_str(mut h, "shared")
+        let d1 = gc_lit(mut h, b"12345")?
+        let d1b = d1
+        let d2 = gc_lit(mut h, b"12345")?
+        let db1 = gc_lit(mut h, b"1.5e1000")?
+        let db1b = db1
+        let db2 = gc_lit(mut h, b"1.5e1000")?
+
+        let child_arr = array_from_slice(mut h, [s1, d1, s2])
+        let child_sh = child_arr
+        let child_arr2 = array_from_slice(mut h, [s1, d1, s2])
+        let k = string_from_str(mut h, "k")
+        let o1 = object_set(mut h, object_new(mut h), k, child_arr)?
+        let o1b = o1
+        let o2 = object_set(mut h, object_new(mut h), k, child_sh)?
+        let o3 = object_set(mut h, object_new(mut h), string_from_str(mut h, "k"), child_arr2)?
+
+        let roots = Vec.new<Val>()
+        roots.push(s1)
+        roots.push(s1b)
+        roots.push(s2)
+        roots.push(d1)
+        roots.push(d1b)
+        roots.push(d2)
+        roots.push(db1)
+        roots.push(db1b)
+        roots.push(db2)
+        roots.push(child_arr)
