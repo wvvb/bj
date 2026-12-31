@@ -233,9 +233,12 @@ pub struct DumpScratch {
 }
 
 pub fn DumpScratch.new() -> DumpScratch {
+    // Frames/pairs are allocated on first use so scalar and empty-container
+    // dumps (and one-shot `dump`/`dump_colored`) do not allocate at all;
+    // reused scratch retains grown capacities for subsequent documents.
     DumpScratch {
-        frames: Vec.with_capacity<DumpFrame>(16),
-        pairs: Vec.with_capacity<SortPair>(16),
+        frames: Vec.new<DumpFrame>(),
+        pairs: Vec.new<SortPair>(),
     }
 }
 
@@ -319,6 +322,37 @@ priv fn decode_nonascii(bytes: [u8], pos: u64) -> (i32, u64) {
     (d.codepoint, d.next)
 }
 
+/// Finds the first byte requiring special handling in a raw UTF-8 string.
+/// Bytes >= 0x80 are copied verbatim (heap strings are valid UTF-8), so only
+/// controls, quote, backslash, and DEL stop a clean span.
+@inline
+priv fn find_escape_raw(bytes: [u8], pos: u64) -> u64 {
+    let len = bytes.len()
+    if len - pos <= 24 {
+        let i = pos
+        while i < len {
+            let c = bytes[i]
+            if c < 0x20 || c == 0x7F || c == '"' || c == '\\' {
+                return i
+            }
+            i += 1
+        }
+        return len
+    }
+    match std.bytes.ByteSet.find_first(ESCAPE_SET, bytes, pos) {
+        .Some(i) => i,
+        .None => len,
+    }
+}
+
+/// Finds the first byte requiring special handling in ASCII-only mode.
+@inline
+priv fn find_escape_ascii(bytes: [u8], pos: u64) -> u64 {
+    let len = bytes.len()
+    if len - pos <= 24 {
+        let i = pos
+        while i < len {
+            let c = bytes[i]
 /// Appends the JSON string token for a `Val.Str` (or `""` defensively for a
 /// non-string). Mirrors `jvp_dump_string` in `jv_print.c`: bulk-copy clean
 /// spans and handle escapes/non-ASCII one sequence at a time.
