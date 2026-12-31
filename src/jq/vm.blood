@@ -652,6 +652,23 @@ priv fn collect_used_consts(p: bj.jq.bytecode.Program) -> Vec<bool> {
     used
 }
 
+/// Builtins whose sequential semantics need host I/O or the sequential input
+/// cursor and therefore block worker execution (PAR-C must fall back to the
+/// sequential loop for programs that reference them).
+priv fn native_blocks_worker(id: bj.jq.builtins.NativeBuiltin) -> bool {
+    match id {
+        .Modulemeta | .Input | .Debug | .Stderr => true,
+        _ => false,
+    }
+}
+
+/// Builtins that are pure given a full `IoState` context snapshot (env entries,
+/// search list/origins, per-document input filename/line). Safe in
+/// `worker_eligible_with_context`, conservative off in `worker_eligible`.
+priv fn native_needs_context_snapshot(id: bj.jq.builtins.NativeBuiltin) -> bool {
+    match id {
+        .Env | .GetSearchList | .GetProgOrigin | .GetJqOrigin | .InputFilename
+        | .InputLineNumber => true,
 /// Materializes every constant referenced by bytecode into `heap` once,
 /// fills the VM constant cache, pins the arena prefix, and keeps those cache
 /// entries across `Vm.start` calls. Call on a fresh document heap before the
