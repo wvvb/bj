@@ -3739,3 +3739,32 @@ priv fn compact_remap(pin: HeapMark, maps: CompactMaps, v: Val) -> Val {
 /// (covered slots remapped, unreachable holes nulled, pinned backing indices
 /// kept as-is). Objects are canonicalized to flat insertion-ordered storage
 /// with valid hashes and rebuilt open-addressing indexes. Iterative: safe on
+/// deep values and no Blood recursion.
+pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
+    let old_str_len = h.str_meta.len()
+    let old_dec_len = h.dec_meta.len()
+    let old_arr_nodes_len = h.array_nodes.len()
+    let old_arr_backings_len = h.array_backings.len()
+    let old_obj_nodes_len = h.obj_nodes.len()
+    let pin = h.pin
+
+    let dst = Heap.with_hash_keys(h.hash_k0, h.hash_k1)
+    dst.pin = pin
+    dst.small_streak = h.small_streak
+    // Bit-exact pinned prefixes (same offsets/indices, so pinned handles stay
+    // valid and unchanged).
+    let str_bytes_n = if pin.str_bytes <= h.str_bytes.len() { pin.str_bytes } else { h.str_bytes.len() }
+    dst.str_bytes.push_bytes(h.str_bytes.view_of()[0..str_bytes_n])
+    let dec_raw_n = if pin.dec_raw <= h.dec_raw.len() { pin.dec_raw } else { h.dec_raw.len() }
+    dst.dec_raw.push_bytes(h.dec_raw.view_of()[0..dec_raw_n])
+    compact_copy_prefix(h.str_meta, mut dst.str_meta, pin.str_meta)
+    compact_copy_prefix(h.array_nodes, mut dst.array_nodes, pin.array_nodes)
+    compact_copy_prefix(h.array_backings, mut dst.array_backings, pin.array_backings)
+    compact_copy_prefix(h.array_vals, mut dst.array_vals, pin.array_vals)
+    compact_copy_prefix(h.array_grow, mut dst.array_grow, pin.array_grow)
+    compact_copy_prefix(h.array_chunks, mut dst.array_chunks, pin.array_chunks)
+    compact_copy_prefix(h.array_dirs, mut dst.array_dirs, pin.array_dirs)
+    compact_copy_prefix(h.obj_nodes, mut dst.obj_nodes, pin.obj_nodes)
+    compact_copy_prefix(h.obj_entries, mut dst.obj_entries, pin.obj_entries)
+    compact_copy_prefix(h.obj_chunks, mut dst.obj_chunks, pin.obj_chunks)
+    compact_copy_prefix(h.obj_dirs, mut dst.obj_dirs, pin.obj_dirs)
