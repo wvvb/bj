@@ -658,3 +658,32 @@ pub fn Framer.finish(mut f: Framer, mut out: Vec<FrameSpan>) -> FramerFlags {
     }
     if !f.stopped && !f.bom_done {
         // Partial UTF-8 BOM prefix at EOF: jq's parser sees the prefix and
+        // ends cleanly with Eof; let sequential Parser handle it.
+        f.fallback = true
+        f.incomplete_tail = true
+        f.stopped = true
+    } else if !f.stopped && !f.fallback && !f.malformed {
+        if f.depth > 0u32 || f.in_string {
+            f.incomplete_tail = true
+            check_active_size(mut f, f.stream_end_abs)
+        } else if f.primitive {
+            f.primitive = false
+            complete_doc(mut f, f.stream_end_abs, mut out)
+        }
+    }
+    if f.stream_end_abs > f.batch_start_abs {
+        out.push(FrameSpan { start: f.batch_start_abs, end: f.stream_end_abs, docs: f.pending_docs })
+        f.batch_start_abs = f.stream_end_abs
+        f.pending_docs = 0u64
+    }
+    Framer.flags(f)
+}
+
+/// Full-buffer convenience scanner (tests, benchmarks, mmap integration).
+pub fn scan_all(data: [u8], opts: FramerConfig) -> FramerResult {
+    let spans = Vec.new<FrameSpan>()
+    let f = Framer.new(opts)
+    f.feed(data, 0u64, mut spans)
+    let flags = f.finish(mut spans)
+    FramerResult { spans, flags }
+}
