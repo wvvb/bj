@@ -4146,39 +4146,57 @@ priv fn eval_expr(
             let cout = eval_expr(plan, mut s, mut heap, consts, cond, input)
             match cout {
                 .Fallback => .Fallback,
-            .Some(x) => x,
-            .None => return .None,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(cv) => {
+                    if bj.value.is_truthy(cv) {
+                        eval_expr(plan, mut s, mut heap, consts, then, input)
+                    } else {
+                        eval_expr(plan, mut s, mut heap, consts, alt, input)
+                    }
+                }
+            }
         }
-        let sp = split_select(b, out.expr)
-        if !sp.has || !expr_is_identity(b, sp.body) {
-            return .None
+        .Select { pred, base } => {
+            let bout = eval_expr(plan, mut s, mut heap, consts, base, input)
+            match bout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(bv) => {
+                    let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
+                    match pout {
+                        .Fallback => .Fallback,
+                        .Err(x) => .Err(x),
+                        .Zero => .Zero,
+                        .One(pv) => {
+                            if bj.value.is_truthy(pv) {
+                                .One(bv)
+                            } else {
+                                .Zero
+                            }
+                        }
+                    }
+                }
+            }
         }
-        return .Some(PlanKind.CountWhere { opt: false, pred: sp.pred })
     }
-    if c1.next != ret {
-        return .None
-    }
-    if call_kind_keyed(p, c1) {
-        return match_keyed_call_root(p, c1, mut b)
-    }
-    if call_callee_is_map(p, c1) {
-        return match_map_call_root(p, c1, mut b)
-    }
-    if call_callee_is_add(p, c1) {
-        return match_add_call_root(p, c1, mut b)
-    }
-    .None
 }
 
-priv fn call_callee_is_map(p: bj.jq.bytecode.Program, call: CallDecoded) -> bool {
-    match call.callee {
-        .Func(f) => validate_map_func(p, f),
-        .Param { .. } => false,
-    }
-}
-
-priv fn call_kind_keyed(p: bj.jq.bytecode.Program, call: CallDecoded) -> bool {
-    match call.callee {
+priv fn eval_fused_csv(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    start: u32,
+    len: u32,
+    is_csv: bool,
+    input: bj.value.Val,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let n = len.to_u64()
+    let vals: [bj.value.Val; 8] = [bj.value.Val.Null; 8]
+    let i: u64 = 0
+    while i < n {
         .Func(f) => validate_keyed_func(p, f).is_some(),
         .Param { .. } => false,
     }
