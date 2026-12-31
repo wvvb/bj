@@ -1184,3 +1184,66 @@ priv fn LineFramer.reset_chunk(mut f: LineFramer) {
     f.chunk_last = 0
     f.trail_cont = 0
     f.prev_run_len = 0
+    f.backtrack = false
+    f.backtrack_remaining = 0
+}
+
+/// Updates the trailing UTF-8 continuation run summary for bytes appended to
+/// the active logical chunk. Continuation bytes are 0x80..0xBF.
+priv fn LineFramer.update_trail(mut f: LineFramer, slice: [u8]) {
+    let n = slice.len()
+    if n == 0 {
+        return
+    }
+    let last = slice[n - 1]
+    if last < 0x80u8 || last >= 0xC0u8 {
+        f.trail_cont = 0
+        f.prev_run_len = raw_coding_length(last).to_u8()
+        return
+    }
+    // Trailing continuation run: scan back until a non-continuation byte.
+    let p = n
+    while p > 0 && slice[p - 1] >= 0x80u8 && slice[p - 1] < 0xC0u8 {
+        p -= 1
+    }
+    if p == 0 {
+        f.trail_cont += n
+    } else {
+        f.trail_cont = n - p
+        f.prev_run_len = raw_coding_length(slice[p - 1]).to_u8()
+    }
+}
+
+priv fn line_missing_utf8(prev_run_len: u8, trail_cont: u64, chunk_len: u64) -> u64 {
+    // Matches jq `jvp_utf8_backtrack(end - 1, buf, &len)` for a 4091-byte
+    // chunk (n > 1): count trailing UTF-8 continuation bytes back to the
+    // leading byte, then report missing continuation bytes.
+    if trail_cont == 0 {
+        let length = prev_run_len.to_u64()
+        if length == 0 || length < 1 {
+            0
+        } else {
+            length - 1
+        }
+    } else {
+        if trail_cont >= chunk_len {
+            return 0
+        }
+        let length = prev_run_len.to_u64()
+        let seen = trail_cont + 1
+        if length == 0 || length < seen {
+            0
+        } else {
+            length - seen
+        }
+    }
+}
+
+priv fn LineFramer.on_boundary(mut f: LineFramer, end_abs: u64, mut out: Vec<LineSpan>) {
+    f.last_boundary_abs = end_abs
+    f.line_start_abs = end_abs
+    f.ready_docs += 1
+    if end_abs - f.span_start_abs >= f.cfg.target_batch_bytes {
+        out.push(LineSpan {
+            start: f.span_start_abs,
+            end: end_abs,
