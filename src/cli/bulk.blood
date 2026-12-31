@@ -532,33 +532,16 @@ priv fn seg_for_seed(r: BulkReader, p_local: u64) -> i64 {
         if r.segs[j].buf_off <= p_local {
             best = j.to_i64()
         }
-                let file_end = seg.file_abs_start + seg.len
-                let lim_abs = if window_end < file_end { window_end } else { file_end }
-                let local_end = seg.buf_off + (lim_abs - seg.file_abs_start)
-                let has_nl = false
-                if local_end > p_local {
-                    let pv2 = r.buf.view_of()
-                    let hit = std.bytes.find_byte(pv2, p_local, local_end, '\n')
-                    if hit < local_end {
-                        has_nl = true
-                    }
-                }
-                out_file = seg.file_idx
-                out_line = lines_before + if has_nl { 1u64 } else { 0u64 }
-                running = false
-            } else {
-                let need_local = seg.buf_off + (window_end - seg.file_abs_start)
-                if r.buf.len() >= need_local {
-                    let local_end = if need_local < r.buf.len() { need_local } else { r.buf.len() }
-                    let has_nl = false
-                    if local_end > p_local {
-                        let pv2 = r.buf.view_of()
-                        let hit = std.bytes.find_byte(pv2, p_local, local_end, '\n')
-                        if hit < local_end {
-                            has_nl = true
-                        }
-                    }
-                    out_file = seg.file_idx
+        j += 1
+    }
+    best
+}
+
+/// Global stream `(line, column, stream_abs)` at `p_local` for canonical parser
+/// error positions. Uses the Tier 1A checkpoint when contiguous with the
+/// current buffer; otherwise lazily re-reads files from the stream start.
+priv fn stream_seed_at(mut r: BulkReader, p_local: u64) -> (u64, u64, u64) needs { std.sys.Fs } {
+    let stream_abs = r.buf_stream_abs + p_local
                     out_line = lines_before + if has_nl { 1u64 } else { 0u64 }
                     running = false
                 } else {
