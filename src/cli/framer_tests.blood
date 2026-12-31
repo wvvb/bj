@@ -39,3 +39,43 @@ priv fn ft_results_equal(a: FramerResult, b: FramerResult) -> bool {
 }
 
 priv fn ft_chunked(data: [u8], cfg: FramerConfig, chunk: u64) -> FramerResult {
+    let spans = Vec.new<FrameSpan>()
+    let f = Framer.new(cfg)
+    let pos: u64 = 0
+    let step = if chunk == 0u64 { 1u64 } else { chunk }
+    while pos < data.len() {
+        let rem = data.len() - pos
+        let take = if rem < step { rem } else { step }
+        f.feed(data[pos..pos + take], pos, mut spans)
+        pos += take
+    }
+    let flags = f.finish(mut spans)
+    FramerResult { spans: spans, flags: flags }
+}
+
+// Deterministic pseudo-random chunk boundaries for feed-invariance tests.
+priv fn ft_random_chunks(data: [u8], cfg: FramerConfig, seed: u64) -> FramerResult {
+    let spans = Vec.new<FrameSpan>()
+    let f = Framer.new(cfg)
+    let pos: u64 = 0
+    let state: u64 = seed
+    while pos < data.len() {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let rem = data.len() - pos
+        let take = (state >> 33u32) % 23u64 + 1u64
+        let n = if take < rem { take } else { rem }
+        f.feed(data[pos..pos + n], pos, mut spans)
+        pos += n
+    }
+    let flags = f.finish(mut spans)
+    FramerResult { spans: spans, flags: flags }
+}
+
+priv fn ft_dump_into(mut h: bj.value.Heap, v: bj.value.Val, mut out: std.bytes.Bytes) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    bj.json.dump(h, v, bj.json.PrintOptions.compact(), mut out)?
+}
+
+priv struct ParseSummary {
+    values: std.bytes.Bytes,
+    error: Option<str>,
+}
