@@ -2387,6 +2387,46 @@ priv enum ValueOut {
     Fallback,
 }
 
+// Per-node key prefilter built once per materialize call: bounded length bitset
+// (bit 63 = length >= 64), first-byte bloom, and the node's key window.
+@derive(Copy)
+priv struct NodeFilter {
+    len_mask: u64,
+    first_mask: u64,
+    key_first: u32,
+    key_len: u32,
+}
+
+@overflow(wrap)
+priv fn build_node_filters(plan: ProjectionPlan) -> [NodeFilter; 16] {
+    let filters: [NodeFilter; 16] = [
+        NodeFilter { len_mask: 0, first_mask: 0, key_first: 0, key_len: 0 };
+        16
+    ]
+    let ni: u64 = 0
+    while ni < plan.nodes.len() && ni < 16u64 {
+        if plan.nodes.get_cloned(ni) is .Some(node) {
+            let len_mask: u64 = 0
+            let first_mask: u64 = 0
+            let k: u64 = 0
+            while k < node.key_len.to_u64() {
+                let gi = node.key_first.to_u64() + k
+                if plan.key_names.get_view(gi) is .Some(name) {
+                    let nb: [u8] = name
+                    let nlen = nb.len()
+                    if nlen < 64u64 {
+                        len_mask |= 1u64 << nlen
+                    } else {
+                        len_mask |= 1u64 << 63u64
+                    }
+                    if nlen > 0u64 {
+                        first_mask |= 1u64 << (nb[0] & 63u8).to_u64()
+                    }
+                }
+                k += 1
+            }
+            filters[ni] = NodeFilter {
+                len_mask,
 priv fn parse_exact_value(
     mut heap: bj.value.Heap,
     data: [u8],
