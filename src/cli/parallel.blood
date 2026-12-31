@@ -1525,3 +1525,30 @@ priv fn canon_worker_main(
     }
     std.sync.Receiver.release(move rx)
     std.sync.Sink.release(move result_sink)
+}
+
+priv fn canon_write_result(
+    mut out: bj.cli.app.OutputBuffer,
+    r: CanonResult,
+    written_docs: u64,
+) -> (bool, bool, u64) needs { std.sys.Stdio } {
+    // returns (write_failed, result_failed, written_docs)
+    if r.status != 1 {
+        return (false, true, written_docs)
+    }
+    out.write_direct(r.payload.view_of())
+    if out.failed {
+        return (true, false, written_docs)
+    }
+    if r.needs_newline {
+        out.write_direct(b"\n")
+        if out.failed {
+            return (true, false, written_docs)
+        }
+    }
+    let total = written_docs + r.docs
+    (false, false, total)
+}
+
+priv fn run_canonical_core(
+    path: str,
