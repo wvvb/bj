@@ -947,3 +947,40 @@ priv fn run_core(
                         fallback = true
                         writer_running = false
                     } else if msg.kind == RESULT_DONE {
+                        done_workers += 1
+                        if done_workers == workers {
+                            writer_running = false
+                        }
+                    } else {
+                        let ready = msg
+                        if ready.seq == next_seq {
+                            if !wrote_prefix {
+                                out.push_bytes(prefix.view_of())
+                                wrote_prefix = true
+                            }
+                            write_stderr_bytes(ready.err.view_of())
+                            out.push_bytes(ready.out.view_of())
+                            if ready.set_ret {
+                                ret = ready.ret
+                            }
+                            if ready.set_last {
+                                last_result = ready.last_result
+                            }
+                            if ready.fatal {
+                                fatal = true
+                                writer_running = false
+                            }
+                            if !out.failed && out.bytes.len() >= WRITE_BUF_BYTES {
+                                out.flush()
+                            }
+                            if out.failed {
+                                fatal = true
+                                writer_running = false
+                            }
+                            next_seq += 1
+                            // Return one credit after this in-order batch.
+                            match credit_sink.try_send(0) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                            // Drain any already-buffered contiguous results.
