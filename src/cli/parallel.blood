@@ -4903,6 +4903,38 @@ priv fn run_general_stripe(
     std.sys.Stdio,
     std.sys.Fs,
     std.tasks.Tasks,
+} {
+    let stripe_count = plan.stripe_count
+    let planned_fallback = plan.planned_fallback
+    let bounds = plan.bounds
+    let active = if workers < stripe_count { workers } else { stripe_count }
+    let window = active * 2u64 + 4u64
+    let result_ch = std.sync.Channel.new<WorkResult>(window)
+    let credit_ch = std.sync.Channel.new<BufferToken>(window)
+    let job_ch = std.sync.Channel.new<GeneralStripeJob>(window)
+    let cp_sh = std.sync.Shared.new(move cp)
+    let io_sh = std.sync.Shared.new(clone_io(io_template))
+    let proj_sh = std.sync.Shared.new(clone_projection_plan(projection))
+    let end = credit_ch.with_receiver { credit_rx =>
+        job_ch.with_receiver { job_rx =>
+            run_general_stripe_core(
+                cp_sh,
+                io_sh,
+                proj_sh,
+                path,
+                size,
+                stripe_count,
+                planned_fallback,
+                bounds,
+                workers,
+                cfg,
+                options,
+                stripe_cfg,
+                result_ch,
+                credit_ch,
+                job_ch,
+                credit_rx,
+                job_rx,
     }
 }
 
