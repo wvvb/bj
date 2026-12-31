@@ -145,3 +145,27 @@ pub mod ffi {
             err_cap: usize,
             err_len: *mut u64,
         ) -> i32;
+
+        /// Frees a program handle.
+        pub fn bj_program_free(program: u64) -> i32;
+
+        /// One-shot evaluation of a program.
+        pub fn bj_program_eval(
+            program: u64,
+            input_ptr: *const u8,
+            input_len: usize,
+            opts: *const BjEvalOptions,
+            out_ptr: *mut u8,
+            out_cap: usize,
+            err_ptr: *mut u8,
+            err_cap: usize,
+            info: *mut BjEvalInfo,
+        ) -> i32;
+
+        /// Creates a streaming session for a program.
+        pub fn bj_session_new(
+            program: u64,
+            opts: *const BjEvalOptions,
+            out_session: *mut u64,
+        ) -> i32;
+
