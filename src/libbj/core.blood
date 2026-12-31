@@ -1117,3 +1117,40 @@ priv fn pump(
     compiled: bj.jq.vm.CompiledProgram,
     budget: u64,
 ) -> PumpResult needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    while true {
+        if e.done {
+            return .Done
+        }
+        if budget > 0 && e.out.len() >= budget {
+            return .Budget
+        }
+        let pull = bj.libbj.input.InputSource.next(mut e.input, mut e.heap)
+        match pull {
+            .Value(v) => {
+                update_io_input(mut e)
+                let pr = process_document(mut e, compiled, v)
+                e.ret = pr
+                if pr <= 0 && pr != JQ_OK_NO_OUTPUT {
+                    e.last_result = if pr != JQ_OK_NULL_KIND { 1 } else { 0 }
+                }
+                if e.halted {
+                    e.done = true
+                    return .Done
+                }
+                bj.value.Heap.reset_to(mut e.heap, e.mark)
+            }
+            .ParseError(msg) => {
+                append_err_str(mut e, "jq: parse error: ")
+                append_err_str(mut e, msg)
+                append_err_byte(mut e, '\n')
+                e.ret = JQ_ERROR_UNKNOWN
+                e.had_parse_error = true
+                e.done = true
+                return .Done
+            }
+            .IgnoredParseError(msg) => {
+                append_err_str(mut e, "jq: ignoring parse error: ")
