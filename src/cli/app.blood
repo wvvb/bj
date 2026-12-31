@@ -941,6 +941,22 @@ pub fn run(args: [str]) -> u8 needs {
         stream_errors: opts.stream_errors,
     }
 
+    // Canonical compact identity (`-c .` on a regular file): validate the
+    // stream is strictly canonical so `-c .` reproduces it byte-for-byte
+    // (plus trailing newline), then stream the file directly. Any non-
+    // canonical byte falls through to the normal parser/formatter unchanged.
+    let skip_values: u64 = 0
+    if canonical_identity_eligible(cp, opts, out_cfg, in_cfg)
+        && bj.cli.parallel.file_preflight(opts.files[0]) {
+        let pw = bj.cli.parallel.effective_workers(opts.parallel)
+        if opts.parallel != 0 && pw > 1 {
+            match bj.cli.parallel.run_canonical_identity(opts.files[0], pw) {
+                .Done(rc) => return rc,
+                .Fallback => {}
+                .FallbackAfter(k) => {
+                    skip_values = k
+                }
+            }
     // Opt-in parallel path: exact output parity for one explicit regular file
     // and worker-eligible pure programs; everything else falls through to the
     // unchanged sequential CLI loop below.
