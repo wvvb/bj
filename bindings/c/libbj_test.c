@@ -370,3 +370,45 @@ static void test_basics(void) {
     bj_program_t dot = COMPILE_OK(".", NULL);
     EXPECT_OK(dot, "{\"b\":1,\"a\":[true,null,\"x\"]}\n", &pretty,
               "{\n  \"b\": 1,\n  \"a\": [\n    true,\n    null,\n    \"x\"\n  ]\n}\n");
+    EXPECT_OK(dot, "{\"b\":1,\"a\":[true,null,\"x\"]}\n", &compact,
+              "{\"b\":1,\"a\":[true,null,\"x\"]}\n");
+
+    bj_eval_options compact_sort = opts_with_flags(BJ_EVAL_COMPACT | BJ_EVAL_SORT_KEYS);
+    EXPECT_OK(dot, "{\"b\":1,\"a\":[true,null,\"x\"]}\n", &compact_sort,
+              "{\"a\":[true,null,\"x\"],\"b\":1}\n");
+
+    /* ASCII escaping changes only non-ASCII characters. */
+    bj_eval_options compact_ascii = opts_with_flags(BJ_EVAL_COMPACT | BJ_EVAL_ASCII);
+    EXPECT_OK(dot, "\"\\u00e9\"\n", &compact, "\"\xc3\xa9\"\n");
+    EXPECT_OK(dot, "\"\\u00e9\"\n", &compact_ascii, "\"\\u00e9\"\n");
+    EXPECT_OK(dot, "\"\\u263a\"\n", &compact_ascii, "\"\\u263a\"\n");
+
+    /* Raw output strings/numbers, including empty string. */
+    bj_eval_options raw = opts_with_flags(BJ_EVAL_RAW);
+    EXPECT_OK(dot, "\"hi\"\n", &raw, "hi\n");
+    EXPECT_OK(dot, "42\n", &raw, "42\n");
+    EXPECT_OK(dot, "null\n", &raw, "null\n");
+    EXPECT_OK(dot, "\"\"\n", &raw, "\n");
+
+    /* Join output (no trailing newline). */
+    bj_program_t iter = COMPILE_OK(".[]", NULL);
+    bj_eval_options join = opts_with_flags(BJ_EVAL_JOIN);
+    EXPECT_OK(iter, "[\"a\",\"b\"]\n", &join, "ab");
+
+    /* --raw-output0 emits NUL after each string. */
+    bj_eval_options raw0 = opts_with_flags(BJ_EVAL_RAW0);
+    const uint8_t raw0_expect[] = {'a', 0, 'b', 0};
+    EXPECT_OK_RAW(iter, "[\"a\",\"b\"]\n", strlen("[\"a\",\"b\"]\n"), &raw0,
+                  raw0_expect, sizeof raw0_expect);
+
+    /* NUL in a string is an output error; error on last document gives exit 5. */
+    {
+        const char *nul_in = "\"a\"\n\"\\u0000\"\n";
+        int rc = eval_once(dot, nul_in, strlen(nul_in), &raw0);
+        CHECK_INT(rc, BJ_OK);
+        const uint8_t want_out[] = {'a', 0};
+        CHECK_OUT(want_out, sizeof want_out);
+        CHECK_ERR_STR("jq: error (at <stdin>:2): Cannot dump a string containing NUL with --raw-output0 option\n");
+        CHECK_INT(eval_info.exit_code, 5);
+        CHECK_INT(eval_info.had_output_error, 1);
+        CHECK_INT(eval_info.had_runtime_error, 0);
