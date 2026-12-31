@@ -405,3 +405,71 @@ priv fn compact_to(mut r: BulkReader, keep_from: u64) {
     r.buf_stream_abs = old_base + keep_from
     if r.pos >= keep_from {
         r.pos = r.pos - keep_from
+    } else {
+        r.pos = 0
+    }
+}
+
+priv fn ensure_bom(mut r: BulkReader) -> bool needs { std.sys.Fs } {
+    if r.bom_skipped {
+        return true
+    }
+    let running = true
+    while r.buf.len() < r.bom_len && running {
+        match r.io_err {
+            .Some(_) => return false,
+            .None => {}
+        }
+        if r.eof_stream {
+            running = false
+        } else {
+            let got = bulk_read_more(mut r)
+            if !got && r.buf.len() < r.bom_len {
+                match r.io_err {
+                    .Some(_) => return false,
+                    .None => {}
+                }
+                if r.eof_stream {
+                    running = false
+                }
+            }
+        }
+    }
+    if r.buf.len() >= r.bom_len {
+        r.pos = r.bom_len
+        r.bom_skipped = true
+        return true
+    }
+    false
+}
+
+priv fn advance_to_doc(mut r: BulkReader) -> bool needs { std.sys.Fs } {
+    let running = true
+    while running {
+        match r.io_err {
+            .Some(_) => return false,
+            .None => {}
+        }
+        if r.pos < r.buf.len() {
+            let pv = r.buf.view_of()
+            if bulk_is_ws(pv[r.pos]) {
+                r.pos += 1
+            } else {
+                return true
+            }
+        } else {
+            if r.pos > 0 {
+                compact_to(mut r, r.pos)
+                r.pos = 0
+            }
+            if r.eof_stream {
+                return false
+            }
+            let _ = bulk_read_more(mut r)
+        }
+    }
+    false
+}
+
+priv fn global_seed(mut r: BulkReader, i: u64) -> (u64, u64, u64) {
+    if i < r.gs_local_pos {
