@@ -1304,3 +1304,40 @@ priv enum SessionProg {
 priv fn session_program(session: u64) -> SessionProg {
     if session == 0 {
         return .Invalid
+    }
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Invalid => .Invalid,
+        .Busy => .Busy,
+        .Claimed { value } => {
+            let s = value
+            let p = s.program
+            std.hot.box_put<Session>(session, move s)
+            .Ok(p)
+        }
+    }
+}
+
+priv fn feed_session_inner(
+    mut s: Session,
+    ps: ProgramState,
+    data: [u8],
+    eof: bool,
+) -> i32 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    if s.engine.done || bj.libbj.input.InputSource.is_eof(s.engine.input) {
+        return STATUS_INVALID_ARGUMENT
+    }
+    bj.libbj.input.InputSource.feed(mut s.engine.input, data, eof)
+    let _ = pump(mut s.engine, ps.compiled, SESSION_OUTPUT_BUDGET)
+    STATUS_OK
+}
+
+priv fn feed_session_box(session: u64, ps: ProgramState, data: [u8], eof: bool) -> i32 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    match (std.hot.try_box_claim<Session>(session)) {
