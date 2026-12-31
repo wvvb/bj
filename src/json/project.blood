@@ -2116,6 +2116,46 @@ priv fn emit_chain_value(
         // emit when input bytes are already valid UTF-8 (raw ASCII/UTF-8); DEL
         // is allowed in raw mode.
         if !bj.value.utf8.is_valid(content) {
+            return false
+        }
+        out.push_bytes(content)
+        return true
+    }
+    if opts.ascii_only {
+        // JSON ASCII dump (also used by -r -a). Any non-ASCII or DEL needs
+        // escaping; bail to canonical.
+        let i2: u64 = 0
+        while i2 < n {
+            let b = content[i2]
+            if b < 0x20 || b > 0x7E {
+                return false
+            }
+            i2 += 1
+        }
+        out.push_byte('"')
+        out.push_bytes(content)
+        out.push_byte('"')
+        return true
+    }
+    if std.bytes.find_byte(content, 0, n, 0x7F) < n {
+        return false
+    }
+    if !bj.value.utf8.is_valid(content) {
+        return false
+    }
+    out.push_byte('"')
+    out.push_bytes(content)
+    out.push_byte('"')
+    true
+}
+
+/// Resolves root node 0's expected key and child for Tier 1A scanners.
+priv fn chain_root_key(
+    plan: ProjectionPlan,
+) -> Option<(i32, [u8])> {
+    let node = match plan.nodes.get_cloned(0) {
+        .Some(x) => x,
+        .None => return .None,
 }
 
 /// Tier 1A entry point: direct scalar emit for a `FieldChain` projection.
