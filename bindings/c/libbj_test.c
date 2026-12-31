@@ -660,3 +660,45 @@ static void test_compile_config_and_errors(void) {
         CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
         CHECK(prog == 0);
         const char *want2 = "libbj: invalid compile config: expected object\n";
+        CHECK_INT(elen, strlen(want2));
+        check_bytes(__FILE__, __LINE__, "invalid config err", err, (size_t)elen,
+                    want2, strlen(want2));
+
+        prog = 99;
+        const char *cfg_bogus = "{\"bogus\":1}";
+        rc = compile_raw(".", 1, NULL, 0, cfg_bogus, strlen(cfg_bogus), &prog,
+                         err, sizeof err, &elen);
+        CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+        CHECK(prog == 0);
+        const char *want3 = "libbj: invalid compile config: unknown key: bogus\n";
+        CHECK_INT(elen, strlen(want3));
+        check_bytes(__FILE__, __LINE__, "invalid config err", err, (size_t)elen,
+                    want3, strlen(want3));
+
+        /* Size query for config error with (NULL, 0). */
+        prog = 99;
+        elen = 0;
+        rc = compile_raw(".", 1, NULL, 0, "{", 1, &prog, NULL, 0, &elen);
+        CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+        CHECK(prog == 0);
+        CHECK_INT(elen, strlen(want));
+    }
+
+    /* NUL byte in filter is rejected before compilation. */
+    {
+        const uint8_t filt[] = {'1', 0, '+', '1'};
+        const char *want = "jq: program file contains NUL bytes\n";
+        bj_program_t prog = 99;
+        uint8_t err[128];
+        uint64_t elen = 0;
+        int rc = compile_raw(filt, sizeof filt, NULL, 0, NULL, 0, &prog, err,
+                             sizeof err, &elen);
+        CHECK_INT(rc, BJ_ERR_INVALID_ARGUMENT);
+        CHECK(prog == 0);
+        CHECK_INT(elen, strlen(want));
+        check_bytes(__FILE__, __LINE__, "nul filter err", err, (size_t)elen,
+                    want, strlen(want));
+
+        prog = 99;
+        elen = 0;
+        rc = compile_raw(filt, sizeof filt, NULL, 0, NULL, 0, &prog, NULL, 0,
