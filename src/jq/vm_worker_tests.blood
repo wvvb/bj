@@ -683,3 +683,22 @@ test "vm faststart pinned reuse toggles fallbacks and side effects" {
         // Canonical halt/status fields never leak into a following fast doc.
         let ch = vwt_compile("if . == 0 then halt else . end")
         assert ch.is_ok()
+        let cph = CompiledProgram.new(move ch.program)
+        let cf = vwt_compile(".")
+        assert cf.is_ok()
+        let cpf = CompiledProgram.new(move cf.program)
+        let sth = VmState.new_for_worker()
+        let hh = bj.value.Heap.new()
+        let ioh = bj.jq.native.IoState.none()
+        let ih = vwt_parse(mut hh, "0")
+        VmState.start(mut sth, cph, ih)
+        assert vwt_drain_current(cph, mut sth, mut hh, mut ioh) == "HALT"
+        assert VmState.is_halted(sth)
+        bj.value.Heap.reset(mut hh)
+        let ih2 = vwt_parse(mut hh, "5")
+        VmState.start(mut sth, cpf, ih2)
+        assert VmState.fast_plan_active(sth)
+        assert !VmState.is_halted(sth)
+        assert VmState.exit_code(sth) is .None
+        assert VmState.error_message(sth) is .None
+        assert vwt_drain_current(cpf, mut sth, mut hh, mut ioh) == "5"
