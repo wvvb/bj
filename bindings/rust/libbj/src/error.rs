@@ -19,3 +19,24 @@ pub enum ErrorKind {
     Abi,
 }
 
+impl ErrorKind {
+    /// Maps a non-zero C status code to its error kind, if known.
+    pub(crate) fn from_status(status: i32) -> Option<Self> {
+        match status {
+            libbj_sys::BJ_ERR_INVALID_ARGUMENT => Some(Self::InvalidArgument),
+            libbj_sys::BJ_ERR_INVALID_HANDLE => Some(Self::InvalidHandle),
+            libbj_sys::BJ_ERR_COMPILE => Some(Self::Compile),
+            libbj_sys::BJ_ERR_INTERNAL => Some(Self::Internal),
+            libbj_sys::BJ_ERR_BUFFER_TOO_SMALL => Some(Self::BufferTooSmall),
+            libbj_sys::BJ_ERR_BUSY => Some(Self::Busy),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidArgument => "invalid argument",
+            Self::InvalidHandle => "invalid handle",
+            Self::Compile => "compile error",
