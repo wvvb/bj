@@ -103,3 +103,24 @@ fn compile_error_reads_full_message_past_initial_buffer() {
     assert_eq!(err.kind(), ErrorKind::Compile);
     assert!(
         err.message().len() > 8192,
+        "compile error message was truncated at {} bytes",
+        err.message().len()
+    );
+    assert!(err.message().contains("compile error"), "message tail: ...");
+}
+
+#[test]
+fn invalid_raw_json_config_is_invalid_argument() {
+    let opts = CompileOptions::default().arg_json("x", "{not json");
+    let err = Program::compile_with("$x", &opts).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+}
+
+#[test]
+fn error_display_uses_default_when_message_empty() {
+    let err = libbj::Error::new(ErrorKind::Busy, "");
+    assert_eq!(err.to_string(), "busy");
+    let err = libbj::Error::new(ErrorKind::Internal, "explicit");
+    assert_eq!(err.to_string(), "explicit");
+    assert_eq!(err.message(), "explicit");
+}
