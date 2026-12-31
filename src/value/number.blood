@@ -575,6 +575,12 @@ priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnum
                     raw_off: 0,
                     val: new_val,
                     raw_len: 0,
+                    words: 0,
+                    bits: new_bits,
+                    flags: DF_FAST_INT,
+                })
+                return Val.Dec(h.dec_meta.len() - 1)
+            }
             if (m.flags & DF_BLOB) == 0 {
                 let r = copy_raw_adjusted(mut h, m, effective_mode)
                 let new_bits: u8 = if effective_mode == 0 {
@@ -582,14 +588,10 @@ priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnum
                 } else {
                     m.bits ^ DECNEG
                 }
-                let new_val: u64 = if (m.flags & DF_FAST_INT) != 0 {
-                    if zero { 0 } else { m.val }
+                let new_val: u64 = if effective_mode == 0 {
+                    m.val & 0x7FFFFFFFFFFFFFFF
                 } else {
-                    if effective_mode == 0 {
-                        m.val & 0x7FFFFFFFFFFFFFFF
-                    } else {
-                        m.val ^ 0x8000000000000000
-                    }
+                    m.val ^ 0x8000000000000000
                 }
                 h.dec_meta.push(DecMeta {
                     off: 0,
@@ -856,6 +858,10 @@ priv fn parse_temp_blob(bytes: [u8]) -> Vec<u32> needs { bj.ffi.decnumber.DecNum
     v
 }
 
+// Materializes a FAST_INT literal's canonical plain text (optional '-' plus
+// decimal digits) into `buf` (24 bytes suffices for any u64) and returns its
+// length. Used only on exact-compare fallback paths where a raw slice is
+// needed for a fast int.
 /// Fast exact numeric comparison without decNumber FFI when possible.
 /// Mirrors `num_cmp` semantics: native/native and mixed native/literal compare
 /// via f64; literal/literal compares exactly (fast ints directly, fast
