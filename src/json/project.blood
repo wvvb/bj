@@ -1633,18 +1633,37 @@ priv fn skip_container(
             if sep == ']' {
                 return SkipScan { kind: .Ok, next: i + 1u64, nl }
             }
-            if sp == 0 {
-                return SkipScan { kind: .Ok, next: i }
+            if sep > 0x20u8 {
+                return SkipScan { kind: .Bad, next: i, nl }
             }
-            let ps = stack[sp - 1]
-            if ps == ST_OBJ_VALUE {
-                stack[sp - 1] = ST_OBJ_AFTER
-            } else if ps == ST_ARR_EMPTY || ps == ST_ARR_REQ {
-                stack[sp - 1] = ST_ARR_AFTER
-            } else {
-                return SkipScan { kind: .Bad, next: i }
+            skip_ws_count(d, mut i, mut nl)
+            if i >= end {
+                return SkipScan { kind: .NeedMore, next: end, nl }
             }
-            want_value = false
+            let sep2 = d[i]
+            if sep2 == ',' {
+                i += 1
+                skip_ws_count(d, mut i, mut nl)
+                continue
+            }
+            if sep2 == ']' {
+                return SkipScan { kind: .Ok, next: i + 1u64, nl }
+            }
+            return SkipScan { kind: .Bad, next: i, nl }
+        }
+    }
+    skip_ws_count(d, mut i, mut nl)
+    if i >= end {
+        return SkipScan { kind: .NeedMore, next: end, nl }
+    }
+    if d[i] == '}' {
+        return SkipScan { kind: .Ok, next: i + 1u64, nl }
+    }
+    while true {
+        if i >= end {
+            return SkipScan { kind: .NeedMore, next: end, nl }
+        }
+        if d[i] != '"' {
             continue
         }
         // Not expecting a value: process top container state.
