@@ -171,3 +171,27 @@ impl<'a> Session<'a> {
             None => libbj_sys::BJ_ERR_INTERNAL,
         };
         Err(Error::from_status(status, "bj_session_exit_code"))
+    }
+
+    /// Feeds `input` with EOF, then drains all stdout/stderr until done.
+    ///
+    /// The session must not already be done (for example with
+    /// [`EvalOptions::null_input`], which is done at creation).
+    pub fn feed_all_and_drain(
+        &mut self,
+        input: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>, EvalInfo), Error> {
+        self.feed_eof(input)?;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let info = drain_session(self, &mut stdout, &mut stderr)?;
+        Ok((stdout, stderr, info))
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // SAFETY: `self.handle` is owned by this session and freed once.
+            let _ = unsafe { ffi::bj_session_free(self.handle) };
+        }
