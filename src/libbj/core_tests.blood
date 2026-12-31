@@ -768,3 +768,38 @@ test "libbj session errors, info, exit codes, halt and side effects" {
         assert session_info(sd, mut i0) == STATUS_OK
         assert i0.exit_code == 4
         assert session_exit_code(sd) == 4
+        assert session_feed(sd, std.bytes.of_str("true\n").view_of(), false) == STATUS_OK
+        assert session_exit_code(sd) == 0
+        assert session_feed(sd, std.bytes.of_str("false\n").view_of(), true) == STATUS_OK
+        assert session_done(sd)
+        assert session_exit_code(sd) == 1
+        let i1 = ct_zero_info()
+        assert session_info(sd, mut i1) == STATUS_OK
+        assert i1.exit_code == 1
+        assert session_free(sd) == STATUS_OK
+
+        // Halt session.
+        let ph = ct_compile_prog("\"msg\" | halt_error(7)")
+        let sh = ct_session_new(ph, FLAG_COMPACT)
+        assert session_feed(sh, std.bytes.of_str("null\n").view_of(), true) == STATUS_OK
+        assert session_done(sh)
+        assert ct_text(ct_pull_err_all(sh)) == "msg"
+        assert session_pull_out(sh, mut b2) == 0
+        let hi = ct_zero_info()
+        assert session_info(sh, mut hi) == STATUS_OK
+        assert hi.halted == 1
+        assert hi.exit_code == 7
+        assert hi.err_len == 3
+        assert session_exit_code(sh) == 7
+        assert session_free(sh) == STATUS_OK
+
+        // debug/stderr side effects are available before EOF and before pull_out.
+        let pdbg = ct_compile_prog("debug")
+        let sde = ct_session_new(pdbg, FLAG_COMPACT)
+        assert session_feed(sde, std.bytes.of_str("1\n").view_of(), false) == STATUS_OK
+        assert !session_done(sde)
+        assert ct_text(ct_pull_err_all(sde)) == "[\"DEBUG:\",1]\n"
+        assert ct_text(ct_pull_out_all(sde)) == "1\n"
+        let di = ct_zero_info()
+        assert session_info(sde, mut di) == STATUS_OK
+        assert di.out_len == 2 && di.err_len == 13
