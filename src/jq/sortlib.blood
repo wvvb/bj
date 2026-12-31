@@ -977,24 +977,25 @@ pub fn group_by_impl(
     let outer = bj.value.ArrayBuilder.new()
     let group = Vec.new<bj.value.Val>()
     let first_idx = sorted.order.get_cloned(0) ?? 0
-        bj.value.ArrayBuilder.push(mut group, sorted.objs.get_cloned(0) ?? bj.value.Val.Null)
-        let i: u64 = 1
-        while i < n {
-            let key = sorted.keys.get_cloned(i) ?? bj.value.Val.Null
-            let eq = match (try bj.value.equal(h, cur, key)) {
-                .Ok(v) => v,
-                .Err(_) => return .Err("Equality check too deep"),
-            }
-            if !eq {
-                bj.value.ArrayBuilder.push(mut outer, bj.value.array_finish(mut h, group))
-                group = bj.value.ArrayBuilder.new()
-                cur = key
-            }
-            bj.value.ArrayBuilder.push(mut group, sorted.objs.get_cloned(i) ?? bj.value.Val.Null)
-            i += 1
+    let cur = sorted.keys.get_cloned(first_idx) ?? KeySlot.Other(bj.value.Val.Null)
+    group.push(bj.value.array_get(h, input, first_idx) ?? bj.value.Val.Null)
+    let i: u64 = 1
+    while i < n {
+        let idx = sorted.order.get_cloned(i) ?? 0
+        let key = sorted.keys.get_cloned(idx) ?? KeySlot.Other(bj.value.Val.Null)
+        let eq = match slots_equal(h, cur, key) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
         }
-        bj.value.ArrayBuilder.push(mut outer, bj.value.array_finish(mut h, group))
+        if !eq {
+            bj.value.ArrayBuilder.push(mut outer, bj.value.array_from_slice(mut h, group.view_of()))
+            group.clear()
+            cur = key
+        }
+        group.push(bj.value.array_get(h, input, idx) ?? bj.value.Val.Null)
+        i += 1
     }
+    bj.value.ArrayBuilder.push(mut outer, bj.value.array_from_slice(mut h, group.view_of()))
     .Ok(bj.value.array_finish(mut h, outer))
 }
 
@@ -1021,13 +1022,16 @@ priv fn minmax_by(
         return .Ok(bj.value.Val.Null)
     }
     let ret = bj.value.array_get(h, values, 0) ?? bj.value.Val.Null
-    let retkey = bj.value.array_get(h, keys, 0) ?? bj.value.Val.Null
+    let ret_raw = bj.value.array_get(h, keys, 0) ?? bj.value.Val.Null
+    let ret_slot = key_slot(h, ret_raw)
+    let scratch = new_cmp_scratch()
     let i: u64 = 1
     while i < n {
-        let item = bj.value.array_get(h, keys, i) ?? bj.value.Val.Null
-        let cmp = match (try bj.value.cmp(h, item, retkey)) {
+        let raw = bj.value.array_get(h, keys, i) ?? bj.value.Val.Null
+        let slot = key_slot(h, raw)
+        let cmp = match cmp_slots(h, slot, ret_slot, mut scratch) {
             .Ok(o) => o,
-            .Err(_) => return .Err("Comparison too deep"),
+            .Err(e) => return .Err(e),
         }
         let replace = match cmp {
             .Less => is_min,
@@ -1036,7 +1040,7 @@ priv fn minmax_by(
         }
         if replace {
             ret = bj.value.array_get(h, values, i) ?? bj.value.Val.Null
-            retkey = item
+            ret_slot = slot
         }
         i += 1
     }
@@ -1073,6 +1077,21 @@ pub fn max_by_impl(
     minmax_by(h, input, keys, false)
 }
 
+priv fn validate_scalar_minmax(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+    keys: [bj.value.Val],
+) -> Result<(), str> needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(input) != .Array {
+        let kv = wrapped_keys_value(mut h, keys)
+        return .Err(bj.jq.native_util.type_error2(h, input, kv, "cannot be iterated over"))
+    }
+    if (bj.value.array_len(h, input) ?? 0) != keys.len() {
+        let kv = wrapped_keys_value(mut h, keys)
+        return .Err(bj.jq.native_util.type_error2(h, input, kv, "have wrong length"))
+    }
+    .Ok(())
+}
 pub fn bsearch(
     h: bj.value.Heap,
     input: bj.value.Val,
