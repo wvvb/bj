@@ -4439,6 +4439,38 @@ priv fn general_stripe_worker(
                                     running = false
                                 } else {
                                     let work_tok = tok
+                                    normalize_stripe_token(mut work_tok, stripe_cfg)
+                                    let start = std.sync.Shared.with(bounds_sh) { b =>
+                                        b[idx]
+                                    }
+                                    let end = std.sync.Shared.with(bounds_sh) { b =>
+                                        b[idx + 1u64]
+                                    }
+                                    let slen = end - start
+                                    if !stripe_read_full(fd, start, slen, mut work_tok.payload) {
+                                        let bad = WorkResult {
+                                            kind: RESULT_BATCH,
+                                            seq: idx,
+                                            set_ret: false,
+                                            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+                                            set_last: false,
+                                            last_result: -1,
+                                            fatal: false,
+                                            clean_end: false,
+                                            nl_count: 0,
+                                            replay_eof: false,
+                                            replay_err: .None,
+                                            flush_out: false,
+                                            token: work_tok,
+                                        }
+                                        match result_sink.send(bad) {
+                                            .Ok(_) => {}
+                                            .Err(_) => {}
+                                        }
+                                        running = false
+                                    } else {
+                                        let nls = std.bytes.count_byte(
+                                            work_tok.payload.view_of(), '\n'
     }
 }
 
