@@ -2049,6 +2049,33 @@ priv fn stack_top2_physical(st: VmState) -> bool {
         st.data_stack[n - 2].seq + 2 == st.phys_count
 }
 
+// ---------------------------------------------------------------------------
+// Lazy compacting GC (M4-GC-B)
+// ---------------------------------------------------------------------------
+//
+// Safepoints run only at the top of the canonical dispatch loop, between
+// instructions (never inside FastPlan evaluation, native dispatch, or an
+// in-progress opcode). Every Val reachable from VmState is rooted; physical
+// data/frame side-pool slots that are not reachable from live chains are
+// cleared instead of being retained. InputState/Parser heap handles do not
+// survive an InputState.next return (streaming's retained out_val is emitted
+// once and never read again; slurp builders are popped before the VM runs),
+// so the state does not need to expose them; the CLI disables GC for the one
+// corner (-n -s) where a caught slurp parse error can leave values in the
+// slurp builder across VM iterations.
+
+priv fn gc_mark_data_chain(
+    st: VmState,
+    mut slot_roots: Vec<u64>,
+    mut roots: Vec<bj.value.Val>,
+    start: u32,
+) {
+    let limit = slot_roots.len()
+    let cur = start
+    while cur != NONE32 && cur.to_u64() < limit {
+        let idx = cur.to_u64()
+        if slot_roots[idx] != NONE {
+            cur = NONE32
 /// Shared execution loop for sequential Vm.next and worker exec_next.
 /// `dispatch` performs the full native builtin call (host IO policy); the
 /// engine itself needs only decNumber and Oniguruma.
