@@ -81,3 +81,229 @@ priv fn run_tests_mode(opts: bj.cli.options.CliOptions) -> u8 needs {
     )
     0
 }
+
+priv struct AppSetup {
+    opts: bj.cli.options.CliOptions,
+    cp: bj.jq.vm.CompiledProgram,
+    out_cfg: bj.cli.output.OutputConfig,
+    in_cfg: bj.cli.input.InputConfig,
+    io: bj.jq.native.IoState,
+    program_projection: bj.json.project.ProjectionPlan,
+}
+
+/// Early option dispatch, program load/compile, and runtime configuration.
+/// Returns the exit code for any mode that exits before input processing.
+priv fn prepare_app(args: [str]) -> Result<AppSetup, u8> needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    let opts = match bj.cli.options.parse_options(args) {
+        .Error(e) => {
+            write_stderr_text(e.message)
+            return .Err(e.exit_code)
+        }
+        .Options(o) => o,
+    }
+    match opts.mode {
+        .Help => {
+            write_stdout_text(bj.cli.options.help_text())
+            return .Err(0)
+        }
+        .Version => {
+            write_stdout_text(bj.cli.options.version_line())
+            return .Err(0)
+        }
+        .BuildConfiguration => {
+            write_stdout_text(bj.cli.options.build_configuration_line())
+            return .Err(0)
+        }
+        .RunTests => {
+            return .Err(run_tests_mode(opts))
+        }
+        .Run => {}
+    }
+
+    // main.c order: resolve tty/color + JQ_COLORS before program loading.
+    let color_mode = match opts.color_mode {
+        .Auto => bj.cli.output.ColorMode.Auto,
+        .Always => bj.cli.output.ColorMode.Always,
+        .Never => bj.cli.output.ColorMode.Never,
+    }
+    let stdout_tty = std.sys.Stdio.is_tty(1)
+    let stdin_tty = std.sys.Stdio.is_tty(0)
+    let color = bj.cli.output.resolve_color(color_mode, env_text("NO_COLOR"), stdout_tty)
+    let colors = bj.json.parse_jq_colors(env_text("JQ_COLORS"))
+    if !colors.ok {
+        write_stderr_text("Failed to set $$JQ_COLORS\n")
+    }
+    let palette = colors.palette
+
+    let program_opt = opts.program.clone()
+    if program_opt.is_none() && !opts.from_file && (!stdin_tty || !stdout_tty) {
+        program_opt = .Some(".")
+    }
+    let program_text = match program_opt {
+        .Some(p) => p,
+        .None => {
+            write_stderr_text(bj.cli.options.short_usage_text())
+            return .Err(2)
+        }
+    }
+
+    let source = std.bytes.Bytes.new()
+    let prog_origin = ""
+    if opts.from_file {
+        match bj.cli.input.load_raw_string(program_text) {
+            .Err(msg) => {
+                write_stderr_text("jq: ")
+                write_stderr_text(msg)
+                write_stderr_text("\n")
+                return .Err(2)
+            }
+            .Ok(data) => {
+                if str_has_nul(data) {
+                    write_stderr_text("jq: program file contains NUL bytes\n")
+                    return .Err(2)
+                }
+                source.push_str(data)
+                prog_origin = bj.jq.linker.jq_realpath(bj.jq.linker.dirname(program_text))
+            }
+        }
+    } else {
+        source.push_str(program_text)
+        prog_origin = bj.jq.linker.jq_realpath(".")
+    }
+
+    let search_list = Vec.new<str>()
+    if opts.library_paths.len() > 0 {
+        let si: u64 = 0
+        while si < opts.library_paths.len() {
+            search_list.push(opts.library_paths[si].clone())
+            si += 1
+        }
+    } else {
+        let defaults = bj.jq.linker.default_search_list()
+        let si: u64 = 0
+        while si < defaults.len() {
+            search_list.push(defaults[si].clone())
+            si += 1
+        }
+    }
+    let io_search = Vec.new<str>()
+    let si2: u64 = 0
+    while si2 < search_list.len() {
+        io_search.push(search_list[si2].clone())
+        si2 += 1
+    }
+    let jq_origin = bj.jq.linker.origin_from_arg0()
+    let link_opts = bj.jq.linker.LinkOptions {
+        library_paths: search_list,
+        jq_origin: jq_origin.clone(),
+        prog_origin: .Some(prog_origin.clone()),
+    }
+    let linked = bj.jq.linker.load_program(source.view_of(), "<top-level>", link_opts)
+    let bj.jq.linker.LinkedProgram {
+        arena,
+        consts,
+        program,
+        errors,
+        main_locfile,
+        module_locfiles,
+    } = move linked
+    let cargs = build_compile_args(mut consts, opts)
+    let relinked = bj.jq.linker.LinkedProgram {
+        arena,
+        consts,
+        program,
+        errors,
+        main_locfile,
+        module_locfiles,
+    }
+    let cres = bj.jq.compile.jq_compile_linked(move relinked, cargs)
+    if !cres.is_ok() {
+        let n = cres.error_count()
+        let msgs = cres.messages()
+        let mi: u64 = 0
+        while mi < msgs.len() {
+            write_stderr_text(msgs[mi].clone())
+            write_stderr_text("\n")
+            mi += 1
+        }
+        write_stderr_text(bj.jq.locfile.summary_line(n))
+        write_stderr_text("\n")
+        return .Err(3)
+    }
+    let compiled_program = cres.program
+    // Derive the selective-projection schema while the Program still exposes
+    // its constant pool; `CompiledProgram` keeps its FastPlan private.
+    let program_projection = bj.cli.parallel.program_projection(compiled_program)
+    let cp = bj.jq.vm.CompiledProgram.new(move compiled_program)
+
+    let indent_u8: u8 = if opts.indent < 0 {
+        0
+    } else if opts.indent > 7 {
+        7
+    } else {
+        opts.indent.to_u8()
+    }
+    let print_opts = bj.json.PrintOptions {
+        pretty: opts.pretty,
+        indent: indent_u8,
+        tab: opts.tab,
+        sort_keys: opts.sort_keys,
+        ascii_only: opts.ascii_output,
+    }
+    let out_cfg = bj.cli.output.OutputConfig {
+        print: print_opts,
+        color: color,
+        palette: palette,
+        raw_output: opts.raw_output,
+        join_output: opts.join_output,
+        raw_output0: opts.raw_output0,
+        seq: opts.seq,
+    }
+    let have_jq_origin = false
+    let jq_origin_text = ""
+    match jq_origin {
+        .Some(o) => {
+            have_jq_origin = true
+            jq_origin_text = o
+        }
+        .None => {}
+    }
+    let io = bj.jq.native.IoState {
+        has_input: true,
+        has_debug: true,
+        has_stderr: true,
+        search_list: io_search,
+        has_prog_origin: true,
+        prog_origin: prog_origin,
+        has_jq_origin: have_jq_origin,
+        jq_origin: jq_origin_text,
+        has_input_filename: false,
+        input_filename: "",
+        has_input_line_number: false,
+        input_line_number: 0,
+    }
+    let in_cfg = bj.cli.input.InputConfig {
+        raw_input: opts.raw_input,
+        slurp: opts.slurp,
+        seq: opts.seq,
+        stream: opts.stream,
+        stream_errors: opts.stream_errors,
+    }
+    .Ok(AppSetup {
+        opts: opts,
+        cp: cp,
+        out_cfg: out_cfg,
+        in_cfg: in_cfg,
+        io: io,
+        program_projection: program_projection,
+    })
+}
