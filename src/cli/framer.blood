@@ -1557,3 +1557,66 @@ pub fn SeqFramer.feed(mut f: SeqFramer, bytes: [u8], base_abs: u64, mut out: Vec
 /// that RS is a newline so per-document line positions need no future chunk
 /// lookahead.
 pub fn SeqFramer.flush_ready(mut f: SeqFramer, mut out: Vec<SeqSpan>) -> bool {
+    if f.finished || f.stopped || f.fallback || !f.bom_done {
+        return false
+    }
+    let idx = if f.last_rs_abs > f.pending_abs {
+        f.last_rs_abs - f.pending_abs
+    } else {
+        return false
+    }
+    if idx == 0 || idx >= f.pending.len() {
+        return false
+    }
+    let view = f.pending.view_of()
+    if view[idx - 1u64] != '\n' {
+        return false
+    }
+    out.push(SeqSpan {
+        start: f.pending_abs,
+        end: f.pending_abs + idx,
+        seq_terminated_by_rs: true,
+    })
+    f.pending.consume(idx)
+    f.pending_abs += idx
+    f.last_rs_abs = f.pending_abs
+    true
+}
+
+pub fn SeqFramer.flags(f: SeqFramer) -> SeqFramerFlags {
+    SeqFramerFlags {
+        fallback: f.fallback,
+        single_doc_too_large: f.single_doc_too_large,
+        empty: f.finished && !f.any_bytes,
+    }
+}
+
+pub fn SeqFramer.finish(mut f: SeqFramer, mut out: Vec<SeqSpan>) -> SeqFramerFlags {
+    if f.finished {
+        return SeqFramer.flags(f)
+    }
+    f.finished = true
+    if !f.started {
+        return SeqFramer.flags(f)
+    }
+    if !f.bom_done {
+        // Partial BOM prefix at EOF: let sequential Parser handle exact jq
+        // behavior for the malformed/partial BOM prefix.
+        f.fallback = true
+        return SeqFramer.flags(f)
+    }
+    if f.fallback || f.stopped {
+        return SeqFramer.flags(f)
+    }
+    if f.pending.len() > 0 {
+        let len = f.pending.len()
+        out.push(SeqSpan {
+            start: f.pending_abs,
+            end: f.pending_abs + len,
+            seq_terminated_by_rs: false,
+        })
+        f.pending_abs += len
+        f.pending.clear()
+    }
+    SeqFramer.flags(f)
+}
