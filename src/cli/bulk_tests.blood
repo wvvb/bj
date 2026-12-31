@@ -246,3 +246,34 @@ test "bulk array sparse prefill and mixed fallback flags" {
         // Mixed docs: direct emit, escaped key fallback, exotic number
         // fallback, canonical error, unicode strings, null/false/true and
         // array-root runtime error; all output flags/framings.
+        bt_write(
+            "/bt_mix",
+            std.bytes.of_str("{\"a\":1}\n{\"\\u0061\":2}\n{\"a\":1e2}\n[1]\n{\"a\":\"h\u{e9}\"}\n{\"a\":null}\n{\"a\":false}\n{\"a\":true}\n"),
+        )?
+        let flags: [[str; 2]; 6] = [
+            ["-c", ".a"],
+            ["-c", "-r"],
+            ["-c", "-j"],
+            ["-c", "-a"],
+            ["-c", "-e"],
+            ["-c", "--raw-output0"],
+        ]
+        let fi: u64 = 0
+        while fi < 6u64 {
+            let r = bt_compare(["/bt_mix"], [flags[fi][0].clone(), flags[fi][1].clone()])
+            assert r.err.len() > 0u64
+            fi += 1
+        }
+
+        // Raw-output0 NUL error position after several valid docs.
+        bt_write(
+            "/bt_nul",
+            std.bytes.of_str("{\"a\":\"x\"}\n{\"a\":\"x\\u0000y\"}\n{\"a\":\"z\"}\n"),
+        )?
+        let rnul = bt_compare(["/bt_nul"], ["--raw-output0", ".a"])
+        assert rnul.rc == 0u8
+        assert rnul.out == std.bytes.of_str("x\x00z\x00")
+        assert bt_text(rnul.err) ==
+            "jq: error (at /bt_nul:2): Cannot dump a string containing NUL with --raw-output0 option\n"
+    }
+}
