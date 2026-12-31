@@ -630,3 +630,31 @@ pub fn Framer.feed(mut f: Framer, bytes: [u8], base_abs: u64, mut out: Vec<Frame
         if !f.bom_done || f.stopped {
             return
         }
+    }
+    let i: u64 = scan_from
+    while i + 32u64 <= len && !f.stopped {
+        process_block32(mut f, bytes, i, base_abs + i, mut out)
+        i += 32u64
+    }
+    while i + 16u64 <= len && !f.stopped {
+        process_block16(mut f, bytes, i, base_abs + i, mut out)
+        i += 16u64
+    }
+    while i < len && !f.stopped {
+        process_byte(mut f, bytes[i], base_abs + i, mut out)
+        i += 1u64
+    }
+}
+
+/// Marks the end of the input stream and flushes the remaining bytes as one
+/// final span (if any). Empty streams emit no spans.
+pub fn Framer.finish(mut f: Framer, mut out: Vec<FrameSpan>) -> FramerFlags {
+    if f.finished {
+        return Framer.flags(f)
+    }
+    f.finished = true
+    if !f.started {
+        return Framer.flags(f)
+    }
+    if !f.stopped && !f.bom_done {
+        // Partial UTF-8 BOM prefix at EOF: jq's parser sees the prefix and
