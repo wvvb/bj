@@ -1687,3 +1687,30 @@ priv fn run_canonical_core(
                 outcome = CanonicalParallelRun.Done(0)
             }
         } else if written_docs == 0 {
+            outcome = CanonicalParallelRun.Fallback
+        } else {
+            outcome = CanonicalParallelRun.FallbackAfter(written_docs)
+        }
+        tasks.drain_with { move t => t.join_ok() }
+        0
+    }
+    std.sync.Sink.release(move work_sink)
+    std.sync.Sink.release(move result_sink)
+    std.sync.Sink.release(move credit_sink)
+    let _ = scope_res
+    outcome
+}
+
+/// One-pass streaming canonical validation + raw output for large files.
+/// Readers split at newline boundaries; workers validate whole line-aligned
+/// batches; the ordered writer emits validated payloads directly. On a bad
+/// batch after some output, returns `.FallbackAfter(k)` with the number of
+/// canonical values already written.
+pub fn run_canonical_identity_stream(
+    path: str,
+    workers: u64,
+) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new(false)
+    let reader_status = std.sync.Atomic.new(0u8)
+    let window = workers * 2 + 4
+    let work_ch = std.sync.Channel.new<CanonBatch>(window)
