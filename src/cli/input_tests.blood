@@ -1617,6 +1617,46 @@ test "input canonical validator lexical, UTF-8, control and literal edges" {
             cb.push_byte('"')
             cb.push_byte(ci.to_u8())
             cb.push_byte('"')
+            cb.push_byte('\n')
+            assert validate_canonical_bytes(cb.view_of(), false).status == CANON_REJECT
+            ci += 1
+        }
+        let delb = std.bytes.Bytes.with_capacity(5)
+        delb.push_byte('"')
+        delb.push_byte(0x7f)
+        delb.push_byte('"')
+        delb.push_byte('\n')
+        assert validate_canonical_bytes(delb.view_of(), false).status == CANON_REJECT
+
+        // Quotes/backslashes are raw syntax or non-canonical escapes.
+        assert it_canon_raw_string(b"a\\b", false).status == CANON_REJECT
+        assert it_canon_raw_string(b"a\"b", false).status == CANON_REJECT
+        assert it_canon_raw_string(b"a\\\"b", false).status == CANON_REJECT
+        assert it_canon_bytes("\"a\\nb\"\n", false).status == CANON_REJECT
+        assert it_canon_bytes("\"a\\u0041\"\n", false).status == CANON_REJECT
+
+        // Whitespace/newline matrix: only single newlines between top-level
+        // values and optional final newline.
+        assert it_canon_bytes("", true).status == CANON_OK
+        assert it_canon_bytes("", true).needs_final_newline == false
+        assert it_canon_bytes("1\n2\n", true).status == CANON_OK
+        assert it_canon_bytes("1\n2\n", true).needs_final_newline == false
+        assert it_canon_bytes("1\n2", true).status == CANON_OK
+        assert it_canon_bytes("1\n2", true).needs_final_newline == true
+        assert it_canon_bytes("1\n2", false).status == CANON_REJECT
+        assert it_canon_bytes("{}[]\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{}[]", true).status == CANON_REJECT
+        assert it_canon_bytes("{}\n[]", true).status == CANON_OK
+        assert it_canon_bytes("1\n\n2\n", false).status == CANON_REJECT
+        assert it_canon_bytes("1\n\n", false).status == CANON_REJECT
+        assert it_canon_bytes("\n", true).status == CANON_REJECT
+        assert it_canon_bytes("\t1\n", false).status == CANON_REJECT
+        assert it_canon_bytes("1\t\n", false).status == CANON_REJECT
+        assert it_canon_bytes(" 1\n", true).status == CANON_REJECT
+        assert it_canon_bytes("1 \n", true).status == CANON_REJECT
+        assert it_canon_bytes("[1, 2]\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"a\":1}\r\n", false).status == CANON_REJECT
+    }
     }
 }
 
