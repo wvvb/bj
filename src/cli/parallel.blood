@@ -6143,6 +6143,43 @@ priv fn run_canonical_stripe_core(
         std.sync.Sink.close(credit_sink)
         std.sync.Sink.close(job_sink)
         tasks.drain_with { move t => t.join_ok() }
+        if write_failed || ws.out.failed {
+            let _ = finalize_writer(mut ws.out, bj.cli.app.JQ_ERROR_SYSTEM)
+            outcome = CanonicalParallelRun.Done(2)
+        } else if unclean || planned_fallback {
+            ws.out.flush()
+            if ws.out.failed {
+                let _ = finalize_writer(mut ws.out, bj.cli.app.JQ_ERROR_SYSTEM)
+                outcome = CanonicalParallelRun.Done(2)
+            } else if ws.written_docs == 0u64 {
+                outcome = CanonicalParallelRun.Fallback
+            } else {
+                outcome = CanonicalParallelRun.FallbackAfter(ws.written_docs)
+            }
+        } else {
+            let final_ret = finalize_writer(mut ws.out, bj.cli.app.JQ_OK)
+            if final_ret == bj.cli.app.JQ_ERROR_SYSTEM {
+                outcome = CanonicalParallelRun.Done(2)
+            } else {
+                outcome = CanonicalParallelRun.Done(0)
+            }
+        }
+        0
+    }
+    let _ = scope_res
+    std.sync.Sink.release(move result_sink)
+    std.sync.Sink.release(move credit_sink)
+    std.sync.Sink.release(move job_sink)
+    outcome
+}
+
+priv fn run_canonical_stripe(
+    path: str,
+    size: u64,
+    workers: u64,
+    stripe_cfg: StripeConfig,
+) -> CanonicalParallelRun needs {
+    std.sys.Fs,
     path: str,
     workers: u64,
 ) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
