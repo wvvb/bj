@@ -1658,3 +1658,43 @@ test "parallel framer single-segment batches, BOM and mixed segments" {
         pt_write_bytes("/fb_seg1.json", std.bytes.Bytes.into_vec(move f1))?
         pt_write_bytes("/fb_seg2.json", std.bytes.Bytes.into_vec(move f2))?
         pt_write_bytes("/fb_seg3.json", std.bytes.Bytes.into_vec(move f3))?
+        pt_write("/fb_seg_empty.json", "")?
+        let rm = pt_compare([
+            "-c", "[input_filename, input_line_number, .]",
+            "/fb_seg_empty.json",
+            "/fb_seg1.json",
+            "/fb_seg_empty.json",
+            "/fb_seg2.json",
+            "/fb_seg3.json",
+            "/fb_seg_empty.json",
+        ], 4)
+        assert rm.rc == 0
+        let rme = pt_compare([
+            "-c", ".a | .x",
+            "/fb_seg1.json", "/fb_seg_empty.json", "/fb_seg2.json", "/fb_seg3.json",
+        ], 4)
+        assert rme.rc == 5
+
+        // Trailing-no-newline files with multiple documents where the last
+        // batch crosses file boundaries.
+        pt_write("/fb_head.json", "{\"a\":1}\n{\"a\":2}")?
+        pt_write("/fb_tail.json", "{\"a\":3}\n{\"a\":4}")?
+        let rtn = pt_compare([
+            "-c", "[input_filename, input_line_number, .]",
+            "/fb_head.json", "/fb_tail.json",
+        ], 4)
+        assert rtn.rc == 0
+        assert rtn.out.len() > 0
+
+        // Long physical lines (>4091-byte logical chunks) with lookahead
+        // across batch boundaries: line numbers and runtime error positions
+        // must match sequential parsing.
+        let look = std.bytes.Bytes.with_capacity(140000)
+        let g: u64 = 0
+        let doc_i: u64 = 0
+        while g < 72 {
+            let k: u64 = 0
+            while k < 180 {
+                look.push_str("{\"a\":")
+                look.push_u64(doc_i)
+                look.push_str("} ")
