@@ -2378,3 +2378,35 @@ test "parallel stripe reader pipeline many stripes, fallback and stop" {
         // reader prefill, backpressure and ordered recycling across the full
         // decoupled pipeline.
         let nd = std.bytes.Bytes.with_capacity(40000)
+        pt_build_ndjson(mut nd, 320)
+        pt_write_bytes("/rd_many.ndjson", nd.into_vec())?
+        let r1 = pt_compare_stripes(["-c", ".id", "/rd_many.ndjson"], 8, cfg)
+        assert r1.rc == 0
+        let r2 = pt_compare_stripes(["-c", ".", "/rd_many.ndjson"], 8, cfg)
+        assert r2.rc == 0
+
+        // Parse error late in the stream: reader stops on unclean, the writer
+        // drains the clean prefix, and sequential resume reproduces parity.
+        let bad = std.bytes.Bytes.with_capacity(40000)
+        pt_build_ndjson(mut bad, 300)
+        bad.push_str("{\"id\":999,\"name\":\"unterminated}")
+        bad.push_byte('\n')
+        pt_build_ndjson(mut bad, 20)
+        pt_write_bytes("/rd_bad.ndjson", bad.into_vec())?
+        let r3 = pt_compare_stripes(["-c", ".id", "/rd_bad.ndjson"], 8, cfg)
+        assert r3.rc == 5
+        let r4 = pt_compare_stripes(["-c", ".", "/rd_bad.ndjson"], 8, cfg)
+        assert r4.rc == 5
+
+        // Runtime error mid-stream with many queued stripes: unclean result
+        // triggers stop/join while earlier clean results stay ordered.
+        let r5 = pt_compare_stripes([
+            "-c", "if .id >= 200 then error(\"late\") else .id end", "/rd_many.ndjson"
+        ], 8, cfg)
+        assert r5.rc == 5
+
+        // Canonical reader: many stripes, clean output, and fallback after a
+        // clean prefix with stripes still queued past the window.
+        let canon = pt_canon_lines(600, "")
+        pt_write("/rd_canon.json", canon)?
+        let c1 = pt_compare_stripes(["-c", ".", "/rd_canon.json"], 8, cfg)
