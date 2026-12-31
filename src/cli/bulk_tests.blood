@@ -110,3 +110,35 @@ test "bulk lazy line positions errors and multi-file parity" {
         // Exact multiline runtime-error lines (lazy per-file position).
         let rp = bt_compare(["/bt_pos"], ["-c", ".a | .b"])
         assert rp.rc == 5u8
+        assert rp.out.len() == 0u64
+        assert bt_text(rp.err) ==
+            "jq: error (at /bt_pos:3): Cannot index number with string (\"b\")\njq: error (at /bt_pos:6): Cannot index number with string (\"b\")\n"
+
+        // Parse error after an emitted Tier 1A doc: exact global line/column.
+        let rb = bt_compare(["/bt_bad"], ["-c", ".a"])
+        assert rb.rc == 5u8
+        assert rb.out == std.bytes.of_str("1\n")
+        assert bt_text(rb.err) ==
+            "jq: parse error: Unfinished JSON term at EOF at line 4, column 0\n"
+
+        // CRLF line accounting matches reference sequential positions.
+        let rc = bt_compare(["/bt_crlf"], ["-c", ".a | .b"])
+        assert rc.rc == 5u8
+        assert bt_text(rc.err) ==
+            "jq: error (at /bt_crlf:3): Cannot index number with string (\"b\")\njq: error (at /bt_crlf:4): Cannot index number with string (\"b\")\n"
+
+        // Long physical line exercises the 4091-byte logical chunk rule.
+        let rl = bt_compare(["/bt_long"], ["-c", ".a | .b"])
+        assert rl.out == std.bytes.of_str("2\n")
+        assert bt_text(rl.err) ==
+            "jq: error (at /bt_long:1): Cannot index number with string (\"b\")\njq: error (at /bt_long:2): Cannot index string with string (\"b\")\n"
+
+        // Multi-file continuous stream: runtime lines reset per file; parse
+        // error line counts the concatenated stream.
+        let rm = bt_compare(["/bt_m1", "/bt_m3"], ["-c", ".a | .b"])
+        assert rm.rc == 5u8
+        assert bt_text(rm.err) ==
+            "jq: error (at /bt_m1:3): Cannot index number with string (\"b\")\njq: error (at /bt_m3:3): Cannot index number with string (\"b\")\n"
+        let rmb = bt_compare(["/bt_m1", "/bt_m2"], ["-c", ".a"])
+        assert rmb.rc == 5u8
+        assert rmb.out == std.bytes.of_str("1\n")
