@@ -747,3 +747,22 @@ test "parallel canonical identity streaming fast path and fallback" {
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         match run_canonical_identity_stream("/canon_stream_nolast.json", 4) {
+            .Done(rc) => assert rc == 0,
+            _ => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == with_last
+
+        // Canonical first batch written, invalid final batch: FallbackAfter(k)
+        // reports exactly the values already emitted.
+        let bad = ""
+        bad.push(canon)
+        bad.push("{\"bad\": }\n")
+        pt_write("/canon_stream_bad.json", bad)?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        match run_canonical_identity_stream("/canon_stream_bad.json", 4) {
+            .FallbackAfter(k) => assert k == 32768,
+            _ => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == canon
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
