@@ -1794,3 +1794,22 @@ test "parser owned-buffer reuse, retained input and slice steps" {
         assert taken.len() == 15u64
 
         // Seed stream coordinates: errors shift line/column/offset exactly.
+        let hc = bj.value.Heap.new()
+        let pc = Parser.new()
+        pc.feed(std.bytes.of_str("[1,]").view_of())
+        pc.finish()
+        let base_err = match pc.next(mut hc) {
+            .Error(e) => e,
+            _ => ParseError { message: "", line: 0, column: 0, offset: 0, at_eof: false, has_position: false, resync: false },
+        }
+        let hs = bj.value.Heap.new()
+        let ps = Parser.new()
+        ps.reset_with_owned_input(0, std.bytes.Bytes.new())
+        ps.set_position(5, 3, 10)
+        ps.feed(std.bytes.of_str("[1,]").view_of())
+        ps.finish()
+        match ps.next(mut hs) {
+            .Error(e) => {
+                assert e.line == base_err.line + 4u64
+                assert e.column == base_err.column + 3u64
+                assert e.offset == base_err.offset + 10u64
