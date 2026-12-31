@@ -472,3 +472,40 @@ priv fn framer_main(
 
 // ---------------------------------------------------------------------------
 // Worker
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LineCache {
+    local_pos: u64,
+    nl_count: u64,
+    last_nl: Option<u64>,
+}
+
+priv fn LineCache.new() -> LineCache {
+    LineCache { local_pos: 0, nl_count: 0, last_nl: .None }
+}
+
+/// Scratch-backed runtime error position: sequential jq uses
+/// `InputState.current_line()`, which is the number of newlines in the
+/// prefix read through the end of the 4091-byte logical chunk containing the
+/// parser's last scanned byte (BOM bytes are part of raw chunk geometry but
+/// never count as newlines). This reproduces that exact chunk rule without
+/// rescanning the batch per error.
+priv fn LineCache.runtime_line(
+    mut lc: LineCache,
+    batch: WorkBatch,
+    p_abs: u64,
+) -> u64 {
+    let payload = batch.payload.view_of()
+    let start = batch.start_abs
+    let local_p: u64 = if p_abs >= start {
+        let d = p_abs - start
+        if d < payload.len() {
+            d
+        } else {
+            if payload.len() == 0 { 0 } else { payload.len() - 1 }
+        }
+    } else {
+        0
+    }
+    if local_p > lc.local_pos {
