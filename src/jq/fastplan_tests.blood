@@ -1195,3 +1195,35 @@ test "fastplan pre-body select plans truthiness and error order" {
                 }
             }
             _ => assert false,
+        }
+        let pmj = fpt_plan("map(select(.active) | .id)")
+        match pmj.kind {
+            .MapCollect { has_select, pre_select, body, .. } => {
+                assert !has_select
+                assert pre_select is .Some(_)
+                match pmj.exprs.get_cloned(body.to_u64()) {
+                    .Some(.FieldStr { .. }) => assert true,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let pcomb = fpt_plan(".[] | select(.a) | .b | select(.c)")
+        match pcomb.kind {
+            .EachStream { has_select, pre_select, .. } => {
+                assert has_select
+                assert pre_select is .Some(_)
+            }
+            _ => assert false,
+        }
+        // A select that is the whole stream body keeps the existing
+        // post-body select representation.
+        let ppure = fpt_plan(".[] | select(. > 1)")
+        match ppure.kind {
+            .EachStream { has_select, pre_select, .. } => {
+                assert has_select
+                assert pre_select is .None
+            }
+            _ => assert false,
+        }
+        for src in [
