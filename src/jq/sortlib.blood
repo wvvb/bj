@@ -60,6 +60,17 @@ priv struct CmpScratch {
     list_a: Vec<ObjPair>,
     list_b: Vec<ObjPair>,
     sort_buf: Vec<ObjPair>,
+    sort_tmp: Vec<ObjPair>,
+}
+
+priv fn new_cmp_scratch() -> CmpScratch {
+    CmpScratch {
+        frames: Vec.new<CmpFrame>(),
+        list_a: Vec.new<ObjPair>(),
+        list_b: Vec.new<ObjPair>(),
+        sort_buf: Vec.new<ObjPair>(),
+        sort_tmp: Vec.new<ObjPair>(),
+    }
 }
 
 priv fn validate_pair(
@@ -88,10 +99,54 @@ priv fn validate_pair(
     .Ok(())
 }
 
-/// Stable iterative merge sort of entries by key (ties keep input order,
-/// matching jq's `index` tie-break). Fails with "Comparison too deep".
-priv fn sorted_entries(
+priv fn val_rank(v: bj.value.Val) -> i32 {
+    match v {
+        .Null => 1,
+        .False => 2,
+        .True => 3,
+        .Num(_) | .Dec(_) => 4,
+        .Str(_) => 5,
+        .Arr(_) => 6,
+        .Obj(_) => 7,
+    }
+}
+
+priv fn is_scalar(v: bj.value.Val) -> bool {
+    match v {
+        .Null | .False | .True | .Num(_) | .Dec(_) | .Str(_) => true,
+        .Arr(_) | .Obj(_) => false,
+    }
+}
+
+priv fn key_slot(h: bj.value.Heap, v: bj.value.Val) -> KeySlot {
+    match v {
+        .Arr(_) => {
+            let slot = KeySlot.Other(v)
+            if (bj.value.array_len(h, v) ?? 0) == 1 {
+                let inner = bj.value.array_get(h, v, 0) ?? bj.value.Val.Null
+                if is_scalar(inner) {
+                    slot = KeySlot.Wrapped(v, inner)
+                }
+            }
+            slot
+        }
+        .Obj(_) => KeySlot.Other(v),
+        _ => KeySlot.Scalar(v),
+    }
+}
+
+priv fn slot_raw(s: KeySlot) -> bj.value.Val {
+    match s {
+        .Scalar(v) => v,
+        .Wrapped(raw, _) => raw,
+        .Other(v) => v,
+    }
+}
+
+priv fn number_order(
     h: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
     input: bj.value.Val,
     keys: bj.value.Val,
 ) -> Result<Sorted, str> needs { bj.ffi.decnumber.DecNumber } {
