@@ -1,0 +1,408 @@
+namespace bj.json
+
+/// Byte sets used for bulk string-escape scanning.
+/// `ESCAPE_SET`: JSON/serializer special bytes in raw UTF-8 mode (controls,
+/// `"`, `\`, DEL); bytes >= 0x80 are copied verbatim as valid UTF-8.
+/// `ASCII_ESCAPE_SET`: also every byte >= 0x7F, so `-a` stops at non-ASCII
+/// boundaries and at DEL.
+priv const ESCAPE_SET: std.bytes.ByteSet = std.bytes.ByteSet.ascii_ctrl_or(b"\"\\\x7f")
+priv const ASCII_ESCAPE_SET: std.bytes.ByteSet = std.bytes.ByteSet.union(
+    std.bytes.ByteSet.ascii_ctrl_or(b"\"\\"),
+    std.bytes.ByteSet.range(0x7f, 0xff),
+)
+priv const HEX_LOWER: [u8; 16] = b"0123456789abcdef"
+priv const SPACES: [u8; 64] = b"                                                                "
+priv const TABS: [u8; 64] = b"\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t"
+
+/// Writes `\u` followed by four lowercase hex digits in one buffer append.
+@inline
+priv fn push_hex4(cp: u32, mut out: std.bytes.Bytes) {
+    let buf: [u8; 6] = [0x5c, 0x75, 0, 0, 0, 0]
+    buf[2] = HEX_LOWER[((cp >> 12) & 0xF).to_u64()]
+    buf[3] = HEX_LOWER[((cp >> 8) & 0xF).to_u64()]
+    buf[4] = HEX_LOWER[((cp >> 4) & 0xF).to_u64()]
+    buf[5] = HEX_LOWER[(cp & 0xF).to_u64()]
+    out.push_bytes(buf)
+}
+
+@inline
+priv fn push_control_escape(b: u8, mut out: std.bytes.Bytes) {
+    match b {
+        0x08 => out.push_bytes(b"\\b"),
+        0x09 => out.push_bytes(b"\\t"),
+        0x0D => out.push_bytes(b"\\r"),
+        0x0A => out.push_bytes(b"\\n"),
+        0x0C => out.push_bytes(b"\\f"),
+        _ => push_hex4(b.to_u32(), mut out),
+    }
+}
+
+/// Decodes one UTF-8 scalar starting at a non-ASCII byte. Heap strings are
+/// valid UTF-8, so the inline path handles all well-formed sequences and the
+/// shared validator fallback keeps jq's replacement behavior for anything
+/// malformed.
+@inline
+priv fn decode_nonascii(bytes: [u8], pos: u64) -> (i32, u64) {
+    let len = bytes.len()
+    let b = bytes[pos]
+    if b >= 0xC2 && b <= 0xDF && pos + 1 < len {
+        let b1 = bytes[pos + 1]
+        if (b1 & 0xC0) == 0x80 {
+            let cp: i32 = (((b & 0x1F).to_i32()) << 6) | (b1 & 0x3F).to_i32()
+            return (cp, pos + 2)
+        }
+    } else if b >= 0xE0 && b <= 0xEF && pos + 2 < len {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+            let cp: i32 = ((b & 0x0F).to_i32() << 12) |
+                ((b1 & 0x3F).to_i32() << 6) |
+                (b2 & 0x3F).to_i32()
+            if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
+                return (cp, pos + 3)
+            }
+        }
+    } else if b >= 0xF0 && b <= 0xF4 && pos + 3 < len {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        let b3 = bytes[pos + 3]
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+            let cp: i32 = ((b & 0x07).to_i32() << 18) |
+                ((b1 & 0x3F).to_i32() << 12) |
+                ((b2 & 0x3F).to_i32() << 6) |
+                (b3 & 0x3F).to_i32()
+            if cp >= 0x10000 && cp <= 0x10FFFF {
+                return (cp, pos + 4)
+            }
+        }
+    }
+    let d = bj.value.utf8.next(bytes, pos) ?? bj.value.utf8.Decoded { codepoint: -1, next: len }
+    (d.codepoint, d.next)
+}
+
+/// Finds the first byte requiring special handling in a raw UTF-8 string.
+/// Bytes >= 0x80 are copied verbatim (heap strings are valid UTF-8), so only
+/// controls, quote, backslash, and DEL stop a clean span.
+@inline
+priv fn find_escape_raw(bytes: [u8], pos: u64) -> u64 {
+    let len = bytes.len()
+    if len - pos <= 24 {
+        let i = pos
+        while i < len {
+            let c = bytes[i]
+            if c < 0x20 || c == 0x7F || c == '"' || c == '\\' {
+                return i
+            }
+            i += 1
+        }
+        return len
+    }
+    match std.bytes.ByteSet.find_first(ESCAPE_SET, bytes, pos) {
+        .Some(i) => i,
+        .None => len,
+    }
+}
+
+/// Finds the first byte requiring special handling in ASCII-only mode.
+@inline
+priv fn find_escape_ascii(bytes: [u8], pos: u64) -> u64 {
+    let len = bytes.len()
+    if len - pos <= 24 {
+        let i = pos
+        while i < len {
+            let c = bytes[i]
+            if c < 0x20 || c >= 0x7F || c == '"' || c == '\\' {
+                return i
+            }
+            i += 1
+        }
+        return len
+    }
+    match std.bytes.ByteSet.find_first(ASCII_ESCAPE_SET, bytes, pos) {
+        .Some(i) => i,
+        .None => len,
+    }
+}
+
+/// Appends the JSON string token for a `Val.Str` (or `""` defensively for a
+/// non-string). Mirrors `jvp_dump_string` in `jv_print.c`: clean spans are
+/// copied whole; escapes/non-ASCII are handled one sequence at a time.
+@inline
+priv fn dump_string_value(h: bj.value.Heap, v: bj.value.Val, ascii_only: bool, mut out: std.bytes.Bytes) {
+    match bj.value.string_bytes(h, v) {
+        .Some(bytes) => {
+            if ascii_only {
+                if !std.bytes.ByteSet.contains_any(ASCII_ESCAPE_SET, bytes) {
+                    out.push_byte('"')
+                    out.push_bytes(bytes)
+                    out.push_byte('"')
+                    return
+                }
+            } else if !std.bytes.ByteSet.contains_any(ESCAPE_SET, bytes) {
+                out.push_byte('"')
+                out.push_bytes(bytes)
+                out.push_byte('"')
+                return
+            }
+            let len = bytes.len()
+            let pos = if ascii_only {
+                find_escape_ascii(bytes, 0)
+            } else {
+                find_escape_raw(bytes, 0)
+            }
+            out.push_byte('"')
+            if pos >= len {
+                out.push_bytes(bytes)
+            } else {
+                if pos > 0 {
+                    out.push_bytes(bytes[0..pos])
+                }
+                if ascii_only {
+                    while pos < len {
+                        let b = bytes[pos]
+                        if b >= 0x80 {
+                            let (cp_i, next) = decode_nonascii(bytes, pos)
+                            if cp_i < 0 {
+                                push_hex4(0xFFFD, mut out)
+                            } else {
+                                let cp = cp_i.to_u32()
+                                if cp <= 0xFFFF {
+                                    push_hex4(cp, mut out)
+                                } else {
+                                    let v2 = cp - 0x10000
+                                    let hi: u32 = 0xD800 + ((v2 >> 10) & 0x3FF)
+                                    let lo: u32 = 0xDC00 + (v2 & 0x3FF)
+                                    push_hex4(hi, mut out)
+                                    push_hex4(lo, mut out)
+                                }
+                            }
+                            pos = next
+                        } else if b < 0x20 || b == 0x7F {
+                            push_control_escape(b, mut out)
+                            pos += 1
+                        } else if b == '"' || b == '\\' {
+                            out.push_byte('\\')
+                            out.push_byte(b)
+                            pos += 1
+                        } else {
+                            let hit = find_escape_ascii(bytes, pos + 1)
+                            out.push_bytes(bytes[pos..hit])
+                            pos = hit
+                        }
+                    }
+                } else {
+                    while pos < len {
+                        let b = bytes[pos]
+                        if b == '"' || b == '\\' {
+                            out.push_byte('\\')
+                            out.push_byte(b)
+                            pos += 1
+                        } else if b < 0x20 || b == 0x7F {
+                            push_control_escape(b, mut out)
+                            pos += 1
+                        } else {
+                            let hit = find_escape_raw(bytes, pos + 1)
+                            out.push_bytes(bytes[pos..hit])
+                            pos = hit
+                        }
+                    }
+                }
+            }
+        }
+        .None => {
+            out.push_byte('"')
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_repeated(chunk: [u8], count: u64, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while count - i >= 64 {
+        out.push_bytes(chunk)
+        i += 64
+    }
+    let rem = count - i
+    if rem > 0 {
+        out.push_bytes(chunk[0..rem])
+    }
+}
+
+/// Writes `n` indent levels according to `opts` (jq's `put_indent`).
+@inline
+priv fn push_indent(opts: PrintOptions, n: u64, mut out: std.bytes.Bytes) {
+    if opts.tab {
+        if n <= 64 {
+            if n > 0 {
+                out.push_bytes(TABS[0..n])
+            }
+        } else {
+            push_repeated(TABS, n, mut out)
+        }
+    } else if opts.indent > 0 {
+        let count = n * opts.indent.to_u64()
+        if count <= 64 {
+            if count > 0 {
+                out.push_bytes(SPACES[0..count])
+            }
+        } else {
+            push_repeated(SPACES, count, mut out)
+        }
+    }
+}
+
+@inline
+priv fn push_sgr(code: str, mut out: std.bytes.Bytes) {
+    out.push_bytes(b"\x1b[")
+    out.push_str(code)
+    out.push_byte('m')
+}
+
+@inline
+priv fn push_reset(mut out: std.bytes.Bytes) {
+    out.push_bytes(b"\x1b[0m")
+}
+
+@inline
+priv fn push_value_color(v: bj.value.Val, palette: ColorPalette, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => push_sgr(palette.null_code, mut out),
+        .False => push_sgr(palette.false_code, mut out),
+        .True => push_sgr(palette.true_code, mut out),
+        .Num(_) | .Dec(_) => push_sgr(palette.number_code, mut out),
+        .Str(_) => push_sgr(palette.string_code, mut out),
+        .Arr(_) => push_sgr(palette.array_code, mut out),
+        .Obj(_) => push_sgr(palette.object_code, mut out),
+    }
+}
+
+@inline
+priv fn push_container_color(kind: DumpKind, palette: ColorPalette, mut out: std.bytes.Bytes) {
+    match kind {
+        .Array => push_sgr(palette.array_code, mut out),
+        .Object => push_sgr(palette.object_code, mut out),
+    }
+}
+
+priv fn pair_key_cmp(h: bj.value.Heap, a: SortPair, b: SortPair) -> std.Ordering {
+    match (bj.value.string_bytes(h, a.key), bj.value.string_bytes(h, b.key)) {
+        (.Some(ab), .Some(bb)) => std.bytes.cmp(ab, bb),
+        (.Some(ab), .None) => if ab.len() == 0 { .Equal } else { .Greater },
+        (.None, .Some(bb)) => if bb.len() == 0 { .Equal } else { .Less },
+        (.None, .None) => .Equal,
+    }
+}
+
+priv fn sort_pairs(h: bj.value.Heap, mut seg: [SortPair]) {
+    let n = seg.len()
+    if n < 2 {
+        return
+    }
+    if n <= 16 {
+        // Small objects (common JSON records) sort faster with inline
+        // insertion sort than the generic stack-indexed merge sort.
+        let i: u64 = 1
+        while i < n {
+            let cur = seg[i]
+            let j: u64 = i
+            let moving = true
+            while moving && j > 0 {
+                let prev = seg[j - 1]
+                if pair_key_cmp(h, prev, cur) is .Greater {
+                    seg[j] = prev
+                    j -= 1
+                } else {
+                    moving = false
+                }
+            }
+            seg[j] = cur
+            i += 1
+        }
+    } else {
+        std.slice.sort_by(mut seg, { a, b => pair_key_cmp(h, a, b) })
+    }
+}
+
+/// Fast integer formatting path matching `format_native`'s fixed-layout
+/// branch; other numbers delegate to the shared formatter.
+@inline
+priv fn emit_num_plain(x: f64, mut out: std.bytes.Bytes) {
+    if x == std.f64.trunc(x) && std.f64.abs(x) < 1000000000000000.0 &&
+        std.f64.to_bits(x) != 0x8000000000000000 {
+        out.push_i64(x.to_i64())
+    } else {
+        bj.value.format_native(x, mut out)
+    }
+}
+
+/// Emits one uncolored value (scalar text or container opening delimiter).
+/// Non-empty containers push a frame for the iterative driver loop.
+@inline
+priv fn emit_value_plain(
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    ascii_only: bool,
+    sort_keys: bool,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+    mut scratch: DumpScratch,
+) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    if depth > MAX_PRINT_DEPTH {
+        out.push_bytes(b"<skipped: too deep>")
+        return
+    }
+    match v {
+        .Null => out.push_bytes(b"null"),
+        .False => out.push_bytes(b"false"),
+        .True => out.push_bytes(b"true"),
+        .Num(x) => emit_num_plain(x, mut out),
+        .Dec(_) => bj.value.format_number(h, v, mut out)?,
+        .Str(_) => dump_string_value(h, v, ascii_only, mut out),
+        .Arr(_) => {
+            let len = bj.value.array_len(h, v) ?? 0
+            if len == 0 {
+                out.push_bytes(b"[]")
+                return
+            }
+            out.push_byte('[')
+            scratch.frames.push(DumpFrame {
+                kind: .Array,
+                val: v,
+                len,
+                idx: 0,
+                depth,
+                sorted: false,
+                key_base: 0,
+            })
+        }
+        .Obj(_) => {
+            let len = bj.value.object_len(h, v) ?? 0
+            if len == 0 {
+                out.push_bytes(b"{}")
+                return
+            }
+            out.push_byte('{')
+            let base = scratch.pairs.len()
+            let sorted = sort_keys && len > 1
+            if sorted {
+                let i: u64 = 0
+                while i < len {
+                    let kv = bj.value.object_entry_at(h, v, i) ?? (bj.value.Val.Null, bj.value.Val.Null)
+                    scratch.pairs.push(SortPair { key: kv.0, value: kv.1 })
+                    i += 1
+                }
+                let all = scratch.pairs.view_of_mut()
+                sort_pairs(h, mut all[base..base + len])
+            }
+            scratch.frames.push(DumpFrame {
+                kind: .Object,
+                val: v,
+                len,
+                idx: 0,
+                depth,
+                sorted,
+                key_base: base,
+            })
+        }
+    }
+}
