@@ -881,3 +881,22 @@ test "gc vm faststart pinned consts survive compaction and canonical gc" {
         assert cm.is_ok()
         let cpm = CompiledProgram.new(move cm.program)
         assert CompiledProgram.has_fast_plan(cpm)
+        let stm = VmState.new_for_worker()
+        let hm = bj.value.Heap.new()
+        let mm = VmState.pin_constants(mut stm, cpm, mut hm)
+        let pin_len_m = bj.value.Heap.byte_len(hm)
+        VmState.set_gc_threshold(mut stm, 1024)
+        VmState.set_gc_enabled(mut stm, true)
+        let iom = bj.jq.native.IoState.none()
+        let in_fast = gcv_parse(mut hm, "[1,2,3]")
+        VmState.start(mut stm, cpm, in_fast)
+        assert VmState.fast_plan_active(stm)
+        match exec_next(cpm, mut stm, mut hm, mut iom) {
+            .Value(v) => assert gcv_dump(hm, v) == "[2,3,4]",
+            _ => assert false,
+        }
+        match exec_next(cpm, mut stm, mut hm, mut iom) {
+            .Done => assert true,
+            _ => assert false,
+        }
+        assert VmState.gc_collection_count(stm) == 0u64
