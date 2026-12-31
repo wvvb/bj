@@ -2608,16 +2608,34 @@ priv fn scan_schema_value(
                             return .NeedMore
                         }
                         return .Fallback
+                    }
+        return .Ok { next: lr, value: bj.value.Val.Null }
+    }
+    if c == '-' || is_digit(c) {
+        let nr = bj.json.parse_fast_number_at(mut heap, data, at)
+        if nr.ok {
+            return .Ok { next: nr.end, value: nr.value }
+        }
+        return parse_leaf_cold(mut heap, mut parser, data, at, end, depth)
+    }
+    if c == '{' || c == '[' {
+        return parse_leaf_cold(mut heap, mut parser, data, at, end, depth)
+    }
+    .Fallback
 }
 
 priv fn scan_object_node(
     plan: ProjectionPlan,
     node_id: u32,
+    filters: [NodeFilter],
+    root_keys: [bj.value.Val],
+    use_intern: bool,
     data: [u8],
     at: u64,
     end: u64,
     mut heap: bj.value.Heap,
     depth: u64,
+    mut parser: bj.json.Parser,
 ) -> ObjOut needs { bj.ffi.decnumber.DecNumber } {
     if depth > SKIP_MAX_DEPTH {
         return .Fallback
@@ -2628,23 +2646,33 @@ priv fn scan_object_node(
     if data[at] != '{' {
         return .Fallback
     }
-    if plan.nodes.get_cloned(node_id.to_u64()) is .None {
+    let node_u = node_id.to_u64()
+    if node_u >= filters.len() {
         return .Fallback
     }
-    let builder = bj.value.ObjectBuilder.new()
+    let f = filters[node_u]
+    let d = data[0..end]
+    let pairs: [bj.value.SmallPair; 16] = [
+        bj.value.SmallPair { key: bj.value.Val.Null, value: bj.value.Val.Null };
+        16
+    ]
+    let slots: [u8; 16] = [255u8; 16]
+    let count: u64 = 0
     let i = at + 1
     let first = true
     while true {
-        i = skip_ws(data, i, end)
+        skip_ws_pos(d, mut i)
         if i >= end {
             return .NeedMore
         }
-        if data[i] == '}' {
+        if d[i] == '}' {
             if !first {
                 return .Fallback
             }
-            i += 1
-            let obj = bj.value.object_finish(mut heap, builder)
+            if count == 0u64 {
+                return .Ok { next: i + 1, value: bj.value.object_new(mut heap) }
+            }
+            let obj = match (try bj.value.object_from_small_pairs(mut heap, pairs[0..count])) {
             return .Ok { next: i, value: obj }
         }
         if data[i] != '"' {
