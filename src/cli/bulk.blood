@@ -640,13 +640,20 @@ priv fn grow_doc_complete(mut r: BulkReader) needs { std.sys.Fs } {
         let rem = r.cur_file_size - r.cur_file_read_pos
         if rem > 0u64 {
             let need_total = r.buf.len() + rem
+            if r.buf.cap() < need_total {
+                let bigger = std.bytes.Bytes.with_capacity(need_total)
+                bigger.push_bytes(r.buf.view_of())
+                r.buf = bigger
+            }
+        }
         let read_done = false
         while !read_done && r.cur_file_open {
             let before = r.buf.len()
             let start_abs = r.cur_file_read_pos
-            r.buf.reserve(before + BULK_READ_SIZE)
+            let left = if r.cur_file_size >= start_abs { r.cur_file_size - start_abs } else { 0u64 }
+            let want = if left < BULK_READ_SIZE { left } else { BULK_READ_SIZE }
             let fd = std.os.from_raw(r.cur_fd_raw)
-            let res = try std.sys.Fs.read_some_max(fd, mut r.buf, BULK_READ_SIZE)
+            let res = try std.sys.Fs.read_some_max(fd, mut r.buf, want)
             r.cur_fd_raw = std.os.into_raw(move fd)
             match res {
                 .Ok(n) => {
@@ -737,11 +744,13 @@ priv fn fallback_parse_doc(
         if running {
             let eof = r.eof_stream
             let doc_pos = r.pos
-            let seed = global_seed(mut r, doc_pos)
             let input = r.buf.view_of()[doc_pos..r.buf.len()]
+            // Seed coordinates are only observable on a parse error; compute
+            // them lazily below and re-run the same slice once for exact
+            // line/column/offset.
             match bj.json.Parser.parse_slice_step(
                 mut r.parser, mut heap, input, eof,
-                seed.0, seed.1, seed.2,
+                1u64, 0u64, 0u64,
             ) {
                 .Value { value, consumed } => {
                     let end_pos = doc_pos + consumed
@@ -751,7 +760,21 @@ priv fn fallback_parse_doc(
                     running = false
                 }
                 .Error(e) => {
-                    item = BulkItem.ParseError(e.jq_message())
+                    let fallback_msg = e.jq_message()
+                    let seed = stream_seed_at(mut r, doc_pos)
+                    let now = bj.value.Heap.mark(heap)
+                    if now != doc_mark {
+                        bj.value.Heap.reset_to(mut heap, doc_mark)
+                    }
+                    let input2 = r.buf.view_of()[doc_pos..r.buf.len()]
+                    item = BulkItem.ParseError(fallback_msg)
+                    match bj.json.Parser.parse_slice_step(
+                        mut r.parser, mut heap, input2, eof,
+                        seed.0, seed.1, seed.2,
+                    ) {
+                        .Error(e2) => item = BulkItem.ParseError(e2.jq_message()),
+                        .Value { value, consumed } => {
+                            let end_pos = doc_pos + consumed
                     running = false
                 }
                 .Eof => {
