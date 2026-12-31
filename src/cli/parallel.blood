@@ -892,7 +892,70 @@ priv fn source_for_abs(st: FramerState, abs: u64) -> u64 {
     while i < n {
         let s = st.src_start[i]
         if s != u64.MAX && s <= abs {
-        // emitting this span; holding keeps bytes partitioned for the tail.
+            let e = st.src_end[i]
+            if e == OPEN_SOURCE_END || e > abs {
+                return i
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn next_nl_from_tail(st: FramerState, max_want: u64) -> u64 {
+    let tail = st.pending.view_of()
+    let avail = tail.len()
+    let lim = if avail < max_want { avail } else { max_want }
+    if lim == 0 {
+        return LOOKAHEAD_BYTES
+    }
+    let hit = std.bytes.find_byte(tail, 0, lim, '\n')
+    if hit < lim { hit } else { LOOKAHEAD_BYTES }
+}
+
+priv fn FramerState.slot_ready(st: FramerState, slot: BatchSlot, eof: bool) -> bool {
+    if eof {
+        return true
+    }
+    if st.total_read < slot.end {
+        return false
+    }
+    if slot.end <= slot.start {
+        return true
+    }
+    if st.mode == MODE_RAW {
+        return true
+    }
+    if st.mode == MODE_JSON {
+        if slot.end <= st.pending_abs || slot.end > st.pending_abs + st.pending.len() {
+            return true
+        }
+        let last_idx = slot.end - 1 - st.pending_abs
+        let pv = st.pending.view_of()
+        if last_idx < pv.len() && pv[last_idx] == '\n' {
+            return true
+        }
+        let fidx = source_for_abs(st, slot.end - 1)
+        if fidx >= st.src_start.len() {
+            return true
+        }
+        let fend = st.src_end[fidx]
+        if fend == OPEN_SOURCE_END {
+            return st.total_read >= slot.end + LOOKAHEAD_BYTES
+        }
+        if slot.end >= fend {
+            return true
+        }
+        let rem = fend - slot.end
+        let need = if rem < LOOKAHEAD_BYTES { rem } else { LOOKAHEAD_BYTES }
+        return st.total_read >= slot.end + need
+    }
+    // MODE_SEQ: worker runtime positions depend on the 4091-byte logical chunk
+    // lookahead, so wait until that lookahead is buffered or the source ends.
+    // A newline-terminated span carries its own lookahead newline.
+    if slot.end > st.pending_abs && slot.end <= st.pending_abs + st.pending.len() {
+        let last_idx = slot.end - 1 - st.pending_abs
+        let pv = st.pending.view_of()
     }
 }
 
