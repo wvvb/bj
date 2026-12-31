@@ -3361,6 +3361,52 @@ priv fn fast_try_step(
     if single {
         match cp.fast_plan.eval_single(mut st.fast_state, mut heap, cp.program.consts, st.fast_input) {
             .Value(v) => {
+                st.fast_emitted = true
+                st.fast_done = true
+                return .Some(.Value(v))
+            }
+            .Done => {
+                st.fast_active = false
+                st.fast_done = false
+                return .Some(.Done)
+            }
+            .Error(payload) => {
+                st.fast_active = false
+                st.fast_done = false
+                return .Some(.Error(VmError { payload, wrap: 1 }))
+            }
+            .Fallback => {}
+        }
+    } else {
+        match st.fast_state.next(cp.fast_plan, mut heap, cp.program.consts) {
+            .Value(v) => {
+                st.fast_emitted = true
+                return .Some(.Value(v))
+            }
+            .Done => {
+                st.fast_active = false
+                st.fast_done = false
+                return .Some(.Done)
+            }
+            .Error(payload) => {
+                st.fast_active = false
+                st.fast_done = false
+                return .Some(.Error(VmError { payload, wrap: 1 }))
+            }
+            .Fallback => {}
+        }
+    }
+    st.fast_active = false
+    st.fast_done = false
+    if st.fast_emitted {
+        let msg = bj.value.string_from_str(mut heap, "Invalid fast plan")
+        return .Some(.Error(VmError { payload: msg, wrap: 1 }))
+    }
+    // No output yet: replay the document on the canonical VM.
+    canonical_prepare(cp, mut st, st.fast_input)
+    .None
+}
+
 /// Shared execution loop for sequential Vm.next and worker exec_next.
 /// `dispatch` performs the full native builtin call (host IO policy); the
 /// engine itself needs only decNumber and Oniguruma.
@@ -3380,32 +3426,6 @@ priv fn next_engine(
         mut bj.jq.native.IoState,
     ) -> bj.jq.native.NativeOutcome from {},
 ) -> Next needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
-    if st.fast_active {
-        if st.debug_trace && !st.fast_emitted {
-            st.fast_active = false
-            canonical_begin(cp, mut st, st.fast_input)
-        } else {
-            match st.fast_state.next(cp.fast_plan, mut heap, cp.program.consts) {
-                .Value(v) => {
-                    st.fast_emitted = true
-                    return .Value(v)
-                }
-                .Done => {
-                    st.fast_active = false
-                    return .Done
-                }
-                .Error(payload) => {
-                    st.fast_active = false
-                    return .Error(VmError { payload, wrap: 1 })
-                }
-                .Fallback => {
-                    st.fast_active = false
-                    if st.fast_emitted {
-                        let msg = bj.value.string_from_str(mut heap, "Invalid fast plan")
-                        return .Error(VmError { payload: msg, wrap: 1 })
-                    }
-                    // No output yet: replay the document on the canonical VM.
-                    canonical_begin(cp, mut st, st.fast_input)
                 }
             }
         }
