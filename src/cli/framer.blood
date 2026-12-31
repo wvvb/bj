@@ -624,7 +624,7 @@ priv fn classify_block(
 ) -> BlockClass {
     let unesc_quotes = (quote_raw & width_mask) & ~esc.escaped
     let pfx = prefix_xor32(unesc_quotes)
-    let inside_after: u32 = if f.in_string {
+    let inside_after: u32 = if in_string {
         (pfx ^ width_mask) & width_mask
     } else {
         pfx & width_mask
@@ -632,9 +632,39 @@ priv fn classify_block(
     let outside = (~inside_after) & width_mask
     let open_active = (open_raw & width_mask) & outside
     let close_active = (close_raw & width_mask) & outside
-    let colon_active = (colon_raw & width_mask) & outside
-    let comma_active = (comma_raw & width_mask) & outside
     let outside_bs = raw_bs & outside
+    BlockClass {
+        unesc_quotes: unesc_quotes,
+        inside_after: inside_after,
+        outside: outside,
+        open_active: open_active,
+        close_active: close_active,
+        outside_bs: outside_bs,
+        brackets: open_active | close_active,
+        esc_carry: esc.carry,
+    }
+}
+
+@cold
+priv fn ws_mask32(data: [u8], at: u64) -> u32 {
+    let v: simd<u8, 32> = std.simd.u8x32.load(data, at)
+    ((v == std.simd.u8x32.splat(' '))
+        | (v == std.simd.u8x32.splat('\t'))
+        | (v == std.simd.u8x32.splat('\r'))
+        | (v == std.simd.u8x32.splat('\n'))).bitmask()
+}
+
+@cold
+priv fn other_mask32(data: [u8], at: u64) -> u32 {
+    let v: simd<u8, 32> = std.simd.u8x32.load(data, at)
+    ((v == std.simd.u8x32.splat(':'))
+        | (v == std.simd.u8x32.splat(','))).bitmask()
+}
+
+/// Records a completed top-level document inside the clean block scanner;
+/// `after_doc` is tracked locally there and written back once per block.
+@inline(always)
+@overflow(wrap)
     let ws_bits = ws_raw & width_mask
     let nl_bits = nl_raw & width_mask
     let non_ws = (~ws_bits) & width_mask
