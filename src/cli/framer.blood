@@ -945,6 +945,44 @@ priv fn process_clean32(
         }
         let other_raw = other_mask32(data, at)
         if ((close_active | (other_raw & outside)) & pbit) != 0u32 {
+            any_content = true
+            f.malformed = true
+            f.stopped = true
+            stopped = true
+            break
+        }
+        any_content = true
+        primitive = true
+        f.doc_start_abs = abs_base + p.to_u64()
+        cursor = p + 1u32
+    }
+    if stopped {
+        f.depth = depth
+        f.primitive = primitive
+        f.after_doc = after_doc
+        f.any_content = any_content
+        f.in_string = in_string
+        f.escape_parity = false
+    } else {
+        let top: u32 = (inside_after >> 31u32) & 1u32
+        let final_in = top != 0u32
+        f.depth = depth
+        f.primitive = primitive
+        f.after_doc = after_doc
+        f.any_content = any_content
+        f.in_string = final_in
+        f.escape_parity = false
+        check_active_size_state(
+            mut f, depth, final_in, primitive, abs_base + 32u32.to_u64(),
+        )
+    }
+}
+
+/// Processes a 16/32-byte block from precomputed SIMD masks.
+@inline(always)
+@overflow(wrap)
+priv fn process_masks(
+    mut f: Framer,
     let ws_bits = ws_raw & width_mask
     let nl_bits = nl_raw & width_mask
     let non_ws = (~ws_bits) & width_mask
