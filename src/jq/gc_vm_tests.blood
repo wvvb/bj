@@ -204,3 +204,37 @@ test "gc vm state roots all fields with identity and pinned prefix" {
 
         // Pinned value handles stayed below the pin mark.
         assert bj.value.Heap.pin_mark(h) == pin
+
+        // Shared slices/offsets and grow/chunked layouts survive.
+        let slice1 = bj.value.array_slice(mut h, d1, 2, 4)?
+        assert gcv_dump(h, slice1) == "[\"shared-live\",2]"
+        assert bj.value.array_offset(h, slice_a) == 1u64
+        assert gcv_dump(h, grow_v) == "[1,2,3]"
+        let ch_s = st.path[2]
+        assert gcv_dump(h, ch_s) == "[55,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,330]"
+        assert bj.value.array_offset(h, ch_s) == 5u64
+        assert (bj.value.array_len(h, ch_s) ?? 0u64) == 26u64
+        assert bj.value.identical(h, bj.value.array_slice(mut h, ch_s, 0, 26)?, ch_s)
+        assert gcv_dump(h, bj.value.array_get(h, ch_s, 0) ?? bj.value.Val.Null) == "55"
+        assert gcv_dump(h, bj.value.array_get(h, ch_s, 25) ?? bj.value.Val.Null) == "330"
+
+        // Reclaim actually happened and repeated collection keeps stability.
+        assert bj.value.Heap.ephemeral_bytes(h) < before_ep / 8u64
+        let after_ep = bj.value.Heap.ephemeral_bytes(h)
+        let gi2: u64 = 0
+        while gi2 < 2000 {
+            let _gs = bj.value.string_from_str(mut h, "second-round-garbage-0123456789")
+            gi2 += 1
+        }
+        gc_collect_state(mut st, mut h)
+        assert bj.value.Heap.ephemeral_bytes(h) <= after_ep
+        assert gcv_str(h, st.data_stack[0].val) == "shared-live"
+        assert gcv_dump(h, st.forks[0].value_at_path) == "{\"k\":[\"shared-live\",\"shared-live\"]}"
+        assert gcv_dump(h, st.frame_vars[2]) == "1.5E+100"
+        assert gcv_str(h, st.const_cache[0].val) == "pinned-const"
+        assert bj.value.identical(h, st.value_at_path, st.data_stack[1].val)
+        assert bj.value.identical(h, st.path[0], st.forks[0].value_at_path)
+        assert bj.value.identical(h, st.error_message, st.fast_input)
+
+        // Adaptive trigger: next = max(floor, live_bytes * 2), and start()
+        // resets the adaptive trigger back to the configured floor.
