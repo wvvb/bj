@@ -110,3 +110,26 @@ impl EvalOptions {
     /// Parses and emits JSON text sequences (`--seq`).
     pub fn seq(mut self) -> Self {
         self.flags |= libbj_sys::BJ_EVAL_SEQ;
+        self
+    }
+
+    /// Parses input in streaming mode (`--stream`).
+    pub fn stream(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_STREAM;
+        self
+    }
+
+    /// Streaming mode that reports parse errors as arrays (`--stream-errors`).
+    pub fn stream_errors(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_STREAM_ERRORS;
+        self
+    }
+
+    /// Enables colored output (`-C`).
+    pub fn color(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_COLOR;
+        self
+    }
+
+    /// Disables colored output (`-M`); wins over [`color`](Self::color).
+    pub fn no_color(mut self) -> Self {
