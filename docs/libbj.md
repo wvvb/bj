@@ -522,3 +522,34 @@ config. Named arguments (such as `$x`) and positional values for
 
 ```rust
 let opts = libbj::CompileOptions::default()
+    .arg_json("x", "42")
+    .positional("first");
+let program = libbj::Program::compile_with("[$x, $ARGS.positional[]]", &opts)?;
+```
+
+Sessions use `feed`, `feed_eof`, `finish`, `pull_out`/`pull_err`,
+`read_out_chunk`, and `done`:
+
+```rust
+let program = libbj::Program::compile(".[]")?;
+let mut session = program.session(&libbj::EvalOptions::default().compact())?;
+
+session.feed(b"1\n2\n")?;
+loop {
+    let chunk = session.read_out_chunk(64 * 1024)?;
+    if chunk.is_empty() { break; }
+    print!("{}", String::from_utf8_lossy(&chunk));
+}
+session.finish()?;
+while !session.done() {
+    let chunk = session.read_out_chunk(64 * 1024)?;
+    if chunk.is_empty() { break; }
+    print!("{}", String::from_utf8_lossy(&chunk));
+}
+let info = session.info()?;
+```
+
+`feed(&[u8])` feeds data, `feed_eof(&[u8])` feeds data and EOF, and `finish()`
+signals EOF with no data; feeding after EOF or after `done` returns
+`ErrorKind::InvalidArgument`. `pull_out(&mut buf)` and `pull_err(&mut buf)` copy
+pending bytes into a caller buffer and return the byte count; `0` means no
