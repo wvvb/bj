@@ -241,3 +241,44 @@ priv fn ft_parse_spans_fresh(data: [u8], spans: Vec<FrameSpan>) -> ParseSummary 
     ParseSummary { values: values, error: error }
 }
 
+priv fn ft_opt_str_equal(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn ft_assert_differential(data: [u8], cfg: FramerConfig) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
+    let r = scan_all(data, cfg)
+    // Partition contract: every non-empty stream is covered contiguously.
+    if data.len() > 0u64 {
+        assert r.spans.len() > 0u64
+        assert r.spans[0].start == 0u64
+        let prev: u64 = 0u64
+        let i: u64 = 0
+        while i < r.spans.len() {
+            let s = r.spans[i]
+            assert s.start == prev
+            assert s.end > s.start
+            assert s.end <= data.len()
+            prev = s.end
+            i += 1
+        }
+        assert prev == data.len()
+    } else {
+        assert r.spans.len() == 0u64
+    }
+    let whole = ft_parse_whole(data)?
+    let joined = ft_parse_spans_joined(data, r.spans)?
+    assert joined.values.view_of() == whole.values.view_of()
+    assert ft_opt_str_equal(joined.error, whole.error)
+    let fresh = ft_parse_spans_fresh(data, r.spans)?
+    assert fresh.values.view_of() == whole.values.view_of()
+    assert ft_opt_str_equal(fresh.error, whole.error)
+}
+
+test "framer defaults, empty and whitespace-only streams" {
+    let def = FramerConfig.new()
+    assert def.target_batch_bytes == 192u64 * 1024u64
+    assert def.max_single_doc_bytes == 16u64 * 1024u64 * 1024u64
