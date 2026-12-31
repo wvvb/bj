@@ -1257,13 +1257,16 @@ priv fn canon_scan_str(data: [u8], from: u64, end: u64) -> CanonScan {
         i += 16
     }
     while i < end {
-        let b = data[i]
-        if b < 0x20u8 || b >= 0x7fu8 || b == '"' || b == '\\' {
-            return i
+        let c = data[i]
+        if c < 0x20u8 || c == 0x7fu8 || c == '"' || c == '\\' {
+            return CanonScan { stop: i, has_high }
+        }
+        if c >= 0x80u8 {
+            has_high = true
         }
         i += 1
     }
-    end
+    CanonScan { stop: end, has_high }
 }
 
 priv fn canon_key_complete(mut cs: CanonState, key_start: u64) -> bool {
@@ -1272,8 +1275,14 @@ priv fn canon_key_complete(mut cs: CanonState, key_start: u64) -> bool {
     if n == 0 {
         return false
     }
-    let kbase = cs.key_bases.get_cloned(n - 1) ?? 0
-    let ebase = cs.key_ends_bases.get_cloned(n - 1) ?? 0
+    let kbase = {
+        let kv = cs.key_bases.view_of()
+        kv[n - 1]
+    }
+    let ebase = {
+        let ev = cs.key_ends_bases.view_of()
+        ev[n - 1]
+    }
     let nends = cs.key_ends.len()
     if cur_end - kbase > CANON_KEY_BYTES_MAX {
         return false
@@ -1281,16 +1290,23 @@ priv fn canon_key_complete(mut cs: CanonState, key_start: u64) -> bool {
     if nends - ebase >= CANON_KEYS_PER_OBJ_MAX {
         return false
     }
+    let key_len = cur_end - key_start
+    let hash = {
+        let kb = cs.keys_buf.view_of()
+        std.hash.xxh64(kb[key_start..cur_end], 0)
+    }
     let dup = false
     {
         let kb = cs.keys_buf.view_of()
+        let hashes = cs.key_hashes.view_of()
+        let lens = cs.key_lens.view_of()
+        let ends = cs.key_ends.view_of()
         let newk = kb[key_start..cur_end]
         let j = ebase
         while j < nends && !dup {
-            let pe = cs.key_ends.get_cloned(j) ?? 0
-            let ps = if j == ebase {
-                kbase
-            } else {
+            if lens[j] == key_len && hashes[j] == hash {
+                let pe = ends[j]
+                let ps = if j == ebase { kbase } else { ends[j - 1] }
                 cs.key_ends.get_cloned(j - 1) ?? 0
             }
             if kb[ps..pe] == newk {
