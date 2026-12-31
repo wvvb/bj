@@ -328,3 +328,31 @@ test "vm compiled/state split isolates two states sharing one program" {
         match exec_next(cpd, mut sd1, mut hd1, mut iod1) {
             .Value(v) => assert bj.jq.ops.dump_compact(hd1, v) == "2",
             _ => assert false,
+        }
+        match exec_next(cpd, mut sd2, mut hd2, mut iod2) {
+            .Value(v) => assert bj.jq.ops.dump_compact(hd2, v) == "6",
+            _ => assert false,
+        }
+        match VmState.take_side_effect(mut sd1) {
+            .Some(se) => assert se.kind == 0 && bj.jq.ops.dump_compact(hd1, se.value) == "1",
+            .None => assert false,
+        }
+        match VmState.take_side_effect(mut sd2) {
+            .Some(se) => assert se.kind == 0 && bj.jq.ops.dump_compact(hd2, se.value) == "5",
+            .None => assert false,
+        }
+        assert VmState.take_side_effect(mut sd1) is .None
+        VmState.clear_regex_cache(mut sd1)
+        VmState.clear_regex_cache(mut sd2)
+    }
+}
+
+test "vm worker eligibility classifies builtins" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot } {
+        let ok = vwt_compile("[1,2] | map(. + 1) | sort | reduce .[] as $$x (0; . + $$x) | type")
+        assert ok.is_ok()
+        let cp_ok = CompiledProgram.new(move ok.program)
+        assert CompiledProgram.worker_eligible(cp_ok)
+        assert CompiledProgram.worker_eligible_with_context(cp_ok)
+
+        let re = vwt_compile("\"abc123\" | test(\"[0-9]+\")")
