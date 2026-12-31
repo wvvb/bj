@@ -764,3 +764,40 @@ priv fn process_batch(
         out: batch_out,
         err: batch_err,
     }
+}
+
+priv fn worker_main(
+    move cp_sh: std.sync.Shared<bj.jq.vm.CompiledProgram>,
+    move rx: std.sync.Receiver<WorkBatch>,
+    move result_sink: std.sync.Sink<WorkResult>,
+    cfg: bj.cli.output.OutputConfig,
+    filename: str,
+    stop: std.sync.Atomic<bool>,
+) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    let heap = bj.value.Heap.new()
+    let mark: bj.value.HeapMark = std.sync.Shared.with(cp_sh) { cp =>
+        bj.jq.vm.VmState.pin_constants(mut vmst, cp, mut heap)
+    }
+    let scratch = bj.json.DumpScratch.new()
+    let io = bj.jq.native.IoState.none()
+    let running = true
+    while running {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            running = false
+        } else {
+            match (try rx.recv()) {
+                .Ok(batch) => {
+                    let res = std.sync.Shared.with(cp_sh) { cp =>
+                        process_batch(
+                            cp,
+                            mut vmst,
+                            mut heap,
+                            mark,
+                            mut scratch,
+                            mut io,
+                            batch,
