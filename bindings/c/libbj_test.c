@@ -1489,3 +1489,44 @@ static void test_sessions(void) {
         }
         CHECK_INT(drain_out(s, &got, pullbuf, sizeof pullbuf), 0);
         CHECK_INT(drain_err(s, &goterr, errbuf, sizeof errbuf), 0);
+        CHECK_INT(bj_session_done(s), 1);
+        CHECK_INT(bj_session_pull_out(s, pullbuf, sizeof pullbuf), 0);
+        CHECK_INT(got.len, 150000);
+        CHECK_INT(goterr.len, 0);
+        if (expect)
+            check_bytes(__FILE__, __LINE__, "large session out", got.data,
+                        got.len, expect, (size_t)oinfo.out_len);
+        bj_eval_info info;
+        memset(&info, 0xA5, sizeof info);
+        CHECK_INT(bj_session_info(s, &info), BJ_OK);
+        CHECK_INT(info.out_len, 150000);
+        CHECK_INT(info.err_len, 0);
+        CHECK_INT(info.exit_code, 0);
+        CHECK_INT(info.had_runtime_error, 0);
+        CHECK_INT(info.had_parse_error, 0);
+        CHECK_INT(info.had_output_error, 0);
+        CHECK_INT(info.halted, 0);
+        CHECK_INT(bj_session_status(s), BJ_OK);
+        CHECK_INT(bj_session_exit_code(s), 0);
+        buf_free(&in);
+        buf_free(&got);
+        buf_free(&goterr);
+        free(expect);
+        CHECK_INT(bj_session_free(s), BJ_OK);
+        CHECK_INT(bj_program_free(prog), BJ_OK);
+    }
+
+    /* Invalid handles, double free, free-without-program, zero-length pulls. */
+    {
+        bj_program_t prog = COMPILE_OK(".", NULL);
+        bj_session_t s = 123;
+        CHECK_INT(bj_program_free(0), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_program_free(999999), BJ_ERR_INVALID_HANDLE);
+        CHECK_INT(bj_session_new(0, &compact, &s), BJ_ERR_INVALID_HANDLE);
+        CHECK(s == 0);
+        s = 123;
+        CHECK_INT(bj_session_new(999999, &compact, &s),
+                  BJ_ERR_INVALID_HANDLE);
+        CHECK(s == 0);
+
+        const uint64_t bogus = 999999;
