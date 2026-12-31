@@ -2458,20 +2458,48 @@ priv fn match_node_key(
         return -1
     }
     if n > 0u64 {
+        let bit = (data[ks] & 63u8).to_u64()
+        if (f.first_mask & (1u64 << bit)) == 0u64 {
+            return -1
+        }
+    }
+    let k: u64 = 0
+    while k < f.key_len.to_u64() {
+        let gi = f.key_first.to_u64() + k
+        if plan.key_names.get_view(gi) is .Some(name) {
+            let nb: [u8] = name
+            if nb.len() == n && bytes_eq_at(data, ks, nb) {
+                return k.to_i32()
+            }
+        }
+        k += 1
+    }
+    -1
+}
+
+/// Parses one exact leaf span with the caller-owned reusable parser (no Parser
+/// construction or input copy for the common fast path inside parse_slice_step).
 priv fn parse_exact_value(
     mut heap: bj.value.Heap,
+    mut parser: bj.json.Parser,
     data: [u8],
     start: u64,
     end: u64,
 ) -> Option<bj.value.Val> needs { bj.ffi.decnumber.DecNumber } {
-    let p = bj.json.Parser.new()
-    p.feed(data[start..end])
-    p.finish()
-    let v = match p.next(mut heap) {
-        .Value(x) => x,
-        _ => return .None,
+    let want = end - start
+    let input = data[start..end]
+    match bj.json.Parser.parse_slice_step(
+        mut parser, mut heap, input, true, 1u64, 0u64, 0u64,
+    ) {
+        .Value { value, consumed } => if consumed == want { .Some(value) } else { .None },
+        _ => .None,
     }
-    match p.next(mut heap) {
+}
+
+/// Cold leaf path: validates the leaf span with skip_value and decodes it with
+/// the reusable canonical parser (escaped strings, exotic numbers, containers).
+priv fn parse_leaf_cold(
+    mut heap: bj.value.Heap,
         .Eof => .Some(v),
         _ => .None,
     }
