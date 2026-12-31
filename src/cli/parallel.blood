@@ -4039,6 +4039,46 @@ priv fn make_stripe_token(cfg: StripeConfig) -> BufferToken {
     BufferToken {
         payload: std.bytes.Bytes.with_capacity(stripe_payload_prealloc(cfg)),
         out: std.bytes.Bytes.with_capacity(stripe_out_prealloc(cfg)),
+        err: std.bytes.Bytes.with_capacity(ERR_PREALLOC),
+        segments: Vec.with_capacity<FileSegment>(1),
+    }
+}
+
+priv fn normalize_stripe_token(mut tok: BufferToken, cfg: StripeConfig) {
+    if tok.payload.cap() > stripe_payload_limit(cfg) {
+        tok.payload = std.bytes.Bytes.with_capacity(stripe_payload_prealloc(cfg))
+    } else {
+        tok.payload.clear()
+    }
+    if tok.out.cap() > MAX_POOL_CAP {
+        tok.out = std.bytes.Bytes.with_capacity(stripe_out_prealloc(cfg))
+    } else {
+        tok.out.clear()
+    }
+    if tok.err.cap() > ERR_CAP_LIMIT {
+        tok.err = std.bytes.Bytes.with_capacity(ERR_PREALLOC)
+    } else {
+        tok.err.clear()
+    }
+    tok.segments.clear()
+}
+
+/// Reads exactly `len` bytes at absolute file offset `start` into `buf`
+/// (append semantics; `buf` is expected empty). Short reads/errors fail.
+priv fn stripe_read_full(
+    fd: std.os.Fd,
+    start: u64,
+    len: u64,
+    mut buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    let ok = true
+    let before = buf.len()
+    while ok && done < len {
+        let rem = len - done
+        match (try std.sys.Fs.read_at(fd, start + done, rem, mut buf)) {
+            .Ok(n) => {
+                if n == 0u64 {
     }
 }
 
