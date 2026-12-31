@@ -90,3 +90,26 @@ fn output_formatting_options() {
         .unwrap();
     assert_eq!(out.stdout, b"{\"a\":1}\n");
     let out = dot
+        .eval(b"{\"a\":1}", &EvalOptions::default().indent(4).compact())
+        .unwrap();
+    assert_eq!(out.stdout, b"{\"a\":1}\n");
+}
+
+#[test]
+fn input_mode_options() {
+    let dot = Program::compile(".").unwrap();
+    let compact = EvalOptions::default().compact();
+
+    // slurp JSON docs into an array
+    let out = dot.eval(b"1\n2\n", &compact.slurp()).unwrap();
+    assert_eq!(out.stdout, b"[1,2]\n");
+    assert_eq!(out.exit_code, 0);
+
+    // raw_input reads one string per line
+    let out = dot.eval(b"a\nb\n", &compact.raw_input()).unwrap();
+    assert_eq!(out.stdout, b"\"a\"\n\"b\"\n");
+    assert_eq!(out.exit_code, 0);
+
+    // raw_input + slurp reads the whole input as one string
+    let out = dot.eval(b"a\nb\n", &compact.raw_input().slurp()).unwrap();
+    assert_eq!(out.stdout, b"\"a\\nb\\n\"\n");
