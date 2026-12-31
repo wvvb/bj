@@ -1033,3 +1033,45 @@ static void test_runtime_errors_and_exit_status(void) {
         CHECK_INT(eval_info.had_runtime_error, 0);
         CHECK_INT(bj_program_free(p), BJ_OK);
     }
+
+    /* debug/stderr side effects go to stderr bytes, results to stdout. */
+    {
+        bj_program_t p = COMPILE_OK("debug | . + 1", NULL);
+        const char *in = "1\n";
+        int rc = eval_once(p, in, strlen(in), &compact);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_OUT_STR("2\n");
+        CHECK_ERR_STR("[\"DEBUG:\",1]\n");
+        CHECK_INT(eval_info.exit_code, 0);
+        CHECK_INT(bj_program_free(p), BJ_OK);
+    }
+    {
+        bj_program_t p = COMPILE_OK("stderr", NULL);
+        const char *in1 = "1\n";
+        int rc = eval_once(p, in1, strlen(in1), &compact);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_OUT_STR("1\n");
+        CHECK_ERR_STR("1");
+        const char *in2 = "\"x\"\n";
+        rc = eval_once(p, in2, strlen(in2), &compact);
+        CHECK_INT(rc, BJ_OK);
+        CHECK_OUT_STR("\"x\"\n");
+        CHECK_ERR_STR("x");
+        CHECK_INT(bj_program_free(p), BJ_OK);
+    }
+
+    /* -e / FLAG_EXIT_STATUS rules. */
+    {
+        bj_program_t dot = COMPILE_OK(".", NULL);
+        bj_eval_options eso =
+            opts_with_flags(BJ_EVAL_COMPACT | BJ_EVAL_EXIT_STATUS);
+        struct {
+            const char *in;
+            const char *out;
+            int exit_code;
+        } cases[] = {
+            {"null\n", "null\n", 1},
+            {"false\n", "false\n", 1},
+            {"true\n", "true\n", 0},
+            {"true\nfalse\n", "true\nfalse\n", 1},
+            {"false\ntrue\n", "false\ntrue\n", 0},
