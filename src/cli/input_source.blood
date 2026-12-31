@@ -1,0 +1,272 @@
+namespace bj.cli.input
+
+// ---------------------------------------------------------------------------
+// Chunked source reading (util.c read_more / fgets / utf8 backtrack)
+// ---------------------------------------------------------------------------
+
+/// Missing bytes in the final UTF-8 sequence of `bytes`, mirroring
+/// `jvp_utf8_backtrack(end - 1, buf, &len)` but returning 0 when jq would
+/// return NULL/0. Single-byte buffers return 0 like the `min == start` early
+/// return in jq.
+priv fn utf8_missing_at_end(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n <= 1 {
+        return 0
+    }
+    let idx = n - 1
+    let seen: u64 = 1
+    let length = utf8_coding_length(bytes[idx])
+    while length == 0xFF && idx > 0 {
+        idx -= 1
+        seen += 1
+        length = utf8_coding_length(bytes[idx])
+    }
+    if length == 0 || length == 0xFF || length < seen {
+        return 0
+    }
+    length - seen
+}
+
+/// jq `jv_utf8_tables.h` `utf8_coding_length` for a lead/continuation byte.
+priv fn utf8_coding_length(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if b < 0xC0 {
+        0xFF
+    } else if b < 0xC2 {
+        0
+    } else if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else if b < 0xF5 {
+        4
+    } else {
+        0
+    }
+}
+
+priv fn src_avail(s: InputState) -> u64 {
+    s.src_buf.len() - s.src_pos
+}
+
+priv fn src_compact(mut s: InputState) {
+    if s.src_pos == 0 {
+        return
+    }
+    // Retain src_buf's capacity and keep any unread suffix.
+    s.src_buf.consume(s.src_pos)
+    s.src_pos = 0
+}
+
+/// Reads once from the current source directly onto `src_buf`; returns bytes
+/// appended. On I/O error sets `src_error`/`src_err_msg` and returns 0.
+priv fn source_read_underlying(mut s: InputState) -> u64 needs { std.sys.Stdio, std.sys.Fs } {
+    if s.src_kind == SRC_STDIN {
+        if s.preload_active {
+            if s.preload_pos < s.preload.len() {
+                let rem = s.preload.len() - s.preload_pos
+                let take = if rem < READ_BUF_SIZE { rem } else { READ_BUF_SIZE }
+                s.src_buf.push_bytes(s.preload.view_of()[s.preload_pos..s.preload_pos + take])
+                s.preload_pos += take
+                return take
+            }
+            let had_err = false
+            match s.preload_err {
+                .Some(msg) => {
+                    let m = msg.clone()
+                    s.preload_err = .None
+                    s.src_error = true
+                    s.src_err_msg = m
+                    had_err = true
+                }
+                .None => {}
+            }
+            if had_err {
+                return 0
+            }
+            if s.preload_eof {
+                return 0
+            }
+            // Prefix exhausted and no EOF/error: continue with the live stdin
+            // descriptor at the exact offset the parallel task left off.
+            s.preload_active = false
+        }
+        s.src_buf.reserve(READ_BUF_SIZE)
+        let res = try std.sys.Stdio.read_in_max(mut s.src_buf, READ_BUF_SIZE)
+        match res {
+            .Ok(n) => n,
+            .Err(e) => {
+                s.src_error = true
+                s.src_err_msg = reason_of(e)
+                0
+            }
+        }
+    } else if s.src_kind == SRC_FILE {
+        s.src_buf.reserve(READ_BUF_SIZE)
+        let fd = std.os.from_raw(s.src_fd)
+        let res = if s.src_at_mode {
+            try std.sys.Fs.read_at(fd, s.src_at_pos, READ_BUF_SIZE, mut s.src_buf)
+        } else {
+            try std.sys.Fs.read_some_max(fd, mut s.src_buf, READ_BUF_SIZE)
+        }
+        s.src_fd = std.os.into_raw(move fd)
+        match res {
+            .Ok(n) => {
+                if s.src_at_mode {
+                    s.src_at_pos += n
+                }
+                n
+            }
+            .Err(e) => {
+                s.src_error = true
+                s.src_err_msg = reason_of(e)
+                0
+            }
+        }
+    } else {
+        0
+    }
+}
+
+/// Appends raw bytes (fread) up to `need` to `chunk` for UTF-8 completion.
+priv fn source_read_direct(mut s: InputState, need: u64) -> u64 needs { std.sys.Stdio, std.sys.Fs } {
+    let got: u64 = 0
+    while got < need {
+        if src_avail(s) == 0 {
+            src_compact(mut s)
+            if s.src_eof || s.src_error {
+                break
+            }
+            let n = source_read_underlying(mut s)
+            if s.src_error {
+                break
+            }
+            if n == 0 {
+                s.src_eof = true
+                break
+            }
+        }
+        let avail = src_avail(s)
+        let left = need - got
+        let take = if avail < left { avail } else { left }
+        if take > 0 {
+            s.chunk.push_bytes(s.src_buf.view_of()[s.src_pos..s.src_pos + take])
+            s.src_pos += take
+            got += take
+        }
+    }
+    got
+}
+
+/// Emulates `fgets(buf, 4092, current_input)` plus the EOF-length scan and
+/// UTF-8 backtrack `fread` from util.c. Updates `current_line` when the
+/// fgets-read bytes contain `\n`.
+priv fn fill_chunk(mut s: InputState) needs { std.sys.Stdio, std.sys.Fs } {
+    let got: u64 = 0
+    let saw_nl = false
+    let eof_now = false
+    let err_now = false
+    while got < READ_CHUNK_MAX && !saw_nl && !eof_now && !err_now {
+        if src_avail(s) == 0 {
+            src_compact(mut s)
+            let n = source_read_underlying(mut s)
+            if s.src_error {
+                err_now = true
+                s.failures += 1
+            } else if n == 0 {
+                eof_now = true
+                s.src_eof = true
+            }
+        }
+        if !err_now && !eof_now {
+            let avail = src_avail(s)
+            if avail > 0 {
+                let start = s.src_pos
+                let rem = READ_CHUNK_MAX - got
+                let take_max = if avail < rem { avail } else { rem }
+                let view = s.src_buf.view_of()
+                let nl_at = std.bytes.find_byte(view, start, start + take_max, '\n')
+                if nl_at < start + take_max {
+                    let take = nl_at - start + 1
+                    s.chunk.push_bytes(view[start..start + take])
+                    s.src_pos = start + take
+                    got += take
+                    saw_nl = true
+                } else {
+                    s.chunk.push_bytes(view[start..start + take_max])
+                    s.src_pos = start + take_max
+                    got += take_max
+                }
+            }
+        }
+    }
+    if !saw_nl && got > 0 && !s.src_error && !s.src_eof {
+        let missing = utf8_missing_at_end(s.chunk.view_of())
+        if missing > 0 {
+            let _ = source_read_direct(mut s, missing)
+        }
+    }
+    if saw_nl {
+        s.current_line_value += 1
+    }
+}
+
+/// Mirrors `jq_util_input_read_more`: advances files on EOF/error, opens the
+/// next queued file, reads one fgets-sized chunk into `chunk`, and returns
+/// `is_last` (`curr_file == nfiles && !current_input`).
+priv fn read_more(mut s: InputState) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    if s.src_kind == SRC_NONE || s.src_eof || s.src_error {
+        if s.src_kind != SRC_NONE && s.src_error {
+            s.errors.push("jq: error: ${s.src_err_msg}")
+        }
+        if s.src_kind != SRC_NONE {
+            close_source(mut s)
+        }
+        if s.implicit_stdin && s.files.len() == 0 {
+            s.implicit_stdin = false
+            s.files.push("-")
+        }
+        if s.curr_file < s.files.len() {
+            let f = s.files.get_cloned(s.curr_file) ?? ""
+            s.curr_file += 1
+            s.has_current_filename = true
+            s.current_filename_value = f.clone()
+            s.current_line_value = 0
+            if f == "-" {
+                s.src_kind = SRC_STDIN
+                s.current_filename_value = "<stdin>"
+                s.src_eof = false
+                s.src_error = false
+            } else {
+                let opened = try std.sys.Fs.open(f, .Read)
+                match opened {
+                    .Ok(fd) => {
+                        s.src_fd = std.os.into_raw(move fd)
+                        s.src_kind = SRC_FILE
+                        s.src_eof = false
+                        s.src_error = false
+                        if s.resume_pending {
+                            s.resume_pending = false
+                            s.src_at_mode = true
+                            s.src_at_pos = s.resume_offset
+                            s.current_line_value = s.resume_current_line
+                        }
+                    }
+                    .Err(e) => {
+                        s.src_kind = SRC_NONE
+                        s.src_fd = -1
+                        s.failures += 1
+                        s.errors.push("jq: error: Could not open file ${f}: ${reason_of(e)}")
+                    }
+                }
+            }
+        }
+    }
+    s.chunk.clear()
+    if s.src_kind != SRC_NONE {
+        fill_chunk(mut s)
+    }
+    s.curr_file == s.files.len() && s.src_kind == SRC_NONE
+}
+
