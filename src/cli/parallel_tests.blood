@@ -2514,3 +2514,43 @@ test "parallel canonical stripe valid, strict rejects and app parity" {
         }
         // Invalid UTF-8 in a later stripe, and BOM in stripe 0.
         let u8pre = pt_canon_lines(12, "")
+        let u8b = std.bytes.Bytes.with_capacity(u8pre.len() + 8u64)
+        u8b.push_str(u8pre)
+        u8b.push_bytes(b"\"\xff\"\n")
+        pt_write_bytes("/cs_invalid_utf8.json", u8b.into_vec())?
+        std.sys.Stdio.Capture.clear_stdout()
+        match run_canonical_identity_stream_with_config("/cs_invalid_utf8.json", 4, cfg) {
+            .FallbackAfter(k) => assert k > 0,
+            _ => assert false,
+        }
+        pt_write_bytes("/cs_bom.json", b"\xef\xbb\xbf{\"a\":1}\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        match run_canonical_identity_stream_with_config("/cs_bom.json", 4, cfg) {
+            .Fallback => {}
+            _ => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+
+        // App CLI parity: valid, invalid after prefix, BOM, no final newline.
+        let _ = pt_compare_stripes(["-c", ".", "/cs_ok.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".", "/cs_nonl.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".", "/cs_bad0.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".", "/cs_bad_3.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".", "/cs_bom.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".", "/cs_invalid_utf8.json"], 4, cfg)
+
+        // Multi-file canonical identity path remains unchanged.
+        let _ = pt_compare_stripes(["-c", ".", "/cs_ok.json", "/cs_nonl.json"], 4, cfg)
+        let _ = pt_compare_stripes(["-c", ".", "/cs_ok.json", "/cs_bad_3.json"], 4, cfg)
+
+        // Stress many stripes across many runs: catches result/token window
+        // boundary races and worker shutdown deadlocks.
+        let stress = pt_canon_lines(500, "")
+        pt_write("/cs_stress.json", stress)?
+        let si2: u64 = 0
+        while si2 < 10 {
+            std.sys.Stdio.Capture.clear_stdout()
+            match run_canonical_identity_with_config("/cs_stress.json", 4, cfg) {
+                .Done(rc) => assert rc == 0,
+                _ => assert false,
+            }
