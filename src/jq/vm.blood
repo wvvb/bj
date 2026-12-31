@@ -1589,39 +1589,44 @@ pub fn VmState.start(mut st: VmState, compiled: CompiledProgram, input: bj.value
         }
         return
     }
-    canonical_begin(mut vm, input)
+    canonical_begin(compiled, mut st, input)
+}
+
+pub fn Vm.start(mut vm: Vm, input: bj.value.Val) {
+    VmState.start(mut vm.state, vm.compiled, input)
 }
 
 priv fn trace_line(
-    vm: Vm,
+    cp: CompiledProgram,
+    st: VmState,
     heap: bj.value.Heap,
     func: u64,
     op_index: u64,
     is_bt: bool,
 ) -> str needs { bj.ffi.decnumber.DecNumber } {
-    let line = bj.jq.bytecode.dump_operation(vm.program, func, op_index)
+    let line = bj.jq.bytecode.dump_operation(cp.program, func, op_index)
     line.push("\t")
     if is_bt {
         line.push("\t<backtracking>")
     } else {
-        let raw = cache_code(vm.cache, func, op_index)
+        let raw = cache_code(cp.cache, func, op_index)
         match bj.jq.bytecode.code_op(raw) {
             .Some(op) => {
                 let info = bj.jq.ir.op_info(op)
                 let sin = info.stack_in
                 let count: u64 = if sin < 0 {
-                    cache_code(vm.cache, func, op_index + 1).to_u64()
+                    cache_code(cp.cache, func, op_index + 1).to_u64()
                 } else {
                     sin.to_u64()
                 }
-                let cur = vm.data_top
+                let cur = st.data_top
                 let i: u64 = 0
                 let running = true
                 while i < count && running {
                     if cur == NONE32 {
                         running = false
                     } else {
-                        match vm.data_stack.get_view(cur.to_u64()) {
+                        match st.data_stack.get_view(cur.to_u64()) {
                             .Some(slot) => {
                                 if i > 0 {
                                     line.push(" | ")
@@ -1922,7 +1927,7 @@ priv fn fast_builtin_result(
 
 @overflow(wrap)
 priv fn try_fast_builtin(
-    mut vm: Vm,
+    mut st: VmState,
     mut heap: bj.value.Heap,
     id: bj.jq.builtins.NativeBuiltin,
     nargs: u64,
@@ -1932,7 +1937,7 @@ priv fn try_fast_builtin(
 ) -> Option<Flow> needs { bj.ffi.decnumber.DecNumber } {
     match fast_builtin_result(mut heap, id, nargs, input, a0, a1) {
         .Some(v) => {
-            stack_push(mut vm, v)
+            stack_push(mut st, v)
             .Some(Flow.Continue)
         }
         .None => .None,
