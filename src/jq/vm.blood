@@ -485,6 +485,63 @@ priv fn fuse_fast_at(
                 }
                 .None => {}
             }
+        }
+    }
+    // DUP + LOADK + STOREV (local initialized from a constant).
+    if raw == OP_DUP && pc + 6 <= clen {
+        if starts[pc + 1] && src_word(code, pc + 1) == OP_LOADK
+            && starts[pc + 3] && src_word(code, pc + 3) == OP_STOREV
+            && span_no_target(targets, pc, 6) {
+            let imm = src_word(code, pc + 2).to_u64()
+            match f.constants.get_cloned(imm) {
+                .Some(slot) => {
+                    if slot <= 4294967295 {
+                        fast[base + pc] = FastInsn { tag: FOP_DUP_LOADK_STOREV, len: 6, native: .Length, ext: slot.to_u32() }
+                        return 6
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    // JUMP_F + POP where the taken target is also a POP (if/select shapes).
+    if raw == OP_JUMP_F && pc + 3 <= clen {
+        if starts[pc + 2] && src_word(code, pc + 2) == OP_POP
+            && span_no_target(targets, pc, 3) {
+            let off = src_word(code, pc + 1).to_u64()
+            let target = pc + 2 + off
+            if target < clen && starts[target] && src_word(code, target) == OP_POP
+                && target + 1 <= 4294967295 {
+                fast[base + pc] = FastInsn { tag: FOP_JUMPF_POP, len: 3, native: .Length, ext: (target + 1).to_u32() }
+                return 3
+            }
+        }
+    }
+    0
+}
+
+priv fn build_fast_code(p: bj.jq.bytecode.Program) -> Vec<FastInsn> {
+    let out = Vec.new<FastInsn>()
+    let nf = p.funcs.len()
+    let fid: u64 = 0
+    let base: u64 = 0
+    while fid < nf {
+        let clen: u64 = match p.funcs.get_view(fid) {
+            .Some(f) => f.code.len(),
+            .None => 0,
+        }
+        if clen > 0 {
+            let i: u64 = 0
+            while i < clen {
+                out.push(fast_none())
+                i += 1
+            }
+            build_fast_func(p, fid, base, clen, mut out)
+        }
+        base += clen
+        fid += 1
+    }
+    out
 }
 
 priv fn build_program_cache(p: bj.jq.bytecode.Program) -> ProgramCache {
@@ -556,6 +613,22 @@ priv fn build_program_cache(p: bj.jq.bytecode.Program) -> ProgramCache {
         }
         ci += 1
     }
+    // Fused canonical PCs are marked with FAST_TAG_BIT in the flat cache
+    // opcode word only (Program bytecode stays canonical for disassembly and
+    // debug traces); operand words are untouched and next_engine masks raw.
+    let fast_code = build_fast_code(p)
+    let fti: u64 = 0
+    let ftn = fast_code.len()
+    while fti < ftn {
+        match fast_code.get_cloned(fti) {
+            .Some(fi) => {
+                if fi.tag != 0 && fti < code.len() {
+                    code[fti] = code[fti] | FAST_TAG_BIT
+                }
+            }
+            .None => {}
+        }
+        fti += 1
     ProgramCache {
         code,
         func_base,
