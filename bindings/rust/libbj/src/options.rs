@@ -20,3 +20,26 @@ pub struct EvalOptions {
 
 impl Default for EvalOptions {
     fn default() -> Self {
+        Self {
+            flags: 0,
+            indent: 2,
+        }
+    }
+}
+
+impl EvalOptions {
+    /// Creates options with the defaults (pretty output, indent 2).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enables compact output (`-c`).
+    pub fn compact(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_COMPACT;
+        self
+    }
+
+    /// Enables tab indentation (`--tab`).
+    pub fn tab(mut self) -> Self {
+        self.flags |= libbj_sys::BJ_EVAL_TAB;
+        self
