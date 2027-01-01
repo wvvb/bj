@@ -3,10 +3,11 @@ namespace bj.ffi.time
 /// Thin libc date/time boundary implemented in `vendor/time/bj_time.c`.
 /// `struct tm` layout stays hidden: callers pass eight int32 fields in tm
 /// order (year-1900, mon, mday, hour, min, sec, wday, yday). The shim guards
-/// all process-global TZ/locale state with a C mutex: the UTC formatter still
-/// temporarily mutates `TZ`/`tzset` (matching jq's macOS strftime workaround),
-/// but serialized with every other locale/TZ-sensitive shim call. Unrelated
-/// libc time/locale calls outside this shim are not serialized.
+/// locale-sensitive libc state with a C mutex and never mutates process-global
+/// `TZ`: the UTC formatter normalizes via timegm/gmtime_r and expands
+/// timezone-dependent strftime conversions to UTC text instead of calling
+/// setenv/tzset. Unrelated libc time/locale calls outside this shim are not
+/// serialized.
 shareable extern service Time {
     /// `setlocale(LC_ALL, "")` — jq `main.c` startup.
     fn bj_time_setlocale() -> () = "bj_time_setlocale"
@@ -18,8 +19,9 @@ shareable extern service Time {
     fn bj_time_localtime(secs: i64, mut out: [i32]) -> i32 = "bj_time_localtime"
     /// UTC mktime (`timegm`); returns epoch seconds (-1/-2 are jq errors).
     fn bj_time_mktime_utc(fields: [i32]) -> i64 = "bj_time_mktime_utc"
-    /// `strftime` under UTC with jq's temporary `TZ=UTC`; `fmt` must be
-    /// NUL-terminated within its slice. Returns bytes written or -1.
+    /// `strftime` with UTC timezone conversions (`%z`/`%Z`/`%s`) expanded
+    /// without mutating process TZ; `fmt` must be NUL-terminated within its
+    /// slice. Returns bytes written or -1.
     fn bj_time_format_utc(fields: [i32], fmt: [u8], mut out: [u8]) -> i64 = "bj_time_format_utc"
     /// `strftime` in the local timezone (`jv2tm` local normalization).
     fn bj_time_format_local(fields: [i32], fmt: [u8], mut out: [u8]) -> i64 = "bj_time_format_local"

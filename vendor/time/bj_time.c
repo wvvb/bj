@@ -6,12 +6,12 @@
  * The shim wraps locale setup, gettimeofday, gmtime_r/localtime_r, UTC/local
  * mktime (timegm) and strftime/strptime with jq's macOS wday/yday adjustment.
  *
- * `bj_time_format_utc` temporarily overwrites the process-global TZ variable
- * and calls tzset() (jq's macOS strftime workaround), restoring the original
- * value afterwards. Every shim entry point that reads or writes TZ/locale
- * state holds `bj_time_lock`, so concurrent shim calls are safe; unrelated
- * libc time/locale calls outside this shim are still not serialized against
- * the temporary TZ mutation.
+ * `bj_time_format_utc` never mutates process-global TZ/tzset state. It
+ * normalizes the broken-down time with timegm()/gmtime_r() and expands the
+ * timezone-dependent strftime conversions (%z/%Z/%s) to their UTC text before
+ * formatting, so concurrent getenv("TZ")/locale reads cannot race with it.
+ * The shim mutex still serializes locale-sensitive calls (setlocale,
+ * strftime, strptime) and local-time conversion.
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -27,6 +27,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,68 +39,163 @@
 #define BJ_TIME_HAVE_TIMEGM 1
 #endif
 
-/* Serializes all shim calls that depend on process-global TZ or locale state. */
+/* Serializes locale-sensitive shim calls (setlocale/strftime/strptime and
+   local-time conversion). TZ env is never written. */
 static pthread_mutex_t bj_time_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static char *bj_env_copy(const char *name) {
-  const char *v = getenv(name);
-  if (v == NULL) {
-    return NULL;
-  }
-  size_t n = strlen(v);
-  char *p = (char *)malloc(n + 1);
-  if (p == NULL) {
-    return NULL;
-  }
-  memcpy(p, v, n + 1);
-  return p;
+#ifndef BJ_TIME_HAVE_TIMEGM
+/* Howard Hinnant's civil-date days count, valid for all int64 years. */
+static int64_t bj_days_from_civil(int64_t y, int64_t m, int64_t d) {
+  y -= m <= 2 ? 1 : 0;
+  int64_t era = (y >= 0 ? y : y - 399) / 400;
+  int64_t yoe = y - era * 400;
+  int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
 }
+#endif
 
-/* Saves TZ into *saved and *had. Returns -1 on allocation failure, 0 otherwise
-   (*saved NULL / *had 0 mean TZ was unset). */
-static int bj_save_tz(char **saved, int *had) {
-  *saved = NULL;
-  *had = 0;
-  const char *v = getenv("TZ");
-  if (v == NULL) {
-    return 0;
-  }
-  char *p = bj_env_copy("TZ");
-  if (p == NULL) {
-    return -1;
-  }
-  *saved = p;
-  *had = 1;
-  return 0;
-}
-
-static void bj_restore_tz(char *saved, int had) {
-  if (had) {
-    setenv("TZ", saved, 1);
-  } else {
-    unsetenv("TZ");
-  }
-  free(saved);
-  tzset();
-}
-
-/* Caller must hold bj_time_lock (the fallback mutates TZ). */
+/* Caller must hold bj_time_lock. Never writes process-global TZ. */
 static time_t bj_timegm(struct tm *tm) {
 #ifdef BJ_TIME_HAVE_TIMEGM
   return timegm(tm);
 #else
-  /* Portable POSIX fallback: run mktime under UTC. */
-  char *saved = NULL;
-  int had = 0;
-  if (bj_save_tz(&saved, &had) != 0) {
+  /* Portable fallback: civil conversion plus gmtime_r normalization. */
+  int64_t mon = (int64_t)tm->tm_mon;
+  int64_t year = (int64_t)tm->tm_year + 1900;
+  int64_t q = mon / 12;
+  if (mon % 12 < 0) q -= 1;
+  year += q;
+  mon -= q * 12;
+  int64_t days = bj_days_from_civil(year, mon + 1, 1) +
+                 ((int64_t)tm->tm_mday - 1);
+  int64_t secs = days * 86400 + (int64_t)tm->tm_hour * 3600 +
+                 (int64_t)tm->tm_min * 60 + (int64_t)tm->tm_sec;
+  time_t t = (time_t)secs;
+  struct tm norm;
+  memset(&norm, 0, sizeof(norm));
+  if (gmtime_r(&t, &norm) == NULL) {
     return (time_t)-1;
   }
-  setenv("TZ", "UTC", 1);
-  tzset();
-  time_t t = mktime(tm);
-  bj_restore_tz(saved, had);
+  *tm = norm;
   return t;
 #endif
+}
+
+/* Appends bytes to an expanded format string. In dry-run mode (dst == NULL)
+   it only accumulates the required length. */
+static int bj_fmt_append(char *dst, size_t cap, size_t *len, const char *s,
+                         size_t n) {
+  if (dst != NULL) {
+    if (*len > cap || n > cap - *len) return -1;
+    memcpy(dst + *len, s, n);
+  } else if (n > SIZE_MAX - *len) {
+    return -1;
+  }
+  *len += n;
+  return 0;
+}
+
+/* Expands strftime conversions whose output depends on process TZ (%z, %Z,
+   %s) to their fixed UTC text. Returns 1 when a conversion was replaced, 0
+   when the format is unchanged, or -1 on failure. Timezone-dependent
+   conversions in this table: %z -> +0000 (flags '_' -> "+   0", '-' ->
+   "+0"), %Z -> UTC, %s -> normalized UTC epoch. Width-bearing or unsupported
+   flag forms are passed to libc unchanged (preserving libc's literal-output
+   behavior for unknown specifiers). */
+static int bj_expand_utc_format(const char *fmt, size_t flen, int64_t epoch,
+                                char *dst, size_t cap, size_t *out_len) {
+  size_t i = 0;
+  size_t o = 0;
+  int replaced = 0;
+  while (i < flen) {
+    size_t start = i;
+    if (fmt[i] != '%') {
+      if (bj_fmt_append(dst, cap, &o, fmt + i, 1) != 0) return -1;
+      i++;
+      continue;
+    }
+    i++;
+    if (i >= flen) {
+      if (bj_fmt_append(dst, cap, &o, fmt + start, flen - start) != 0)
+        return -1;
+      break;
+    }
+    if (fmt[i] == '%') {
+      if (bj_fmt_append(dst, cap, &o, fmt + start, 2) != 0) return -1;
+      i++;
+      continue;
+    }
+#if !defined(__APPLE__)
+    if (fmt[i] == ':') {
+      size_t j = i;
+      size_t colons = 0;
+      while (j < flen && fmt[j] == ':' && colons < 4) {
+        j++;
+        colons++;
+      }
+      if (colons <= 3 && j < flen && fmt[j] == 'z') {
+        const char *rep = colons == 1 ? "+00:00"
+                          : colons == 2 ? "+00:00:00"
+                                        : "+00";
+        if (bj_fmt_append(dst, cap, &o, rep, strlen(rep)) != 0) return -1;
+        replaced = 1;
+        i = j + 1;
+        continue;
+      }
+    }
+#endif
+    int flag_under = 0;
+    int flag_minus = 0;
+    int flag_other = 0;
+    while (i < flen && (fmt[i] == '_' || fmt[i] == '-' || fmt[i] == '0' ||
+                        fmt[i] == '^' || fmt[i] == '#')) {
+      if (fmt[i] == '_') flag_under = 1;
+      else if (fmt[i] == '-') flag_minus = 1;
+      else if (fmt[i] == '^' || fmt[i] == '#') flag_other = 1;
+      i++;
+    }
+    int has_width = 0;
+    while (i < flen && fmt[i] >= '0' && fmt[i] <= '9') {
+      has_width = 1;
+      i++;
+    }
+    if (i < flen && (fmt[i] == 'E' || fmt[i] == 'O')) i++;
+    if (i >= flen) {
+      if (bj_fmt_append(dst, cap, &o, fmt + start, flen - start) != 0)
+        return -1;
+      break;
+    }
+    char conv = fmt[i];
+    size_t end = i + 1;
+    int handled = 0;
+    if (!has_width && !flag_other) {
+      if (conv == 'z') {
+        const char *rep = "+0000";
+        if (flag_minus) rep = "+0";
+        else if (flag_under) rep = "+   0";
+        if (bj_fmt_append(dst, cap, &o, rep, strlen(rep)) != 0) return -1;
+        handled = 1;
+      } else if (conv == 'Z') {
+        if (bj_fmt_append(dst, cap, &o, "UTC", 3) != 0) return -1;
+        handled = 1;
+      } else if (conv == 's') {
+        char numbuf[32];
+        int n = snprintf(numbuf, sizeof(numbuf), "%lld", (long long)epoch);
+        if (n < 0 || (size_t)n >= sizeof(numbuf)) return -1;
+        if (bj_fmt_append(dst, cap, &o, numbuf, (size_t)n) != 0) return -1;
+        handled = 1;
+      }
+    }
+    if (handled) {
+      replaced = 1;
+    } else if (bj_fmt_append(dst, cap, &o, fmt + start, end - start) != 0) {
+      return -1;
+    }
+    i = end;
+  }
+  *out_len = o;
+  return replaced;
 }
 
 static void bj_fill_tm(const int32_t *fields, size_t len, struct tm *tm) {
@@ -222,15 +318,39 @@ int64_t bj_time_format_utc(const int32_t *fields, size_t nfields,
   bj_fill_tm(fields, nfields, &tm);
   int64_t result = -1;
   pthread_mutex_lock(&bj_time_lock);
-  (void)bj_timegm(&tm);
-  char *saved = NULL;
-  int had = 0;
-  if (bj_save_tz(&saved, &had) == 0) {
-    setenv("TZ", "UTC", 1);
-    tzset();
-    size_t n = strftime(out, out_len, fmt, &tm);
-    bj_restore_tz(saved, had);
-    if (n <= (size_t)INT64_MAX) result = (int64_t)n;
+  time_t tt = bj_timegm(&tm);
+  int64_t epoch = (int64_t)tt;
+  size_t flen = strlen(fmt);
+  size_t need = 0;
+  int replaced = bj_expand_utc_format(fmt, flen, epoch, NULL, 0, &need);
+  if (replaced >= 0) {
+    char *ufmt = NULL;
+    const char *use_fmt = fmt;
+    int ok = 1;
+    if (replaced > 0) {
+      if (need == SIZE_MAX) {
+        ok = 0;
+      } else {
+        ufmt = (char *)malloc(need + 1);
+        if (ufmt == NULL) {
+          ok = 0;
+        } else {
+          size_t got = 0;
+          if (bj_expand_utc_format(fmt, flen, epoch, ufmt, need + 1, &got) < 0 ||
+              got != need) {
+            ok = 0;
+          } else {
+            ufmt[got] = '\0';
+            use_fmt = ufmt;
+          }
+        }
+      }
+    }
+    if (ok) {
+      size_t n = strftime(out, out_len, use_fmt, &tm);
+      if (n <= (size_t)INT64_MAX) result = (int64_t)n;
+    }
+    free(ufmt);
   }
   pthread_mutex_unlock(&bj_time_lock);
   return result;
