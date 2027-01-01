@@ -307,9 +307,84 @@ pub fn Slab.append_move<T: Copy + std.Storable>(mut s: Slab<T>, mut other: Slab<
                 s.len += clen
             }
         } else {
+            // Misaligned source tail chunks: fill the destination's partial
+            // chunk, then rotate each source Vec in place (drop the consumed
+            // prefix and pull the next prefix) so chunk allocations move by
+            // ownership instead of allocating a duplicate tail.
+            let last_idx = s.tail.len() - 1
+            let used = s.len - s.head_cap - (last_idx << s.slab_shift.to_u64())
+            let fill_left = per - used
+            let carry = Vec.new<T>()
+            let carry_has = false
+            let added: u64 = 0
             for chunk in move moved_tail {
-                slab_append_slice(mut s, chunk.view_of())
+                if chunk.len() == 0 {
+                    continue
+                }
+                if fill_left > 0 {
+                    let take = if chunk.len() < fill_left {
+                        chunk.len()
+                    } else {
+                        fill_left
+                    }
+                    let i: u64 = 0
+                    while i < take {
+                        s.tail[last_idx].push(chunk[i].clone())
+                        i += 1
+                    }
+                    fill_left -= take
+                    added += take
+                    if take < chunk.len() {
+                        std.Vec.drop_front(mut chunk, take)
+                        let _ = std.mem.replace(mut carry, move chunk)
+                        carry_has = true
+                    }
+                    continue
+                }
+                if !carry_has {
+                    let ccap = chunk.cap()
+                    let clen = chunk.len()
+                    s.tail.push(move chunk)
+                    s.tail_cap += ccap
+                    added += clen
+                    continue
+                }
+                let room = per - carry.len()
+                let take = if chunk.len() < room { chunk.len() } else { room }
+                let i: u64 = 0
+                while i < take {
+                    carry.push(chunk[i].clone())
+                    i += 1
+                }
+                if take < chunk.len() {
+                    // Chunk remainder exists; carry is now full.
+                    let full = std.mem.replace(mut carry, Vec.new<T>())
+                    let ccap = full.cap()
+                    let clen = full.len()
+                    s.tail.push(move full)
+                    s.tail_cap += ccap
+                    added += clen
+                    std.Vec.drop_front(mut chunk, take)
+                    let _ = std.mem.replace(mut carry, move chunk)
+                } else if carry.len() == per {
+                    let full = std.mem.replace(mut carry, Vec.new<T>())
+                    let ccap = full.cap()
+                    let clen = full.len()
+                    s.tail.push(move full)
+                    s.tail_cap += ccap
+                    added += clen
+                    carry_has = false
+                }
             }
+            if carry_has && carry.len() > 0 {
+                let ccap = carry.cap()
+                let clen = carry.len()
+                let tail_carry = std.mem.replace(mut carry, Vec.new<T>())
+                s.tail.push(move tail_carry)
+                s.tail_cap += ccap
+                added += clen
+            }
+            s.len += added
         }
     }
     other.head.clear()
