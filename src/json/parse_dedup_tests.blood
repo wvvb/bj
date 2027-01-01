@@ -1,0 +1,436 @@
+namespace bj.json
+
+priv fn pdtj_setup(mut h: bj.value.Heap, intern: bool, ints: bool) {
+    if intern {
+        bj.value.Heap.set_value_intern(mut h, true)
+    }
+    if ints {
+        bj.value.Heap.set_fast_ints(mut h, true)
+    }
+}
+
+priv fn pdtj_parse(
+    mut h: bj.value.Heap,
+    input: [u8],
+    flags: u64,
+) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new_with_flags(flags)
+    p.feed(input)
+    p.finish()
+    p.next(mut h)
+}
+
+priv fn pdtj_parse_chunked(
+    mut h: bj.value.Heap,
+    input: [u8],
+    chunk: u64,
+) -> ParseOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let p = Parser.new()
+    let pos: u64 = 0
+    let finished = false
+    let running = true
+    while running {
+        if Parser.remaining(p) == 0 {
+            if pos < input.len() {
+                let rem = input.len() - pos
+                let take = if rem < chunk { rem } else { chunk }
+                p.feed(input[pos..pos + take])
+                pos += take
+            } else if !finished {
+                p.finish()
+                finished = true
+            }
+        }
+        match p.next(mut h) {
+            .NeedMore => {}
+            other => {
+                return other
+            }
+        }
+    }
+    ParseOutcome.Eof
+}
+
+priv fn pdtj_dump(h: bj.value.Heap, v: bj.value.Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    bj.jq.ops.dump_compact(h, v)
+}
+
+priv fn pdtj_obj_field(
+    h: bj.value.Heap,
+    obj: bj.value.Val,
+    key: [u8],
+) -> bj.value.Val {
+    match bj.value.object_get_bytes(h, obj, key) {
+        .Some(v) => v,
+        .None => bj.value.Val.null(),
+    }
+}
+
+priv fn pdtj_str_is(h: bj.value.Heap, v: bj.value.Val, want: [u8]) -> bool {
+    match bj.value.string_bytes(h, v) {
+        .Some(b) => b == want,
+        .None => false,
+    }
+}
+
+priv fn pdtj_pad(i: u64, n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, i)
+    if s.len() >= n {
+        return s
+    }
+    std.text.concat(s, std.text.repeat("y", n - s.len()))
+}
+
+test "parser value string interning flag on/off across paths" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let doc = r#"["tag","tag",{"k":"tag","v":"tag"}]"#
+        let off = bj.value.Heap.new()
+        let von = match pdtj_parse(mut off, std.bytes.of_str(doc).view_of(), 0) {
+            .Value(v) => v,
+            _ => bj.value.Val.null(),
+        }
+        let on_h = bj.value.Heap.new()
+        pdtj_setup(mut on_h, true, false)
+        let von_on = match pdtj_parse(mut on_h, std.bytes.of_str(doc).view_of(), 0) {
+            .Value(v) => v,
+            _ => bj.value.Val.null(),
+        }
+        assert pdtj_dump(off, von) == pdtj_dump(on_h, von_on)
+        let oa = bj.value.array_get(off, von, 0) ?? bj.value.Val.null()
+        let ob = bj.value.array_get(off, von, 1) ?? bj.value.Val.null()
+        let oobj = bj.value.array_get(off, von, 2) ?? bj.value.Val.null()
+        let ov0 = pdtj_obj_field(off, oobj, b"k")
+        let ov1 = pdtj_obj_field(off, oobj, b"v")
+        assert !bj.value.identical(off, oa, ob)
+        assert !bj.value.identical(off, oa, ov0)
+        assert !bj.value.identical(off, ov0, ov1)
+        let na = bj.value.array_get(on_h, von_on, 0) ?? bj.value.Val.null()
+        let nb = bj.value.array_get(on_h, von_on, 1) ?? bj.value.Val.null()
+        let nobj = bj.value.array_get(on_h, von_on, 2) ?? bj.value.Val.null()
+        let nv0 = pdtj_obj_field(on_h, nobj, b"k")
+        let nv1 = pdtj_obj_field(on_h, nobj, b"v")
+        assert bj.value.identical(on_h, na, nb)
+        assert bj.value.identical(on_h, na, nv0)
+        assert bj.value.identical(on_h, nv0, nv1)
+        assert pdtj_str_is(on_h, na, b"tag")
+
+        // Escaped strings route through the canonical decoder and share too.
+        let esc = r#"["a\nb","a\nb"]"#
+        let eh = bj.value.Heap.new()
+        pdtj_setup(mut eh, true, false)
+        let ev = match pdtj_parse(mut eh, std.bytes.of_str(esc).view_of(), 0) {
+            .Value(v) => v,
+            _ => bj.value.Val.null(),
+        }
+        let ea = bj.value.array_get(eh, ev, 0) ?? bj.value.Val.null()
+        let eb = bj.value.array_get(eh, ev, 1) ?? bj.value.Val.null()
+        assert bj.value.identical(eh, ea, eb)
+        assert pdtj_str_is(eh, ea, b"a\nb")
+
+        // Borrowed-slice fast API and the fast slice-step parser.
+        let fast = r#"["fast","fast"]"#
+        let fh = bj.value.Heap.new()
+        pdtj_setup(mut fh, true, false)
+        match parse_one_fast(mut fh, std.bytes.of_str(fast).view_of(), true) {
+            .Value(v) => {
+                let x = bj.value.array_get(fh, v, 0) ?? bj.value.Val.null()
+                let y = bj.value.array_get(fh, v, 1) ?? bj.value.Val.null()
+                assert bj.value.identical(fh, x, y)
+            }
+            _ => assert false,
+        }
+        let sh = bj.value.Heap.new()
+        pdtj_setup(mut sh, true, false)
+        let sp = Parser.new()
+        match Parser.parse_slice_step(
+            mut sp, mut sh, std.bytes.of_str(fast).view_of(), true, 1u64, 0u64, 0u64,
+        ) {
+            .Value { value, consumed } => {
+                assert consumed == std.bytes.of_str(fast).view_of().len()
+                let x = bj.value.array_get(sh, value, 0) ?? bj.value.Val.null()
+                let y = bj.value.array_get(sh, value, 1) ?? bj.value.Val.null()
+                assert bj.value.identical(sh, x, y)
+            }
+            _ => assert false,
+        }
+
+        // Chunk-crossing raw string path shares across finish.
+        let chunked = r#"["chunked-value","chunked-value"]"#
+        let ch = bj.value.Heap.new()
+        pdtj_setup(mut ch, true, false)
+        match pdtj_parse_chunked(mut ch, std.bytes.of_str(chunked).view_of(), 1u64) {
+            .Value(v) => {
+                let x = bj.value.array_get(ch, v, 0) ?? bj.value.Val.null()
+                let y = bj.value.array_get(ch, v, 1) ?? bj.value.Val.null()
+                assert bj.value.identical(ch, x, y)
+                assert pdtj_str_is(ch, x, b"chunked-value")
+            }
+            _ => assert false,
+        }
+
+        // Slow slice handoff after an escape exercises next_plain_slice's
+        // direct contiguous-string branch.
+        let slow_doc = r#"["esc\n","slowslow","slowslow"]"#
+        let slh = bj.value.Heap.new()
+        pdtj_setup(mut slh, true, false)
+        let slp = Parser.new()
+        match Parser.parse_slice_step(
+            mut slp, mut slh, std.bytes.of_str(slow_doc).view_of(), true, 1u64, 0u64, 0u64,
+        ) {
+            .Value { value, consumed } => {
+                assert consumed == std.bytes.of_str(slow_doc).view_of().len()
+                let x = bj.value.array_get(slh, value, 1) ?? bj.value.Val.null()
+                let y = bj.value.array_get(slh, value, 2) ?? bj.value.Val.null()
+                assert bj.value.identical(slh, x, y)
+                assert pdtj_str_is(slh, x, b"slowslow")
+            }
+            _ => assert false,
+        }
+
+        // Sequence mode bypasses the fast plain path and uses next_plain.
+        let seq_in = std.bytes.Bytes.with_capacity(64)
+        seq_in.push_byte(0x1E)
+        seq_in.push_bytes(r#"["seqtag","seqtag"]"#)
+        seq_in.push_byte(' ')
+        let sqh = bj.value.Heap.new()
+        pdtj_setup(mut sqh, true, false)
+        match pdtj_parse(mut sqh, seq_in.view_of(), PARSE_SEQ) {
+            .Value(v) => {
+                let x = bj.value.array_get(sqh, v, 0) ?? bj.value.Val.null()
+                let y = bj.value.array_get(sqh, v, 1) ?? bj.value.Val.null()
+                assert bj.value.identical(sqh, x, y)
+                assert pdtj_str_is(sqh, x, b"seqtag")
+            }
+            _ => assert false,
+        }
+
+        // With value interning off, all these values stay distinct.
+        let off_h = bj.value.Heap.new()
+        match pdtj_parse(mut off_h, std.bytes.of_str(esc).view_of(), 0) {
+            .Value(v) => {
+                let x = bj.value.array_get(off_h, v, 0) ?? bj.value.Val.null()
+                let y = bj.value.array_get(off_h, v, 1) ?? bj.value.Val.null()
+                assert !bj.value.identical(off_h, x, y)
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "parser safe integer fast path in fast, slice and canonical modes" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let doc = r#"[0,-0,1,-1,42,-42,9007199254740991,-9007199254740991,9007199254740992,-9007199254740992,9007199254740993,99999999999999999,1.0,-0.0,1.5,1e3,1e0,0.1]"#
+        let off = bj.value.Heap.new()
+        let voff = match pdtj_parse(mut off, std.bytes.of_str(doc).view_of(), 0) {
+            .Value(v) => v,
+            _ => bj.value.Val.null(),
+        }
+        let on = bj.value.Heap.new()
+        pdtj_setup(mut on, false, true)
+        let von = match pdtj_parse(mut on, std.bytes.of_str(doc).view_of(), 0) {
+            .Value(v) => v,
+            _ => bj.value.Val.null(),
+        }
+        assert pdtj_dump(off, voff) == pdtj_dump(on, von)
+        // 0,-0, non-safe ints, decimals and exponents remain literal (12 of 18).
+        assert off.dec_meta.len() == 18u64
+        assert on.dec_meta.len() == 12u64
+        let idx: u64 = 0
+        while idx < 18u64 {
+            let a = bj.value.array_get(on, von, idx) ?? bj.value.Val.null()
+            let b = bj.value.array_get(off, voff, idx) ?? bj.value.Val.null()
+            if idx == 2u64 || idx == 3u64 || idx == 4u64 || idx == 5u64 ||
+                idx == 6u64 || idx == 7u64 {
+                assert !bj.value.num_has_literal(a)
+                assert pdtj_dump(on, a) == pdtj_dump(off, b)
+            } else {
+                assert bj.value.num_has_literal(a)
+            }
+            idx += 1
+        }
+        // Emitted native numbers compare equal to the parsed safe integers.
+        let one = bj.value.array_get(on, von, 2) ?? bj.value.Val.null()
+        assert bj.value.equal(on, one, bj.value.num(1.0))?
+        assert bj.value.num_cmp(on, one, bj.value.num(1.0))? == .Equal
+        // -0 stays literal and unary negation of literal 0 stays +0.
+        let zero = bj.value.array_get(on, von, 0) ?? bj.value.Val.null()
+        let neg_zero = bj.value.array_get(on, von, 1) ?? bj.value.Val.null()
+        assert bj.value.num_has_literal(zero)
+        assert bj.value.num_has_literal(neg_zero)
+        assert pdtj_dump(on, zero) == "0"
+        assert pdtj_dump(on, neg_zero) == "-0"
+        let nz = bj.value.num_neg(mut on, zero)?
+        assert pdtj_dump(on, nz) == "0"
+
+        // parse_one_fast and parse_slice_step use the same number fast path.
+        let fh = bj.value.Heap.new()
+        pdtj_setup(mut fh, false, true)
+        match parse_one_fast(mut fh, std.bytes.of_str(doc).view_of(), true) {
+            .Value(v) => assert pdtj_dump(fh, v) == pdtj_dump(off, voff),
+            _ => assert false,
+        }
+        let sp = Parser.new()
+        let sh = bj.value.Heap.new()
+        pdtj_setup(mut sh, false, true)
+        match Parser.parse_slice_step(
+            mut sp, mut sh, std.bytes.of_str(doc).view_of(), true, 1u64, 0u64, 0u64,
+        ) {
+            .Value { value, consumed } => {
+                assert consumed == std.bytes.of_str(doc).view_of().len()
+                assert pdtj_dump(sh, value) == pdtj_dump(off, voff)
+            }
+            _ => assert false,
+        }
+
+        // Canonical literal parser path (sequence mode) allocates Num for safe ints.
+        let seq_in = std.bytes.Bytes.with_capacity(160)
+        seq_in.push_byte(0x1E)
+        seq_in.push_bytes(std.bytes.of_str(r#"[1,-1,0,-0,9007199254740991,9007199254740992]"#).view_of())
+        seq_in.push_byte(' ')
+        let sq = bj.value.Heap.new()
+        pdtj_setup(mut sq, false, true)
+        match pdtj_parse(mut sq, seq_in.view_of(), PARSE_SEQ) {
+            .Value(v) => {
+                assert pdtj_dump(sq, v) == "[1,-1,0,-0,9007199254740991,9007199254740992]"
+                let v1 = bj.value.array_get(sq, v, 0) ?? bj.value.Val.null()
+                let v0 = bj.value.array_get(sq, v, 2) ?? bj.value.Val.null()
+                let vmax = bj.value.array_get(sq, v, 5) ?? bj.value.Val.null()
+                assert !bj.value.num_has_literal(v1)
+                assert bj.value.num_has_literal(v0)
+                assert bj.value.num_has_literal(vmax)
+                assert sq.dec_meta.len() == 3u64
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "parser value intern cap overflow falls back cleanly" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let b = std.bytes.Bytes.with_capacity(90000u64)
+        b.push_byte('[')
+        let i: u64 = 0
+        while i < 8200u64 {
+            if i > 0 {
+                b.push_byte(',')
+            }
+            b.push_byte('"')
+            let s = pdtj_pad(i, 12u64)
+            b.push_bytes(std.bytes.of_str(s).view_of())
+            b.push_byte('"')
+            i += 1
+        }
+        b.push_byte(']')
+        let h = bj.value.Heap.new()
+        pdtj_setup(mut h, true, false)
+        match pdtj_parse(mut h, b.view_of(), 0) {
+            .Value(v) => {
+                assert (bj.value.array_len(h, v) ?? 0u64) == 8200u64
+                assert h.val_count == 8192u64
+                assert h.val_disabled
+                assert !bj.value.intern_values_enabled(h)
+                let first = bj.value.array_get(h, v, 0) ?? bj.value.Val.null()
+                let last = bj.value.array_get(h, v, 8199) ?? bj.value.Val.null()
+                assert pdtj_str_is(h, first, std.bytes.of_str(pdtj_pad(0u64, 12u64)).view_of())
+                assert pdtj_str_is(h, last, std.bytes.of_str(pdtj_pad(8199u64, 12u64)).view_of())
+            }
+            _ => assert false,
+        }
+        // Byte cap parser route: 64-byte values disable after 4096 entries.
+        let b2 = std.bytes.Bytes.with_capacity(300000u64)
+        b2.push_byte('[')
+        let j: u64 = 0
+        while j < 4100u64 {
+            if j > 0 {
+                b2.push_byte(',')
+            }
+            b2.push_byte('"')
+            let s = pdtj_pad(j, 64u64)
+            b2.push_bytes(std.bytes.of_str(s).view_of())
+            b2.push_byte('"')
+            j += 1
+        }
+        b2.push_byte(']')
+        let h2 = bj.value.Heap.new()
+        pdtj_setup(mut h2, true, false)
+        match pdtj_parse(mut h2, b2.view_of(), 0) {
+            .Value(v) => {
+                assert (bj.value.array_len(h2, v) ?? 0u64) == 4100u64
+                assert h2.val_count == 4096u64
+                assert h2.val_disabled
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "parse dedup memory bounds and reset flag persistence" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let tags = std.bytes.Bytes.with_capacity(12000u64)
+        tags.push_byte('[')
+        let i: u64 = 0
+        while i < 1000u64 {
+            if i > 0 {
+                tags.push_byte(',')
+            }
+            tags.push_bytes(b"\"repeated-tag\"")
+            i += 1
+        }
+        tags.push_byte(']')
+        let off = bj.value.Heap.new()
+        match pdtj_parse(mut off, tags.view_of(), 0) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        let on = bj.value.Heap.new()
+        pdtj_setup(mut on, true, false)
+        let mark = bj.value.Heap.mark(on)
+        match pdtj_parse(mut on, tags.view_of(), 0) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert off.str_meta.len() == 1000u64
+        assert on.str_meta.len() == 1u64
+        assert bj.value.Heap.byte_len(on) < bj.value.Heap.byte_len(off)
+        assert on.val_count == 1u64
+        // Reset clears table metadata/buckets but keeps configured flags.
+        bj.value.Heap.reset_to(mut on, mark)
+        assert on.val_count == 0u64
+        assert on.key_slots.len() == mark.key_slots
+        assert !on.val_disabled
+        assert bj.value.intern_values_enabled(on)
+        match pdtj_parse(mut on, tags.view_of(), 0) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert on.str_meta.len() == 1u64
+
+        // Safe integer arrays avoid all DecMeta allocation with flag on.
+        let ints = std.bytes.Bytes.with_capacity(4000u64)
+        ints.push_byte('[')
+        i = 0
+        while i < 500u64 {
+            if i > 0 {
+                ints.push_byte(',')
+            }
+            ints.push_bytes(b"12345")
+            i += 1
+        }
+        ints.push_byte(']')
+        let io = bj.value.Heap.new()
+        match pdtj_parse(mut io, ints.view_of(), 0) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        let in_h = bj.value.Heap.new()
+        pdtj_setup(mut in_h, false, true)
+        match pdtj_parse(mut in_h, ints.view_of(), 0) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert io.dec_meta.len() == 500u64
+        assert in_h.dec_meta.len() == 0u64
+        assert bj.value.Heap.byte_len(in_h) < bj.value.Heap.byte_len(io)
+    }
+}

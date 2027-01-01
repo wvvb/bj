@@ -1,0 +1,138 @@
+namespace bj.cli.app
+
+priv fn pdtc_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sb = std.bytes.of_str(text)
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(sb.view_of())
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn pdtc_run(args: [str]) -> (u8, str, str) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = bj.cli.app.run(args)
+    let so = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let se = std.sys.Stdio.Capture.stderr_text() ?? ""
+    (rc, so, se)
+}
+
+test "CLI identity gating keeps path and del byte exact" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pdtc_write("/pdt_int", "{\"a\":1,\"b\":1}\n")?
+        pdtc_write("/pdt_str", "{\"a\":\"x\",\"b\":\"x\"}\n")?
+        pdtc_write("/pdt_nan", "{\"a\":NaN,\"b\":NaN}\n")?
+        pdtc_write("/pdt_zero", "0\n")?
+        pdtc_write("/pdt_negzero", "-0\n")?
+
+        // Path filter disables both dedup flags in the CLI heap.
+        let fpath = "path(.a as $$x | .b | $$x)"
+        let r1 = pdtc_run(["-c", fpath.clone(), "/pdt_int"])
+        assert r1.0 == 5u8
+        assert r1.1 == ""
+        assert r1.2 == "jq: error (at /pdt_int:1): Invalid path expression with result 1\n"
+        let r2 = pdtc_run(["-c", fpath.clone(), "/pdt_str"])
+        assert r2.0 == 5u8
+        assert r2.1 == ""
+        assert r2.2 == "jq: error (at /pdt_str:1): Invalid path expression with result \"x\"\n"
+        let r3 = pdtc_run(["-c", fpath.clone(), "/pdt_nan"])
+        assert r3.0 == 0u8
+        assert r3.1 == "[\"b\"]\n"
+        assert r3.2 == ""
+
+        // del / assignment / delpaths stay byte exact.
+        let rd = pdtc_run(["-c", "del(.a)", "/pdt_int"])
+        assert rd.0 == 0u8
+        assert rd.1 == "{\"b\":1}\n"
+        assert rd.2 == ""
+        let ra = pdtc_run(["-c", ".a = 5", "/pdt_int"])
+        assert ra.1 == "{\"a\":5,\"b\":1}\n"
+        let rdp = pdtc_run(["-c", "delpaths([[\"a\"]])", "/pdt_int"])
+        assert rdp.1 == "{\"b\":1}\n"
+
+        // Safe program: literal zero negation and integer edge formatting exact.
+        let rz = pdtc_run(["-c", "-.", "/pdt_zero"])
+        assert rz.0 == 0u8
+        assert rz.1 == "0\n"
+        let rnz = pdtc_run(["-c", "-.", "/pdt_negzero"])
+        assert rnz.1 == "0\n"
+        let rcz = pdtc_run(["-c", "1 - 1 | -.", "/pdt_int"])
+        assert rcz.1 == "-0\n"
+        pdtc_write(
+            "/pdt_edges",
+            "[0,-0,1,-1,9007199254740991,-9007199254740991,9007199254740992,1.0,1e3]\n",
+        )?
+        let re = pdtc_run(["-c", ".", "/pdt_edges"])
+        assert re.1 == "[0,-0,1,-1,9007199254740991,-9007199254740991,9007199254740992,1.0,1E+3]\n"
+        let rsort = pdtc_run(["-c", "sort", "/pdt_edges"])
+        assert rsort.1 ==
+            "[-9007199254740991,-1,0,-0,1,1.0,1E+3,9007199254740991,9007199254740992]\n"
+        let runiq = pdtc_run(["-c", "unique", "/pdt_edges"])
+        assert runiq.1 ==
+            "[-9007199254740991,-1,0,1,1E+3,9007199254740991,9007199254740992]\n"
+
+        // Bulk/NDJSON sequential path remains exact with flags enabled.
+        pdtc_write(
+            "/pdt_ndjson",
+            "{\"id\":1,\"tag\":\"x\"}\n{\"id\":2,\"tag\":\"x\"}\n{\"id\":9007199254740991,\"tag\":\"x\"}\n",
+        )?
+        let rb = pdtc_run(["-c", ".id", "/pdt_ndjson"])
+        assert rb.0 == 0u8
+        assert rb.1 == "1\n2\n9007199254740991\n"
+        assert rb.2 == ""
+
+        // P0 streaming parser path output is unchanged with flags gated on.
+        let rs = pdtc_run(["-c", "--stream", ".", "/pdt_str"])
+        assert rs.0 == 0u8
+        assert rs.1 == "[[\"a\"],\"x\"]\n[[\"b\"],\"x\"]\n[[\"b\"]]\n"
+        assert rs.2 == ""
+    }
+}
+
+test "CLI P1 stream_exec path unaffected by parse dedup" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "0")
+        std.sys.Env.Test.set("BJ_STREAM_CHECKPOINT_STRIDE", "1")
+        let doc = "{\"records\":[{\"id\":1,\"tag\":\"x\",\"v\":9007199254740991},{\"id\":2,\"tag\":\"x\",\"v\":-0}]}\n"
+        pdtc_write("/pdt_stream", doc)?
+        let r = pdtc_run(["-c", ".records[] | .v", "/pdt_stream"])
+        assert r.0 == 0u8
+        assert r.1 == "9007199254740991\n-0\n"
+        assert r.2 == ""
+        let rid = pdtc_run(["-c", ".records[] | .id", "/pdt_stream"])
+        assert rid.1 == "1\n2\n"
+        let r2 = pdtc_run(["-c", ".records[] | empty", "/pdt_stream"])
+        assert r2.0 == 0u8
+        assert r2.1 == ""
+        std.sys.Env.Test.unset("BJ_STREAM_MIN_BYTES")
+        std.sys.Env.Test.unset("BJ_STREAM_ROOT_MIN_BYTES")
+        std.sys.Env.Test.unset("BJ_STREAM_CHECKPOINT_STRIDE")
+    }
+}

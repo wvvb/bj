@@ -1,0 +1,306 @@
+namespace bj.value
+
+priv fn pdt_fmt(h: Heap, v: Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let out = std.bytes.Bytes.new()
+    match (try format_number(h, v, mut out)) {
+        .Ok(_) => std.text.from_utf8_lossy(out.view_of()),
+        .Err(_) => "ERR",
+    }
+}
+
+priv fn pdt_lit(mut h: Heap, s: str) -> Val needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
+    let b = std.bytes.of_str(s)
+    num_literal(mut h, b.view_of())?
+}
+
+priv fn pdt_is(h: Heap, v: Val, want: [u8]) -> bool {
+    match string_bytes(h, v) {
+        .Some(b) => b == want,
+        .None => false,
+    }
+}
+
+priv fn pdt_pad(i: u64, n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, i)
+    if s.len() >= n {
+        return s
+    }
+    std.text.concat(s, std.text.repeat("x", n - s.len()))
+}
+
+test "fast ints parse safe nonzero integers as native f64 with exact edges" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        assert !Heap.fast_ints_enabled(h)
+        Heap.set_fast_ints(mut h, true)
+        assert Heap.fast_ints_enabled(h)
+
+        let ones: Vec<str> = [
+            "1", "-1", "42", "-42", "9007199254740991", "-9007199254740991",
+        ]
+        let i: u64 = 0
+        while i < ones.len() {
+            let v = pdt_lit(mut h, ones[i])?
+            assert !num_has_literal(v)
+            assert pdt_fmt(h, v) == ones[i]
+            i += 1
+        }
+        // Zero and -0 stay literal so jq literal negate canonicalizes to +0.
+        let z = pdt_lit(mut h, "0")?
+        let nz = pdt_lit(mut h, "-0")?
+        assert num_has_literal(z)
+        assert num_has_literal(nz)
+        assert pdt_fmt(h, z) == "0"
+        assert pdt_fmt(h, nz) == "-0"
+        assert pdt_fmt(h, num_neg(mut h, z)?) == "0"
+        assert pdt_fmt(h, num_neg(mut h, num(0.0))?) == "-0"
+        assert num_cmp(h, z, nz)? == .Equal
+        // Outside the safe range, decimals and non-canonical forms stay literal.
+        let lits: Vec<str> = [
+            "9007199254740992", "-9007199254740992", "9007199254740993",
+            "99999999999999999", "1.0", "-0.0", "1.5", "1e3", "1E+0", "1e0",
+            "0.1", "1e-5", "123456789012345678901234567890.5",
+        ]
+        let base_h = Heap.new()
+        i = 0
+        while i < lits.len() {
+            let v = pdt_lit(mut h, lits[i])?
+            assert num_has_literal(v)
+            let base_v = pdt_lit(mut base_h, lits[i])?
+            assert pdt_fmt(h, v) == pdt_fmt(base_h, base_v)
+            i += 1
+        }
+        // Safe integer values compare equal to emitted native numbers both ways.
+        let safe = pdt_lit(mut h, "42")?
+        let emit = num(42.0)
+        assert num_cmp(h, safe, emit)? == .Equal
+        assert num_cmp(h, emit, safe)? == .Equal
+        assert equal(h, safe, emit)?
+        let maxs = pdt_lit(mut h, "9007199254740991")?
+        assert equal(h, maxs, num(9007199254740991.0))?
+        assert equal(h, pdt_lit(mut h, "-9007199254740991")?, num(-9007199254740991.0))?
+        // Zero/-0, 13 non-safe literals, and one literal negate result = 16 Dec.
+        assert h.dec_meta.len() == 16u64
+
+        let off = Heap.new()
+        let off_v = pdt_lit(mut off, "123456")?
+        assert num_has_literal(off_v)
+        assert off.dec_meta.len() == 1u64
+        assert pdt_fmt(off, off_v) == pdt_fmt(h, pdt_lit(mut h, "123456")?)
+        assert !Heap.fast_ints_enabled(off)
+    }
+}
+
+test "value string interning shares repeated valid and sanitized values" {
+    let h = Heap.new()
+    assert !intern_values_enabled(h)
+    Heap.set_value_intern(mut h, true)
+    assert intern_values_enabled(h)
+    let a = intern_value_valid_utf8(mut h, b"alpha")
+    let b = intern_value_valid_utf8(mut h, b"alpha")
+    let c = intern_value_bytes(mut h, b"alpha")
+    assert identical(h, a, b)
+    assert identical(h, a, c)
+    assert h.str_meta.len() == 1u64
+    assert h.val_count == 1u64
+    assert pdt_is(h, a, b"alpha")
+    // Invalid UTF-8 sanitizes before lookup and shares with the clean spelling.
+    let bad = intern_value_bytes(mut h, b"a\xffb")
+    let good = intern_value_valid_utf8(mut h, b"a\xEF\xBF\xBDb")
+    assert identical(h, bad, good)
+    assert pdt_is(h, bad, b"a\xEF\xBF\xBDb")
+    // Over-cap length (65) is never interned; max length (64) is.
+    let l65a = pdt_pad(1u64, 65u64)
+    let l65a_v = intern_value_valid_utf8(mut h, std.bytes.of_str(l65a).view_of())
+    let l65b_v = intern_value_valid_utf8(mut h, std.bytes.of_str(l65a).view_of())
+    assert !identical(h, l65a_v, l65b_v)
+    let l64 = pdt_pad(3u64, 64u64)
+    let l64_v = intern_value_valid_utf8(mut h, std.bytes.of_str(l64).view_of())
+    let l64_w = intern_value_valid_utf8(mut h, std.bytes.of_str(l64).view_of())
+    assert identical(h, l64_v, l64_w)
+    // Key table and value table use disjoint buckets.
+    note_object_start(mut h)
+    note_object_start(mut h)
+    note_object_start(mut h)
+    note_object_start(mut h)
+    let k1 = intern_key_valid_utf8(mut h, b"keyx")
+    let k2 = intern_key_valid_utf8(mut h, b"keyx")
+    assert identical(h, k1, k2)
+    let v1 = intern_value_valid_utf8(mut h, b"keyx")
+    let v2 = intern_value_valid_utf8(mut h, b"keyx")
+    assert identical(h, v1, v2)
+    assert pdt_is(h, k1, b"keyx")
+    assert pdt_is(h, v1, b"keyx")
+    assert h.val_count == 4u64
+    // Heap.reset clears table metadata but preserves configured flags.
+    Heap.reset(mut h)
+    assert h.val_count == 0u64
+    assert h.val_bytes == 0u64
+    assert h.key_count == 0u64
+    assert !h.val_disabled
+    assert intern_values_enabled(h)
+    let r1 = intern_value_valid_utf8(mut h, b"after-reset")
+    let r2 = intern_value_valid_utf8(mut h, b"after-reset")
+    assert identical(h, r1, r2)
+}
+
+test "value intern caps, disable fallback, reset and byte cap" {
+    // Key cap: 8192 unique short strings fit under the 256 KiB byte cap.
+    let h = Heap.new()
+    Heap.set_value_intern(mut h, true)
+    let mark = Heap.mark(h)
+    let i: u64 = 0
+    while i < 8192u64 {
+        let s = pdt_pad(i, 8u64)
+        let _ = intern_value_valid_utf8(mut h, std.bytes.of_str(s).view_of())
+        i += 1
+    }
+    assert h.val_count == 8192u64
+    assert !h.val_disabled
+    assert intern_values_enabled(h)
+    let extra = intern_value_valid_utf8(mut h, b"overflow-key")
+    assert h.val_disabled
+    assert !intern_values_enabled(h)
+    assert h.val_count == 8192u64
+    // Once disabled, even previously interned values allocate fresh handles.
+    let again = intern_value_valid_utf8(mut h, b"overflow-key")
+    assert !identical(h, extra, again)
+    // reset_to(mark) drops buckets and re-enables for the next document.
+    Heap.reset_to(mut h, mark)
+    assert h.val_count == 0u64
+    assert h.val_bytes == 0u64
+    assert !h.val_disabled
+    assert intern_values_enabled(h)
+    assert Heap.mark(h) == mark
+    let x1 = intern_value_valid_utf8(mut h, b"post-reset")
+    let x2 = intern_value_valid_utf8(mut h, b"post-reset")
+    assert identical(h, x1, x2)
+
+    // Byte cap: 64-byte strings hit 256 KiB at 4096 entries before key cap.
+    let hb = Heap.new()
+    Heap.set_value_intern(mut hb, true)
+    let j: u64 = 0
+    while j < 4096u64 {
+        let s = pdt_pad(j, 64u64)
+        let _ = intern_value_valid_utf8(mut hb, std.bytes.of_str(s).view_of())
+        j += 1
+    }
+    assert hb.val_count == 4096u64
+    assert hb.val_bytes == 256u64 * 1024u64
+    assert !hb.val_disabled
+    let over = intern_value_valid_utf8(mut hb, b"over-byte-cap")
+    assert hb.val_disabled
+    assert hb.val_count == 4096u64
+    assert !identical(hb, over, intern_value_valid_utf8(mut hb, b"over-byte-cap"))
+}
+
+test "value intern persists across compact clone and pin boundaries" {
+    // Compact copy-prefix path preserves sharing and re-enables a fresh table.
+    let h = Heap.new()
+    Heap.set_value_intern(mut h, true)
+    let a = intern_value_valid_utf8(mut h, b"tag")
+    let b = intern_value_valid_utf8(mut h, b"tag")
+    assert identical(h, a, b)
+    let roots = Vec.new<Val>()
+    roots.push(a)
+    roots.push(b)
+    roots.push(num(7.0))
+    let out = Heap.compact_ephemeral(mut h, move roots)
+    assert identical(h, out[0], out[1])
+    assert pdt_is(h, out[0], b"tag")
+    assert intern_values_enabled(h)
+    assert h.val_count == 0u64
+    assert h.key_slots.len() == 0u64
+    let c = intern_value_valid_utf8(mut h, b"post-gc")
+    let d = intern_value_valid_utf8(mut h, b"post-gc")
+    assert identical(h, c, d)
+
+    // Large pinned prefix selects compact_keep_prefix; flags/tables stay safe.
+    let big = std.text.repeat("q", 1100000u64)
+    let hc = Heap.new()
+    Heap.set_value_intern(mut hc, true)
+    let big_v = string_from_valid_utf8(mut hc, std.bytes.of_str(big).view_of())
+    Heap.pin(mut hc)
+    let x = intern_value_valid_utf8(mut hc, b"ephemeral-tag")
+    let y = intern_value_valid_utf8(mut hc, b"ephemeral-tag")
+    assert identical(hc, x, y)
+    let roots2 = Vec.new<Val>()
+    roots2.push(x)
+    roots2.push(y)
+    let out2 = Heap.compact_ephemeral(mut hc, move roots2)
+    assert identical(hc, out2[0], out2[1])
+    assert pdt_is(hc, out2[0], b"ephemeral-tag")
+    assert (string_len(hc, big_v) ?? 0u64) == 1100000u64
+    assert intern_values_enabled(hc)
+    assert hc.val_count == 0u64
+    let z1 = intern_value_valid_utf8(mut hc, b"after-keep")
+    let z2 = intern_value_valid_utf8(mut hc, b"after-keep")
+    assert identical(hc, z1, z2)
+
+    // Cloning copies values without leaking intern-table state into dst.
+    let src = Heap.new()
+    Heap.set_value_intern(mut src, true)
+    let s1 = intern_value_valid_utf8(mut src, b"clone-tag")
+    let s2 = intern_value_valid_utf8(mut src, b"clone-tag")
+    assert identical(src, s1, s2)
+    let dst = Heap.new()
+    Heap.set_value_intern(mut dst, true)
+    let d1 = clone_into(src, s1, mut dst)
+    let d2 = clone_into(src, s2, mut dst)
+    assert !identical(dst, d1, d2)
+    assert pdt_is(dst, d1, b"clone-tag")
+    assert pdt_is(dst, d2, b"clone-tag")
+    assert dst.val_count == 0u64
+    let d3 = intern_value_valid_utf8(mut dst, b"clone-tag")
+    let d4 = intern_value_valid_utf8(mut dst, b"clone-tag")
+    assert identical(dst, d3, d4)
+    assert !identical(dst, d1, d3)
+}
+
+test "interned values preserve object/array snapshots and entries" {
+    let h = Heap.new()
+    Heap.set_value_intern(mut h, true)
+    let tag = intern_value_valid_utf8(mut h, b"tag")
+    let other = intern_value_valid_utf8(mut h, b"other")
+    let k0 = string_from_str(mut h, "a")
+    let k1 = string_from_str(mut h, "b")
+    let ob = ObjectBuilder.new()
+    object_builder_set(mut ob, h, k0, tag)?
+    object_builder_set(mut ob, h, k1, tag)?
+    let obj = object_finish(mut h, ob)
+    let arr = array_from_slice(mut h, [tag, tag])
+    let mut_obj = object_set(mut h, obj, k0, other)?
+    let mut_arr = array_set(mut h, arr, 0, other)?
+    // Snapshots remain untouched and repeated values share handles.
+    let v0 = object_get(h, obj, k0) ?? Val.null()
+    let v1 = object_get(h, obj, k1) ?? Val.null()
+    assert identical(h, v0, v1)
+    assert pdt_is(h, v0, b"tag")
+    assert pdt_is(h, object_get(h, mut_obj, k0) ?? Val.null(), b"other")
+    assert pdt_is(h, array_get(h, arr, 0) ?? Val.null(), b"tag")
+    assert identical(h, array_get(h, arr, 0) ?? Val.null(), array_get(h, arr, 1) ?? Val.null())
+    assert pdt_is(h, array_get(h, mut_arr, 0) ?? Val.null(), b"other")
+    assert identical(h, array_get(h, arr, 0) ?? Val.null(), v0)
+    // entries/keys still resolve the interned values and key bytes.
+    assert (object_len(h, obj) ?? 0u64) == 2u64
+    match object_entry_at(h, obj, 0) {
+        .Some(e) => {
+            assert pdt_is(h, e.0, b"a")
+            assert identical(h, e.1, tag)
+        }
+        .None => assert false,
+    }
+    let keys = object_keys_sorted(h, obj) ?? Vec.new<Val>()
+    assert keys.len() == 2u64
+    assert pdt_is(h, keys.get_cloned(0) ?? Val.null(), b"a")
+    // Chunked raw string finish interns identically to direct string paths.
+    let off1 = string_raw_start(h)
+    string_raw_append(mut h, b"raw-tag")
+    let r1 = string_raw_finish_value_interned(mut h, off1, true)
+    let off2 = string_raw_start(h)
+    string_raw_append(mut h, b"raw-tag")
+    let r2 = string_raw_finish_value_interned(mut h, off2, true)
+    assert identical(h, r1, r2)
+    assert pdt_is(h, r1, b"raw-tag")
+}

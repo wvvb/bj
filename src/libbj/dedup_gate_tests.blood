@@ -1,0 +1,117 @@
+namespace bj.libbj
+
+priv fn dgt_opts(flags: u32) -> bj_eval_options {
+    let o = bj_eval_options {
+        struct_size: 0,
+        flags: 0,
+        indent: 0,
+        reserved: 0,
+    }
+    options_init(mut o)
+    o.flags = flags
+    o
+}
+
+priv fn dgt_compile_prog(filter: str) -> u64 needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let fb = std.bytes.of_str(filter)
+    let co = compile_program(fb.view_of(), b"", b"")
+    assert co.status == STATUS_OK
+    co.program
+}
+
+priv fn dgt_text(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "libbj gates dedup flags for path and identity-sensitive filters" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let pp = dgt_compile_prog("path(.a as $$x | .b | $$x)")
+        // Equal safe integers must stay distinct literals under path tracking.
+        let in_i = std.bytes.of_str("{\"a\":1,\"b\":1}\n")
+        let ri = eval_program(pp, in_i.view_of(), dgt_opts(FLAG_COMPACT))
+        assert ri.status == STATUS_OK
+        assert ri.out.len() == 0
+        assert dgt_text(ri.err) ==
+            "jq: error (at <stdin>:1): Invalid path expression with result 1\n"
+        assert ri.info.had_runtime_error == 1
+        assert ri.info.exit_code == 5
+        // Equal strings must stay distinct string handles under path tracking.
+        let in_s = std.bytes.of_str("{\"a\":\"x\",\"b\":\"x\"}\n")
+        let rs = eval_program(pp, in_s.view_of(), dgt_opts(FLAG_COMPACT))
+        assert rs.status == STATUS_OK
+        assert rs.out.len() == 0
+        assert dgt_text(rs.err) ==
+            "jq: error (at <stdin>:1): Invalid path expression with result \"x\"\n"
+        assert rs.info.had_runtime_error == 1
+        // NaN is already a native number (identical bits) even with flags off.
+        let in_n = std.bytes.of_str("{\"a\":NaN,\"b\":NaN}\n")
+        let rn = eval_program(pp, in_n.view_of(), dgt_opts(FLAG_COMPACT))
+        assert rn.status == STATUS_OK
+        assert dgt_text(rn.out) == "[\"b\"]\n"
+        assert dgt_text(rn.err) == ""
+
+        // Identity-sensitive del/assignment remain byte-exact through gating.
+        let pdel = dgt_compile_prog("del(.a)")
+        let rdel = eval_program(pdel, in_i.view_of(), dgt_opts(FLAG_COMPACT))
+        assert dgt_text(rdel.out) == "{\"b\":1}\n"
+        let passign = dgt_compile_prog(".a = 5")
+        let rassign = eval_program(passign, in_i.view_of(), dgt_opts(FLAG_COMPACT))
+        assert dgt_text(rassign.out) == "{\"a\":5,\"b\":1}\n"
+        let pdelp = dgt_compile_prog("delpaths([[\"a\"]])")
+        let rdelp = eval_program(pdelp, in_i.view_of(), dgt_opts(FLAG_COMPACT))
+        assert dgt_text(rdelp.out) == "{\"b\":1}\n"
+
+        // Safe filters enable dedup and keep exact output incl. literal edges.
+        let psort = dgt_compile_prog("sort")
+        let puniq = dgt_compile_prog("unique")
+        let ptostr = dgt_compile_prog("map(tostring)")
+        let nums = std.bytes.of_str(
+            "[9007199254740991,-1,0,-0,1,9007199254740992,1.0]\n",
+        )
+        let rsort = eval_program(psort, nums.view_of(), dgt_opts(FLAG_COMPACT))
+        assert dgt_text(rsort.out) ==
+            "[-1,0,-0,1,1.0,9007199254740991,9007199254740992]\n"
+        let runiq = eval_program(puniq, nums.view_of(), dgt_opts(FLAG_COMPACT))
+        assert dgt_text(runiq.out) ==
+            "[-1,0,1,9007199254740991,9007199254740992]\n"
+        let rtostr = eval_program(ptostr, nums.view_of(), dgt_opts(FLAG_COMPACT))
+        assert dgt_text(rtostr.out) ==
+            "[\"9007199254740991\",\"-1\",\"0\",\"-0\",\"1\",\"9007199254740992\",\"1.0\"]\n"
+
+        // Literal zero negation stays +0; computed zero negates to -0.
+        let pneg = dgt_compile_prog("-.")
+        let rzero = eval_program(pneg, std.bytes.of_str("0\n").view_of(), dgt_opts(FLAG_COMPACT))
+        assert dgt_text(rzero.out) == "0\n"
+        let rnegn = eval_program(pneg, std.bytes.of_str("-0\n").view_of(), dgt_opts(FLAG_COMPACT))
+        assert dgt_text(rnegn.out) == "0\n"
+        let rone = eval_program(pneg, std.bytes.of_str("1\n").view_of(), dgt_opts(FLAG_COMPACT))
+        assert dgt_text(rone.out) == "-1\n"
+
+        // P0 streaming path remains exact with dedup gate enabled.
+        let pstream = dgt_compile_prog(".")
+        let sdoc = std.bytes.of_str("{\"a\":1,\"b\":\"x\"}\n")
+        let rstream = eval_program(
+            pstream, sdoc.view_of(), dgt_opts(FLAG_COMPACT | FLAG_STREAM),
+        )
+        assert dgt_text(rstream.out) == "[[\"a\"],1]\n[[\"b\"],\"x\"]\n[[\"b\"]]\n"
+
+        assert free_program(pp) == STATUS_OK
+        assert free_program(pdel) == STATUS_OK
+        assert free_program(passign) == STATUS_OK
+        assert free_program(pdelp) == STATUS_OK
+        assert free_program(psort) == STATUS_OK
+        assert free_program(puniq) == STATUS_OK
+        assert free_program(ptostr) == STATUS_OK
+        assert free_program(pneg) == STATUS_OK
+        assert free_program(pstream) == STATUS_OK
+    }
+}

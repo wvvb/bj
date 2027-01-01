@@ -1,0 +1,204 @@
+namespace bj.jq.vm
+
+priv fn dit_compile(src: str) -> bj.jq.compile.CompileResult needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(move bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+priv fn dit_safe(src: str) -> bool needs { bj.ffi.decnumber.DecNumber, std.sys.Env } {
+    let c = dit_compile(src)
+    assert c.is_ok()
+    let cp = CompiledProgram.new(move c.program)
+    cp.identity_safe()
+}
+
+priv fn dit_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs {
+    bj.ffi.decnumber.DecNumber,
+} {
+    let b = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(b.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        .Error(_) => bj.value.Val.null(),
+        .NeedMore => bj.value.Val.null(),
+        .Eof => bj.value.Val.null(),
+    }
+}
+
+/// flags bit 1 = fast_ints, bit 2 = value_intern.
+priv fn dit_run_flags(src: str, input_json: str, flags: u64) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let c = dit_compile(src)
+    assert c.is_ok()
+    let heap = bj.value.Heap.new()
+    if (flags & 1u64) != 0 {
+        bj.value.Heap.set_fast_ints(mut heap, true)
+    }
+    if (flags & 2u64) != 0 {
+        bj.value.Heap.set_value_intern(mut heap, true)
+    }
+    let input = dit_parse(mut heap, input_json)
+    let vm = Vm.new(move c.program)
+    vm.start(input)
+    let io = bj.jq.native.IoState.none()
+    let outs = ""
+    let running = true
+    while running {
+        match vm.next(mut heap, mut io) {
+            .Value(v) => {
+                if outs.len() > 0 {
+                    outs.push(";")
+                }
+                outs.push(bj.jq.ops.dump_compact(heap, v))
+            }
+            .Done => running = false,
+            .Error(e) => {
+                if outs.len() > 0 {
+                    outs.push(";")
+                }
+                outs.push("E:")
+                outs.push(bj.jq.ops.dump_compact(heap, e.payload))
+                running = false
+            }
+            .Halted => {
+                outs.push("HALT")
+                running = false
+            }
+        }
+    }
+    vm.clear_regex_cache()
+    outs
+}
+
+test "identity_safe classifies path-dependent and independent programs" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        assert dit_safe(".")
+        assert dit_safe(".id")
+        assert dit_safe("map(.name)")
+        assert dit_safe("[.[] | select(.active)] | length")
+        assert dit_safe("sort_by(.score)")
+        assert dit_safe("unique_by(.id)")
+        assert dit_safe("getpath([\"a\"])")
+        assert dit_safe("delpaths([[\"a\"]])")
+        assert dit_safe("to_entries")
+        assert dit_safe(". as $$x | $$x.a")
+        assert dit_safe("0 | -.")
+        assert !dit_safe("path(.a)")
+        assert !dit_safe("path(.a as $$x | .b | $$x)")
+        assert !dit_safe("path(.[0] as $$x | .[1] | $$x)")
+        assert !dit_safe("path(.a | length)")
+        assert !dit_safe("del(.a)")
+        assert !dit_safe(".a = 5")
+        assert !dit_safe(".a |= .+1")
+        assert !dit_safe("paths")
+        assert !dit_safe("[paths]")
+        assert !dit_safe("def f: path(.a); f")
+    }
+}
+
+test "path identity changes with dedup flags for safe ints and strings only" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let p = "path(.a as $$x | .b | $$x)"
+        let pint = "{\"a\":1,\"b\":1}"
+        // Flags off preserves distinct literal handles -> jq error.
+        assert dit_run_flags(p, pint, 0) == "E:\"Invalid path expression with result 1\""
+        // Fast ints alone makes both parsed 1s the same native f64 value.
+        assert dit_run_flags(p, pint, 1) == "[\"b\"]"
+        // Value interning alone does not affect integer handles.
+        assert dit_run_flags(p, pint, 2) == "E:\"Invalid path expression with result 1\""
+        assert dit_run_flags(p, pint, 3) == "[\"b\"]"
+
+        let pstr = "{\"a\":\"x\",\"b\":\"x\"}"
+        assert dit_run_flags(p, pstr, 0) == "E:\"Invalid path expression with result \\\"x\\\"\""
+        assert dit_run_flags(p, pstr, 1) == "E:\"Invalid path expression with result \\\"x\\\"\""
+        assert dit_run_flags(p, pstr, 2) == "[\"b\"]"
+        assert dit_run_flags(p, pstr, 3) == "[\"b\"]"
+
+        // Non-safe integers, decimals, and -0 stay literal -> still error.
+        assert dit_run_flags(p, "{\"a\":9007199254740992,\"b\":9007199254740992}", 3) ==
+            "E:\"Invalid path expression with result 9007199254740992\""
+        assert dit_run_flags(p, "{\"a\":1.0,\"b\":1.0}", 3) ==
+            "E:\"Invalid path expression with result 1.0\""
+        assert dit_run_flags(p, "{\"a\":-0,\"b\":-0}", 3) ==
+            "E:\"Invalid path expression with result -0\""
+        // NaN is already a native number (same bits) and booleans are singletons.
+        assert dit_run_flags(p, "{\"a\":NaN,\"b\":NaN}", 0) == "[\"b\"]"
+        assert dit_run_flags(p, "{\"a\":NaN,\"b\":NaN}", 3) == "[\"b\"]"
+        assert dit_run_flags(p, "{\"a\":true,\"b\":true}", 0) == "[\"b\"]"
+        assert dit_run_flags(p, "{\"a\":true,\"b\":true}", 3) == "[\"b\"]"
+
+        let pa = "path(.[0] as $$x | .[1] | $$x)"
+        assert dit_run_flags(pa, "[1,1]", 0) == "E:\"Invalid path expression with result 1\""
+        assert dit_run_flags(pa, "[1,1]", 1) == "[1]"
+        assert dit_run_flags(pa, "[\"x\",\"x\"]", 2) == "[1]"
+        assert dit_run_flags(pa, "[NaN,NaN]", 0) == "[1]"
+        assert dit_run_flags(pa, "[NaN,NaN]", 3) == "[1]"
+        assert dit_run_flags(pa, "[-0,-0]", 3) == "E:\"Invalid path expression with result -0\""
+        assert dit_run_flags(pa, "[9007199254740992,9007199254740992]", 3) ==
+            "E:\"Invalid path expression with result 9007199254740992\""
+    }
+}
+
+test "identity-sensitive filters stay byte exact with dedup flags on" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let doc = "{\"a\":1,\"b\":1,\"s\":\"x\"}"
+        let filters: Vec<str> = [
+            "path(.a)", "del(.a)", ".a = 5", ".a |= . + 1",
+            "[paths]", "delpaths([[\"a\"]])", "to_entries",
+        ]
+        let i: u64 = 0
+        while i < filters.len() {
+            let off = dit_run_flags(filters[i], doc, 0)
+            let on = dit_run_flags(filters[i], doc, 3)
+            assert off == on
+            i += 1
+        }
+        // Safe filters produce identical output with flags off/on.
+        let safe_filters: Vec<str> = [
+            ".", ".a", "sort", "unique", "keys", "to_entries", "map(.)",
+        ]
+        let arr = "[0,-0,1,-1,9007199254740991,-9007199254740991,9007199254740992,1.0,1e3]"
+        i = 0
+        while i < safe_filters.len() {
+            let off = dit_run_flags(safe_filters[i], arr, 0)
+            let on = dit_run_flags(safe_filters[i], arr, 3)
+            assert off == on
+            i += 1
+        }
+        // Zero negation stays +0 for literal zero, -0 for computed zero.
+        assert dit_run_flags("-.", "0", 3) == "0"
+        assert dit_run_flags("-.", "-0", 3) == "0"
+        assert dit_run_flags("1 - 1 | -.", "null", 3) == "-0"
+        assert dit_run_flags("1 | -.", "null", 3) == "-1"
+        // Default Heap flags are OFF for direct callers.
+        let plain = bj.value.Heap.new()
+        assert !bj.value.Heap.fast_ints_enabled(plain)
+        assert !bj.value.intern_values_enabled(plain)
+    }
+}
