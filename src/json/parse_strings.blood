@@ -145,12 +145,28 @@ priv fn accept_value(mut p: Parser, val: bj.value.Val, at_eof: bool) -> Option<P
     .None
 }
 
+/// True when the next string token in the canonical parser is an object key
+/// at nesting depth >= 2 (top-level object keys appear only once and skip the
+/// intern table to keep single-record documents allocation-free).
+priv fn parser_key_intern_ok(p: Parser) -> bool {
+    if p.frames.len() < 2 {
+        return false
+    }
+    let f = p.frames[p.frames.len() - 1]
+    f.kind == FrameKind.Object && !f.has_key && !p.have_next
+}
+
 /// Processes the raw bytes collected between a closing quote, mirrors
 /// `found_string`, and stores the resulting string as `next`.
 priv fn found_string(mut p: Parser, mut h: bj.value.Heap) -> Option<ParseError> {
+    let as_key = parser_key_intern_ok(p)
     // Raw strings without escapes or controls need no in-place decode pass.
     if !std.bytes.ByteSet.contains_any(STR_STOP_SET, p.token.view_of()) {
-        let sv = bj.value.string_from_bytes(mut h, p.token.view_of())
+        let sv = if as_key {
+            bj.value.intern_key_bytes(mut h, p.token.view_of())
+        } else {
+            bj.value.string_from_bytes(mut h, p.token.view_of())
+        }
         match accept_value(mut p, sv, false) {
             .Some(err) => return .Some(err),
             .None => {}
@@ -167,7 +183,11 @@ priv fn found_string(mut p: Parser, mut h: bj.value.Heap) -> Option<ParseError> 
         .BadEscape => return .Some(parse_error(p, "Invalid escape", false)),
         .Control => return .Some(parse_error(p, "Invalid string: control characters from U+0000 through U+001F must be escaped", false)),
     }
-    let sv = bj.value.string_from_bytes(mut h, p.token.view_of())
+    let sv = if as_key {
+        bj.value.intern_key_bytes(mut h, p.token.view_of())
+    } else {
+        bj.value.string_from_bytes(mut h, p.token.view_of())
+    }
     match accept_value(mut p, sv, false) {
         .Some(err) => return .Some(err),
         .None => {}

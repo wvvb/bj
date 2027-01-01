@@ -89,6 +89,7 @@ priv fn fast_str_begin(
     content_start: u64,
     len: u64,
     is_key: bool,
+    intern_key: bool,
     non_ascii: bool,
 ) {
     let off = bj.value.string_raw_start(h)
@@ -97,6 +98,7 @@ priv fn fast_str_begin(
     }
     p.fast_in_str = true
     p.fast_str_is_key = is_key
+    p.fast_str_intern_key = intern_key
     p.fast_str_off = off
     p.fast_str_non_ascii = non_ascii
     p.fast_need_colon = false
@@ -117,6 +119,7 @@ priv fn fast_str_stage_prefix(
     }
     p.fast_in_str = false
     p.fast_str_is_key = false
+    p.fast_str_intern_key = false
     p.fast_str_off = 0
     p.fast_str_non_ascii = false
 }
@@ -131,6 +134,7 @@ priv fn fast_str_continue(
 ) -> FastStrCont {
     let off = p.fast_str_off
     let non_ascii = p.fast_str_non_ascii
+    let intern_key = p.fast_str_intern_key
     let scan = scan_str_stop(data, pos, len)
     if scan.non_ascii {
         non_ascii = true
@@ -145,6 +149,7 @@ priv fn fast_str_continue(
             p.token.clear()
             p.fast_in_str = false
             p.fast_str_is_key = false
+            p.fast_str_intern_key = false
             p.fast_str_off = 0
             p.fast_str_non_ascii = false
             return FastStrCont { kind: 2, val: bj.value.Val.Null, next: len }
@@ -153,9 +158,14 @@ priv fn fast_str_continue(
         return FastStrCont { kind: 0, val: bj.value.Val.Null, next: len }
     }
     if data[hit] == '"' {
-        let sv = bj.value.string_raw_finish(mut h, off, !non_ascii)
+        let sv = if intern_key {
+            bj.value.string_raw_finish_key(mut h, off, !non_ascii)
+        } else {
+            bj.value.string_raw_finish(mut h, off, !non_ascii)
+        }
         p.fast_in_str = false
         p.fast_str_is_key = false
+        p.fast_str_intern_key = false
         p.fast_str_off = 0
         p.fast_str_non_ascii = false
         return FastStrCont { kind: 1, val: sv, next: hit + 1u64 }
@@ -168,6 +178,7 @@ priv fn fast_str_continue(
     bj.value.string_raw_truncate(mut h, off)
     p.fast_in_str = false
     p.fast_str_is_key = false
+    p.fast_str_intern_key = false
     p.fast_str_off = 0
     p.fast_str_non_ascii = false
     FastStrCont { kind: 2, val: bj.value.Val.Null, next: hit }
