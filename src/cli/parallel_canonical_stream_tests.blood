@@ -1,0 +1,138 @@
+/// Sequential canonical streaming: prefix flush + FallbackAfter, structured
+/// fallback errors after output, and write-failure reporting.
+namespace bj.cli.parallel
+
+priv fn pcst_write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+test "canonical sequential streams verified prefix and falls back exactly" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // Valid strict canonical stream.
+        pcst_write_text("/pcs_ok", "{\"a\":1}\n[1,2]\n\"x\"\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        match run_canonical_identity_files_sequential(["/pcs_ok"]) {
+            .Done(rc) => assert rc == 0u8,
+            _ => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\n[1,2]\n\"x\"\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        // Prefix flushed then scientific-notation decimal rejects: normal
+        // path must suppress the already-emitted first value.
+        pcst_write_text("/pcs_dec", "{\"a\":1}\n0.0000001\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rdec = bj.cli.app.run(["-c", ".", "/pcs_dec"])
+        assert rdec == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\n1E-7\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        // Adjacent values without newline and trailing whitespace match the
+        // normal parser output via FallbackAfter.
+        pcst_write_text("/pcs_adj", "{}[]\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert bj.cli.app.run(["-c", ".", "/pcs_adj"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{}\n[]\n"
+        pcst_write_text("/pcs_sp", "{\"a\":1} ")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert bj.cli.app.run(["-c", ".", "/pcs_sp"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\n"
+
+        // Non-final file missing trailing newline falls back with exact
+        // spliced output (numbers concatenate across the boundary).
+        pcst_write_text("/pcs_s1", "12")?
+        pcst_write_text("/pcs_s2", "34\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert bj.cli.app.run(["-c", ".", "/pcs_s1", "/pcs_s2"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "1234\n"
+    }
+}
+
+test "canonical sequential errors after output stay fatal without fallback" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pcst_write_text("/pcs_one", "{\"a\":1}\n")?
+        // Missing second file after first bytes: exact open error + exit 2.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        match run_canonical_identity_files_sequential(["/pcs_one", "/pcs_missing"]) {
+            .Done(rc) => assert rc == 2u8,
+            _ => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "jq: error: Could not open file /pcs_missing: No such file or directory\n"
+
+        // Directory read/open failure after first file output: exact error
+        // and exit 2, never a fallback that would duplicate stdout.
+        std.sys.Fs.make_dir_all("/pcs_dir")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        match run_canonical_identity_files_sequential(["/pcs_one", "/pcs_dir"]) {
+            .Done(rc) => assert rc == 2u8,
+            _ => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\n"
+        let derr = std.sys.Stdio.Capture.stderr_text()?
+        assert derr.ends_with("Is a directory\n")
+
+        // Parse failure after a verified prefix still returns FallbackAfter so
+        // the normal path produces exact diagnostics without duplicate stdout.
+        pcst_write_text("/pcs_bad", "1\n{\n \"a\": }\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert bj.cli.app.run(["-c", ".", "/pcs_bad"]) == 5u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n"
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "jq: parse error: Unmatched '}' at line 3, column 7\n"
+    }
+}
+
+test "canonical sequential broken pipe reports write failure" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.BrokenPipe,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let text = ""
+        let i: u64 = 0
+        while i < 4000u64 {
+            text.push("{\"id\":")
+            std.text.push_u64(mut text, i)
+            text.push("}\n")
+            i += 1
+        }
+        pcst_write_text("/pcs_bp", text)?
+        let rc = bj.cli.app.run(["-c", ".", "/pcs_bp"])
+        assert rc == 2u8
+    }
+}

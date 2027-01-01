@@ -1,0 +1,298 @@
+namespace bj.cli.parallel
+
+const CSEQ_READ_CHUNK: u64 = 524288
+const CSEQ_PENDING_MAX: u64 = 262144
+
+@derive(Copy)
+enum CseqOutcome {
+    Done { docs: u64 }
+    Rejected { docs: u64 }
+    Fallback
+    Fatal { rc: u8 }
+}
+
+/// Streams one file through the canonical validator and flushes only complete
+/// verified values. Oversized single values switch to validate-then-copy from
+/// their start offset so memory stays bounded across huge documents.
+priv fn cseq_process_file(
+    path: str,
+    is_last: bool,
+    prior_docs: u64,
+    mut out: bj.cli.app.OutputBuffer,
+) -> CseqOutcome needs { std.sys.Fs, std.sys.Stdio } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(e) => {
+            let reason = bj.cli.app.io_reason(e.kind)
+            if prior_docs > 0u64 {
+                canon_emit_open_error(path, reason)
+                return .Fatal { rc: 2u8 }
+            }
+            return .Fallback
+        }
+    }
+    let v = bj.cli.input.CanonValidator.new()
+    let buf = std.bytes.Bytes.with_capacity(CSEQ_READ_CHUNK)
+    let pending = std.bytes.Bytes.with_capacity(4096u64)
+    let read_total: u64 = 0
+    let docs: u64 = 0
+    let oversize = false
+    let doc_start: u64 = 0
+    let rejected = false
+    let read_failed = false
+    let read_reason = ""
+    let write_failed = false
+    let running = true
+    while running {
+        buf.clear()
+        match (try std.sys.Fs.read_some_max(fd, mut buf, CSEQ_READ_CHUNK)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    running = false
+                } else {
+                    let data = buf.view_of()
+                    read_total += n
+                    match std.bytes.rfind_byte(data, '\n') {
+                        .None => {
+                            if !v.feed(data) {
+                                rejected = true
+                                running = false
+                            } else if pending.len() + n > CSEQ_PENDING_MAX {
+                                doc_start = read_total - (pending.len() + n)
+                                pending = std.bytes.Bytes.new()
+                                oversize = true
+                                running = false
+                            } else {
+                                pending.push_bytes(data)
+                            }
+                        }
+                        .Some(nl) => {
+                            let cut = nl + 1u64
+                            let prefix = data[0..cut]
+                            if !v.feed(prefix) {
+                                rejected = true
+                                running = false
+                            } else if pending.len() > 0u64 {
+                                out.write_direct(pending.view_of())
+                                if out.failed {
+                                    write_failed = true
+                                    running = false
+                                } else {
+                                    pending.clear()
+                                    out.write_direct(prefix)
+                                    if out.failed {
+                                        write_failed = true
+                                        running = false
+                                    } else {
+                                        docs += std.bytes.count_byte(prefix, '\n')
+                                        let suffix = data[cut..n]
+                                        if suffix.len() > 0u64 {
+                                            if !v.feed(suffix) {
+                                                rejected = true
+                                                running = false
+                                            } else if suffix.len() > CSEQ_PENDING_MAX {
+                                                doc_start = read_total - suffix.len()
+                                                pending = std.bytes.Bytes.new()
+                                                oversize = true
+                                                running = false
+                                            } else {
+                                                pending.push_bytes(suffix)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                out.write_direct(prefix)
+                                if out.failed {
+                                    write_failed = true
+                                    running = false
+                                } else {
+                                    docs += std.bytes.count_byte(prefix, '\n')
+                                    let suffix = data[cut..n]
+                                    if suffix.len() > 0u64 {
+                                        if !v.feed(suffix) {
+                                            rejected = true
+                                            running = false
+                                        } else if suffix.len() > CSEQ_PENDING_MAX {
+                                            doc_start = read_total - suffix.len()
+                                            pending = std.bytes.Bytes.new()
+                                            oversize = true
+                                            running = false
+                                        } else {
+                                            pending.push_bytes(suffix)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                read_failed = true
+                read_reason = bj.cli.app.io_reason(e.kind)
+                running = false
+            }
+        }
+    }
+    if write_failed {
+        std.sys.Fs.close_quiet(move fd)
+        canon_emit_write_error(out.error)
+        return .Fatal { rc: 2u8 }
+    }
+    if read_failed {
+        std.sys.Fs.close_quiet(move fd)
+        if prior_docs > 0u64 || docs > 0u64 {
+            canon_emit_io_error(read_reason)
+            return .Fatal { rc: 2u8 }
+        }
+        return .Fallback
+    }
+    if rejected {
+        std.sys.Fs.close_quiet(move fd)
+        return .Rejected { docs: docs }
+    }
+    if oversize {
+        let rest_nl: u64 = 0
+        let rest_failed = false
+        let rest_read_failed = false
+        let rest_reason = ""
+        let rest_running = true
+        while rest_running {
+            buf.clear()
+            match (try std.sys.Fs.read_some_max(fd, mut buf, CSEQ_READ_CHUNK)) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        rest_running = false
+                    } else {
+                        let data = buf.view_of()
+                        if !v.feed(data) {
+                            rest_failed = true
+                            rest_running = false
+                        } else {
+                            rest_nl += std.bytes.count_byte(data, '\n')
+                        }
+                    }
+                }
+                .Err(e) => {
+                    rest_read_failed = true
+                    rest_reason = bj.cli.app.io_reason(e.kind)
+                    rest_running = false
+                }
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if rest_read_failed {
+            if prior_docs > 0u64 || docs > 0u64 {
+                canon_emit_io_error(rest_reason)
+                return .Fatal { rc: 2u8 }
+            }
+            return .Fallback
+        }
+        if rest_failed {
+            return .Rejected { docs: docs }
+        }
+        let check = v.finish(is_last)
+        if check.status != bj.cli.input.CANON_OK {
+            return .Rejected { docs: docs }
+        }
+        let add_nl = check.needs_final_newline
+        buf = std.bytes.Bytes.new()
+        pending = std.bytes.Bytes.new()
+        match bj.cli.app.copy_file_canonical_from(path, doc_start, add_nl, mut out) {
+            .Done(_) => {
+                let extra = rest_nl + if add_nl { 1u64 } else { 0u64 }
+                return .Done { docs: docs + extra }
+            }
+            .OpenFailed(reason) => {
+                if prior_docs > 0u64 || docs > 0u64 {
+                    canon_emit_open_error(path, reason)
+                    return .Fatal { rc: 2u8 }
+                }
+                return .Fallback
+            }
+            .ReadFailed { wrote, reason } => {
+                if prior_docs > 0u64 || docs > 0u64 || wrote {
+                    canon_emit_io_error(reason)
+                    return .Fatal { rc: 2u8 }
+                }
+                return .Fallback
+            }
+            .WriteFailed => {
+                canon_emit_write_error(out.error)
+                return .Fatal { rc: 2u8 }
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if pending.len() > 0u64 {
+        let check = v.finish(is_last)
+        if check.status != bj.cli.input.CANON_OK {
+            return .Rejected { docs: docs }
+        }
+        out.write_direct(pending.view_of())
+        if out.failed {
+            canon_emit_write_error(out.error)
+            return .Fatal { rc: 2u8 }
+        }
+        if check.needs_final_newline {
+            out.write_direct(b"\n")
+            if out.failed {
+                canon_emit_write_error(out.error)
+                return .Fatal { rc: 2u8 }
+            }
+        }
+        docs += 1u64
+    } else {
+        let check = v.finish(is_last)
+        if check.status != bj.cli.input.CANON_OK {
+            return .Rejected { docs: docs }
+        }
+    }
+    .Done { docs: docs }
+}
+
+/// Sequential canonical identity fast path (single or multi-file): validates
+/// and emits complete canonical values in one pass, rejecting to the normal
+/// path (or `FallbackAfter` when verified values were already written) on
+/// non-canonical input.
+pub fn run_canonical_identity_files_sequential(
+    files: [str],
+) -> CanonicalParallelRun needs { std.sys.Fs, std.sys.Stdio } {
+    let n = files.len()
+    if n == 0u64 {
+        return CanonicalParallelRun.Fallback
+    }
+    let out = bj.cli.app.OutputBuffer.new()
+    let total_docs: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let is_last = i + 1u64 == n
+        match cseq_process_file(files[i].clone(), is_last, total_docs, mut out) {
+            .Done { docs } => {
+                total_docs += docs
+                i += 1
+            }
+            .Rejected { docs } => {
+                total_docs += docs
+                if total_docs == 0u64 {
+                    return CanonicalParallelRun.Fallback
+                }
+                out.flush()
+                if out.failed {
+                    canon_emit_write_error(out.error)
+                    return CanonicalParallelRun.Done(2u8)
+                }
+                return CanonicalParallelRun.FallbackAfter(total_docs)
+            }
+            .Fallback => return CanonicalParallelRun.Fallback,
+            .Fatal { rc } => return CanonicalParallelRun.Done(rc),
+        }
+    }
+    out.flush()
+    if out.failed {
+        canon_emit_write_error(out.error)
+        return CanonicalParallelRun.Done(2u8)
+    }
+    CanonicalParallelRun.Done(0u8)
+}

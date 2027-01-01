@@ -432,47 +432,68 @@ pub fn append_result_streaming(
     }
     .Ok(falsy)
 }
-/// Copies a regular file to buffered stdout in 256 KiB chunks; returns false
-/// only if opening/reading fails before any output is written.
-pub fn copy_file_canonical(
+/// Structured result of the canonical copy fast path so callers never fall
+/// back to the parser after bytes reached stdout.
+pub enum CanonCopyOutcome {
+    Done(bool)
+    OpenFailed(str)
+    ReadFailed { wrote: bool, reason: str }
+    WriteFailed
+}
+
+/// Copies `path` from byte `start` to stdout in 256 KiB chunks, optionally
+/// appending a final newline. `wrote` reports whether any bytes were written.
+pub fn copy_file_canonical_from(
     path: str,
+    start: u64,
     add_newline: bool,
     mut out: OutputBuffer,
-) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+) -> CanonCopyOutcome needs { std.sys.Fs, std.sys.Stdio } {
     let fd = match (try std.sys.Fs.open(path, .Read)) {
         .Ok(f) => f,
-        .Err(_) => return false,
+        .Err(e) => return .OpenFailed(io_reason(e.kind)),
     }
     let buf = std.bytes.Bytes.with_capacity(262144)
-    let ok = true
+    let pos = start
+    let wrote = false
     let eof = false
-    while ok && !eof {
+    while !eof {
         buf.clear()
-        match (try std.sys.Fs.read_some_max(fd, mut buf, 262144)) {
+        match (try std.sys.Fs.read_at(fd, pos, 262144, mut buf)) {
             .Ok(n) => {
-                if n == 0 {
+                if n == 0u64 {
                     eof = true
                 } else {
                     out.write_direct(buf.view_of())
                     if out.failed {
-                        ok = false
+                        std.sys.Fs.close_quiet(move fd)
+                        return .WriteFailed
                     }
+                    wrote = true
+                    pos += n
                 }
             }
-            .Err(_) => {
-                ok = false
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                return .ReadFailed { wrote: wrote, reason: io_reason(e.kind) }
             }
         }
     }
-    match (try std.sys.Fs.close(move fd)) {
-        .Ok(_) => {}
-        .Err(_) => {}
-    }
-    if ok && add_newline {
+    std.sys.Fs.close_quiet(move fd)
+    if add_newline {
         out.write_direct(b"\n")
         if out.failed {
-            ok = false
+            return .WriteFailed
         }
+        wrote = true
     }
-    ok
+    .Done(wrote)
+}
+
+pub fn copy_file_canonical(
+    path: str,
+    add_newline: bool,
+    mut out: OutputBuffer,
+) -> CanonCopyOutcome needs { std.sys.Fs, std.sys.Stdio } {
+    copy_file_canonical_from(path, 0u64, add_newline, mut out)
 }
