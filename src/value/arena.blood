@@ -227,8 +227,21 @@ priv const DF_HAS_F64: u8 = 0x02
 priv const DF_RAW: u8 = 0x04
 priv const DF_BLOB: u8 = 0x08
 
+// 32-byte literal metadata: common fast int/decimal and blob entries share
+// three u64 slots. For BLOB entries `lens` stores the word count and `val`
+// stores raw_len when RAW; otherwise `lens` stores raw_len and `val` holds
+// the fast-int magnitude or cached f64 bits.
 @derive(Copy)
 priv struct DecMeta {
+    off: u64,
+    raw_off: u64,
+    val: u64,
+    lens: u32,
+    bits: u8,
+    flags: u8,
+}
+
+priv fn dec_meta_pack(
     off: u64,
     raw_off: u64,
     val: u64,
@@ -236,6 +249,36 @@ priv struct DecMeta {
     words: u32,
     bits: u8,
     flags: u8,
+) -> DecMeta {
+    let lens = if (flags & DF_BLOB) != 0 { words } else { raw_len }
+    let v = if (flags & DF_BLOB) != 0 && (flags & DF_RAW) != 0 {
+        raw_len.to_u64()
+    } else {
+        val
+    }
+    DecMeta { off, raw_off, val: v, lens, bits, flags }
+}
+
+@inline(always)
+priv fn dec_raw_len(m: DecMeta) -> u32 {
+    if (m.flags & DF_BLOB) != 0 {
+        if (m.flags & DF_RAW) != 0 {
+            return m.val.to_u32()
+        }
+        return 0u32
+    }
+    if (m.flags & DF_RAW) != 0 {
+        return m.lens
+    }
+    0u32
+}
+
+@inline(always)
+priv fn dec_words(m: DecMeta) -> u32 {
+    if (m.flags & DF_BLOB) != 0 {
+        return m.lens
+    }
+    0u32
 }
 
 /// Snapshot of every arena vector length. Marks are absolute prefixes;

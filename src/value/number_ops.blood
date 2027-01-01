@@ -78,7 +78,7 @@ pub fn num_to_f64(h: Heap, v: Val) -> f64 needs { bj.ffi.decnumber.DecNumber } f
             if (m.flags & DF_BLOB) == 0 {
                 fail ValueError.NotNumber
             }
-            let blob = WordArena.slice_or_empty(h.dec_words, m.off, m.words.to_u64())
+            let blob = WordArena.slice_or_empty(h.dec_words, m.off, dec_words(m).to_u64())
             bj.ffi.decnumber.to_f64(blob)
         }
         _ => fail ValueError.NotNumber,
@@ -140,27 +140,15 @@ pub fn fast_num_abs_copy(mut h: Heap, v: Val) -> Option<Val> {
                 return .None
             }
             if (m.flags & DF_FAST_INT) != 0 {
-                h.dec_meta.push(DecMeta {
-                    off: 0,
-                    raw_off: 0,
-                    val: m.val,
-                    raw_len: 0,
-                    words: 0,
-                    bits: m.bits & (~DECNEG),
-                    flags: DF_FAST_INT,
-                })
+                h.dec_meta.push(dec_meta_pack(
+                    0, 0, m.val, 0, 0, m.bits & (~DECNEG), DF_FAST_INT,
+                ))
                 return .Some(Val.Dec(h.dec_meta.len() - 1))
             }
             let r = copy_raw_adjusted(mut h, m, 0)
-            h.dec_meta.push(DecMeta {
-                off: 0,
-                raw_off: r.off,
-                val: m.val,
-                raw_len: r.len.to_u32(),
-                words: 0,
-                bits: m.bits & (~DECNEG),
-                flags: m.flags,
-            })
+            h.dec_meta.push(dec_meta_pack(
+                0, r.off, m.val, r.len.to_u32(), 0, m.bits & (~DECNEG), m.flags,
+            ))
             .Some(Val.Dec(h.dec_meta.len() - 1))
         }
         _ => .None,
@@ -174,7 +162,7 @@ pub fn fast_num_abs_copy(mut h: Heap, v: Val) -> Option<Val> {
 // is always positive (`-` of a zero literal clears the sign instead of
 // toggling it, e.g. `-0.0` prints `0.0`).
 priv fn dec_blob_is_zero(h: Heap, m: DecMeta) -> bool {
-    if m.words < 3 {
+    if dec_words(m) < 3 {
         return false
     }
     let w0 = h.dec_words.get_cloned(m.off) ?? 0
@@ -186,7 +174,7 @@ priv fn dec_blob_is_zero(h: Heap, m: DecMeta) -> bool {
 }
 
 priv fn raw_is_zero_at(h: Heap, m: DecMeta) -> bool {
-    let n = m.raw_len.to_u64()
+    let n = dec_raw_len(m).to_u64()
     let bytes = ByteArena.slice_or_empty(h.dec_raw, m.raw_off, n)
     let i: u64 = 0
     while i < bytes.len() {
@@ -208,7 +196,7 @@ priv struct RawSignResult {
 // Copies a raw plain literal with its leading sign cleared (mode 0) or
 // toggled (mode 1), preserving digits/point/exponent-free layout exactly.
 priv fn copy_raw_adjusted(mut h: Heap, m: DecMeta, effective_mode: i32) -> RawSignResult {
-    let old_len = m.raw_len.to_u64()
+    let old_len = dec_raw_len(m).to_u64()
     let old_bytes = ByteArena.slice_or_empty(h.dec_raw, m.raw_off, old_len)
     let had_neg = old_len > 0 && old_bytes[0] == '-'
     let buf = Vec.with_capacity<u8>(old_len + 1u64)
@@ -256,15 +244,9 @@ priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnum
                     m.bits ^ DECNEG
                 }
                 let new_val: u64 = if zero { 0 } else { m.val }
-                h.dec_meta.push(DecMeta {
-                    off: 0,
-                    raw_off: 0,
-                    val: new_val,
-                    raw_len: 0,
-                    words: 0,
-                    bits: new_bits,
-                    flags: DF_FAST_INT,
-                })
+                h.dec_meta.push(dec_meta_pack(
+                    0, 0, new_val, 0, 0, new_bits, DF_FAST_INT,
+                ))
                 return Val.Dec(h.dec_meta.len() - 1)
             }
             if (m.flags & DF_BLOB) == 0 {
@@ -279,18 +261,12 @@ priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnum
                 } else {
                     m.val ^ 0x8000000000000000
                 }
-                h.dec_meta.push(DecMeta {
-                    off: 0,
-                    raw_off: r.off,
-                    val: new_val,
-                    raw_len: r.len.to_u32(),
-                    words: 0,
-                    bits: new_bits,
-                    flags: m.flags,
-                })
+                h.dec_meta.push(dec_meta_pack(
+                    0, r.off, new_val, r.len.to_u32(), 0, new_bits, m.flags,
+                ))
                 return Val.Dec(h.dec_meta.len() - 1)
             }
-            let n = m.words.to_u64()
+            let n = dec_words(m).to_u64()
             let tmp = Vec.with_capacity<u32>(n)
             let i: u64 = 0
             while i < n {
@@ -314,15 +290,9 @@ priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnum
                 .Some(new_blob) => bj.ffi.decnumber.header_bits(new_blob).to_u8(),
                 .None => 0u8,
             }
-            Slab.push(mut h.dec_meta, DecMeta {
-                off: new_off,
-                raw_off: 0,
-                val: 0,
-                raw_len: 0,
-                words: m.words,
-                bits: new_bits,
-                flags: DF_BLOB,
-            })
+            Slab.push(mut h.dec_meta, dec_meta_pack(
+                new_off, 0, 0, 0, dec_words(m), new_bits, DF_BLOB,
+            ))
             Val.Dec(h.dec_meta.len() - 1)
         }
         _ => fail ValueError.NotNumber,

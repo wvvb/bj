@@ -1,0 +1,122 @@
+namespace bj.value
+
+priv fn np_token(h: Heap, v: Val) -> str needs { bj.ffi.decnumber.DecNumber } fails { ValueError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    format_number(h, v, mut out)?
+    out.to_str()?
+}
+
+priv fn np_meta(h: Heap, v: Val) -> DecMeta {
+    match v {
+        .Dec(idx) => h.dec_meta.get_view(idx) ?? dec_meta_pack(0, 0, 0, 0, 0, 0, 0),
+        _ => dec_meta_pack(0, 0, 0, 0, 0, 0, 0),
+    }
+}
+
+test "packed literal metadata covers fast, raw, blob, and special forms" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert std.mem.size_of<DecMeta>() == 32u64
+        let h = Heap.new()
+
+        let neg_int = num_fast_int(mut h, 123456u64, true)
+        let mi = np_meta(h, neg_int)
+        assert std.mem.size_of<DecMeta>() == 32u64
+        assert (mi.flags & DF_FAST_INT) != 0
+        assert dec_raw_len(mi) == 0u32
+        assert dec_words(mi) == 0u32
+        assert mi.val == 123456u64
+        assert (mi.bits & DECNEG) != 0
+        assert np_token(h, neg_int)? == "-123456"
+
+        let neg_zero = num_literal(mut h, b"-0")?
+        assert np_token(h, neg_zero)? == "-0"
+        assert np_token(h, num_abs(mut h, neg_zero)?)? == "0"
+        let mz = np_meta(h, neg_zero)
+        assert (mz.bits & DECNEG) != 0
+        assert mz.val == 0u64
+        assert dec_raw_len(mz) == 0u32
+
+        let raw_dec = num_literal(mut h, b"-1.500")?
+        let md = np_meta(h, raw_dec)
+        assert (md.flags & DF_RAW) != 0
+        assert (md.flags & DF_HAS_F64) != 0
+        assert (md.flags & DF_BLOB) == 0
+        assert dec_raw_len(md) == 6u32
+        assert dec_words(md) == 0u32
+        assert md.val == std.f64.to_bits(-1.5)
+        assert np_token(h, raw_dec)? == "-1.500"
+
+        let long_raw = b"123456789012345678901234567890.1234567890"
+        let long = num_literal(mut h, long_raw)?
+        let ml = np_meta(h, long)
+        assert (ml.flags & DF_BLOB) != 0
+        assert (ml.flags & DF_RAW) != 0
+        assert dec_raw_len(ml) == long_raw.len().to_u32()
+        assert dec_words(ml) > 0u32
+        assert ml.val == dec_raw_len(ml).to_u64()
+        assert np_token(h, long)? == "123456789012345678901234567890.1234567890"
+        assert np_token(h, num_neg(mut h, long)?)? == "-123456789012345678901234567890.1234567890"
+
+        let exp = num_literal(mut h, b"1e1000")?
+        let me = np_meta(h, exp)
+        assert (me.flags & DF_BLOB) != 0
+        assert (me.flags & DF_RAW) == 0
+        assert dec_raw_len(me) == 0u32
+        assert dec_words(me) > 0u32
+        assert np_token(h, exp)? == "1E+1000"
+
+        let inf = num_literal(mut h, b"Infinity")?
+        assert num_is_infinite(h, inf)
+        let m_inf = np_meta(h, inf)
+        assert (m_inf.bits & DECINF) != 0
+        assert dec_words(m_inf) > 0u32
+        let ninf = num_literal(mut h, b"-Infinity")?
+        assert num_is_infinite(h, ninf)
+        assert (np_meta(h, ninf).bits & DECNEG) != 0
+        assert (np_meta(h, ninf).flags & DF_RAW) == 0
+
+        match num_literal(mut h, b"NaN")? {
+            .Num(x) => assert std.f64.is_nan(x),
+            _ => assert false,
+        }
+        match (try num_literal(mut h, b"1\x00x")) {
+            .Err(e) => assert e == ValueError.InvalidNumber,
+            .Ok(_) => assert false,
+        }
+        let nan = std.f64.from_bits(0x7FF8000000000001)
+        assert f64_bits_identical(nan, nan)
+
+        // Clone and compact preserve every packed representation and edge.
+        let roots = Vec.new<Val>()
+        roots.push(neg_zero)
+        roots.push(neg_int)
+        roots.push(raw_dec)
+        roots.push(long)
+        roots.push(exp)
+        roots.push(inf)
+        roots.push(ninf)
+        let tokens = Vec.new<str>()
+        tokens.push(np_token(h, raw_dec)?)
+        tokens.push(np_token(h, long)?)
+        tokens.push(np_token(h, exp)?)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert np_token(h, out[0])? == "-0"
+        assert np_token(h, out[1])? == "-123456"
+        assert np_token(h, out[2])? == (tokens.get_cloned(0) ?? "")
+        assert np_token(h, out[3])? == (tokens.get_cloned(1) ?? "")
+        assert np_token(h, out[4])? == (tokens.get_cloned(2) ?? "")
+        assert num_is_infinite(h, out[5])
+        assert num_is_infinite(h, out[6])
+        assert dec_raw_len(np_meta(h, out[3])) == long_raw.len().to_u32()
+        assert dec_words(np_meta(h, out[3])) > 0u32
+        assert dec_raw_len(np_meta(h, out[4])) == 0u32
+
+        let dst = Heap.new()
+        let c0 = clone_into(h, out[0], mut dst)
+        let c3 = clone_into(h, out[3], mut dst)
+        assert np_token(dst, c0)? == "-0"
+        assert np_token(dst, c3)? == "123456789012345678901234567890.1234567890"
+        assert dec_raw_len(np_meta(dst, c3)) == long_raw.len().to_u32()
+        assert dec_words(np_meta(dst, c3)) > 0u32
+    }
+}

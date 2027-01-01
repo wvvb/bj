@@ -40,19 +40,16 @@ priv fn compact_merge_keep_prefix(mut h: Heap, mut dst: Heap, pin: HeapMark) {
                 off: d.off,
                 raw_off: d.raw_off,
                 val: d.val,
-                raw_len: d.raw_len,
-                words: d.words,
+                lens: d.lens,
                 bits: d.bits,
                 flags: d.flags,
             },
-            .None => DecMeta {
-                off: 0, raw_off: 0, val: 0, raw_len: 0, words: 0, bits: 0, flags: 0,
-            },
+            .None => dec_meta_pack(0, 0, 0, 0, 0, 0, 0),
         }
         let abs_idx = pin.dec_meta + di
         let final_off: u64 = 0
         if (m.flags & DF_BLOB) != 0 {
-            let n = m.words.to_u64()
+            let n = dec_words(m).to_u64()
             let noff = WordArena.alloc_seq(mut h.dec_words, n, 0u32)
             final_off = noff
             if n > 0 {
@@ -72,7 +69,7 @@ priv fn compact_merge_keep_prefix(mut h: Heap, mut dst: Heap, pin: HeapMark) {
         }
         let final_raw_off: u64 = 0
         if (m.flags & DF_RAW) != 0 {
-            let rn = m.raw_len.to_u64()
+            let rn = dec_raw_len(m).to_u64()
             if (m.raw_off & SIDE_FLAG) != 0 && rn >= BYTE_SIDE_THRESHOLD {
                 let sid = m.raw_off & SIDE_MASK
                 let chunk = std.Vec.replace(mut dst.dec_raw.side, sid, Vec.new<u8>()) ?? Vec.new<u8>()
@@ -90,15 +87,9 @@ priv fn compact_merge_keep_prefix(mut h: Heap, mut dst: Heap, pin: HeapMark) {
         } else {
             final_raw_off = m.raw_off
         }
-        Slab.push(mut h.dec_meta, DecMeta {
-            off: final_off,
-            raw_off: final_raw_off,
-            val: m.val,
-            raw_len: m.raw_len,
-            words: m.words,
-            bits: m.bits,
-            flags: m.flags,
-        })
+        Slab.push(mut h.dec_meta, dec_meta_pack(
+            final_off, final_raw_off, m.val, dec_raw_len(m), dec_words(m), m.bits, m.flags,
+        ))
         di += 1
     }
 }

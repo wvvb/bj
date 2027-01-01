@@ -32,24 +32,15 @@ priv fn clone_dec_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
             off: d.off,
             raw_off: d.raw_off,
             val: d.val,
-            raw_len: d.raw_len,
-            words: d.words,
+            lens: d.lens,
             bits: d.bits,
             flags: d.flags,
         },
-        .None => DecMeta {
-            off: 0,
-            raw_off: 0,
-            val: 0,
-            raw_len: 0,
-            words: 0,
-            bits: 0,
-            flags: 0,
-        },
+        .None => dec_meta_pack(0, 0, 0, 0, 0, 0, 0),
     }
     let new_off: u64 = 0
     if (m.flags & DF_BLOB) != 0 {
-        let n = m.words.to_u64()
+        let n = dec_words(m).to_u64()
         new_off = WordArena.alloc_seq(mut dst.dec_words, n, 0u32)
         if n > 0 {
             match WordArena.contig_view_mut(mut dst.dec_words, new_off, n) {
@@ -66,21 +57,15 @@ priv fn clone_dec_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
     }
     let new_raw_off: u64 = 0
     if (m.flags & DF_RAW) != 0 {
-        let n = m.raw_len.to_u64()
+        let n = dec_raw_len(m).to_u64()
         let bytes = ByteArena.slice_or_empty(src.dec_raw, m.raw_off, n)
         new_raw_off = ByteArena.append(mut dst.dec_raw, bytes, Slab.len(dst.dec_meta))
     }
-    let words_out = if (m.flags & DF_BLOB) != 0 { m.words } else { 0 }
-    let raw_len_out = if (m.flags & DF_RAW) != 0 { m.raw_len } else { 0 }
-    Slab.push(mut dst.dec_meta, DecMeta {
-        off: new_off,
-        raw_off: new_raw_off,
-        val: m.val,
-        raw_len: raw_len_out,
-        words: words_out,
-        bits: m.bits,
-        flags: m.flags,
-    })
+    let words_out = dec_words(m)
+    let raw_len_out = dec_raw_len(m)
+    Slab.push(mut dst.dec_meta, dec_meta_pack(
+        new_off, new_raw_off, m.val, raw_len_out, words_out, m.bits, m.flags,
+    ))
     Val.Dec(Slab.len(dst.dec_meta) - 1)
 }
 
