@@ -317,3 +317,37 @@ test "fastplan Vm integration edge corpus matches canonical" {
         }
     }
 }
+
+test "fastplan dropped pipeline stages preserve zero and error semantics" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        // A later constant must not discard an earlier select's zero output,
+        // an optional index's zero output, or a fallible index/binary error.
+        assert fpt_vm_same("select(. == 9) | false", ["1", "9", "false", "null", "[1]"])
+        assert fpt_vm_same(".a? | \"x\"", ["42", "{\"a\":1}", "{\"a\":null}", "null", "[1]"])
+        assert fpt_vm_same(".a | 1", ["42", "{\"a\":1}", "null", "[]"])
+        assert fpt_vm_same("(1 / .) | \"ok\"", ["0", "2", "\"x\"", "null"])
+        assert fpt_vm_same(".a | [1,2]", ["42", "{\"a\":1}", "null"])
+        assert fpt_vm_same(".a | if true then 1 else 2 end", ["42", "{\"a\":1}", "null"])
+        assert fpt_vm_same(
+            ".items[] | select(.a==5) | false",
+            ["{\"items\":[{\"a\":5},{\"a\":1},{\"a\":5}]}", "{\"items\":[]}", "42"],
+        )
+        // The recognizer rejects the unsafe drops and keeps safe const
+        // replacements on the fast path.
+        assert fpt_plan_tag("select(. == 9) | false") == "none"
+        assert fpt_plan_tag(".a? | \"x\"") == "none"
+        assert fpt_plan_tag(".a | 1") == "none"
+        assert fpt_plan_tag("(1 / .) | \"ok\"") == "none"
+        assert fpt_plan_tag(".a | [1,2]") == "none"
+        assert fpt_plan_tag(".a | if true then 1 else 2 end") == "none"
+        assert fpt_plan_tag("1 | 2") == "single"
+        assert fpt_plan_tag(".[] | 1") == "each"
+    }
+}

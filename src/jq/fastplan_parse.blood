@@ -186,18 +186,23 @@ priv fn parse_lambda_stream_expr(
 
 /// Returns a new expression equivalent to `id` with every Identity leaf
 /// replaced by `repl` (a strict filter expression evaluated on the same outer
-/// input).  Used to lower `base | if ...` and `base | [...]` pipelines.
+/// input), plus whether any Identity leaf was actually replaced.  Used to
+/// lower `base | if ...` and `base | [...]` pipelines; callers use the flag
+/// to reject dropping a fallible/optional `base` when nothing used it.
 priv fn subst_expr(
     p: bj.jq.bytecode.Program,
     mut b: Build,
     id: u32,
     repl: u32,
-) -> Option<u32> {
-    if repl == 0 || id == 0 {
-        if id == 0 {
-            return .Some(repl)
+) -> Option<(u32, bool)> {
+    if id == 0 {
+        if repl == 0 {
+            return .Some((0, false))
         }
-        return .Some(id)
+        return .Some((repl, true))
+    }
+    if repl == 0 {
+        return .Some((id, false))
     }
     let e = match b.exprs.get_cloned(id.to_u64()) {
         .Some(x) => x,
@@ -206,59 +211,59 @@ priv fn subst_expr(
     let old_opt = b_opt(b, id)
     let repl_opt = b_opt(b, repl)
     match e {
-        .Identity => .Some(repl),
-        .Const { .. } => .Some(id),
+        .Identity => .Some((repl, true)),
+        .Const { .. } => .Some((id, false)),
         .FieldStr { base, slot, opt } => {
-            let nb = match subst_expr(p, mut b, base, repl) {
+            let (nb, rb) = match subst_expr(p, mut b, base, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            if nb == base {
-                return .Some(id)
+            if !rb {
+                return .Some((id, false))
             }
             let no = old_opt || repl_opt
-            .Some(b_add(mut b, .FieldStr { base: nb, slot, opt }, no))
+            .Some((b_add(mut b, .FieldStr { base: nb, slot, opt }, no), true))
         }
         .FieldIdx { base, idx, opt } => {
-            let nb = match subst_expr(p, mut b, base, repl) {
+            let (nb, rb) = match subst_expr(p, mut b, base, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            let ni = match subst_expr(p, mut b, idx, repl) {
+            let (ni, ri) = match subst_expr(p, mut b, idx, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            if nb == base && ni == idx {
-                return .Some(id)
+            if !rb && !ri {
+                return .Some((id, false))
             }
             let no = old_opt || repl_opt
-            .Some(b_add(mut b, .FieldIdx { base: nb, idx: ni, opt }, no))
+            .Some((b_add(mut b, .FieldIdx { base: nb, idx: ni, opt }, no), true))
         }
         .Unary { op, arg } => {
-            let na = match subst_expr(p, mut b, arg, repl) {
+            let (na, ra) = match subst_expr(p, mut b, arg, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            if na == arg {
-                return .Some(id)
+            if !ra {
+                return .Some((id, false))
             }
             let no = old_opt || repl_opt
-            .Some(b_add(mut b, .Unary { op, arg: na }, no))
+            .Some((b_add(mut b, .Unary { op, arg: na }, no), true))
         }
         .Binary { op, lhs, rhs } => {
-            let nl = match subst_expr(p, mut b, lhs, repl) {
+            let (nl, rl) = match subst_expr(p, mut b, lhs, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            let nr = match subst_expr(p, mut b, rhs, repl) {
+            let (nr, rr) = match subst_expr(p, mut b, rhs, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            if nl == lhs && nr == rhs {
-                return .Some(id)
+            if !rl && !rr {
+                return .Some((id, false))
             }
             let no = old_opt || repl_opt
-            .Some(b_add(mut b, .Binary { op, lhs: nl, rhs: nr }, no))
+            .Some((b_add(mut b, .Binary { op, lhs: nl, rhs: nr }, no), true))
         }
         .ArrayLit { start, len } => {
             let n = len.to_u64()
@@ -270,18 +275,18 @@ priv fn subst_expr(
                     .Some(x) => x,
                     .None => return .None,
                 }
-                let ne = match subst_expr(p, mut b, eid, repl) {
+                let (ne, re) = match subst_expr(p, mut b, eid, repl) {
                     .Some(x) => x,
                     .None => return .None,
                 }
-                if ne != eid {
+                if re {
                     changed = true
                 }
                 vals.push(ne)
                 i += 1
             }
             if !changed {
-                return .Some(id)
+                return .Some((id, false))
             }
             let nstart = b.args.len().to_u32()
             let j: u64 = 0
@@ -290,29 +295,29 @@ priv fn subst_expr(
                 j += 1
             }
             let no = old_opt || repl_opt
-            .Some(b_add(mut b, .ArrayLit { start: nstart, len }, no))
+            .Some((b_add(mut b, .ArrayLit { start: nstart, len }, no), true))
         }
         .Format { arg, fmt_slot, fmt } => {
-            let na = match subst_expr(p, mut b, arg, repl) {
+            let (na, ra) = match subst_expr(p, mut b, arg, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            if na == arg {
-                return .Some(id)
+            if !ra {
+                return .Some((id, false))
             }
             let no = old_opt || repl_opt
-            .Some(b_add(mut b, .Format { arg: na, fmt_slot, fmt }, no))
+            .Some((b_add(mut b, .Format { arg: na, fmt_slot, fmt }, no), true))
         }
         .RegexReplace { arg, pat_slot, rep_slot, flags_slot, flags_present, global, literal } => {
-            let na = match subst_expr(p, mut b, arg, repl) {
+            let (na, ra) = match subst_expr(p, mut b, arg, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            if na == arg {
-                return .Some(id)
+            if !ra {
+                return .Some((id, false))
             }
             let no = old_opt || repl_opt
-            .Some(b_add(
+            .Some((b_add(
                 mut b,
                 .RegexReplace {
                     arg: na,
@@ -324,38 +329,38 @@ priv fn subst_expr(
                     literal,
                 },
                 no,
-            ))
+            ), true))
         }
         .IfElse { cond, then, alt } => {
-            let nc = match subst_expr(p, mut b, cond, repl) {
+            let (nc, rc) = match subst_expr(p, mut b, cond, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            let nt = match subst_expr(p, mut b, then, repl) {
+            let (nt, rt) = match subst_expr(p, mut b, then, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            let na = match subst_expr(p, mut b, alt, repl) {
+            let (na, ra) = match subst_expr(p, mut b, alt, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            if nc == cond && nt == then && na == alt {
-                return .Some(id)
+            if !rc && !rt && !ra {
+                return .Some((id, false))
             }
             let no = old_opt || repl_opt
-            .Some(b_add(mut b, .IfElse { cond: nc, then: nt, alt: na }, no))
+            .Some((b_add(mut b, .IfElse { cond: nc, then: nt, alt: na }, no), true))
         }
         .Select { pred, base } => {
             // The predicate is evaluated against the base result, so only the
             // base sees the outer input being substituted.
-            let nb = match subst_expr(p, mut b, base, repl) {
+            let (nb, rb) = match subst_expr(p, mut b, base, repl) {
                 .Some(x) => x,
                 .None => return .None,
             }
-            if nb == base {
-                return .Some(id)
+            if !rb {
+                return .Some((id, false))
             }
-            .Some(b_add(mut b, .Select { pred, base: nb }, true))
+            .Some((b_add(mut b, .Select { pred, base: nb }, true), true))
         }
     }
 }

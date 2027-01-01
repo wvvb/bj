@@ -1,5 +1,18 @@
 namespace bj.jq.fastplan
 
+/// True when dropping `t` cannot change observable outputs/errors: a
+/// constant or the input identity, single-output and infallible.
+priv fn tok_safe_to_drop(b: Build, t: Tok) -> bool {
+    match t {
+        .Raw(_) => true,
+        .E(id) => match b.exprs.get_cloned(id.to_u64()) {
+            .Some(.Identity) => true,
+            .Some(.Const { .. }) => true,
+            _ => false,
+        },
+    }
+}
+
 /// Scans a straight-line expression region starting with one input token.
 /// When `allow_each` is true, a single EACH/EACH_OPT may appear, acting as a
 /// generator binding: the element becomes the canonical Identity token while
@@ -59,8 +72,14 @@ priv fn scan_range(
                         let final_id = if tok_is_identity(top) {
                             ea.expr
                         } else {
+                            let base_safe = tok_safe_to_drop(b, top)
                             match subst_expr(p, mut b, ea.expr, base_id) {
-                                .Some(x) => x,
+                                .Some((x, replaced)) => {
+                                    if !replaced && !base_safe {
+                                        return .None
+                                    }
+                                    x
+                                }
                                 .None => return .None,
                             }
                         }
@@ -99,8 +118,14 @@ priv fn scan_range(
                         let final_id = if tok_is_identity(top) {
                             ia.expr
                         } else {
+                            let base_safe = tok_safe_to_drop(b, top)
                             match subst_expr(p, mut b, ia.expr, base_id) {
-                                .Some(x) => x,
+                                .Some((x, replaced)) => {
+                                    if !replaced && !base_safe {
+                                        return .None
+                                    }
+                                    x
+                                }
                                 .None => return .None,
                             }
                         }
@@ -152,6 +177,10 @@ priv fn scan_range(
                 if n == 0 {
                     return .None
                 }
+                let prev = stack.get_cloned(n - 1) ?? return .None
+                if !tok_safe_to_drop(b, prev) {
+                    return .None
+                }
                 let cid = b_add(mut b, .Const { slot }, false)
                 stack.truncate(n - 1)
                 stack.push(.E(cid))
@@ -172,6 +201,10 @@ priv fn scan_range(
                 }
                 let n = stack.len()
                 if n == 0 {
+                    return .None
+                }
+                let prev = stack.get_cloned(n - 1) ?? return .None
+                if !tok_safe_to_drop(b, prev) {
                     return .None
                 }
                 // $x replaces the current input with the element root (Identity).
