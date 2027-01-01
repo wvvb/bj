@@ -167,6 +167,32 @@ pub fn clone_io_for_stream(
     out
 }
 
+/// Strict gate for the direct `--stream -c .` byte emitter: exact identity
+/// plan, plain stream mode, compact uncolored/unsorted/unescaped JSON output,
+/// and no flags whose observable framing differs from one event per line.
+priv fn stream_identity_eligible(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    in_cfg: bj.cli.input.InputConfig,
+) -> bool {
+    if !in_cfg.stream || in_cfg.stream_errors || in_cfg.seq || in_cfg.raw_input
+        || in_cfg.slurp {
+        return false
+    }
+    if opts.stream_errors || opts.seq || opts.raw_input || opts.slurp
+        || opts.null_input || opts.unbuffered || opts.exit_status
+        || opts.debug_trace || opts.debug_dump_disasm {
+        return false
+    }
+    if out_cfg.print.pretty || out_cfg.print.sort_keys || out_cfg.print.ascii_only
+        || out_cfg.color || out_cfg.raw_output || out_cfg.join_output
+        || out_cfg.raw_output0 || out_cfg.seq {
+        return false
+    }
+    bj.jq.vm.CompiledProgram.is_identity_plan(cp)
+}
+
 priv fn static_eligible(
     opts: bj.cli.options.CliOptions,
     in_cfg: bj.cli.input.InputConfig,
@@ -346,6 +372,9 @@ pub fn try_run_with_config(
     std.sys.Fs,
     std.sys.Stdio,
 } {
+    if stream_identity_eligible(cp, opts, out_cfg, in_cfg) {
+        return .Done(bj.cli.input.run_stream_identity(opts, out_cfg, in_cfg))
+    }
     match prepare_stream(cp, opts, out_cfg, in_cfg, cfg, 1u64) {
         .Fallback => StreamOutcome.Fallback,
         .Done(rc) => StreamOutcome.Done(rc),
@@ -392,6 +421,10 @@ pub fn try_run_owned_with_config(
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
+    if stream_identity_eligible(cp, opts, out_cfg, in_cfg) {
+        let rc = bj.cli.input.run_stream_identity(opts, out_cfg, in_cfg)
+        return StreamRun.Done(rc)
+    }
     match prepare_stream(cp, opts, out_cfg, in_cfg, cfg, workers) {
         .Fallback => StreamRun.Fallback { cp: cp },
         .Done(rc) => StreamRun.Done(rc),

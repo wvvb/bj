@@ -91,6 +91,49 @@ priv fn sf_handle_token(
         p.token.push_bytes(tok)
         return sf_step_fb(term_pos, line, column, offset)
     }
+    if st.id_mode {
+        if !sf_id_prepare_token(mut st, tok) {
+            sf_fallback_base(mut st, mut p, mut h, term_pos, line, column, offset)
+            p.token.push_bytes(tok)
+            return sf_step_fb(term_pos, line, column, offset)
+        }
+        let line2 = if term == '\n' { line + 1 } else { line }
+        let col2 = if term == '\n' { 0u64 } else { column + 1 }
+        let off2 = offset + 1
+        if root {
+            sf_id_commit_value_event(mut st)
+            st.have_next = false
+            st.next_val = bj.value.Val.null()
+            st.last_seen = SF_LS_NONE
+            return sf_step_val(bj.value.Val.null(), term_pos + 1, line2, col2, off2)
+        }
+        st.have_next = true
+        st.next_val = bj.value.Val.null()
+        st.last_seen = SF_LS_VALUE
+        if ws {
+            return sf_step_cont(term_pos + 1, line2, col2, off2)
+        }
+        if term == ',' {
+            sf_id_commit_value_event(mut st)
+            st.have_next = false
+            if sf_top_is_index(st) {
+                sf_advance_index(mut st)
+            } else {
+                sf_clear_top_to_null(mut st)
+            }
+            st.last_seen = SF_LS_COMMA
+            return sf_step_val(bj.value.Val.null(), term_pos + 1, line2, col2, off2)
+        }
+        sf_id_commit_value_event(mut st)
+        st.have_next = false
+        st.next_val = bj.value.Val.null()
+        st.pend = if term == ']' {
+            SF_PEND_CLOSE_ARRAY
+        } else {
+            SF_PEND_CLOSE_OBJECT
+        }
+        return sf_step_val(bj.value.Val.null(), term_pos + 1, line2, col2, off2)
+    }
     sf_cache_touch(mut st, mut h)
     let ft = fast_parse_literal(mut h, tok, 0, tok.len())
     if ft.end == 0 || ft.end != tok.len() {

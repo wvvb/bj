@@ -47,6 +47,26 @@ pub struct StreamFast {
     // Reusable scratch for event/materialization arrays.
     mat_vals: Vec<bj.value.Val>,
     ev_vals: Vec<bj.value.Val>,
+    // Direct compact identity emission state (`--stream -c .`). Path elements
+    // are serialized incrementally in `id_path`; completed event bytes collect
+    // in `id_buf` until the scanner commits them.
+    id_mode: bool,
+    id_stop_after_event: bool,
+    pub id_buf: std.bytes.Bytes,
+    pub id_committed: u64,
+    id_path: std.bytes.Bytes,
+    p_ser_base: Vec<u64>,
+    id_str_active: bool,
+    id_carry: [u8; 4],
+    id_carry_len: u64,
+    id_scratch: Vec<u8>,
+    // General materialized-path pin cache (identity-safe heaps only): a pinned
+    // prefix array is sliced for close/prefix events instead of rebuilding.
+    mat_cache_active: bool,
+    mat_cache: bj.value.Val,
+    mat_cache_len: u64,
+    mat_valid_prefix: u64,
+    mat_pinned_bytes: u64,
     // Logical fgets-chunk line tracker (UTF-8 backtrack aware).
     line_ends: Vec<u64>,
     line_nl: Vec<u8>,
@@ -152,6 +172,21 @@ pub fn StreamFast.new() -> StreamFast {
         tok: Vec.new<u8>(),
         mat_vals: Vec.new<bj.value.Val>(),
         ev_vals: Vec.new<bj.value.Val>(),
+        id_mode: false,
+        id_stop_after_event: false,
+        id_buf: std.bytes.Bytes.new(),
+        id_committed: 0,
+        id_path: std.bytes.Bytes.new(),
+        p_ser_base: Vec.new<u64>(),
+        id_str_active: false,
+        id_carry: [0u8; 4],
+        id_carry_len: 0,
+        id_scratch: Vec.new<u8>(),
+        mat_cache_active: false,
+        mat_cache: bj.value.Val.null(),
+        mat_cache_len: 0,
+        mat_valid_prefix: 0,
+        mat_pinned_bytes: 0,
         line_ends: Vec.new<u64>(),
         line_nl: Vec.new<u8>(),
         line_head: 0,
@@ -196,6 +231,14 @@ pub fn StreamFast.release(mut st: StreamFast) {
     st.esc_buf.clear()
     let _ = std.mem.replace(mut st.s_chunks, Vec.new<std.bytes.Bytes>())
     let _ = std.mem.replace(mut st.s_cur, std.bytes.Bytes.new())
+    if st.id_mode {
+        let _ = std.mem.replace(mut st.id_buf, std.bytes.Bytes.new())
+        let _ = std.mem.replace(mut st.id_path, std.bytes.Bytes.new())
+        let _ = std.mem.replace(mut st.id_scratch, Vec.new<u8>())
+        st.p_ser_base.clear()
+        st.id_str_active = false
+        st.id_carry_len = 0
+    }
 }
 
 @overflow(wrap)
@@ -205,6 +248,10 @@ priv fn sf_path_depth(st: StreamFast) -> u64 {
 }
 
 priv fn sf_path_push(mut st: StreamFast, kind: u8, num: u64) {
+    if st.id_mode {
+        st.p_ser_base.push(st.id_path.len())
+        sf_id_path_on_push(mut st, kind, num)
+    }
     st.p_kind.push(kind)
     st.p_num.push(num)
     st.p_off.push(0)
@@ -222,6 +269,17 @@ priv fn sf_path_pop(mut st: StreamFast) {
     let i = n - 1
     let base = st.p_base[i]
     st.path_bytes.truncate(base)
+    if st.id_mode {
+        let sb = st.p_ser_base[i]
+        st.id_path.truncate(sb)
+        st.p_ser_base.truncate(i)
+        if i == 0 && st.id_path.cap() > SF_PATH_SCRATCH_KEEP * 16u64 {
+            let _ = std.mem.replace(mut st.id_path, std.bytes.Bytes.new())
+        }
+    }
+    if st.mat_cache_active && st.mat_valid_prefix > i {
+        st.mat_valid_prefix = i
+    }
     st.p_kind.truncate(i)
     st.p_num.truncate(i)
     st.p_off.truncate(i)
@@ -258,6 +316,13 @@ priv fn sf_clear_top_to_null(mut st: StreamFast) {
     let i = n - 1
     let base = st.p_base[i]
     st.path_bytes.truncate(base)
+    if st.id_mode {
+        let sb = st.p_ser_base[i]
+        st.id_path.truncate(sb)
+    }
+    if st.mat_cache_active && st.mat_valid_prefix > i {
+        st.mat_valid_prefix = i
+    }
     st.p_kind[i] = SF_PK_NULL
     st.p_num[i] = 0
     st.p_off[i] = 0
@@ -275,6 +340,14 @@ priv fn sf_advance_index(mut st: StreamFast) {
     let old = st.p_num[i]
     let base = st.p_base[i]
     st.path_bytes.truncate(base)
+    if st.id_mode {
+        let sb = st.p_ser_base[i]
+        st.id_path.truncate(sb)
+        sf_id_path_on_push(mut st, SF_PK_INDEX, old + 1)
+    }
+    if st.mat_cache_active && st.mat_valid_prefix > i {
+        st.mat_valid_prefix = i
+    }
     st.p_kind[i] = SF_PK_INDEX
     st.p_num[i] = old + 1
     st.p_off[i] = 0
@@ -289,6 +362,15 @@ priv fn sf_set_top_key(mut st: StreamFast, off: u64, len: u64) {
         return
     }
     let i = n - 1
+    if st.id_mode {
+        let sb = st.p_ser_base[i]
+        st.id_path.truncate(sb)
+        let bytes = st.path_bytes.view_of()[off..off + len]
+        sf_id_path_append_key(mut st, bytes)
+    }
+    if st.mat_cache_active && st.mat_valid_prefix > i {
+        st.mat_valid_prefix = i
+    }
     st.p_kind[i] = SF_PK_KEY
     st.p_off[i] = off
     st.p_len[i] = len

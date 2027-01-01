@@ -14,6 +14,10 @@ priv fn sf_cache_reset(mut st: StreamFast) {
     st.k_count = 0
     st.k_used = 0
     st.k_ht.clear()
+    st.mat_cache_active = false
+    st.mat_cache = bj.value.Val.null()
+    st.mat_cache_len = 0
+    st.mat_valid_prefix = 0
     let i: u64 = 0
     while i < st.p_kval.len() {
         st.p_kval[i] = SF_K_NONE
@@ -76,6 +80,11 @@ priv fn sf_cache_init(mut st: StreamFast, mut h: bj.value.Heap) -> bool {
     st.cache_pin = bj.value.Heap.pin(mut h)
     st.cache_epoch = bj.value.Heap.pin_epoch(h)
     st.cache_ready = true
+    st.mat_cache_active = false
+    st.mat_cache = bj.value.Val.null()
+    st.mat_cache_len = 0
+    st.mat_valid_prefix = 0
+    st.mat_pinned_bytes = 0
     let j: u64 = 0
     while j < st.p_kval.len() {
         st.p_kval[j] = SF_K_NONE
@@ -201,15 +210,36 @@ priv fn sf_key_intern_top(mut st: StreamFast, mut h: bj.value.Heap) {
     st.p_kval[i] = idx
 }
 
+priv const SF_PATH_CACHE_MIN_DEPTH: u64 = 24
+priv const SF_PATH_CACHE_BYTES_MAX: u64 = 4 * 1024 * 1024
+priv const SF_PATH_CACHE_ENTRY_OVERHEAD: u64 = 96
+
 @overflow(wrap)
 priv fn sf_materialize_path(mut st: StreamFast, mut h: bj.value.Heap) -> bj.value.Val {
     let depth = st.p_kind.len()
+    let intern = bj.value.intern_values_enabled(h)
     if depth == 0 {
-        if st.cache_ready && bj.value.intern_values_enabled(h) {
+        if st.cache_ready && intern {
             return st.root_val
         }
         return bj.value.array_new(mut h)
     }
+    if st.mat_cache_active && intern && st.mat_valid_prefix >= depth &&
+        st.mat_cache_len >= depth {
+        if st.mat_cache_len == depth {
+            return st.mat_cache
+        }
+        match (try bj.value.array_slice(mut h, st.mat_cache, 0i64, depth.to_i64())) {
+            .Ok(v) => return v,
+            .Err(_) => {}
+        }
+    }
+    // Only cache paths built on a clean pinned prefix so pinning the array
+    // cannot also pin unrelated ephemeral values from an earlier key miss.
+    let can_pin = intern && st.cache_ready &&
+        bj.value.Heap.pin_depth(h) == 0 &&
+        bj.value.Heap.mark(h) == bj.value.Heap.pin_mark(h)
+    let clean = can_pin
     st.mat_vals.clear()
     let i: u64 = 0
     while i < depth {
@@ -218,8 +248,7 @@ priv fn sf_materialize_path(mut st: StreamFast, mut h: bj.value.Heap) -> bj.valu
             st.mat_vals.push(bj.value.num(st.p_num[i].to_f64()))
         } else if kind == SF_PK_KEY {
             let kidx = st.p_kval[i]
-            if kidx != SF_K_NONE && st.cache_ready &&
-                bj.value.intern_values_enabled(h) {
+            if kidx != SF_K_NONE && st.cache_ready && intern {
                 st.mat_vals.push(st.k_val[kidx.to_u64()])
             } else {
                 let off = st.p_off[i]
@@ -227,13 +256,26 @@ priv fn sf_materialize_path(mut st: StreamFast, mut h: bj.value.Heap) -> bj.valu
                 let bytes = st.path_bytes.view_of()[off..off + len]
                 let sv = bj.value.string_from_valid_utf8(mut h, bytes)
                 st.mat_vals.push(sv)
+                clean = false
             }
         } else {
             st.mat_vals.push(bj.value.Val.null())
         }
         i += 1
     }
-    bj.value.array_from_slice(mut h, st.mat_vals.view_of())
+    let arr = bj.value.array_from_slice(mut h, st.mat_vals.view_of())
+    if clean && depth >= SF_PATH_CACHE_MIN_DEPTH &&
+        st.mat_pinned_bytes + depth * 8u64 + SF_PATH_CACHE_ENTRY_OVERHEAD <=
+            SF_PATH_CACHE_BYTES_MAX {
+        let _ = bj.value.Heap.pin(mut h)
+        st.cache_pin = bj.value.Heap.pin_mark(h)
+        st.mat_cache_active = true
+        st.mat_cache = arr
+        st.mat_cache_len = depth
+        st.mat_valid_prefix = depth
+        st.mat_pinned_bytes += depth * 8u64 + SF_PATH_CACHE_ENTRY_OVERHEAD
+    }
+    arr
 }
 
 /// Builds `[path, val]` with the current path. The path value must already be

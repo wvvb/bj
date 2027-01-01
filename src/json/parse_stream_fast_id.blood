@@ -1,0 +1,281 @@
+namespace bj.json
+
+// ---------------------------------------------------------------------------
+// Direct compact identity emission for `--stream -c .`
+// ---------------------------------------------------------------------------
+//
+// When the CLI proves the program is exactly `.`, every event is a compact
+// `[path,value]\n` / `[path]\n` byte sequence. This file emits those bytes
+// straight into the scanner's staging buffer while walking the same state
+// machine that validates plain `--stream` input. Nothing here allocates Heap
+// or VM values; fallback to the canonical parser still uses the existing
+// state handoff when an anomaly or unsupported token appears.
+
+priv const SF_ID_BUF_KEEP_LIMIT: u64 = 4 * 1024 * 1024
+priv const SF_ID_PAUSE_BYTES: u64 = 262144
+priv const SF_ID_REPLACEMENT: [u8; 3] = b"\xEF\xBF\xBD"
+
+@inline(always)
+priv fn sf_id_pause(st: StreamFast) -> bool {
+    st.id_stop_after_event || st.id_buf.len() >= SF_ID_PAUSE_BYTES
+}
+
+/// Emits the deferred `[path]` close marker after a value event and pops the
+/// closed container, matching the two-pull original event boundaries.
+@overflow(wrap)
+priv fn sf_id_flush_pend(mut st: StreamFast) {
+    if st.pend != SF_PEND_NONE {
+        sf_id_emit_path_only(mut st)
+        st.pend = SF_PEND_NONE
+        sf_path_pop(mut st)
+        st.have_next = false
+        st.next_val = bj.value.Val.null()
+        st.last_seen = if st.p_kind.len() == 0 {
+            SF_LS_NONE
+        } else {
+            SF_LS_VALUE
+        }
+    }
+}
+
+/// Resolves a deferred close marker when more bytes remain in the current
+/// chunk, or pauses at the event boundary when the chunk ended or input
+/// errors were queued (matching pull-level error/event timing).
+@overflow(wrap)
+priv fn sf_id_should_pause_after_event(
+    mut st: StreamFast,
+    pos: u64,
+    len: u64,
+) -> bool {
+    if st.pend != SF_PEND_NONE {
+        if st.id_stop_after_event || pos >= len {
+            return true
+        }
+        sf_id_flush_pend(mut st)
+    }
+    sf_id_pause(st)
+}
+
+@overflow(wrap)
+pub fn StreamFast.identity_start(mut st: StreamFast) {
+    st.id_mode = true
+    st.id_stop_after_event = false
+    st.id_buf.clear()
+    st.id_committed = 0
+    st.id_path.clear()
+    st.p_ser_base.clear()
+    st.id_str_active = false
+    st.id_carry_len = 0
+    st.id_scratch.clear()
+}
+
+/// Discards bytes of an in-progress event after a fallback/error handoff.
+@overflow(wrap)
+pub fn StreamFast.identity_drop_partial(mut st: StreamFast) {
+    if st.id_committed <= st.id_buf.len() {
+        st.id_buf.truncate(st.id_committed)
+    } else {
+        st.id_buf.clear()
+        st.id_committed = 0
+    }
+}
+
+/// Clears a fully flushed output buffer and releases oversized capacity.
+@overflow(wrap)
+pub fn StreamFast.identity_after_flush(mut st: StreamFast) {
+    st.id_buf.clear()
+    st.id_committed = 0
+    if st.id_buf.cap() > SF_ID_BUF_KEEP_LIMIT {
+        let _ = std.mem.replace(mut st.id_buf, std.bytes.Bytes.new())
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_id_path_append_index(mut st: StreamFast, n: u64) {
+    if st.id_path.len() > 0 {
+        st.id_path.push_byte(',')
+    }
+    bj.value.push_u64_fast(mut st.id_path, n)
+}
+
+@overflow(wrap)
+priv fn sf_id_path_append_key(mut st: StreamFast, key: [u8]) {
+    if st.id_path.len() > 0 {
+        st.id_path.push_byte(',')
+    }
+    dump_string_bytes(key, false, mut st.id_path)
+}
+
+@overflow(wrap)
+priv fn sf_id_path_on_push(mut st: StreamFast, kind: u8, num: u64) {
+    if kind == SF_PK_INDEX {
+        sf_id_path_append_index(mut st, num)
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_id_begin_value_event(mut st: StreamFast) {
+    st.id_buf.push_bytes(b"[[")
+    st.id_buf.push_bytes(st.id_path.view_of())
+    st.id_buf.push_bytes(b"],")
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_id_commit_value_event(mut st: StreamFast) {
+    st.id_buf.push_bytes(b"]\n")
+    st.id_committed = st.id_buf.len()
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn sf_id_emit_path_only(mut st: StreamFast) {
+    st.id_buf.push_bytes(b"[[")
+    st.id_buf.push_bytes(st.id_path.view_of())
+    st.id_buf.push_bytes(b"]]\n")
+    st.id_committed = st.id_buf.len()
+}
+
+@overflow(wrap)
+priv fn sf_id_emit_empty(mut st: StreamFast, is_array: bool) {
+    st.id_buf.push_bytes(b"[[")
+    st.id_buf.push_bytes(st.id_path.view_of())
+    if is_array {
+        st.id_buf.push_bytes(b"],[]]\n")
+    } else {
+        st.id_buf.push_bytes(b"],{}]\n")
+    }
+    st.id_committed = st.id_buf.len()
+}
+
+// ---------------------------------------------------------------------------
+// Direct scalar validation and emission
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn sf_id_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline(always)
+priv fn sf_id_is_term(b: u8) -> bool {
+    is_json_token_term(b)
+}
+
+/// Mirrors `fast_parse_literal`/`fast_parse_number` acceptance without
+/// building a Value, so the identity path emits the same canonical tokens and
+/// falls back on exactly the same unsupported literals.
+@overflow(wrap)
+priv fn sf_id_token_valid(tok: [u8]) -> bool {
+    let n = tok.len()
+    if n == 0 {
+        return false
+    }
+    let first = tok[0]
+    if first == 't' {
+        return n == 4 && tok[1] == 'r' && tok[2] == 'u' && tok[3] == 'e'
+    }
+    if first == 'f' {
+        return n == 5 && tok[1] == 'a' && tok[2] == 'l' && tok[3] == 's' && tok[4] == 'e'
+    }
+    if first == 'n' {
+        return n == 4 && tok[1] == 'u' && tok[2] == 'l' && tok[3] == 'l'
+    }
+    if first != '-' && !sf_id_is_digit(first) {
+        return false
+    }
+    let i: u64 = 0
+    if tok[i] == '-' {
+        i += 1
+        if i >= n {
+            return false
+        }
+    }
+    if !sf_id_is_digit(tok[i]) {
+        return false
+    }
+    if tok[i] == '0' {
+        i += 1
+        if i < n && sf_id_is_digit(tok[i]) {
+            return false
+        }
+        if i == n {
+            return true
+        }
+        if tok[i] != '.' {
+            return false
+        }
+        i += 1
+        let frac_len: u64 = 0
+        let seen_nz = false
+        let lead_zeros: u64 = 0
+        let coeff_digits: u64 = 0
+        while i < n && sf_id_is_digit(tok[i]) {
+            let d = tok[i] - '0'
+            i += 1
+            frac_len += 1
+            if frac_len > 22 {
+                return false
+            }
+            if !seen_nz && d == 0 {
+                lead_zeros += 1
+            } else {
+                if !seen_nz {
+                    seen_nz = true
+                    if lead_zeros > 5 {
+                        return false
+                    }
+                }
+                coeff_digits += 1
+                if coeff_digits > 15 {
+                    return false
+                }
+            }
+        }
+        if frac_len == 0 || i != n {
+            return false
+        }
+        if !seen_nz && frac_len > 6 {
+            return false
+        }
+        return true
+    }
+    let int_digits: u64 = 0
+    while i < n && sf_id_is_digit(tok[i]) {
+        if int_digits >= 17 {
+            return false
+        }
+        int_digits += 1
+        i += 1
+    }
+    if i == n {
+        return true
+    }
+    if tok[i] != '.' {
+        return false
+    }
+    i += 1
+    let frac_len: u64 = 0
+    while i < n && sf_id_is_digit(tok[i]) {
+        if int_digits + frac_len >= 15 {
+            return false
+        }
+        frac_len += 1
+        i += 1
+    }
+    frac_len > 0 && i == n
+}
+
+/// Registers whether a scalar token is accepted and emits its canonical raw
+/// bytes (all fast-accepted numbers print identically to their source).
+@overflow(wrap)
+priv fn sf_id_prepare_token(mut st: StreamFast, tok: [u8]) -> bool {
+    if !sf_id_token_valid(tok) {
+        return false
+    }
+    sf_id_begin_value_event(mut st)
+    st.id_buf.push_bytes(tok)
+    true
+}

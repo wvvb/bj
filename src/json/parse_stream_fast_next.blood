@@ -10,24 +10,25 @@ pub fn StreamFast.next(
     mut p: Parser,
     mut h: bj.value.Heap,
 ) -> StreamOutcome {
-    sf_cache_validate(mut st, h)
+    if !st.id_mode { sf_cache_validate(mut st, h) }
     let pos = p.head
     let line = p.line
     let column = p.column
     let offset = p.offset
     let len = p.input.len()
     if st.pend != SF_PEND_NONE {
-        let pv = sf_materialize_path(mut st, mut h)
-        let ev = sf_emit_path_only(mut st, mut h, pv)
+        let ev = bj.value.Val.null()
+        if st.id_mode {
+            sf_id_emit_path_only(mut st)
+        } else {
+            let pv = sf_materialize_path(mut st, mut h)
+            ev = sf_emit_path_only(mut st, mut h, pv)
+        }
         st.pend = SF_PEND_NONE
         sf_path_pop(mut st)
         st.have_next = false
         st.next_val = bj.value.Val.null()
-        st.last_seen = if st.p_kind.len() == 0 {
-            SF_LS_NONE
-        } else {
-            SF_LS_VALUE
-        }
+        st.last_seen = if st.p_kind.len() == 0 { SF_LS_NONE } else { SF_LS_VALUE }
         sf_commit(mut p, pos, line, column, offset)
         compact_buf(mut p)
         return .Value(ev)
@@ -105,7 +106,7 @@ priv fn StreamFast.step_at(
                 return .Fallback
             }
             st.tok.clear()
-            if step.kind == 1 {
+            if step.kind == 1 && !st.id_mode {
                 sf_commit(mut p, step.pos, step.line, step.column, step.offset)
                 compact_buf(mut p)
                 return .Value(step.val)
@@ -114,6 +115,11 @@ priv fn StreamFast.step_at(
             line = step.line
             column = step.column
             offset = step.offset
+            if st.id_mode && step.kind == 1 &&
+                sf_id_should_pause_after_event(mut st, pos, len) {
+                sf_commit(mut p, pos, line, column, offset)
+                return .Value(bj.value.Val.null())
+            }
             continue
         }
         if st.mode == SF_MODE_KEY_STR && pos < len {
@@ -136,7 +142,7 @@ priv fn StreamFast.step_at(
                 compact_buf(mut p)
                 return .Fallback
             }
-            if step.kind == 1 {
+            if step.kind == 1 && !st.id_mode {
                 sf_commit(mut p, step.pos, step.line, step.column, step.offset)
                 compact_buf(mut p)
                 return .Value(step.val)
@@ -145,11 +151,16 @@ priv fn StreamFast.step_at(
             line = step.line
             column = step.column
             offset = step.offset
+            if st.id_mode && step.kind == 1 &&
+                sf_id_pause(st) {
+                sf_commit(mut p, pos, line, column, offset)
+                return .Value(bj.value.Val.null())
+            }
             continue
         }
         if pos >= len {
             if p.finished {
-                return StreamFast.finish_at_eof(mut st, mut p, mut h, pos, line, column, offset)
+                return sf_finish_at_eof(mut st, mut p, mut h, pos, line, column, offset)
             }
             sf_commit(mut p, pos, line, column, offset)
             compact_buf(mut p)
@@ -194,7 +205,7 @@ priv fn StreamFast.step_at(
                 compact_buf(mut p)
                 return .Fallback
             }
-            if step.kind == 1 {
+            if step.kind == 1 && !st.id_mode {
                 sf_commit(mut p, step.pos, step.line, step.column, step.offset)
                 compact_buf(mut p)
                 return .Value(step.val)
@@ -203,6 +214,11 @@ priv fn StreamFast.step_at(
             line = step.line
             column = step.column
             offset = step.offset
+            if st.id_mode && step.kind == 1 &&
+                sf_id_pause(st) {
+                sf_commit(mut p, pos, line, column, offset)
+                return .Value(bj.value.Val.null())
+            }
             continue
         }
         if ch == '[' || ch == '{' {
@@ -235,7 +251,9 @@ priv fn StreamFast.step_at(
             let ko = st.key_off
             let kl = st.key_len
             sf_set_top_key(mut st, ko, kl)
-            sf_key_intern_top(mut st, mut h)
+            if !st.id_mode {
+                sf_key_intern_top(mut st, mut h)
+            }
             st.key_pending = false
             st.have_next = false
             st.next_val = bj.value.Val.null()
@@ -258,30 +276,56 @@ priv fn StreamFast.step_at(
             column += 1
             if top == SF_PK_INDEX {
                 if st.have_next {
-                    let pv = sf_materialize_path(mut st, mut h)
-                    let ev = sf_emit_path_val(mut st, mut h, pv, st.next_val)
+                    if st.id_mode {
+                        sf_id_commit_value_event(mut st)
+                    } else {
+                        let pv = sf_materialize_path(mut st, mut h)
+                        let ev = sf_emit_path_val(mut st, mut h, pv, st.next_val)
+                        st.have_next = false
+                        st.next_val = bj.value.Val.null()
+                        sf_advance_index(mut st)
+                        st.last_seen = SF_LS_COMMA
+                        sf_commit(mut p, pos, line, column, offset)
+                        compact_buf(mut p)
+                        return .Value(ev)
+                    }
                     st.have_next = false
                     st.next_val = bj.value.Val.null()
                     sf_advance_index(mut st)
                     st.last_seen = SF_LS_COMMA
-                    sf_commit(mut p, pos, line, column, offset)
-                    compact_buf(mut p)
-                    return .Value(ev)
+                    if sf_id_pause(st) {
+                        sf_commit(mut p, pos, line, column, offset)
+                        return .Value(bj.value.Val.null())
+                    }
+                    continue
                 }
                 sf_advance_index(mut st)
                 st.last_seen = SF_LS_COMMA
                 continue
             }
             if st.have_next {
-                let pv = sf_materialize_path(mut st, mut h)
-                let ev = sf_emit_path_val(mut st, mut h, pv, st.next_val)
+                if st.id_mode {
+                    sf_id_commit_value_event(mut st)
+                } else {
+                    let pv = sf_materialize_path(mut st, mut h)
+                    let ev = sf_emit_path_val(mut st, mut h, pv, st.next_val)
+                    st.have_next = false
+                    st.next_val = bj.value.Val.null()
+                    sf_clear_top_to_null(mut st)
+                    st.last_seen = SF_LS_COMMA
+                    sf_commit(mut p, pos, line, column, offset)
+                    compact_buf(mut p)
+                    return .Value(ev)
+                }
                 st.have_next = false
                 st.next_val = bj.value.Val.null()
                 sf_clear_top_to_null(mut st)
                 st.last_seen = SF_LS_COMMA
-                sf_commit(mut p, pos, line, column, offset)
-                compact_buf(mut p)
-                return .Value(ev)
+                if sf_id_pause(st) {
+                    sf_commit(mut p, pos, line, column, offset)
+                    return .Value(bj.value.Val.null())
+                }
+                continue
             }
             sf_clear_top_to_null(mut st)
             st.last_seen = SF_LS_COMMA
@@ -320,6 +364,21 @@ priv fn StreamFast.step_at(
             offset += 1
             column += 1
             if st.have_next {
+                if st.id_mode {
+                    sf_id_commit_value_event(mut st)
+                    st.have_next = false
+                    st.next_val = bj.value.Val.null()
+                    st.pend = if ch == ']' {
+                        SF_PEND_CLOSE_ARRAY
+                    } else {
+                        SF_PEND_CLOSE_OBJECT
+                    }
+                    if sf_id_should_pause_after_event(mut st, pos, len) {
+                        sf_commit(mut p, pos, line, column, offset)
+                        return .Value(bj.value.Val.null())
+                    }
+                    continue
+                }
                 let pv = sf_materialize_path(mut st, mut h)
                 let ev = sf_emit_path_val(mut st, mut h, pv, st.next_val)
                 st.have_next = false
@@ -335,13 +394,17 @@ priv fn StreamFast.step_at(
             }
             if was_open {
                 sf_path_pop(mut st)
-                st.last_seen = if st.p_kind.len() == 0 {
-                    SF_LS_NONE
-                } else {
-                    SF_LS_VALUE
-                }
+                st.last_seen = if st.p_kind.len() == 0 { SF_LS_NONE } else { SF_LS_VALUE }
                 st.have_next = false
                 st.next_val = bj.value.Val.null()
+                if st.id_mode {
+                    sf_id_emit_empty(mut st, ch == ']')
+                    if sf_id_pause(st) {
+                        sf_commit(mut p, pos, line, column, offset)
+                        return .Value(bj.value.Val.null())
+                    }
+                    continue
+                }
                 sf_cache_touch(mut st, mut h)
                 let pv = sf_materialize_path(mut st, mut h)
                 let empty = if ch == ']' {
@@ -354,16 +417,24 @@ priv fn StreamFast.step_at(
                 compact_buf(mut p)
                 return .Value(ev)
             }
-            let pv = sf_materialize_path(mut st, mut h)
-            let ev = sf_emit_path_only(mut st, mut h, pv)
-            sf_path_pop(mut st)
-            st.last_seen = if st.p_kind.len() == 0 {
-                SF_LS_NONE
+            let ev = bj.value.Val.null()
+            if st.id_mode {
+                sf_id_emit_path_only(mut st)
             } else {
-                SF_LS_VALUE
+                let pv = sf_materialize_path(mut st, mut h)
+                ev = sf_emit_path_only(mut st, mut h, pv)
             }
+            sf_path_pop(mut st)
+            st.last_seen = if st.p_kind.len() == 0 { SF_LS_NONE } else { SF_LS_VALUE }
             st.have_next = false
             st.next_val = bj.value.Val.null()
+            if st.id_mode {
+                if sf_id_pause(st) {
+                    sf_commit(mut p, pos, line, column, offset)
+                    return .Value(bj.value.Val.null())
+                }
+                continue
+            }
             sf_commit(mut p, pos, line, column, offset)
             compact_buf(mut p)
             return .Value(ev)
@@ -403,7 +474,7 @@ priv fn StreamFast.step_at(
             compact_buf(mut p)
             return .Fallback
         }
-        if step.kind == 1 {
+        if step.kind == 1 && !st.id_mode {
             sf_commit(mut p, step.pos, step.line, step.column, step.offset)
             compact_buf(mut p)
             return .Value(step.val)
@@ -412,58 +483,11 @@ priv fn StreamFast.step_at(
         line = step.line
         column = step.column
         offset = step.offset
+        if st.id_mode && step.kind == 1 &&
+            sf_id_should_pause_after_event(mut st, pos, len) {
+            sf_commit(mut p, pos, line, column, offset)
+            return .Value(bj.value.Val.null())
+        }
     }
     .Eof
-}
-
-@overflow(wrap)
-priv fn StreamFast.finish_at_eof(
-    mut st: StreamFast,
-    mut p: Parser,
-    mut h: bj.value.Heap,
-    pos: u64,
-    line: u64,
-    column: u64,
-    offset: u64,
-) -> StreamOutcome {
-    if st.mode == SF_MODE_TOKEN {
-        sf_fallback_base(mut st, mut p, mut h, pos, line, column, offset)
-        p.token.push_bytes(st.tok.view_of())
-        compact_buf(mut p)
-        return .Fallback
-    }
-    if st.mode == SF_MODE_KEY_STR || st.mode == SF_MODE_VALUE_STR {
-        if st.mode == SF_MODE_VALUE_STR {
-            sf_discard_value_accum(mut st, mut h)
-        }
-        sf_esc_reset(mut st)
-        st.mode = SF_MODE_NORMAL
-        sf_fallback_base(mut st, mut p, mut h, pos, line, column, offset)
-        p.token.clear()
-        p.in_string = true
-        p.escaped = false
-        compact_buf(mut p)
-        return .Fallback
-    }
-    if st.p_kind.len() == 0 && !st.have_next && !st.key_pending {
-        sf_commit(mut p, pos, line, column, offset)
-        compact_buf(mut p)
-        return .Eof
-    }
-    sf_fallback_base(mut st, mut p, mut h, pos, line, column, offset)
-    compact_buf(mut p)
-    .Fallback
-}
-
-/// Byte index of the next JSON token terminator at/after `start`.
-@overflow(wrap)
-priv fn find_token_end(data: [u8], start: u64, len: u64) -> u64 {
-    let i = start
-    while i < len {
-        if is_json_token_term(data[i]) {
-            return i
-        }
-        i += 1
-    }
-    len
 }

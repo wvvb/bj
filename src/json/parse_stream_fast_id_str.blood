@@ -1,0 +1,271 @@
+namespace bj.json
+
+// ---------------------------------------------------------------------------
+// Direct string emission: escape and jq UTF-8 sanitize incrementally
+// ---------------------------------------------------------------------------
+
+/// Appends already-sanitized UTF-8 bytes with jq JSON string escaping (no
+/// surrounding quotes). Uses the shared serializer tail so control, DEL,
+/// quote and backslash output matches `jv_print.c` byte for byte.
+@overflow(wrap)
+@inline(always)
+priv fn sf_id_escape_clean(mut out: std.bytes.Bytes, bytes: [u8]) {
+    if bytes.len() == 0 {
+        return
+    }
+    dump_string_bytes_tail(bytes, 0, bytes.len(), false, mut out)
+}
+
+@overflow(wrap)
+priv fn sf_id_string_begin(mut st: StreamFast) {
+    st.id_str_active = true
+    st.id_carry_len = 0
+    sf_id_begin_value_event(mut st)
+    st.id_buf.push_byte('"')
+}
+
+@overflow(wrap)
+priv fn sf_id_string_finish(mut st: StreamFast) {
+    if st.id_carry_len > 0 {
+        let carry = st.id_carry
+        let n = st.id_carry_len
+        let d = bj.value.utf8.next(carry[0..n], 0) ?? bj.value.utf8.Decoded { codepoint: -1, next: n }
+        if d.codepoint < 0 {
+            st.id_buf.push_bytes(SF_ID_REPLACEMENT)
+        } else {
+            st.id_buf.push_bytes(carry[0..d.next])
+        }
+        st.id_carry_len = 0
+    }
+    st.id_buf.push_byte('"')
+    st.id_str_active = false
+}
+
+@overflow(wrap)
+priv fn sf_id_string_abort(mut st: StreamFast) {
+    st.id_str_active = false
+    st.id_carry_len = 0
+    st.id_scratch.clear()
+}
+
+@inline(always)
+priv fn sf_id_utf8_need(b: u8) -> u64 {
+    if b >= 0xC2 && b <= 0xDF {
+        return 2
+    }
+    if b >= 0xE0 && b <= 0xEF {
+        return 3
+    }
+    if b >= 0xF0 && b <= 0xF4 {
+        return 4
+    }
+    0
+}
+
+/// Appends decoded/raw string bytes to the current value string token.
+/// Valid spans copy in one escaped pass; invalid UTF-8 is sanitized with the
+/// same U+FFFD replacement rules as `bj.value.utf8`, deferring at most three
+/// trailing bytes across chunk boundaries so split sequences stay exact.
+@overflow(wrap)
+priv fn sf_id_string_append(mut st: StreamFast, bytes: [u8]) {
+    if bytes.len() == 0 {
+        return
+    }
+    if st.id_carry_len == 0 && bj.value.utf8.is_valid(bytes) {
+        sf_id_escape_clean(mut st.id_buf, bytes)
+        return
+    }
+    st.id_scratch.clear()
+    if st.id_carry_len > 0 {
+        st.id_scratch.push_bytes(st.id_carry[0..st.id_carry_len])
+        st.id_carry_len = 0
+    }
+    st.id_scratch.push_bytes(bytes)
+    let combined = st.id_scratch.view_of()
+    if bj.value.utf8.is_valid(combined) {
+        sf_id_escape_clean(mut st.id_buf, combined)
+        st.id_scratch.clear()
+        return
+    }
+    let len = combined.len()
+    let pos: u64 = 0
+    while pos < len {
+        let b = combined[pos]
+        if b < 0x80 {
+            let start = pos
+            pos += 1
+            while pos < len && combined[pos] < 0x80 {
+                pos += 1
+            }
+            sf_id_escape_clean(mut st.id_buf, combined[start..pos])
+            continue
+        }
+        let need = sf_id_utf8_need(b)
+        if need == 0 {
+            st.id_buf.push_bytes(SF_ID_REPLACEMENT)
+            pos += 1
+            continue
+        }
+        let rem = len - pos
+        if rem < need {
+            let k: u64 = 0
+            while k < rem {
+                st.id_carry[k] = combined[pos + k]
+                k += 1
+            }
+            st.id_carry_len = rem
+            pos = len
+            break
+        }
+        let d = bj.value.utf8.next(combined, pos) ?? bj.value.utf8.Decoded {
+            codepoint: -1, next: pos + 1,
+        }
+        if d.codepoint < 0 {
+            st.id_buf.push_bytes(SF_ID_REPLACEMENT)
+        } else {
+            st.id_buf.push_bytes(combined[pos..d.next])
+        }
+        pos = d.next
+    }
+    st.id_scratch.clear()
+}
+
+/// Raw scanner spans already exclude quote, backslash and control bytes, so
+/// valid UTF-8 spans (and ASCII without DEL) copy straight into the event
+/// buffer without a second escape scan.
+@overflow(wrap)
+priv fn sf_id_string_append_raw(mut st: StreamFast, bytes: [u8], non_ascii: bool) {
+    if bytes.len() == 0 {
+        return
+    }
+    if st.id_carry_len == 0 {
+        if !non_ascii {
+            if std.bytes.find_byte(bytes, 0, bytes.len(), 0x7fu8) >= bytes.len() {
+                st.id_buf.push_bytes(bytes)
+                return
+            }
+        } else if bj.value.utf8.is_valid(bytes) &&
+            std.bytes.find_byte(bytes, 0, bytes.len(), 0x7fu8) >= bytes.len() {
+            st.id_buf.push_bytes(bytes)
+            return
+        }
+    }
+    sf_id_string_append(mut st, bytes)
+}
+
+@overflow(wrap)
+priv fn sf_id_start_value(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SfStep {
+    let len = data.len()
+    let content = pos + 1
+    let scan = scan_str_stop(data, content, len)
+    let hit = scan.stop
+    let n = hit - content
+    let off2 = offset + 1 + n
+    let col2 = column + 1 + n
+    sf_id_string_begin(mut st)
+    if hit < len && data[hit] == '"' {
+        if hit > content {
+            sf_id_string_append_raw(mut st, data[content..hit], scan.non_ascii)
+        }
+        sf_id_string_finish(mut st)
+        return sf_value_string_done(
+            mut st, mut h, bj.value.Val.null(), hit + 1, line, col2 + 1, off2 + 1,
+        )
+    }
+    if hit < len && data[hit] != '\\' {
+        sf_id_string_abort(mut st)
+        return sf_string_control_fallback(
+            mut st, mut p, mut h, hit, line, col2, off2, true,
+        )
+    }
+    st.str_chunked = false
+    st.str_ascii = !scan.non_ascii
+    st.mode = SF_MODE_VALUE_STR
+    sf_esc_reset(mut st)
+    if hit >= len {
+        if len > content {
+            sf_id_string_append_raw(mut st, data[content..len], scan.non_ascii)
+        }
+        return sf_step_cont(len, line, col2, off2)
+    }
+    if hit > content {
+        sf_id_string_append_raw(mut st, data[content..hit], scan.non_ascii)
+    }
+    sf_esc_begin(mut st, line, col2, off2)
+    sf_step_cont(hit + 1, line, col2 + 1, off2 + 1)
+}
+
+@overflow(wrap)
+priv fn sf_id_continue_value(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos_in: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SfStep {
+    let len = data.len()
+    let pos = pos_in
+    let col = column
+    let off = offset
+    let running = true
+    while running {
+        if st.esc_state != SF_ESC_NONE {
+            let estep = sf_escape_value(mut st, mut p, mut h, data, pos, line, col, off)
+            if estep.kind == 2 {
+                return estep
+            }
+            pos = estep.pos
+            col = estep.column
+            off = estep.offset
+            if st.esc_state != SF_ESC_NONE {
+                return sf_step_cont(pos, line, col, off)
+            }
+            if pos >= len {
+                return sf_step_cont(len, line, col, off)
+            }
+        }
+        let scan = scan_str_stop(data, pos, len)
+        let hit = scan.stop
+        let n = hit - pos
+        let off2 = off + n
+        let col2 = col + n
+        if hit > pos {
+            sf_id_string_append_raw(mut st, data[pos..hit], scan.non_ascii)
+        }
+        if hit >= len {
+            return sf_step_cont(len, line, col2, off2)
+        }
+        if data[hit] == '"' {
+            sf_id_string_finish(mut st)
+            st.mode = SF_MODE_NORMAL
+            return sf_value_string_done(
+                mut st, mut h, bj.value.Val.null(), hit + 1, line, col2 + 1, off2 + 1,
+            )
+        }
+        if data[hit] == '\\' {
+            sf_esc_begin(mut st, line, col2, off2)
+            pos = hit + 1
+            col = col2 + 1
+            off = off2 + 1
+            continue
+        }
+        sf_id_string_abort(mut st)
+        return sf_string_control_fallback(
+            mut st, mut p, mut h, hit, line, col2, off2, true,
+        )
+    }
+    sf_step_cont(len, line, col, off)
+}
+

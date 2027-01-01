@@ -1,0 +1,284 @@
+namespace bj.cli.input
+
+// ---------------------------------------------------------------------------
+// Gated direct byte path for `--stream -c .` (identity filter)
+// ---------------------------------------------------------------------------
+//
+// The CLI dispatcher hands exact compact `--stream` identity invocations here
+// before the normal parser/VM/serializer loop. Events are written as compact
+// JSON bytes straight from the fast scanner into its reusable buffer and
+// flushed directly, avoiding Heap/VM values and a second copy per event.
+// Anomalies transfer into the canonical parser and continue through the same
+// chunk/line/error rules as the normal input pipeline.
+
+priv const SI_OUTPUT_BUF_SIZE: u64 = 262144
+
+priv enum StreamPull {
+    Event
+    ParseError(str)
+    IgnoredParseError(str)
+    Eof
+}
+
+priv fn si_stderr_bytes(bytes: [u8]) needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_err_bytes(bytes)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn si_stderr_text(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    si_stderr_bytes(b.view_of())
+}
+
+priv fn si_stderr_line(s: str) needs { std.sys.Stdio } {
+    si_stderr_text(s)
+    si_stderr_text("\n")
+}
+
+/// Writes committed event bytes directly to stdout and releases the buffer.
+/// The scanner buffer is only flushed when every byte in it is committed.
+priv fn si_fast_flush(
+    mut s: InputState,
+    mut out: bj.cli.app.OutputBuffer,
+) -> bool needs { std.sys.Stdio } {
+    let n = s.fast_stream.id_committed
+    if n == 0 {
+        return true
+    }
+    let data = s.fast_stream.id_buf.view_of()[0..n]
+    match (try std.sys.Stdio.write_out(data)) {
+        .Ok(_) => {
+            s.fast_stream.identity_after_flush()
+            true
+        }
+        .Err(e) => {
+            out.failed = true
+            out.error = bj.cli.app.io_reason(e.kind)
+            s.fast_stream.identity_after_flush()
+            false
+        }
+    }
+}
+
+priv fn si_pull(
+    mut s: InputState,
+    mut h: bj.value.Heap,
+    mut out: bj.cli.app.OutputBuffer,
+    out_cfg: bj.cli.output.OutputConfig,
+) -> StreamPull needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Stdio,
+    std.sys.Fs,
+} {
+    let emitted: u64 = 0
+    let running = true
+    while running {
+        if s.all_done {
+            return .Eof
+        }
+        if s.fast_active {
+            bj.json.StreamFast.line_prepare_pull(
+                mut s.fast_stream,
+                bj.json.Parser.position_offset(s.parser),
+            )
+            if bj.json.Parser.remaining(s.parser) == 0 && !s.parser_finished {
+                let is_last = fast_read_more(mut s)
+                if s.failures != 0 {
+                    s.fast_stream.id_stop_after_event = true
+                }
+                if s.chunk.len() > 0 {
+                    bj.json.Parser.feed(mut s.parser, s.chunk.view_of())
+                }
+                if is_last && !s.parser_finished {
+                    s.parser_finished = true
+                    bj.json.Parser.finish(mut s.parser)
+                }
+            }
+            match bj.json.StreamFast.next(
+                mut s.fast_stream, mut s.parser, mut h,
+            ) {
+                .Value(_) => {
+                    s.fast_stream.id_committed = s.fast_stream.id_buf.len()
+                    emitted += 1
+                    if s.fast_stream.id_committed >= SI_OUTPUT_BUF_SIZE {
+                        if !si_fast_flush(mut s, mut out) {
+                            return .Event
+                        }
+                    }
+                    if s.failures != 0 {
+                        return .Event
+                    }
+                }
+                .NeedMore => {
+                    s.current_line_value = bj.json.StreamFast.line_visible(
+                        mut s.fast_stream,
+                        bj.json.Parser.position_offset(s.parser),
+                    )
+                    if s.fast_stream.id_buf.len() ==
+                        s.fast_stream.id_committed &&
+                        s.fast_stream.id_committed >= SI_OUTPUT_BUF_SIZE {
+                        if !si_fast_flush(mut s, mut out) {
+                            return .Event
+                        }
+                    }
+                }
+                .Eof => {
+                    s.current_line_value = bj.json.StreamFast.line_visible(
+                        mut s.fast_stream,
+                        bj.json.Parser.position_offset(s.parser),
+                    )
+                    s.all_done = true
+                    if s.fast_stream.id_committed > 0 {
+                        if !si_fast_flush(mut s, mut out) {
+                            return .Event
+                        }
+                        emitted += 1
+                    }
+                    if emitted > 0 {
+                        return .Event
+                    }
+                    return .Eof
+                }
+                .Fallback => {
+                    s.fast_stream.identity_drop_partial()
+                    if s.fast_stream.id_committed > 0 {
+                        if !si_fast_flush(mut s, mut out) {
+                            return .Event
+                        }
+                        emitted += 1
+                    }
+                    s.fast_active = false
+                    bj.json.stream_fast_apply_fallback(
+                        mut s.fast_stream, mut s.parser,
+                    )
+                    let at = bj.json.Parser.position_offset(s.parser)
+                    let file_eof = s.parser_finished || s.src_eof || s.src_error
+                    let b = bj.json.StreamFast.line_chunk_end_for(
+                        mut s.fast_stream, at, file_eof,
+                    )
+                    let chunk_end = b
+                    let fb_running = b == 0
+                    while fb_running {
+                        let _ = fast_read_current(mut s, false)
+                        if s.chunk.len() > 0 {
+                            bj.json.Parser.feed(mut s.parser, s.chunk.view_of())
+                        }
+                        let eof_now = s.parser_finished || s.src_eof || s.src_error
+                        let b2 = bj.json.StreamFast.line_chunk_end_for(
+                            mut s.fast_stream, at, eof_now,
+                        )
+                        if b2 != 0 {
+                            chunk_end = b2
+                            fb_running = false
+                        } else if eof_now {
+                            chunk_end = at
+                            fb_running = false
+                        }
+                    }
+                    let keep = if chunk_end > at { chunk_end - at } else { 0 }
+                    let rem = bj.json.stream_fast_split_input(mut s.parser, keep)
+                    push_back_source(mut s, rem)
+                    s.current_line_value = bj.json.StreamFast.line_visible_for_fallback(
+                        mut s.fast_stream, at,
+                    )
+                    bj.json.StreamFast.release(mut s.fast_stream)
+                }
+            }
+        } else {
+            match s.next(mut h) {
+                .Value(v) => {
+                    match (try bj.json.dump(
+                        h, v, out_cfg.print, mut out.bytes,
+                    )) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    out.bytes.push_byte('\n')
+                    return .Event
+                }
+                .ParseError(msg) => return .ParseError(msg),
+                .IgnoredParseError(msg) => return .IgnoredParseError(msg),
+                .Eof => {
+                    if emitted > 0 {
+                        return .Event
+                    }
+                    return .Eof
+                }
+            }
+        }
+    }
+    .Eof
+}
+
+/// Runs the direct identity `--stream` fast path; the caller has already
+/// verified exact compact identity eligibility. Returns the final exit code.
+pub fn run_stream_identity(
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    in_cfg: InputConfig,
+) -> u8 needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Stdio,
+    std.sys.Fs,
+} {
+    let out = bj.cli.app.OutputBuffer.new()
+    let h = bj.value.Heap.new()
+    let heap_mark = bj.value.Heap.mark(h)
+    let s = InputState.new(in_cfg, opts.files.view_of())
+    bj.json.StreamFast.identity_start(mut s.fast_stream)
+    let ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+    let last_result: i32 = -1
+    let looping = true
+    while looping && !out.failed {
+        if s.failure_count() != 0 {
+            looping = false
+        } else {
+            let outcome = si_pull(mut s, mut h, mut out, out_cfg)
+            let draining = true
+            while draining {
+                match s.take_error() {
+                    .Some(msg) => si_stderr_line(msg),
+                    .None => draining = false,
+                }
+            }
+            match outcome {
+                .Event => {
+                    if !s.fast_active {
+                        bj.value.Heap.reset_to(mut h, heap_mark)
+                        out.maybe_flush(false)
+                    }
+                    ret = bj.cli.app.JQ_OK
+                    last_result = 1
+                }
+                .ParseError(msg) => {
+                    si_stderr_text("jq: parse error: ")
+                    si_stderr_line(msg)
+                    ret = bj.cli.app.JQ_ERROR_UNKNOWN
+                    looping = false
+                }
+                .IgnoredParseError(msg) => {
+                    si_stderr_text("jq: ignoring parse error: ")
+                    si_stderr_line(msg)
+                }
+                .Eof => looping = false,
+            }
+        }
+    }
+    if s.fast_active && !out.failed && s.fast_stream.id_buf.len() > 0 {
+        s.fast_stream.identity_drop_partial()
+        let _ = si_fast_flush(mut s, mut out)
+    }
+    if s.failure_count() != 0 {
+        ret = bj.cli.app.JQ_ERROR_SYSTEM
+    }
+    out.flush()
+    if out.failed {
+        si_stderr_text("jq: error: writing output failed: ")
+        si_stderr_line(out.error)
+        ret = bj.cli.app.JQ_ERROR_SYSTEM
+    }
+    s.close()
+    bj.cli.app.final_exit_code(ret, opts.exit_status, last_result)
+}

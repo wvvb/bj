@@ -181,6 +181,19 @@ priv fn sf_value_string_done(
     column: u64,
     offset: u64,
 ) -> SfStep {
+    if st.id_mode {
+        if sf_path_depth(st) == 0 {
+            sf_id_commit_value_event(mut st)
+            st.have_next = false
+            st.next_val = bj.value.Val.null()
+            st.last_seen = SF_LS_NONE
+            return sf_step_val(bj.value.Val.null(), pos, line, column, offset)
+        }
+        st.have_next = true
+        st.next_val = bj.value.Val.null()
+        st.last_seen = SF_LS_VALUE
+        return sf_step_cont(pos, line, column, offset)
+    }
     if sf_path_depth(st) == 0 {
         let pv = sf_materialize_path(mut st, mut h)
         let ev = sf_emit_path_val(mut st, mut h, pv, v)
@@ -207,6 +220,11 @@ priv fn sf_start_value(
     column: u64,
     offset: u64,
 ) -> SfStep {
+    if st.id_mode {
+        return sf_id_start_value(
+            mut st, mut p, mut h, data, pos, line, column, offset,
+        )
+    }
     sf_cache_touch(mut st, mut h)
     let len = data.len()
     let content = pos + 1
@@ -258,6 +276,11 @@ priv fn sf_continue_value(
     column: u64,
     offset: u64,
 ) -> SfStep {
+    if st.id_mode {
+        return sf_id_continue_value(
+            mut st, mut p, mut h, data, pos_in, line, column, offset,
+        )
+    }
     let len = data.len()
     let pos = pos_in
     let col = column
@@ -369,6 +392,10 @@ priv fn sf_seg_append(mut st: StreamFast, bytes: [u8]) {
 @overflow(wrap)
 priv fn sf_string_append(mut st: StreamFast, mut h: bj.value.Heap, bytes: [u8]) {
     if bytes.len() == 0 {
+        return
+    }
+    if st.id_mode {
+        sf_id_string_append(mut st, bytes)
         return
     }
     if st.str_chunked {
