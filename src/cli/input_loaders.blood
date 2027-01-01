@@ -26,17 +26,94 @@ priv fn reason_of(e: std.sys.IoError) -> str {
 // File loaders (`jv_load_file`)
 // ---------------------------------------------------------------------------
 
-/// Reads a whole file; error matches `jv_load_file`: `Could not open <path>:
-/// <reason>` with directory reported as `It's a directory`.
+priv const MAX_LOAD_BYTES: u64 = 1073741824
+priv const LOAD_CHUNK_BYTES: u64 = 65536
+
+/// Reads a whole file via a streaming descriptor loop (regular files, FIFOs,
+/// `/dev/fd` process substitutions); error matches `jv_load_file`: `Could not
+/// open <path>: <reason>` with directory reported as `It's a directory`.
 pub fn read_all_file(path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
-    match (try std.sys.Fs.read_regular_bounded(path, 1073741824)) {
-        .Ok(bytes) => .Ok(bytes),
+    let opened = try std.sys.Fs.open(path, .Read)
+    match opened {
         .Err(e) => {
             let reason = match e.kind {
                 .IsDir => "It's a directory",
                 _ => reason_of(e),
             }
             .Err("Could not open ${path}: ${reason}")
+        }
+        .Ok(fd) => {
+            let is_dir = false
+            match (try std.sys.Fs.stat_fd(fd)) {
+                .Ok(st) => {
+                    if st.kind == .Dir {
+                        is_dir = true
+                    }
+                }
+                .Err(_) => {}
+            }
+            if is_dir {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("Could not open ${path}: It's a directory")
+            }
+            let out = std.bytes.Bytes.with_capacity(LOAD_CHUNK_BYTES)
+            let total: u64 = 0
+            let io_fail: Option<std.sys.IoKind> = .None
+            let too_large = false
+            let running = true
+            while running {
+                let rem = MAX_LOAD_BYTES - total
+                if rem == 0 {
+                    let probe = std.bytes.Bytes.with_capacity(1)
+                    let pr = try std.sys.Fs.read_some_max(fd, mut probe, 1)
+                    match pr {
+                        .Ok(n) => {
+                            if n > 0 {
+                                too_large = true
+                            }
+                            running = false
+                        }
+                        .Err(e) => {
+                            io_fail = .Some(e.kind)
+                            running = false
+                        }
+                    }
+                } else {
+                    let want = if rem < LOAD_CHUNK_BYTES { rem } else { LOAD_CHUNK_BYTES }
+                    out.reserve(want)
+                    let res = try std.sys.Fs.read_some_max(fd, mut out, want)
+                    match res {
+                        .Ok(n) => {
+                            if n == 0 {
+                                running = false
+                            } else {
+                                total += n
+                            }
+                        }
+                        .Err(e) => {
+                            io_fail = .Some(e.kind)
+                            running = false
+                        }
+                    }
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+            match io_fail {
+                .Some(kind) => {
+                    let reason = match kind {
+                        .IsDir => "It's a directory",
+                        _ => reason_of_kind(kind),
+                    }
+                    .Err("Could not open ${path}: ${reason}")
+                }
+                .None => {
+                    if too_large {
+                        .Err("Could not open ${path}: File too large")
+                    } else {
+                        .Ok(out)
+                    }
+                }
+            }
         }
     }
 }

@@ -6,21 +6,90 @@ namespace bj.jq.linker
 // File helpers
 // ---------------------------------------------------------------------------
 
-/// Read the whole regular file at `path`; errors match `jv_load_file`
-/// (`Could not open <path>: <reason>`).
+priv const LINK_MAX_FILE_BYTES: u64 = 1073741824
+priv const LINK_LOAD_CHUNK: u64 = 65536
+
+priv fn link_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .IsDir => "It's a directory",
+        .NotFound => "No such file or directory",
+        .NotDir => "Not a directory",
+        .Denied => "Permission denied",
+        .NotPermitted => "Operation not permitted",
+        other => other.message(),
+    }
+}
+
+/// Read the whole file at `path` through a streaming descriptor loop (module
+/// sources and data files may be FIFOs or process substitutions); errors match
+/// `jv_load_file` (`Could not open <path>: <reason>`).
 priv fn read_raw_bytes(path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
-    match (try std.sys.Fs.read_regular_bounded(path, 1073741824)) {
-        .Ok(bytes) => .Ok(bytes),
-        .Err(e) => {
-            let reason = match e.kind {
-                .IsDir => "It's a directory",
-                .NotFound => "No such file or directory",
-                .NotDir => "Not a directory",
-                .Denied => "Permission denied",
-                .NotPermitted => "Operation not permitted",
-                other => other.message(),
+    match (try std.sys.Fs.open(path, .Read)) {
+        .Err(e) => .Err("Could not open ${path}: ${link_reason(e.kind)}"),
+        .Ok(fd) => {
+            let is_dir = false
+            match (try std.sys.Fs.stat_fd(fd)) {
+                .Ok(st) => {
+                    if st.kind == .Dir {
+                        is_dir = true
+                    }
+                }
+                .Err(_) => {}
             }
-            .Err("Could not open ${path}: ${reason}")
+            if is_dir {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("Could not open ${path}: It's a directory")
+            }
+            let out = std.bytes.Bytes.with_capacity(LINK_LOAD_CHUNK)
+            let total: u64 = 0
+            let io_fail: Option<std.sys.IoKind> = .None
+            let too_large = false
+            let running = true
+            while running {
+                let rem = LINK_MAX_FILE_BYTES - total
+                if rem == 0 {
+                    let probe = std.bytes.Bytes.with_capacity(1)
+                    match (try std.sys.Fs.read_some_max(fd, mut probe, 1)) {
+                        .Ok(n) => {
+                            if n > 0 {
+                                too_large = true
+                            }
+                            running = false
+                        }
+                        .Err(e) => {
+                            io_fail = .Some(e.kind)
+                            running = false
+                        }
+                    }
+                } else {
+                    let want = if rem < LINK_LOAD_CHUNK { rem } else { LINK_LOAD_CHUNK }
+                    out.reserve(want)
+                    match (try std.sys.Fs.read_some_max(fd, mut out, want)) {
+                        .Ok(n) => {
+                            if n == 0 {
+                                running = false
+                            } else {
+                                total += n
+                            }
+                        }
+                        .Err(e) => {
+                            io_fail = .Some(e.kind)
+                            running = false
+                        }
+                    }
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+            match io_fail {
+                .Some(kind) => .Err("Could not open ${path}: ${link_reason(kind)}"),
+                .None => {
+                    if too_large {
+                        .Err("Could not open ${path}: File too large")
+                    } else {
+                        .Ok(out)
+                    }
+                }
+            }
         }
     }
 }
