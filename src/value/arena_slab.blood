@@ -219,16 +219,103 @@ pub fn Slab.reserve<T>(mut s: Slab<T>, _more: u64) {
     // slab beyond the pointer that needs it.
 }
 
-pub fn Slab.append_move<T: Copy>(mut s: Slab<T>, other: Slab<T>) {
-    let n = other.len
+priv fn slab_append_slice<T: Copy>(mut s: Slab<T>, src: [T]) {
+    let n = src.len()
     let i: u64 = 0
-    while i < n {
-        match Slab.get_cloned(other, i) {
-            .Some(x) => Slab.push(mut s, x),
-            .None => {},
+    if s.tail.len() == 0 {
+        while i < n {
+            s.head.push(src[i])
+            s.len += 1
+            i += 1
         }
+        return
+    }
+    let shift = s.slab_shift.to_u64()
+    let per = 1u64 << shift
+    while i < n {
+        let last = s.tail.len() - 1
+        let used = s.len - s.head_cap - (last << shift)
+        if used < per {
+            s.tail[last].push(src[i])
+        } else {
+            let chunk = Vec.with_capacity<T>(per)
+            chunk.push(src[i])
+            let ccap = chunk.cap()
+            s.tail.push(move chunk)
+            s.tail_cap += ccap
+        }
+        s.len += 1
         i += 1
     }
+}
+
+// Moves `other`'s elements onto the end of `s`, preserving logical order.
+// Whole head buffers are moved when `s` is empty; otherwise source tail Vec
+// chunks move by ownership when the destination's chunk grid aligns with the
+// source tail start, and only boundary/misaligned elements are copied. The
+// source is cleared so its allocation ownership transfers cleanly.
+pub fn Slab.append_move<T: Copy + std.Storable>(mut s: Slab<T>, mut other: Slab<T>) {
+    if other.len == 0 {
+        return
+    }
+    if s.len == 0 {
+        s.head = std.mem.replace(mut other.head, Vec.new<T>())
+        s.tail = std.mem.replace(mut other.tail, Vec.new<Vec<T>>())
+        s.len = other.len
+        s.head_cap = other.head_cap
+        s.tail_cap = other.tail_cap
+        s.slab_shift = other.slab_shift
+        s.head_lim = other.head_lim
+        other.len = 0
+        other.head_cap = 0
+        other.tail_cap = 0
+        return
+    }
+    let src_head = other.head.view_of()
+    if other.tail.len() == 0 {
+        slab_append_slice(mut s, src_head)
+        other.head.clear()
+        other.len = 0
+        return
+    }
+    let had_tail = s.tail.len() > 0
+    slab_append_slice(mut s, src_head)
+    let moved_tail = std.mem.replace(
+        mut other.tail, Vec.new<Vec<T>>(),
+    )
+    if !had_tail {
+        // Keep the newly extended prefix in head; source tail chunks begin
+        // exactly at the destination tail grid origin.
+        s.head_cap = s.head.len()
+        for chunk in move moved_tail {
+            let ccap = chunk.cap()
+            let clen = chunk.len()
+            s.tail.push(move chunk)
+            s.tail_cap += ccap
+            s.len += clen
+        }
+    } else {
+        let per = 1u64 << s.slab_shift.to_u64()
+        let tail_used = s.len - s.head_cap
+        let aligned = (tail_used & (per - 1u64)) == 0u64
+        if aligned {
+            for chunk in move moved_tail {
+                let ccap = chunk.cap()
+                let clen = chunk.len()
+                s.tail.push(move chunk)
+                s.tail_cap += ccap
+                s.len += clen
+            }
+        } else {
+            for chunk in move moved_tail {
+                slab_append_slice(mut s, chunk.view_of())
+            }
+        }
+    }
+    other.head.clear()
+    other.len = 0
+    other.head_cap = 0
+    other.tail_cap = 0
 }
 
 // Shrink only applies while all live elements are still in the reusable head;

@@ -28,12 +28,13 @@ priv fn compact_run_keep_prefix(
     dst.gc_skips = h.gc_skips
     dst.gc_copied_bytes_total = h.gc_copied_bytes_total
     let ctx = compact_copy_ctx_new(pin, true)
-    compact_copy_all(h, mut md, mut dst, mut roots, ctx)
+    let moved = compact_copy_all(mut h, mut md, mut dst, mut roots, ctx)
 
     let dst_total = Heap.byte_len(dst)
+    let copied = std.u64.saturating_sub(dst_total, moved)
     let temp = compact_mark_temp_bytes(md)
     let peak = std.u64.saturating_add(
-        std.u64.saturating_add(old_total, dst_total), temp,
+        std.u64.saturating_add(old_total, copied), temp,
     )
 
     // Keep the pinned prefix in place; drop old ephemeral suffixes and append
@@ -42,22 +43,22 @@ priv fn compact_run_keep_prefix(
     compact_merge_keep_prefix(mut h, mut dst, pin)
     let dir_base = Slab.len(h.obj_dirs)
     object_nodes_append_shifted(mut h, mut dst, dir_base)
-    h.array_nodes.append_move(dst.array_nodes)
-    h.array_backings.append_move(dst.array_backings)
-    h.array_vals.append_move(dst.array_vals)
-    h.array_grow.append_move(dst.array_grow)
-    h.array_chunks.append_move(dst.array_chunks)
-    h.array_dirs.append_move(dst.array_dirs)
-    h.obj_dirs.append_move(dst.obj_dirs)
-    h.obj_entries.append_move(dst.obj_entries)
-    h.obj_chunks.append_move(dst.obj_chunks)
-    h.obj_index.append_move(dst.obj_index)
-    h.obj_hashes.append_move(dst.obj_hashes)
-    h.obj_vals.append_move(dst.obj_vals)
-    h.shape_recs.append_move(dst.shape_recs)
-    h.shape_keys.append_move(dst.shape_keys)
+    h.array_nodes.append_move(mut dst.array_nodes)
+    h.array_backings.append_move(mut dst.array_backings)
+    h.array_vals.append_move(mut dst.array_vals)
+    h.array_grow.append_move(mut dst.array_grow)
+    h.array_chunks.append_move(mut dst.array_chunks)
+    h.array_dirs.append_move(mut dst.array_dirs)
+    h.obj_dirs.append_move(mut dst.obj_dirs)
+    h.obj_entries.append_move(mut dst.obj_entries)
+    h.obj_chunks.append_move(mut dst.obj_chunks)
+    h.obj_index.append_move(mut dst.obj_index)
+    h.obj_hashes.append_move(mut dst.obj_hashes)
+    h.obj_vals.append_move(mut dst.obj_vals)
+    h.shape_recs.append_move(mut dst.shape_recs)
+    h.shape_keys.append_move(mut dst.shape_keys)
     h.array_flat_id = dst.array_flat_id
     h.pin = pin
-    compact_record(mut h, false, md.live_bytes, dst_total, temp, peak)
+    compact_record(mut h, false, md.live_bytes, copied, temp, peak)
     roots
 }

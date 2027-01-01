@@ -4,8 +4,13 @@ namespace bj.value
 // Rank-ordered copy stages for ephemeral GC
 // ---------------------------------------------------------------------------
 
-priv fn compact_copy_strings(h: Heap, md: CompactMark, mut dst: Heap) {
+// Copies marked strings into dst. Large live ephemeral strings live in exact
+// side chunks; moving the Vec<u8> out of the source arena avoids a second
+// full-size allocation during compaction. Returns the number of side-chunk
+// bytes moved by ownership (excluded from copied/peak accounting).
+priv fn compact_copy_strings(mut h: Heap, md: CompactMark, mut dst: Heap) -> u64 {
     let pin = h.pin
+    let moved: u64 = 0
     let wi: u64 = 0
     while wi < md.str_bits.words.len() {
         let word = md.str_bits.words[wi]
@@ -19,18 +24,54 @@ priv fn compact_copy_strings(h: Heap, md: CompactMark, mut dst: Heap) {
                     .Some(s) => StrMeta { off: s.off, len: s.len },
                     .None => StrMeta { off: 0, len: 0 },
                 }
-                let bytes = StrArena.bytes_or_empty(h.str_bytes, m.off, m.len)
                 let owner = Slab.len(dst.str_meta)
-                let noff = StrArena.append_valid(mut dst.str_bytes, bytes, owner)
-                Slab.push(mut dst.str_meta, StrMeta { off: noff, len: m.len })
+                let side = (m.off & SIDE_FLAG) != 0
+                let sid = m.off & SIDE_MASK
+                if side && m.len >= BYTE_SIDE_THRESHOLD
+                    && sid < h.str_bytes.side.len()
+                    && h.str_bytes.side[sid].len() >= m.len {
+                    let chunk = std.Vec.replace(
+                        mut h.str_bytes.side, sid, Vec.new<u8>(),
+                    ) ?? Vec.new<u8>()
+                    let ccap = chunk.cap()
+                    let d_sid = dst.str_bytes.side.len()
+                    dst.str_bytes.side.push(move chunk)
+                    dst.str_bytes.side_owner.push(owner)
+                    dst.str_bytes.side_cap += ccap
+                    dst.str_bytes.total += m.len
+                    if h.str_bytes.side_cap >= ccap {
+                        h.str_bytes.side_cap -= ccap
+                    } else {
+                        h.str_bytes.side_cap = 0
+                    }
+                    if h.str_bytes.total >= m.len {
+                        h.str_bytes.total -= m.len
+                    } else {
+                        h.str_bytes.total = 0
+                    }
+                    Slab.push(mut dst.str_meta, StrMeta {
+                        off: SIDE_FLAG | d_sid,
+                        len: m.len,
+                    })
+                    moved = std.u64.saturating_add(moved, m.len)
+                } else {
+                    let bytes = StrArena.bytes_or_empty(h.str_bytes, m.off, m.len)
+                    let noff = StrArena.append_valid(mut dst.str_bytes, bytes, owner)
+                    Slab.push(mut dst.str_meta, StrMeta { off: noff, len: m.len })
+                }
             }
         }
         wi += 1
     }
+    moved
 }
 
-priv fn compact_copy_decs(h: Heap, md: CompactMark, mut dst: Heap) {
+// Copies marked decimals into dst, moving large side raw-text chunks by
+// ownership and copying only decNumber blobs and small packed raw bytes.
+// Returns the side-chunk bytes moved by ownership.
+priv fn compact_copy_decs(mut h: Heap, md: CompactMark, mut dst: Heap) -> u64 {
     let pin = h.pin
+    let moved: u64 = 0
     let wi: u64 = 0
     while wi < md.dec_bits.words.len() {
         let word = md.dec_bits.words[wi]
@@ -40,11 +81,86 @@ priv fn compact_copy_decs(h: Heap, md: CompactMark, mut dst: Heap) {
             word = word & (word - 1u64)
             if rel < md.dec_bits.n {
                 let old_idx = pin.dec_meta + rel
-                let _ = clone_dec_meta(h, old_idx, mut dst)
+                let m = match Slab.get_view(h.dec_meta, old_idx) {
+                    .Some(d) => DecMeta {
+                        off: d.off,
+                        raw_off: d.raw_off,
+                        val: d.val,
+                        lens: d.lens,
+                        bits: d.bits,
+                        flags: d.flags,
+                    },
+                    .None => dec_meta_pack(0, 0, 0, 0, 0, 0, 0),
+                }
+                let owner = Slab.len(dst.dec_meta)
+                let final_off: u64 = 0
+                if (m.flags & DF_BLOB) != 0 {
+                    let n = dec_words(m).to_u64()
+                    final_off = WordArena.alloc_seq(mut dst.dec_words, n, 0u32)
+                    if n > 0 {
+                        match WordArena.contig_view_mut(
+                            mut dst.dec_words, final_off, n,
+                        ) {
+                            .Some(out) => {
+                                let j: u64 = 0
+                                while j < n {
+                                    out[j] = WordArena.get_cloned(
+                                        h.dec_words, m.off + j,
+                                    ) ?? 0u32
+                                    j += 1
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                let final_raw_off: u64 = 0
+                if (m.flags & DF_RAW) != 0 {
+                    let rn = dec_raw_len(m).to_u64()
+                    let side = (m.raw_off & SIDE_FLAG) != 0
+                    let sid = m.raw_off & SIDE_MASK
+                    if side && rn >= BYTE_SIDE_THRESHOLD
+                        && sid < h.dec_raw.side.len()
+                        && h.dec_raw.side[sid].len() >= rn {
+                        let chunk = std.Vec.replace(
+                            mut h.dec_raw.side, sid, Vec.new<u8>(),
+                        ) ?? Vec.new<u8>()
+                        let ccap = chunk.cap()
+                        let d_sid = dst.dec_raw.side.len()
+                        dst.dec_raw.side.push(move chunk)
+                        dst.dec_raw.side_owner.push(owner)
+                        dst.dec_raw.side_cap += ccap
+                        dst.dec_raw.total += rn
+                        if h.dec_raw.side_cap >= ccap {
+                            h.dec_raw.side_cap -= ccap
+                        } else {
+                            h.dec_raw.side_cap = 0
+                        }
+                        if h.dec_raw.total >= rn {
+                            h.dec_raw.total -= rn
+                        } else {
+                            h.dec_raw.total = 0
+                        }
+                        final_raw_off = SIDE_FLAG | d_sid
+                        moved = std.u64.saturating_add(moved, rn)
+                    } else {
+                        let bytes = ByteArena.slice_or_empty(
+                            h.dec_raw, m.raw_off, rn,
+                        )
+                        final_raw_off = ByteArena.append(
+                            mut dst.dec_raw, bytes, owner,
+                        )
+                    }
+                }
+                Slab.push(mut dst.dec_meta, dec_meta_pack(
+                    final_off, final_raw_off, m.val,
+                    dec_raw_len(m), dec_words(m), m.bits, m.flags,
+                ))
             }
         }
         wi += 1
     }
+    moved
 }
 
 priv fn compact_copy_shapes(
@@ -92,14 +208,14 @@ priv fn compact_copy_shapes(
 /// `roots` in place. `dst` already contains the pinned prefix for the
 /// copy-prefix mode (ctx.keep_prefix false) or is empty for keep-prefix mode.
 priv fn compact_copy_all(
-    h: Heap,
+    mut h: Heap,
     mut md: CompactMark,
     mut dst: Heap,
     mut roots: Vec<Val>,
     ctx: CompactCopyCtx,
-) {
-    compact_copy_strings(h, md, mut dst)
-    compact_copy_decs(h, md, mut dst)
+) -> u64 {
+    let moved = compact_copy_strings(mut h, md, mut dst)
+    moved = std.u64.saturating_add(moved, compact_copy_decs(mut h, md, mut dst))
     compact_copy_shapes(h, md, mut dst, ctx)
     compact_copy_backings(h, md, mut dst, ctx)
     compact_prep_inline(h, mut md)
@@ -113,6 +229,7 @@ priv fn compact_copy_all(
         roots[rj] = compact_remap_val(pin, md, roots[rj])
         rj += 1
     }
+    moved
 }
 
 priv fn compact_copy_pinned_prefix(mut dst: Heap, h: Heap, pin: HeapMark) {

@@ -1,0 +1,214 @@
+namespace bj.value
+
+// FIX 4b: large ephemeral side chunks move by ownership during compaction
+// instead of being copied through the destination arena.
+
+priv fn gcs_large_bytes(n: u64, fill: u8) -> Vec<u8> {
+    Vec.filled<u8>(n, fill)
+}
+
+priv fn gcs_make_raw_dec(
+    mut h: Heap,
+    n: u64,
+    fill: u8,
+) -> Val {
+    let raw = gcs_large_bytes(n, fill)
+    let off = ByteArena.append(mut h.dec_raw, raw.view_of(), Slab.len(h.dec_meta))
+    Slab.push(mut h.dec_meta, dec_meta_pack(
+        0, off, std.f64.to_bits(1.0), n.to_u32(), 0, 0,
+        DF_RAW | DF_HAS_F64,
+    ))
+    Val.dec(Slab.len(h.dec_meta) - 1)
+}
+
+priv fn gcs_dec_raw_hash(h: Heap, v: Val) -> (u64, u64) {
+    match v.view() {
+        .Dec(idx) => {
+            let m = match h.dec_meta.get_cloned(idx) {
+                .Some(d) => d,
+                .None => dec_meta_pack(0, 0, 0, 0, 0, 0, 0),
+            }
+            let n = dec_raw_len(m).to_u64()
+            let bytes = ByteArena.slice_or_empty(h.dec_raw, m.raw_off, n)
+            (n, hash_bytes(h, bytes))
+        }
+        _ => (0u64, 0u64),
+    }
+}
+
+priv fn gcs_str_hash(h: Heap, v: Val) -> (u64, u64) {
+    match string_bytes(h, v) {
+        .Some(b) => (b.len(), hash_bytes(h, b)),
+        .None => (0u64, 0u64),
+    }
+}
+
+priv fn gcs_add_garbage_strings(
+    mut h: Heap,
+    n: u64,
+    size: u64,
+    fill: u8,
+) {
+    let bytes = gcs_large_bytes(size, fill)
+    let mut_i: u64 = 0
+    while mut_i < n {
+        let _g = string_from_valid_utf8(mut h, bytes.view_of())
+        mut_i += 1
+    }
+}
+
+test "compact_ephemeral keep-prefix moves large string and raw decimal side chunks" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x1111AAAA2222BBBB, 0x3333CCCC4444DDDD)
+        let pin_bytes = gcs_large_bytes(1024u64 * 1024u64 + 64u64, 98u8)
+        let pinned = string_from_valid_utf8(mut h, pin_bytes.view_of())
+        let doc_mark = Heap.pin(mut h)
+        let doc_prefix_bytes = Heap.byte_len(h)
+        assert doc_prefix_bytes > 1024u64 * 1024u64
+        let pinned_hash = gcs_str_hash(h, pinned)
+        assert pinned_hash.0 == pin_bytes.len()
+
+        let big_n = 2u64 * 1024u64 * 1024u64
+        let big_bytes = gcs_large_bytes(big_n, 97u8)
+        let big = string_from_valid_utf8(mut h, big_bytes.view_of())
+        let big_hash = gcs_str_hash(h, big)
+        let raw_n = 1024u64 * 1024u64 + 32u64 * 1024u64
+        let raw_dec = gcs_make_raw_dec(mut h, raw_n, 49u8)
+        let raw_before = gcs_dec_raw_hash(h, raw_dec)
+        gcs_add_garbage_strings(mut h, 3u64, 2u64 * 1024u64 * 1024u64, 103u8)
+        let before_ep = Heap.ephemeral_bytes(h)
+        let old_total = Heap.byte_len(h)
+        assert Heap.byte_len(h) == doc_prefix_bytes + before_ep
+        assert h.str_bytes.side.len() == 5u64
+        assert h.dec_raw.side.len() == 1u64
+
+        let roots = Vec.new<Val>()
+        roots.push(big)
+        roots.push(big)
+        roots.push(raw_dec)
+        roots.push(raw_dec)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert !Heap.gc_last_skipped(h)
+        assert Heap.gc_compaction_count(h) == 1u64
+        // Moved side bytes are not counted as copied or doubled in peak.
+        assert Heap.gc_last_copied_bytes(h) < 4096u64
+        assert Heap.gc_last_peak_bytes(h) < old_total + 65536u64
+        assert Heap.gc_last_peak_bytes(h) < old_total + big_n
+        assert Heap.byte_len(h) < old_total
+        assert Heap.byte_len(h) - Heap.ephemeral_bytes(h) == doc_prefix_bytes
+        assert Heap.pin_mark(h) == doc_mark
+        assert Heap.byte_cap(h) >= Heap.byte_len(h)
+
+        // Pinned prefix is bit-exact; sharing and content survived the move.
+        assert gcs_str_hash(h, pinned) == pinned_hash
+        assert identical(h, pinned, pinned)
+        let nh = gcs_str_hash(h, out[0])
+        assert nh.0 == big_hash.0 && nh.1 == big_hash.1
+        assert identical(h, out[0], out[1])
+        assert identical(h, out[2], out[3])
+        let raw_after = gcs_dec_raw_hash(h, out[2])
+        assert raw_after.0 == raw_before.0 && raw_after.1 == raw_before.1
+
+        // Side chunk tables/caps mirror live chunks after garbage is dropped.
+        assert h.str_bytes.side.len() == 2u64
+        assert h.str_bytes.side_owner.len() == 2u64
+        assert h.str_meta.len() == doc_mark.str_meta + 1u64
+        let caps: u64 = h.str_bytes.side[0].cap() + h.str_bytes.side[1].cap()
+        assert h.str_bytes.side_cap == caps
+        assert h.dec_raw.side.len() == 1u64
+        assert h.dec_raw.side_owner.len() == 1u64
+        assert h.dec_meta.len() == doc_mark.dec_meta + 1u64
+        assert h.dec_raw.side_cap == h.dec_raw.side[0].cap()
+
+        // Dropping live roots empties ephemeral side chunks back to the pin.
+        let none = Vec.new<Val>()
+        let _ = Heap.compact_ephemeral(mut h, move none)
+        assert Heap.pin_mark(h) == doc_mark
+        assert Heap.byte_len(h) == doc_prefix_bytes
+        assert Heap.byte_cap(h) >= Heap.byte_len(h)
+        assert h.str_bytes.side.len() == 1u64
+        assert h.dec_raw.side.len() == 0u64
+        assert gcs_str_hash(h, pinned) == pinned_hash
+    }
+}
+
+test "compact_ephemeral copy-prefix moves large side chunks without double copy" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0xAAAA5555CCCC3333, 0xBBBB6666DDDD4444)
+        let big_n = 2u64 * 1024u64 * 1024u64
+        let big_bytes = gcs_large_bytes(big_n, 120u8)
+        let big = string_from_valid_utf8(mut h, big_bytes.view_of())
+        let big_hash = gcs_str_hash(h, big)
+        let raw_n = 1024u64 * 1024u64 + 48u64 * 1024u64
+        let raw_dec = gcs_make_raw_dec(mut h, raw_n, 50u8)
+        let raw_before = gcs_dec_raw_hash(h, raw_dec)
+        gcs_add_garbage_strings(mut h, 3u64, 2u64 * 1024u64 * 1024u64, 121u8)
+        let old_total = Heap.byte_len(h)
+        assert old_total > 8u64 * 1024u64 * 1024u64
+
+        let roots = Vec.new<Val>()
+        roots.push(big)
+        roots.push(big)
+        roots.push(raw_dec)
+        roots.push(raw_dec)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert !Heap.gc_last_skipped(h)
+        assert Heap.gc_last_copied_bytes(h) < 4096u64
+        assert Heap.gc_last_peak_bytes(h) < old_total + 65536u64
+        assert Heap.byte_len(h) < old_total / 2u64
+        assert Heap.byte_cap(h) >= Heap.byte_len(h)
+        assert identical(h, out[0], out[1])
+        assert identical(h, out[2], out[3])
+        let nh = gcs_str_hash(h, out[0])
+        assert nh.0 == big_hash.0 && nh.1 == big_hash.1
+        let raw_after = gcs_dec_raw_hash(h, out[2])
+        assert raw_after.0 == raw_before.0 && raw_after.1 == raw_before.1
+        assert h.str_bytes.side.len() == 1u64
+        assert h.dec_raw.side.len() == 1u64
+        assert h.str_bytes.side_cap == h.str_bytes.side[0].cap()
+        assert h.dec_raw.side_cap == h.dec_raw.side[0].cap()
+    }
+}
+
+test "compact_ephemeral keep-prefix merges multiple Slab chunks in order" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x0F0F1E1E2D2D3C3C, 0x4B4B5A5A69697878)
+        let pin_bytes = gcs_large_bytes(1024u64 * 1024u64 + 64u64, 112u8)
+        let _pinned = string_from_valid_utf8(mut h, pin_bytes.view_of())
+        let pinned_arr = gc_arr_nums(mut h, 200000u64)
+        let doc_mark = Heap.pin(mut h)
+        let doc_prefix_bytes = Heap.byte_len(h)
+        assert doc_prefix_bytes > 1024u64 * 1024u64
+        let pin_vals = h.array_vals.len()
+        assert pin_vals > 131072u64
+
+        let live = gc_arr_nums(mut h, 150000u64)
+        gcs_add_garbage_strings(mut h, 20u64, 64u64 * 1024u64, 113u8)
+        let ep = Heap.ephemeral_bytes(h)
+        assert ep > 1024u64 * 1024u64
+
+        let roots = Vec.new<Val>()
+        roots.push(live)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert !Heap.gc_last_skipped(h)
+        assert Heap.gc_compaction_count(h) == 1u64
+        assert Heap.pin_mark(h) == doc_mark
+        assert Heap.byte_len(h) - Heap.ephemeral_bytes(h) == doc_prefix_bytes
+        assert h.array_vals.len() == pin_vals + 150000u64
+        assert Slab.cap(h.array_vals) >= Slab.len(h.array_vals)
+
+        // Pinned array prefix and merged ephemeral slab order/values hold.
+        assert gc_arr_get_num(h, pinned_arr, 0u64) == 0.0
+        assert gc_arr_get_num(h, pinned_arr, 8191u64) == 8191.0
+        assert gc_arr_get_num(h, pinned_arr, 131071u64) == 131071.0
+        assert gc_arr_get_num(h, pinned_arr, 199999u64) == 199999.0
+        let arr = out[0]
+        assert (array_len(h, arr) ?? 0u64) == 150000u64
+        assert gc_arr_get_num(h, arr, 0u64) == 0.0
+        assert gc_arr_get_num(h, arr, 8191u64) == 8191.0
+        assert gc_arr_get_num(h, arr, 8192u64) == 8192.0
+        assert gc_arr_get_num(h, arr, 131071u64) == 131071.0
+        assert gc_arr_get_num(h, arr, 131072u64) == 131072.0
+        assert gc_arr_get_num(h, arr, 149999u64) == 149999.0
+    }
+}

@@ -1,0 +1,80 @@
+namespace bj.value
+
+// FIX 4c: Slab.append_move moves whole head/tail Vec chunks while preserving
+// logical order, lengths and capacity accounting.
+
+priv fn gsa_fill(mut s: Slab<u64>, start: u64, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        Slab.push(mut s, start + i)
+        i += 1
+    }
+}
+
+priv fn gsa_verify(a: Slab<u64>, expected: u64) {
+    assert Slab.len(a) == expected
+    assert Slab.cap(a) >= expected
+}
+
+test "Slab.append_move preserves order length and capacity across shapes" {
+    // Empty destination adopts the whole source (head + tail slabs).
+    let a = Slab.new<u64>()
+    let b = Slab.new<u64>()
+    gsa_fill(mut b, 0u64, 300000u64)
+    a.append_move(mut b)
+    gsa_verify(a, 300000u64)
+    assert (Slab.get_cloned(a, 0u64) ?? 999999u64) == 0u64
+    assert (Slab.get_cloned(a, 8191u64) ?? 999999u64) == 8191u64
+    assert (Slab.get_cloned(a, 131071u64) ?? 999999u64) == 131071u64
+    assert (Slab.get_cloned(a, 131072u64) ?? 999999u64) == 131072u64
+    assert (Slab.get_cloned(a, 299999u64) ?? 999999u64) == 299999u64
+    Slab.truncate(mut a, 150000u64)
+    gsa_verify(a, 150000u64)
+    assert (Slab.get_cloned(a, 149999u64) ?? 999999u64) == 149999u64
+
+    // Head-only destination receives a source with tail slabs: the source
+    // tail chunks move wholesale after freezing the extended head.
+    let d = Slab.new<u64>()
+    gsa_fill(mut d, 1000000u64, 100u64)
+    let src = Slab.new<u64>()
+    gsa_fill(mut src, 0u64, 200000u64)
+    d.append_move(mut src)
+    gsa_verify(d, 200100u64)
+    assert (Slab.get_cloned(d, 0u64) ?? 999999u64) == 1000000u64
+    assert (Slab.get_cloned(d, 99u64) ?? 999999u64) == 1000099u64
+    assert (Slab.get_cloned(d, 100u64) ?? 999999u64) == 0u64
+    assert (Slab.get_cloned(d, 132171u64) ?? 999999u64) == 132071u64
+    assert (Slab.get_cloned(d, 200099u64) ?? 999999u64) == 199999u64
+    Slab.truncate(mut d, 150u64)
+    gsa_verify(d, 150u64)
+    assert (Slab.get_cloned(d, 100u64) ?? 999999u64) == 0u64
+    assert (Slab.get_cloned(d, 149u64) ?? 999999u64) == 49u64
+
+    // Destination with an existing tail and source with tail slabs exercises
+    // the boundary re-chunking path; logical order and truncation survive.
+    let e = Slab.new<u64>()
+    gsa_fill(mut e, 5000000u64, 140000u64)
+    let src2 = Slab.new<u64>()
+    gsa_fill(mut src2, 0u64, 150000u64)
+    e.append_move(mut src2)
+    gsa_verify(e, 290000u64)
+    assert (Slab.get_cloned(e, 0u64) ?? 999999u64) == 5000000u64
+    assert (Slab.get_cloned(e, 139999u64) ?? 999999u64) == 5139999u64
+    assert (Slab.get_cloned(e, 140000u64) ?? 999999u64) == 0u64
+    assert (Slab.get_cloned(e, 270000u64) ?? 999999u64) == 130000u64
+    assert (Slab.get_cloned(e, 289999u64) ?? 999999u64) == 149999u64
+    Slab.truncate(mut e, 140100u64)
+    gsa_verify(e, 140100u64)
+    assert (Slab.get_cloned(e, 140099u64) ?? 999999u64) == 99u64
+
+    // Source with only a head buffer appended after destination tail chunks.
+    let f = Slab.new<u64>()
+    gsa_fill(mut f, 7000000u64, 140000u64)
+    let src3 = Slab.new<u64>()
+    gsa_fill(mut src3, 0u64, 500u64)
+    f.append_move(mut src3)
+    gsa_verify(f, 140500u64)
+    assert (Slab.get_cloned(f, 139999u64) ?? 999999u64) == 7139999u64
+    assert (Slab.get_cloned(f, 140000u64) ?? 999999u64) == 0u64
+    assert (Slab.get_cloned(f, 140499u64) ?? 999999u64) == 499u64
+}

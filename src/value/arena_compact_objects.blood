@@ -4,6 +4,27 @@ namespace bj.value
 // Object copy stage for ephemeral GC
 // ---------------------------------------------------------------------------
 
+priv fn compact_copy_key_bytes(
+    h: Heap,
+    dst: Heap,
+    pin: HeapMark,
+    ctx: CompactCopyCtx,
+    v: Val,
+) -> [u8] {
+    match v.view() {
+        .Str(idx) => {
+            if idx < pin.str_meta {
+                str_bytes_or_empty(h, v)
+            } else if ctx.keep_prefix {
+                str_bytes_or_empty(dst, Val.str(idx - pin.str_meta))
+            } else {
+                str_bytes_or_empty(dst, v)
+            }
+        }
+        _ => StrArena.empty_slice(dst.str_bytes),
+    }
+}
+
 priv fn compact_copy_objects(
     h: Heap,
     md: CompactMark,
@@ -67,8 +88,10 @@ priv fn compact_copy_objects(
                         let nv = compact_remap_val(pin, md, e.value)
                         Slab.push(mut dst.obj_entries, FlatEntry { key: nk, value: nv })
                         if need_hash {
-                            Slab.push(mut dst.obj_hashes,
-                                hash_bytes(h, str_bytes_or_empty(h, e.key)))
+                            // Hash the remapped key from dst: large key
+                            // side chunks may already have moved out of h.
+                            let bytes = compact_copy_key_bytes(h, dst, pin, ctx, nk)
+                            Slab.push(mut dst.obj_hashes, hash_bytes(h, bytes))
                         }
                         j += 1
                     }
