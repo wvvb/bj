@@ -1,0 +1,233 @@
+/// BulkReader streaming regressions: multi-doc projection past the document
+/// cap, no whole-file pre-grow, and releasing oversized consumed buffers.
+namespace bj.cli.bulk
+
+priv fn bst_obj_plan() -> bj.json.project.ProjectionPlan {
+    let names = Vec.with_capacity<str>(2)
+    names.push("a")
+    names.push("b")
+    let slots = Vec.with_capacity<u64>(2)
+    slots.push(0u64)
+    slots.push(0u64)
+    let children = Vec.with_capacity<i32>(2)
+    children.push(-1)
+    children.push(-1)
+    let nodes = Vec.with_capacity<bj.json.project.ProjNode>(1)
+    nodes.push(bj.json.project.ProjNode { key_first: 0u32, key_len: 2u32, depth: 0u32 })
+    bj.json.project.ProjectionPlan {
+        kind: .ObjectSparse,
+        eligible: true,
+        reject: .None,
+        nodes: nodes,
+        key_names: names,
+        key_slots: slots,
+        key_children: children,
+        chain_len: 0u32,
+        max_schema_depth: 0u32,
+        total_keys: 2u32,
+        optional_fields: false,
+        has_select: false,
+        has_if: false,
+        has_binary: false,
+        has_unary: false,
+        has_array_lit: false,
+        has_format: false,
+    }
+}
+
+priv fn bst_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+test "bulk projection multi-doc past cap avoids fallback and whole-file slurp" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        let data = std.bytes.Bytes.with_capacity(320000)
+        let i: u64 = 0
+        while i < 23000u64 {
+            data.push_str("{\"a\":1,\"b\":2}\n")
+            i += 1
+        }
+        bst_write("/bst_many", data.view_of())?
+        let br = BulkReader.new_with_limit(
+            ["/bst_many"],
+            bst_obj_plan(),
+            bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact()),
+            0u64,
+            8192u64,
+        )
+        let heap = bj.value.Heap.new()
+        let out = std.bytes.Bytes.new()
+        let mark = bj.value.Heap.mark(heap)
+        let count: u64 = 0
+        let running = true
+        while running {
+            match br.pull(mut heap, mut out) {
+                .Value { value, file_idx } => {
+                    let _ = value
+                    let _ = file_idx
+                    if count == 0u64 {
+                        // Must not have pre-grown to the whole ~300 KiB file.
+                        assert br.buf.len() <= BULK_READ_SIZE
+                        assert !br.fb_active
+                    }
+                    count += 1u64
+                    bj.value.Heap.reset_to(mut heap, mark)
+                }
+                .Emitted { .. } => assert false,
+                .ParseError(_) | .IoError(_) => assert false,
+                .Eof => running = false,
+            }
+        }
+        assert count == 23000u64
+        assert !br.fb_active
+        br.close()
+    }
+}
+
+test "bulk releases oversized buffer after consumed big document" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        let big = std.bytes.Bytes.with_capacity(1600000)
+        big.push_byte('"')
+        let i: u64 = 0
+        while i < 1200000u64 {
+            big.push_byte('x')
+            i += 1
+        }
+        big.push_bytes(b"\"\n{\"a\":1}\n")
+        bst_write("/bst_big", big.view_of())?
+        let br = BulkReader.new_with_limit(
+            ["/bst_big"],
+            bj.json.project.ProjectionPlan.none(),
+            bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact()),
+            0u64,
+            4194304u64,
+        )
+        let heap = bj.value.Heap.new()
+        let out = std.bytes.Bytes.new()
+        let mark = bj.value.Heap.mark(heap)
+        let got: u64 = 0
+        let running = true
+        while running {
+            match br.pull(mut heap, mut out) {
+                .Value { value, file_idx } => {
+                    let _ = value
+                    let _ = file_idx
+                    got += 1u64
+                    if got == 1u64 {
+                        assert br.buf.cap() <= BULK_READ_SIZE
+                    }
+                    bj.value.Heap.reset_to(mut heap, mark)
+                }
+                .Eof => running = false,
+                _ => assert false,
+            }
+        }
+        assert got == 2u64
+        br.close()
+    }
+}
+
+test "bulk long-doc scan path fits below cap and overflows without buffer waste" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        // First doc completes below the cap inside a file whose total size is
+        // above the cap: scan probes then re-reads only the bounded doc.
+        let fit = std.bytes.Bytes.with_capacity(520000)
+        fit.push_str("{\"a\":1,\"b\":\"")
+        let i: u64 = 0
+        while i < 300000u64 {
+            fit.push_byte('x')
+            i += 1
+        }
+        fit.push_str("\"}\n{\"a\":2,\"b\":\"")
+        i = 0
+        while i < 200000u64 {
+            fit.push_byte('y')
+            i += 1
+        }
+        fit.push_str("\"}\n")
+        bst_write("/bst_fit", fit.view_of())?
+        let br = BulkReader.new_with_limit(
+            ["/bst_fit"],
+            bst_obj_plan(),
+            bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact()),
+            0u64,
+            400000u64,
+        )
+        let heap = bj.value.Heap.new()
+        let out = std.bytes.Bytes.new()
+        let mark = bj.value.Heap.mark(heap)
+        let got: u64 = 0
+        let running = true
+        while running {
+            match br.pull(mut heap, mut out) {
+                .Value { value, file_idx } => {
+                    let _ = value
+                    let _ = file_idx
+                    got += 1u64
+                    if got == 1u64 {
+                        assert !br.fb_active
+                    }
+                    bj.value.Heap.reset_to(mut heap, mark)
+                }
+                .Eof => running = false,
+                _ => assert false,
+            }
+        }
+        assert got == 2u64
+        assert !br.fb_active
+        assert br.buf.cap() <= BULK_READ_SIZE * 2u64
+        br.close()
+
+        // Single doc larger than the cap: scan overflows without retaining an
+        // oversized buffer, then fallback streaming completes the value.
+        let big = std.bytes.Bytes.with_capacity(580000)
+        big.push_str("{\"a\":1,\"b\":\"")
+        let j: u64 = 0
+        while j < 560000u64 {
+            big.push_byte('z')
+            j += 1
+        }
+        big.push_str("\"}\n")
+        bst_write("/bst_big_over", big.view_of())?
+        let br2 = BulkReader.new_with_limit(
+            ["/bst_big_over"],
+            bst_obj_plan(),
+            bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact()),
+            0u64,
+            400000u64,
+        )
+        let heap2 = bj.value.Heap.new()
+        let out2 = std.bytes.Bytes.new()
+        let got2: u64 = 0
+        let running2 = true
+        while running2 {
+            match br2.pull(mut heap2, mut out2) {
+                .Value { value, file_idx } => {
+                    let _ = value
+                    let _ = file_idx
+                    got2 += 1u64
+                }
+                .Eof => running2 = false,
+                _ => assert false,
+            }
+        }
+        assert got2 == 1u64
+        assert br2.fb_active
+        assert br2.buf.cap() == 0u64
+        br2.close()
+    }
+}

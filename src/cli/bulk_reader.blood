@@ -269,6 +269,103 @@ priv fn advance_to_doc(mut r: BulkReader) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// Low-memory probe for a long document in a file whose remaining suffix
+/// could push the document past `max_doc_bytes`: frame chunks without
+/// retaining them, then re-read only the bounded document window if it
+/// completes below the cap (or return OVERFLOW with the original prefix
+/// intact so the streaming InputState fallback starts at the doc boundary).
+priv fn grow_doc_scan_limited(mut r: BulkReader) -> u8 needs { std.sys.Fs } {
+    let max_doc = r.max_doc_bytes
+    let pre_len = r.buf.len()
+    let fr = bj.cli.framer.Framer.new(bj.cli.framer.FramerConfig {
+        target_batch_bytes: 1u64,
+        max_single_doc_bytes: max_doc,
+    })
+    let spans = Vec.new<bj.cli.framer.FrameSpan>()
+    fr.feed(r.buf.view_of(), 0u64, mut spans)
+    let fl0 = bj.cli.framer.Framer.flags(fr)
+    if spans.len() > 0u64 || fr.complete_docs() > 0u64
+        || fl0.malformed || fl0.fallback {
+        return BULK_GROW_OK
+    }
+    let scan_start = r.cur_file_read_pos
+    let scan_buf = std.bytes.Bytes.with_capacity(BULK_READ_SIZE)
+    let scanned: u64 = 0
+    let stopped = false
+    while !stopped {
+        if pre_len >= max_doc || scanned >= max_doc - pre_len {
+            return BULK_GROW_OVERFLOW
+        }
+        scan_buf.clear()
+        let fd = std.os.from_raw(r.cur_fd_raw)
+        let res = try std.sys.Fs.read_some_max(fd, mut scan_buf, BULK_READ_SIZE)
+        r.cur_fd_raw = std.os.into_raw(move fd)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return BULK_GROW_OVERFLOW
+                }
+                let before_scan = scanned
+                scanned += n
+                r.cur_file_read_pos = scan_start + scanned
+                if pre_len >= max_doc || scanned > max_doc - pre_len {
+                    return BULK_GROW_OVERFLOW
+                }
+                let view = scan_buf.view_of()
+                fr.feed(view[0..n], pre_len + before_scan, mut spans)
+                let fl = bj.cli.framer.Framer.flags(fr)
+                if spans.len() > 0u64 || fr.complete_docs() > 0u64
+                    || fl.malformed || fl.fallback {
+                    stopped = true
+                }
+            }
+            .Err(e) => {
+                let fd2 = std.os.from_raw(r.cur_fd_raw)
+                std.sys.Fs.close_quiet(move fd2)
+                r.cur_fd_raw = -1
+                r.cur_file_open = false
+                r.cur_file_done = true
+                r.io_err = .Some("jq: error: ${bulk_reason_of(e.kind)}")
+                r.eof_stream = true
+                return BULK_GROW_OK
+            }
+        }
+    }
+    if scanned == 0u64 {
+        return BULK_GROW_OK
+    }
+    // Re-read the scanned window into the buffer with exact capacity.
+    let need_total = pre_len + scanned
+    if r.buf.cap() < need_total {
+        let bigger = std.bytes.Bytes.with_capacity(need_total)
+        bigger.push_bytes(r.buf.view_of())
+        r.buf = bigger
+    }
+    let tmp = std.bytes.Bytes.with_capacity(BULK_READ_SIZE)
+    let pos: u64 = 0
+    while pos < scanned {
+        let rem = scanned - pos
+        let want = if rem < BULK_READ_SIZE { rem } else { BULK_READ_SIZE }
+        tmp.clear()
+        let fd = std.os.from_raw(r.cur_fd_raw)
+        let res = try std.sys.Fs.read_at(fd, scan_start + pos, want, mut tmp)
+        r.cur_fd_raw = std.os.into_raw(move fd)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return BULK_GROW_OVERFLOW
+                }
+                let before = r.buf.len()
+                r.buf.push_bytes(tmp.view_of())
+                append_seg(mut r, before, n, scan_start + pos)
+                pos += n
+            }
+            .Err(_) => return BULK_GROW_OVERFLOW,
+        }
+    }
+    BULK_GROW_OK
+}
+
 /// Grows the buffer (appending new file chunks without moving existing bytes)
 /// until the top-level document at buffer index 0 is lexically complete, a
 /// malformed boundary is seen, or the stream ends. Returns OVERFLOW once the
@@ -278,6 +375,14 @@ priv fn grow_doc_complete(mut r: BulkReader) -> u8 needs { std.sys.Fs } {
     let max_doc = r.max_doc_bytes
     if r.buf.len() > max_doc {
         return BULK_GROW_OVERFLOW
+    }
+    if r.cur_file_open && r.cur_file_size != u64.MAX
+        && r.cur_file_size >= r.cur_file_read_pos {
+        let left = r.cur_file_size - r.cur_file_read_pos
+        let est = if r.buf.len() > u64.MAX - left { u64.MAX } else { r.buf.len() + left }
+        if est > max_doc {
+            return grow_doc_scan_limited(mut r)
+        }
     }
     let fr = bj.cli.framer.Framer.new(bj.cli.framer.FramerConfig {
         target_batch_bytes: 1u64,
