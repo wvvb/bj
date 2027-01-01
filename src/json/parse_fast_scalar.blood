@@ -210,12 +210,24 @@ priv struct StrStop {
     non_ascii: bool,
 }
 
+// 16-byte stop-detection mask for locating a lane inside a matched 32-byte
+// block without extracting 32 bool lanes.
+@inline(always)
+@overflow(wrap)
+priv fn fast_str_stop_bits16(v: simd<u8, 16>) -> u32 {
+    let q16: simd<u8, 16> = std.simd.u8x16.splat('"')
+    let b16: simd<u8, 16> = std.simd.u8x16.splat('\\')
+    let m: simd<bool, 16> = (v == q16) | (v == b16) | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+    m.bitmask()
+}
+
 /// Scans `data[from..end]` for the first raw JSON string stop byte (control,
 /// quote, or backslash) and also reports whether any byte >= 0x80 occurs
 /// before that stop. Probes the first 16 bytes with u8x16 so short keys and
 /// strings resolve in one vector load, then uses u8x32 blocks for longer
-/// strings and a scalar tail. High-bit detection uses `boolx16.any` before
-/// materializing a bitmask.
+/// strings and a scalar tail. The 32-byte loop gates stop detection with
+/// `any()`, locates the hit lane with 16-byte masks, and folds high-bit
+/// detection into a vector accumulator across no-stop blocks.
 @inline(always)
 @overflow(wrap)
 priv fn scan_str_stop(data: [u8], from: u64, end: u64) -> StrStop {
@@ -246,26 +258,43 @@ priv fn scan_str_stop(data: [u8], from: u64, end: u64) -> StrStop {
     }
     let q32: simd<u8, 32> = std.simd.u8x32.splat('"')
     let b32: simd<u8, 32> = std.simd.u8x32.splat('\\')
+    let hi_or: simd<u8, 32> = std.simd.u8x32.splat(0)
     while i + 32 <= end {
         let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
         let m: simd<bool, 32> = (v == q32) | (v == b32) | std.simd.u8x32.in_range(v, 0u8, 0x1fu8)
-        let stop_bits = m.bitmask()
-        let high: simd<bool, 32> = std.simd.u8x32.in_range(v, 0x80u8, 0xFFu8)
-        if stop_bits != 0u32 {
-            let lane = stop_bits.trailing_zeros()
-            if high.any() {
-                let high_bits = high.bitmask()
-                let below: u32 = (1u32 << lane) - 1u32
-                if (high_bits & below) != 0u32 {
+        if m.any() {
+            let lo_bits = fast_str_stop_bits16(std.simd.u8x16.load(data, i))
+            let lane: u32 = if lo_bits != 0u32 {
+                lo_bits.trailing_zeros()
+            } else {
+                let hi_bits = fast_str_stop_bits16(std.simd.u8x16.load(data, i + 16u64))
+                hi_bits.trailing_zeros() + 16u32
+            }
+            if !non_ascii {
+                let prev_high: simd<bool, 32> = std.simd.u8x32.in_range(hi_or, 0x80u8, 0xFFu8)
+                if prev_high.any() {
                     non_ascii = true
+                } else {
+                    let high: simd<bool, 32> = std.simd.u8x32.in_range(v, 0x80u8, 0xFFu8)
+                    if high.any() {
+                        let high_bits = high.bitmask()
+                        let below: u32 = (1u32 << lane) - 1u32
+                        if (high_bits & below) != 0u32 {
+                            non_ascii = true
+                        }
+                    }
                 }
             }
             return StrStop { stop: i + lane.to_u64(), non_ascii }
         }
-        if high.any() {
+        hi_or = hi_or | v
+        i += 32
+    }
+    if !non_ascii {
+        let prev_high: simd<bool, 32> = std.simd.u8x32.in_range(hi_or, 0x80u8, 0xFFu8)
+        if prev_high.any() {
             non_ascii = true
         }
-        i += 32
     }
     if i + 16 <= end {
         let q16: simd<u8, 16> = std.simd.u8x16.splat('"')
