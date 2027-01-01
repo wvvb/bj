@@ -1,5 +1,24 @@
 namespace bj.cli.parallel
 
+// A poll wait failure must either let the caller replay the consumed stream
+// sequentially (before any batch was dispatched) or emit an ordered fatal
+// I/O result for the already-dispatched prefix.
+priv fn framer_send_poll_failure(
+    mut st: FramerState,
+    result_sink: std.sync.Sink<WorkResult>,
+    credit_rx: std.sync.Receiver<BufferToken>,
+    stop: std.sync.Atomic<bool>,
+) {
+    if st.sent_batches == 0 {
+        framer_send_fallback(mut st, result_sink)
+    } else {
+        framer_send_io_error(
+            result_sink, credit_rx, stop, st.seq,
+            "jq: error: Input/output error",
+        )
+    }
+}
+
 priv fn framer_main(
     move files_sh: std.sync.Shared<ParallelFiles>,
     move work_sink: std.sync.Sink<WorkBatch>,
@@ -148,14 +167,12 @@ priv fn framer_main(
                             let status = w.1
                             if status == 0u8 || status == 3u8 {
                                 if status == 3u8 {
-                                    if st.sent_batches == 0 {
-                                        framer_send_fallback(mut st, result_sink)
-                                    } else {
-                                        framer_send_io_error(
-                                            result_sink, credit_rx, stop, st.seq,
-                                            "jq: error: Input/output error",
-                                        )
-                                    }
+                                    framer_send_poll_failure(
+                                        mut st,
+                                        result_sink,
+                                        credit_rx,
+                                        stop,
+                                    )
                                 }
                                 aborted = true
                                 running = false
@@ -191,7 +208,16 @@ priv fn framer_main(
                                                 let z = poll_wait_ready(move st.poll, stop, true)
                                                 st.poll = z.0
                                                 let zs = z.1
-                                                if zs == 0u8 || zs == 3u8 {
+                                                if zs == 3u8 {
+                                                    framer_send_poll_failure(
+                                                        mut st,
+                                                        result_sink,
+                                                        credit_rx,
+                                                        stop,
+                                                    )
+                                                    aborted = true
+                                                    running = false
+                                                } else if zs == 0u8 {
                                                     aborted = true
                                                     running = false
                                                 } else if zs == 2u8 {
