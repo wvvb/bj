@@ -1,0 +1,389 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Mark-before-copy traversal for ephemeral GC
+// ---------------------------------------------------------------------------
+//
+// Walks only the ephemeral suffix rooted at `roots`, setting one bit per
+// reachable slot and accumulating an estimate of the compacted live bytes.
+// The snapshot is then used either to skip relocation for dense live sets or
+// to copy compact values directly in rank order without forwarding maps.
+
+priv struct CompactMark {
+    str_bits: CompactBits,
+    dec_bits: CompactBits,
+    obj_bits: CompactBits,
+    arr_bits: CompactBits,
+    shape_bits: CompactBits,
+    back_bits: CompactBits,
+    back_cov: CompactCoverSet,
+    inline_cov: CompactCoverSet,
+    work: CompactWork,
+    live_bytes: u64,
+    overflow: bool,
+}
+
+priv fn compact_mark_new(h: Heap) -> CompactMark {
+    let pin = h.pin
+    CompactMark {
+        str_bits: compact_bits_new(compact_delta(Slab.len(h.str_meta), pin.str_meta)),
+        dec_bits: compact_bits_new(compact_delta(Slab.len(h.dec_meta), pin.dec_meta)),
+        obj_bits: compact_bits_new(compact_delta(Slab.len(h.obj_nodes), pin.obj_nodes)),
+        arr_bits: compact_bits_new(compact_delta(Slab.len(h.array_nodes), pin.array_nodes)),
+        shape_bits: compact_bits_new(compact_delta(Slab.len(h.shape_recs), pin.shape_recs)),
+        back_bits: compact_bits_new(compact_delta(Slab.len(h.array_backings), pin.array_backings)),
+        back_cov: compact_cover_set_new(),
+        inline_cov: compact_cover_set_new(),
+        work: compact_work_new(),
+        live_bytes: 0u64,
+        overflow: false,
+    }
+}
+
+priv fn mark_live_add(mut md: CompactMark, n: u64) {
+    md.live_bytes = std.u64.saturating_add(md.live_bytes, n)
+}
+
+priv fn mark_string(mut md: CompactMark, h: Heap, idx: u64) {
+    let pin = h.pin
+    let old_len = Slab.len(h.str_meta)
+    if idx < pin.str_meta || idx >= old_len {
+        return
+    }
+    let rel = idx - pin.str_meta
+    if compact_bits_set(mut md.str_bits, rel) {
+        let len = match Slab.get_view(h.str_meta, idx) {
+            .Some(m) => m.len,
+            .None => 0u64,
+        }
+        mark_live_add(mut md, std.mem.size_of<StrMeta>())
+        mark_live_add(mut md, len)
+    }
+}
+
+priv fn mark_dec(mut md: CompactMark, h: Heap, idx: u64) {
+    let pin = h.pin
+    let old_len = Slab.len(h.dec_meta)
+    if idx < pin.dec_meta || idx >= old_len {
+        return
+    }
+    let rel = idx - pin.dec_meta
+    if compact_bits_set(mut md.dec_bits, rel) {
+        mark_live_add(mut md, std.mem.size_of<DecMeta>())
+        match Slab.get_view(h.dec_meta, idx) {
+            .Some(m) => {
+                if (m.flags & DF_RAW) != 0 {
+                    mark_live_add(mut md, dec_raw_len(m).to_u64())
+                }
+                if (m.flags & DF_BLOB) != 0 {
+                    mark_live_add(mut md,
+                        std.u64.saturating_mul(dec_words(m).to_u64(), std.mem.size_of<u32>()))
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn mark_val(mut md: CompactMark, h: Heap, v: Val) {
+    let pin = h.pin
+    match v.view() {
+        .Str(idx) => mark_string(mut md, h, idx),
+        .Dec(idx) => mark_dec(mut md, h, idx),
+        .Obj(idx) => {
+            if idx >= pin.obj_nodes && idx < Slab.len(h.obj_nodes) {
+                let rel = idx - pin.obj_nodes
+                if compact_bits_set(mut md.obj_bits, rel) {
+                    mark_live_add(mut md, std.mem.size_of<ObjectRec>())
+                    compact_work_push(mut md.work, v)
+                }
+            }
+        }
+        .Arr(idx) => {
+            if idx >= pin.array_nodes && idx < Slab.len(h.array_nodes) {
+                let rel = idx - pin.array_nodes
+                if compact_bits_set(mut md.arr_bits, rel) {
+                    mark_live_add(mut md, std.mem.size_of<ArrayNode>())
+                    compact_work_push(mut md.work, v)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn mark_shape(mut md: CompactMark, h: Heap, sid: u64) {
+    let pin = h.pin
+    let old_len = Slab.len(h.shape_recs)
+    if sid < pin.shape_recs || sid >= old_len {
+        return
+    }
+    let rel = sid - pin.shape_recs
+    if compact_bits_set(mut md.shape_bits, rel) {
+        let rec = shape_rec_at(h, sid)
+        mark_live_add(mut md, std.mem.size_of<ShapeRec>())
+        mark_live_add(mut md,
+            std.u64.saturating_mul(rec.len.to_u64(), std.mem.size_of<u64>()))
+        let ki: u64 = 0
+        while ki < rec.len.to_u64() {
+            let old_k = shape_key_idx_at(h, rec, ki)
+            mark_string(mut md, h, old_k)
+            ki += 1
+        }
+    }
+}
+
+priv fn cover_enqueue(
+    h: Heap,
+    is_inline: bool,
+    key: u64,
+    old_backing: ArrayBacking,
+    s: u64,
+    e: u64,
+    mut md: CompactMark,
+) {
+    let p = s
+    while p < e {
+        let v = if is_inline {
+            h.array_vals.get_cloned(key + p) ?? Val.null()
+        } else {
+            array_backing_get(h, old_backing, p) ?? Val.null()
+        }
+        mark_live_add(mut md, std.mem.size_of<Val>())
+        mark_val(mut md, h, v)
+        p += 1
+    }
+}
+
+// Adds one covered slice interval [s, e) for a backing group and marks only
+// newly covered positions. Merging recycles absorbed interval nodes.
+priv fn cover_add_range(
+    h: Heap,
+    mut md: CompactMark,
+    is_inline: bool,
+    key: u64,
+    old_backing: ArrayBacking,
+    s: u64,
+    e: u64,
+) {
+    if e <= s || s > 0xFFFFFFFEu64 || e > 0xFFFFFFFEu64 {
+        if e > s {
+            md.overflow = true
+        }
+        return
+    }
+    let cs = compact_cover_set_new()
+    if is_inline {
+        cs = std.mem.replace(mut md.inline_cov, compact_cover_set_new())
+    } else {
+        cs = std.mem.replace(mut md.back_cov, compact_cover_set_new())
+    }
+    let gi_u = cover_group_for(mut cs, key)
+    if gi_u == COMPACT_NONE32 {
+        md.overflow = true
+        if is_inline {
+            md.inline_cov = cs
+        } else {
+            md.back_cov = cs
+        }
+        return
+    }
+    let gi = gi_u.to_u64()
+    let old_head = cs.groups[gi].head
+    if e > cs.groups[gi].max_end.to_u64() {
+        cs.groups[gi].max_end = e.to_u32()
+    }
+
+    // Enqueue only not-yet-covered positions.
+    let pos = s
+    let cur = old_head
+    while cur != COMPACT_NONE32 && pos < e {
+        let nd = match cs.nodes.get_cloned(cur.to_u64()) {
+            .Some(x) => x,
+            .None => break,
+        }
+        let ns = nd.start.to_u64()
+        let ne = nd.end.to_u64()
+        if ne <= pos {
+            cur = nd.next
+            continue
+        }
+        if ns >= e {
+            break
+        }
+        if ns > pos {
+            let upto = if ns < e { ns } else { e }
+            cover_enqueue(h, is_inline, key, old_backing, pos, upto, mut md)
+            pos = upto
+        }
+        if ne > pos {
+            pos = ne
+        }
+        cur = nd.next
+    }
+    if pos < e {
+        cover_enqueue(h, is_inline, key, old_backing, pos, e, mut md)
+    }
+
+    // Merge [s, e) into the sorted disjoint interval list in place.
+    let ns = s
+    let ne = e
+    let head = old_head
+    let prev = COMPACT_NONE32
+    let cur2 = old_head
+    let inserted = false
+    while cur2 != COMPACT_NONE32 {
+        let nd = match cs.nodes.get_cloned(cur2.to_u64()) {
+            .Some(x) => x,
+            .None => break,
+        }
+        let r_s = nd.start.to_u64()
+        let r_e = nd.end.to_u64()
+        if r_e < ns {
+            prev = cur2
+            cur2 = nd.next
+            continue
+        }
+        if r_s > ne {
+            let newnode = cover_alloc_node(mut cs, ns.to_u32(), ne.to_u32(), cur2)
+            if newnode == COMPACT_NONE32 {
+                md.overflow = true
+                break
+            }
+            if prev == COMPACT_NONE32 {
+                head = newnode
+            } else {
+                cs.nodes[prev.to_u64()].next = newnode
+            }
+            inserted = true
+            break
+        }
+        if r_s < ns {
+            ns = r_s
+        }
+        if r_e > ne {
+            ne = r_e
+        }
+        let nxt = nd.next
+        if prev == COMPACT_NONE32 {
+            head = nxt
+        } else {
+            cs.nodes[prev.to_u64()].next = nxt
+        }
+        cover_free_node(mut cs, cur2)
+        cur2 = nxt
+    }
+    if !inserted && !md.overflow {
+        let newnode = cover_alloc_node(mut cs, ns.to_u32(), ne.to_u32(), COMPACT_NONE32)
+        if newnode == COMPACT_NONE32 {
+            md.overflow = true
+        } else if prev == COMPACT_NONE32 {
+            head = newnode
+        } else {
+            cs.nodes[prev.to_u64()].next = newnode
+        }
+    }
+    if gi < cs.groups.len() {
+        cs.groups[gi].head = head
+    }
+    if is_inline {
+        md.inline_cov = cs
+    } else {
+        md.back_cov = cs
+    }
+}
+
+priv fn mark_object(mut md: CompactMark, h: Heap, old_idx: u64) {
+    let old_node = match object_node_at(h, old_idx) {
+        .Some(n) => n,
+        .None => return,
+    }
+    if old_node.shape != OBJ_NO_SHAPE {
+        mark_shape(mut md, h, old_node.shape)
+        mark_live_add(mut md,
+            std.u64.saturating_mul(old_node.len, std.mem.size_of<Val>()))
+    } else {
+        mark_live_add(mut md,
+            std.u64.saturating_mul(old_node.len, std.mem.size_of<FlatEntry>()))
+    }
+    let j: u64 = 0
+    while j < old_node.len {
+        let e = object_entry_rel(h, old_node, j)
+        mark_val(mut md, h, e.key)
+        mark_val(mut md, h, e.value)
+        j += 1
+    }
+}
+
+priv fn mark_array(mut md: CompactMark, h: Heap, old_idx: u64) {
+    let node = match array_node_at(h, old_idx) {
+        .Some(n) => n,
+        .None => return,
+    }
+    let pin = h.pin
+    if (node.backing & ARR_INLINE_TAG) != 0 {
+        if node.len == 0 {
+            return
+        }
+        let base = node.backing & ARR_INLINE_MASK
+        if base < pin.array_vals {
+            return
+        }
+        let end = std.u64.saturating_add(node.start, node.len)
+        let dummy = ArrayBacking { off: 0, len: 0, cap: 0, layout: ArrayLayout.Flat }
+        cover_add_range(h, mut md, true, base, dummy, node.start, end)
+    } else {
+        let old_b_idx = node.backing
+        let old_len = Slab.len(h.array_backings)
+        if old_b_idx < pin.array_backings || old_b_idx >= old_len {
+            return
+        }
+        let rel = old_b_idx - pin.array_backings
+        if compact_bits_set(mut md.back_bits, rel) {
+            mark_live_add(mut md, std.mem.size_of<ArrayBacking>())
+        }
+        let old_b = backing_at(h, old_b_idx)
+        let end = std.u64.saturating_add(node.start, node.len)
+        cover_add_range(h, mut md, false, old_b_idx, old_b, node.start, end)
+    }
+}
+
+priv fn compact_mark_roots(h: Heap, roots: Vec<Val>) -> CompactMark {
+    let md = compact_mark_new(h)
+    let ri: u64 = 0
+    while ri < roots.len() {
+        mark_val(mut md, h, roots[ri])
+        ri += 1
+    }
+    while compact_work_pop(mut md.work) is .Some(w) {
+        match w.view() {
+            .Obj(idx) => mark_object(mut md, h, idx),
+            .Arr(idx) => mark_array(mut md, h, idx),
+            _ => {}
+        }
+    }
+    md
+}
+
+priv fn compact_mark_temp_bytes(md: CompactMark) -> u64 {
+    let total: u64 = 0
+    total = std.u64.saturating_add(total, compact_bits_mem(md.str_bits))
+    total = std.u64.saturating_add(total, compact_bits_mem(md.dec_bits))
+    total = std.u64.saturating_add(total, compact_bits_mem(md.obj_bits))
+    total = std.u64.saturating_add(total, compact_bits_mem(md.arr_bits))
+    total = std.u64.saturating_add(total, compact_bits_mem(md.shape_bits))
+    total = std.u64.saturating_add(total, compact_bits_mem(md.back_bits))
+    total = std.u64.saturating_add(total, compact_cover_set_mem(md.back_cov))
+    total = std.u64.saturating_add(total, compact_cover_set_mem(md.inline_cov))
+    total = std.u64.saturating_add(total, compact_work_mem(md.work))
+    total
+}
+
+priv fn compact_mark_finalize(mut md: CompactMark) {
+    compact_bits_finalize(mut md.str_bits)
+    compact_bits_finalize(mut md.dec_bits)
+    compact_bits_finalize(mut md.obj_bits)
+    compact_bits_finalize(mut md.arr_bits)
+    compact_bits_finalize(mut md.shape_bits)
+    compact_bits_finalize(mut md.back_bits)
+}

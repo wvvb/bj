@@ -1,0 +1,99 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Object copy stage for ephemeral GC
+// ---------------------------------------------------------------------------
+
+priv fn compact_copy_objects(
+    h: Heap,
+    md: CompactMark,
+    mut dst: Heap,
+    ctx: CompactCopyCtx,
+) {
+    let pin = h.pin
+    let wi: u64 = 0
+    while wi < md.obj_bits.words.len() {
+        let word = md.obj_bits.words[wi]
+        while word != 0 {
+            let b = std.u64.trailing_zeros(word)
+            let rel = (wi << 6) + b
+            word = word & (word - 1u64)
+            if rel < md.obj_bits.n {
+                let old_idx = pin.obj_nodes + rel
+                let old_node = match object_node_at(h, old_idx) {
+                    .Some(n) => n,
+                    .None => ObjectNode {
+                        entry_off: 0, len: 0, index_off: 0, index_len: 0,
+                        chunked: false, dir_off: 0,
+                        shape: OBJ_NO_SHAPE,
+                        shape_key_off: 0,
+                    },
+                }
+                if old_node.shape != OBJ_NO_SHAPE {
+                    let final_shape = compact_remap_shape(pin, md, old_node.shape)
+                    let final_key_off = compact_shape_key_off(
+                        h, dst, ctx.keep_prefix, final_shape,
+                    )
+                    let entry_off = ctx.obj_vals_add + dst.obj_vals.len()
+                    let vj: u64 = 0
+                    while vj < old_node.len {
+                        let ov = object_value_rel(h, old_node, vj)
+                        Slab.push(mut dst.obj_vals, compact_remap_val(pin, md, ov))
+                        vj += 1
+                    }
+                    object_node_push(mut dst, ObjectNode {
+                        entry_off,
+                        len: old_node.len,
+                        index_off: 0,
+                        index_len: 0,
+                        chunked: false,
+                        dir_off: 0,
+                        shape: final_shape,
+                        shape_key_off: final_key_off,
+                    })
+                } else {
+                    let entry_off = ctx.obj_entries_add + dst.obj_entries.len()
+                    let need_hash = old_node.len > HASH_THRESHOLD
+                    let hash_off_local = dst.obj_hashes.len()
+                    let final_dir_off = if need_hash {
+                        ctx.obj_hashes_add + hash_off_local
+                    } else {
+                        0u64
+                    }
+                    let j: u64 = 0
+                    while j < old_node.len {
+                        let e = object_entry_rel(h, old_node, j)
+                        let nk = compact_remap_val(pin, md, e.key)
+                        let nv = compact_remap_val(pin, md, e.value)
+                        Slab.push(mut dst.obj_entries, FlatEntry { key: nk, value: nv })
+                        if need_hash {
+                            Slab.push(mut dst.obj_hashes,
+                                hash_bytes(h, str_bytes_or_empty(h, e.key)))
+                        }
+                        j += 1
+                    }
+                    let index_off: u64 = 0
+                    let index_len: u64 = 0
+                    if need_hash {
+                        let idx = build_flat_index(mut dst, hash_off_local, old_node.len)
+                        index_len = idx.1
+                        if index_len > 0 {
+                            index_off = ctx.obj_index_add + idx.0
+                        }
+                    }
+                    object_node_push(mut dst, ObjectNode {
+                        entry_off,
+                        len: old_node.len,
+                        index_off,
+                        index_len,
+                        chunked: false,
+                        dir_off: final_dir_off,
+                        shape: OBJ_NO_SHAPE,
+                        shape_key_off: 0,
+                    })
+                }
+            }
+        }
+        wi += 1
+    }
+}

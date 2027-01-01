@@ -1,0 +1,120 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Rank-based handle remapping for ephemeral GC
+// ---------------------------------------------------------------------------
+//
+// New compact handles are pinned-base + rank of the old slot's visited bit.
+// This replaces per-slot forwarding tables and works identically for the
+// copy-prefix and keep-prefix destination layouts; only offsets stored in
+// destination metadata need mode-dependent base additions.
+
+@derive(Copy)
+priv struct CompactCopyCtx {
+    keep_prefix: bool,
+    vals_add: u64,
+    backings_add: u64,
+    obj_entries_add: u64,
+    obj_index_add: u64,
+    obj_hashes_add: u64,
+    obj_vals_add: u64,
+    shape_keys_add: u64,
+}
+
+priv fn compact_copy_ctx_new(pin: HeapMark, keep_prefix: bool) -> CompactCopyCtx {
+    if keep_prefix {
+        return CompactCopyCtx {
+            keep_prefix: true,
+            vals_add: pin.array_vals,
+            backings_add: pin.array_backings,
+            obj_entries_add: pin.obj_entries,
+            obj_index_add: pin.obj_index,
+            obj_hashes_add: pin.obj_hashes,
+            obj_vals_add: pin.obj_vals,
+            shape_keys_add: pin.shape_keys,
+        }
+    }
+    CompactCopyCtx {
+        keep_prefix: false,
+        vals_add: 0u64,
+        backings_add: 0u64,
+        obj_entries_add: 0u64,
+        obj_index_add: 0u64,
+        obj_hashes_add: 0u64,
+        obj_vals_add: 0u64,
+        shape_keys_add: 0u64,
+    }
+}
+
+priv fn compact_remap_val(pin: HeapMark, md: CompactMark, v: Val) -> Val {
+    match v.view() {
+        .Str(idx) => {
+            if idx < pin.str_meta {
+                return v
+            }
+            let rel = idx - pin.str_meta
+            if compact_bits_has(md.str_bits, rel) {
+                return Val.str(pin.str_meta + compact_bits_rank(md.str_bits, rel))
+            }
+            v
+        }
+        .Dec(idx) => {
+            if idx < pin.dec_meta {
+                return v
+            }
+            let rel = idx - pin.dec_meta
+            if compact_bits_has(md.dec_bits, rel) {
+                return Val.dec(pin.dec_meta + compact_bits_rank(md.dec_bits, rel))
+            }
+            v
+        }
+        .Obj(idx) => {
+            if idx < pin.obj_nodes {
+                return v
+            }
+            let rel = idx - pin.obj_nodes
+            if compact_bits_has(md.obj_bits, rel) {
+                return Val.obj(pin.obj_nodes + compact_bits_rank(md.obj_bits, rel))
+            }
+            v
+        }
+        .Arr(idx) => {
+            if idx < pin.array_nodes {
+                return v
+            }
+            let rel = idx - pin.array_nodes
+            if compact_bits_has(md.arr_bits, rel) {
+                return Val.arr(pin.array_nodes + compact_bits_rank(md.arr_bits, rel))
+            }
+            v
+        }
+        _ => v,
+    }
+}
+
+priv fn compact_remap_shape(pin: HeapMark, md: CompactMark, sid: u64) -> u64 {
+    if sid < pin.shape_recs {
+        return sid
+    }
+    let rel = sid - pin.shape_recs
+    if compact_bits_has(md.shape_bits, rel) {
+        return pin.shape_recs + compact_bits_rank(md.shape_bits, rel)
+    }
+    sid
+}
+
+priv fn compact_shape_key_off(
+    h: Heap,
+    dst: Heap,
+    keep_prefix: bool,
+    final_shape: u64,
+) -> u64 {
+    let pin = h.pin
+    if final_shape < pin.shape_recs {
+        return shape_rec_at(h, final_shape).key_off
+    }
+    if keep_prefix {
+        return shape_rec_at(dst, final_shape - pin.shape_recs).key_off
+    }
+    shape_rec_at(dst, final_shape).key_off
+}

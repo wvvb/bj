@@ -1,0 +1,317 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Compact mark/cover metadata for ephemeral GC
+// ---------------------------------------------------------------------------
+//
+// Visited sets use one bit per ephemeral arena slot (instead of an 8-byte
+// forwarding entry) with a small block prefix array for O(1)-ish rank. Array
+// coverage uses an open-addressing map keyed by old backing/inline base, so
+// tables scale with reachable backings rather than total arena slots. Cover
+// interval nodes are 12-byte u32 records and are recycled while merging.
+
+priv const COMPACT_NONE32: u32 = 0xFFFFFFFFu32
+priv const COMPACT_WORK_CHUNK: u64 = 4096
+
+priv struct CompactBits {
+    n: u64,
+    words: Vec<u64>,
+    blocks: Vec<u64>,
+    count: u64,
+}
+
+priv fn compact_bits_new(n: u64) -> CompactBits {
+    let w = (n + 63u64) >> 6
+    let words = if w == 0 { Vec.new<u64>() } else { Vec.filled<u64>(w, 0u64) }
+    CompactBits { n, words, blocks: Vec.new<u64>(), count: 0u64 }
+}
+
+priv fn compact_bits_set(mut b: CompactBits, i: u64) -> bool {
+    if i >= b.n {
+        return false
+    }
+    let wi = i >> 6
+    let mask = 1u64 << (i & 63u64)
+    let cur = b.words[wi]
+    if (cur & mask) != 0 {
+        return false
+    }
+    b.words[wi] = cur | mask
+    b.count += 1
+    true
+}
+
+@inline(always)
+priv fn compact_bits_has(b: CompactBits, i: u64) -> bool {
+    if i >= b.n {
+        return false
+    }
+    ((b.words[i >> 6] & (1u64 << (i & 63u64))) != 0)
+}
+
+priv fn compact_bits_finalize(mut b: CompactBits) {
+    let wlen = b.words.len()
+    if wlen == 0 {
+        b.blocks = Vec.new<u64>()
+        return
+    }
+    let nb = (wlen + 7u64) >> 3
+    let blocks = Vec.filled<u64>(nb, 0u64)
+    let running: u64 = 0
+    let wi: u64 = 0
+    while wi < wlen {
+        if (wi & 7u64) == 0 {
+            blocks[wi >> 3] = running
+        }
+        running = std.u64.saturating_add(running, std.u64.popcount(b.words[wi]))
+        wi += 1
+    }
+    b.blocks = blocks
+}
+
+// Number of set bits at positions strictly below `i`. `i` is in the same
+// relative slot space as `set`.
+priv fn compact_bits_rank(b: CompactBits, i: u64) -> u64 {
+    if i == 0 {
+        return 0
+    }
+    if i >= b.n {
+        return b.count
+    }
+    let wi = i >> 6
+    let bit = i & 63u64
+    let block = wi >> 3
+    let start = block << 3
+    let total = b.blocks.get_cloned(block) ?? 0u64
+    let w = start
+    while w < wi {
+        total = std.u64.saturating_add(total, std.u64.popcount(b.words[w]))
+        w += 1
+    }
+    if bit > 0 {
+        let mask = (1u64 << bit) - 1u64
+        total = std.u64.saturating_add(total, std.u64.popcount(b.words[wi] & mask))
+    }
+    total
+}
+
+priv fn compact_bits_mem(b: CompactBits) -> u64 {
+    std.u64.saturating_add(
+        std.u64.saturating_mul(b.words.cap(), std.mem.size_of<u64>()),
+        std.u64.saturating_mul(b.blocks.cap(), std.mem.size_of<u64>()),
+    )
+}
+
+// Chunked LIFO stack: wide array/object frontiers allocate fixed 4096-entry
+// chunks instead of a doubling Vec, and empty chunks are released while
+// draining.
+priv struct CompactWork {
+    chunks: Vec<Vec<Val>>,
+    live_items: u64,
+    peak_items: u64,
+    peak_chunks: u64,
+}
+
+priv fn compact_work_new() -> CompactWork {
+    CompactWork {
+        chunks: Vec.new<Vec<Val>>(),
+        live_items: 0,
+        peak_items: 0,
+        peak_chunks: 0,
+    }
+}
+
+priv fn compact_work_push(mut w: CompactWork, v: Val) {
+    let n = w.chunks.len()
+    if n == 0 || w.chunks[n - 1].len() >= COMPACT_WORK_CHUNK {
+        let c = Vec.with_capacity<Val>(COMPACT_WORK_CHUNK)
+        c.push(v)
+        w.chunks.push(move c)
+        if w.chunks.len() > w.peak_chunks {
+            w.peak_chunks = w.chunks.len()
+        }
+    } else {
+        w.chunks[n - 1].push(v)
+    }
+    w.live_items += 1
+    if w.live_items > w.peak_items {
+        w.peak_items = w.live_items
+    }
+}
+
+priv fn compact_work_pop(mut w: CompactWork) -> Option<Val> {
+    let n = w.chunks.len()
+    if n == 0 {
+        return .None
+    }
+    let last = n - 1
+    let item = w.chunks[last].try_pop()
+    match item {
+        .Some(v) => {
+            if w.chunks[last].len() == 0 {
+                w.chunks.truncate(last)
+            }
+            if w.live_items > 0 {
+                w.live_items -= 1
+            }
+            .Some(v)
+        }
+        .None => {
+            w.chunks.truncate(last)
+            .None
+        }
+    }
+}
+
+priv fn compact_work_mem(w: CompactWork) -> u64 {
+    let per_chunk = std.u64.saturating_add(
+        std.u64.saturating_mul(COMPACT_WORK_CHUNK, std.mem.size_of<Val>()),
+        std.mem.size_of<Vec<Val>>(),
+    )
+    std.u64.saturating_mul(w.peak_chunks, per_chunk)
+}
+
+@derive(Copy)
+priv struct CompactCoverNode {
+    start: u32,
+    end: u32,
+    next: u32,
+}
+
+@derive(Copy)
+priv struct CompactCoverGroup {
+    key: u64,
+    max_end: u32,
+    head: u32,
+    flag: u8,
+    final_backing: u64,
+}
+
+priv struct CompactCoverSet {
+    table: Vec<u32>,
+    groups: Vec<CompactCoverGroup>,
+    nodes: Vec<CompactCoverNode>,
+    free: Vec<u32>,
+}
+
+priv fn compact_cover_set_new() -> CompactCoverSet {
+    CompactCoverSet {
+        table: Vec.new<u32>(),
+        groups: Vec.new<CompactCoverGroup>(),
+        nodes: Vec.new<CompactCoverNode>(),
+        free: Vec.new<u32>(),
+    }
+}
+
+@overflow(wrap)
+priv fn compact_cover_mix(x: u64) -> u64 {
+    let z = x
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+priv fn cover_rehash(mut cs: CompactCoverSet) {
+    let cap = if cs.table.len() == 0 { 16u64 } else { cs.table.len() * 2u64 }
+    cs.table = Vec.filled<u32>(cap, 0u32)
+    let mask = cap - 1u64
+    let i: u64 = 0
+    while i < cs.groups.len() {
+        let bucket = compact_cover_mix(cs.groups[i].key) & mask
+        let placed = false
+        let b = bucket
+        while !placed {
+            let cur = cs.table[b]
+            if cur == 0u32 {
+                cs.table[b] = (i + 1u64).to_u32()
+                placed = true
+            } else {
+                b = (b + 1u64) & mask
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn cover_lookup(cs: CompactCoverSet, key: u64) -> u32 {
+    if cs.table.len() == 0 {
+        return COMPACT_NONE32
+    }
+    let mask = cs.table.len() - 1u64
+    let bucket = compact_cover_mix(key) & mask
+    let steps: u64 = 0
+    while steps < cs.table.len() {
+        let ent = cs.table[bucket]
+        if ent == 0u32 {
+            return COMPACT_NONE32
+        }
+        let gi = (ent - 1u32).to_u64()
+        if gi < cs.groups.len() && cs.groups[gi].key == key {
+            return (ent - 1u32)
+        }
+        bucket = (bucket + 1u64) & mask
+        steps += 1
+    }
+    COMPACT_NONE32
+}
+
+priv fn cover_group_for(mut cs: CompactCoverSet, key: u64) -> u32 {
+    let found = cover_lookup(cs, key)
+    if found != COMPACT_NONE32 {
+        return found
+    }
+    if cs.groups.len() >= 0xFFFFFFFD {
+        return COMPACT_NONE32
+    }
+    if cs.table.len() == 0 || (cs.groups.len() + 1u64) * 2u64 > cs.table.len() {
+        cover_rehash(mut cs)
+    }
+    let mask = cs.table.len() - 1u64
+    let bucket = compact_cover_mix(key) & mask
+    let steps: u64 = 0
+    while steps < cs.table.len() && cs.table[bucket] != 0u32 {
+        bucket = (bucket + 1u64) & mask
+        steps += 1
+    }
+    let gi = cs.groups.len()
+    cs.groups.push(CompactCoverGroup {
+        key,
+        max_end: 0u32,
+        head: COMPACT_NONE32,
+        flag: 0u8,
+        final_backing: 0u64,
+    })
+    cs.table[bucket] = (gi + 1u64).to_u32()
+    gi.to_u32()
+}
+
+priv fn cover_alloc_node(mut cs: CompactCoverSet, start: u32, end: u32, next: u32) -> u32 {
+    if cs.free.len() > 0 {
+        let flen = cs.free.len()
+        let idx = cs.free[flen - 1]
+        cs.free.truncate(flen - 1)
+        cs.nodes[idx.to_u64()] = CompactCoverNode { start, end, next }
+        return idx
+    }
+    if cs.nodes.len() >= 0xFFFFFFFE {
+        return COMPACT_NONE32
+    }
+    let idx = cs.nodes.len()
+    cs.nodes.push(CompactCoverNode { start, end, next })
+    idx.to_u32()
+}
+
+priv fn cover_free_node(mut cs: CompactCoverSet, idx: u32) {
+    cs.free.push(idx)
+}
+
+priv fn compact_cover_set_mem(cs: CompactCoverSet) -> u64 {
+    let total: u64 = std.u64.saturating_mul(cs.table.cap(), std.mem.size_of<u32>())
+    total = std.u64.saturating_add(total,
+        std.u64.saturating_mul(cs.groups.cap(), std.mem.size_of<CompactCoverGroup>()))
+    total = std.u64.saturating_add(total,
+        std.u64.saturating_mul(cs.nodes.cap(), std.mem.size_of<CompactCoverNode>()))
+    total = std.u64.saturating_add(total,
+        std.u64.saturating_mul(cs.free.cap(), std.mem.size_of<u32>()))
+    total
+}

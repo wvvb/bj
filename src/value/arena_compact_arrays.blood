@@ -1,0 +1,235 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Array backing and inline-group copy stages for ephemeral GC
+// ---------------------------------------------------------------------------
+
+priv fn compact_copy_backings(
+    h: Heap,
+    md: CompactMark,
+    mut dst: Heap,
+    ctx: CompactCopyCtx,
+) {
+    let pin = h.pin
+    let old_backings = Slab.len(h.array_backings)
+    let wi: u64 = 0
+    while wi < md.back_bits.words.len() {
+        let word = md.back_bits.words[wi]
+        while word != 0 {
+            let b = std.u64.trailing_zeros(word)
+            let rel = (wi << 6) + b
+            word = word & (word - 1u64)
+            if rel < md.back_bits.n {
+                let old_idx = pin.array_backings + rel
+                if old_idx >= old_backings {
+                    continue
+                }
+                let gi_u = cover_lookup(md.back_cov, old_idx)
+                if gi_u == COMPACT_NONE32 {
+                    Slab.push(mut dst.array_backings, ArrayBacking {
+                        off: 0, len: 0, cap: 0, layout: ArrayLayout.Flat,
+                    })
+                    continue
+                }
+                let gi = gi_u.to_u64()
+                let g = md.back_cov.groups[gi]
+                let old_b = backing_at(h, old_idx)
+                let new_len = g.max_end.to_u64()
+                let local_off = dst.array_vals.len()
+                let z: u64 = 0
+                while z < new_len {
+                    Slab.push(mut dst.array_vals, Val.null())
+                    z += 1
+                }
+                let cur = g.head
+                while cur != COMPACT_NONE32 {
+                    let nd = match md.back_cov.nodes.get_cloned(cur.to_u64()) {
+                        .Some(x) => x,
+                        .None => break,
+                    }
+                    let pos = nd.start.to_u64()
+                    let end = nd.end.to_u64()
+                    while pos < end {
+                        let old_v = array_backing_get(h, old_b, pos) ?? Val.null()
+                        let new_v = compact_remap_val(pin, md, old_v)
+                        dst.array_vals.set(local_off + pos, new_v)
+                        pos += 1
+                    }
+                    cur = nd.next
+                }
+                let abs_off = ctx.vals_add + local_off
+                Slab.push(mut dst.array_backings, ArrayBacking {
+                    off: abs_off,
+                    len: new_len,
+                    cap: new_len,
+                    layout: ArrayLayout.Flat,
+                })
+            }
+        }
+        wi += 1
+    }
+}
+
+priv fn compact_prep_inline(h: Heap, mut md: CompactMark) {
+    let pin = h.pin
+    let wi: u64 = 0
+    while wi < md.arr_bits.words.len() {
+        let word = md.arr_bits.words[wi]
+        while word != 0 {
+            let b = std.u64.trailing_zeros(word)
+            let rel = (wi << 6) + b
+            word = word & (word - 1u64)
+            if rel < md.arr_bits.n {
+                let old_idx = pin.array_nodes + rel
+                match array_node_at(h, old_idx) {
+                    .Some(node) => {
+                        if (node.backing & ARR_INLINE_TAG) != 0 && node.len > 0 {
+                            let base = node.backing & ARR_INLINE_MASK
+                            if base >= pin.array_vals {
+                                let gi_u = cover_lookup(md.inline_cov, base)
+                                if gi_u != COMPACT_NONE32 {
+                                    let gi = gi_u.to_u64()
+                                    let max_end = md.inline_cov.groups[gi].max_end.to_u64()
+                                    if node.start + node.len != max_end {
+                                        let oldf = md.inline_cov.groups[gi].flag
+                                        md.inline_cov.groups[gi].flag = oldf | 1u8
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        wi += 1
+    }
+}
+
+priv fn compact_copy_inline_groups(
+    h: Heap,
+    mut md: CompactMark,
+    mut dst: Heap,
+    ctx: CompactCopyCtx,
+) {
+    let pin = h.pin
+    let ng = md.inline_cov.groups.len()
+    let gi: u64 = 0
+    while gi < ng {
+        let g = md.inline_cov.groups[gi]
+        let old_base = g.key
+        let new_len = g.max_end.to_u64()
+        let local_off = dst.array_vals.len()
+        let z: u64 = 0
+        while z < new_len {
+            Slab.push(mut dst.array_vals, Val.null())
+            z += 1
+        }
+        let cur = g.head
+        while cur != COMPACT_NONE32 {
+            let nd = match md.inline_cov.nodes.get_cloned(cur.to_u64()) {
+                .Some(x) => x,
+                .None => break,
+            }
+            let pos = nd.start.to_u64()
+            let end = nd.end.to_u64()
+            while pos < end {
+                let old_v = h.array_vals.get_cloned(old_base + pos) ?? Val.null()
+                let new_v = compact_remap_val(pin, md, old_v)
+                dst.array_vals.set(local_off + pos, new_v)
+                pos += 1
+            }
+            cur = nd.next
+        }
+        let abs_off = ctx.vals_add + local_off
+        let final_b = ARR_INLINE_TAG | abs_off
+        if (g.flag & 1u8) != 0 {
+            let b_idx = dst.array_backings.len()
+            Slab.push(mut dst.array_backings, ArrayBacking {
+                off: abs_off,
+                len: new_len,
+                cap: new_len,
+                layout: ArrayLayout.Flat,
+            })
+            final_b = ctx.backings_add + b_idx
+        }
+        md.inline_cov.groups[gi].final_backing = final_b
+        gi += 1
+    }
+}
+
+priv fn compact_copy_arrays(
+    h: Heap,
+    md: CompactMark,
+    mut dst: Heap,
+) {
+    let pin = h.pin
+    let old_backings = Slab.len(h.array_backings)
+    let wi: u64 = 0
+    while wi < md.arr_bits.words.len() {
+        let word = md.arr_bits.words[wi]
+        while word != 0 {
+            let b = std.u64.trailing_zeros(word)
+            let rel = (wi << 6) + b
+            word = word & (word - 1u64)
+            if rel < md.arr_bits.n {
+                let old_idx = pin.array_nodes + rel
+                let node = match array_node_at(h, old_idx) {
+                    .Some(n) => n,
+                    .None => ArrayNode { backing: 0, start: 0, len: 0 },
+                }
+                let new_node = ArrayNode {
+                    backing: node.backing,
+                    start: node.start,
+                    len: node.len,
+                }
+                if (node.backing & ARR_INLINE_TAG) != 0 {
+                    if node.len == 0 {
+                        new_node = ArrayNode {
+                            backing: array_empty_backing(mut dst),
+                            start: 0,
+                            len: 0,
+                        }
+                    } else {
+                        let base = node.backing & ARR_INLINE_MASK
+                        if base < pin.array_vals {
+                            new_node = ArrayNode {
+                                backing: node.backing,
+                                start: node.start,
+                                len: node.len,
+                            }
+                        } else {
+                            let gi_u = cover_lookup(md.inline_cov, base)
+                            if gi_u != COMPACT_NONE32 {
+                                let gi = gi_u.to_u64()
+                                new_node = ArrayNode {
+                                    backing: md.inline_cov.groups[gi].final_backing,
+                                    start: node.start,
+                                    len: node.len,
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let old_b = node.backing
+                    let new_b: u64 = 0
+                    if old_b < pin.array_backings {
+                        new_b = old_b
+                    } else if old_b < old_backings {
+                        let brel = old_b - pin.array_backings
+                        if compact_bits_has(md.back_bits, brel) {
+                            new_b = pin.array_backings + compact_bits_rank(md.back_bits, brel)
+                        }
+                    }
+                    new_node = ArrayNode {
+                        backing: new_b,
+                        start: node.start,
+                        len: node.len,
+                    }
+                }
+                Slab.push(mut dst.array_nodes, new_node)
+            }
+        }
+        wi += 1
+    }
+}

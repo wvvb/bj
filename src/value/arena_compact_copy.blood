@@ -1,0 +1,137 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Rank-ordered copy stages for ephemeral GC
+// ---------------------------------------------------------------------------
+
+priv fn compact_copy_strings(h: Heap, md: CompactMark, mut dst: Heap) {
+    let pin = h.pin
+    let wi: u64 = 0
+    while wi < md.str_bits.words.len() {
+        let word = md.str_bits.words[wi]
+        while word != 0 {
+            let b = std.u64.trailing_zeros(word)
+            let rel = (wi << 6) + b
+            word = word & (word - 1u64)
+            if rel < md.str_bits.n {
+                let old_idx = pin.str_meta + rel
+                let m = match Slab.get_view(h.str_meta, old_idx) {
+                    .Some(s) => StrMeta { off: s.off, len: s.len },
+                    .None => StrMeta { off: 0, len: 0 },
+                }
+                let bytes = StrArena.bytes_or_empty(h.str_bytes, m.off, m.len)
+                let owner = Slab.len(dst.str_meta)
+                let noff = StrArena.append_valid(mut dst.str_bytes, bytes, owner)
+                Slab.push(mut dst.str_meta, StrMeta { off: noff, len: m.len })
+            }
+        }
+        wi += 1
+    }
+}
+
+priv fn compact_copy_decs(h: Heap, md: CompactMark, mut dst: Heap) {
+    let pin = h.pin
+    let wi: u64 = 0
+    while wi < md.dec_bits.words.len() {
+        let word = md.dec_bits.words[wi]
+        while word != 0 {
+            let b = std.u64.trailing_zeros(word)
+            let rel = (wi << 6) + b
+            word = word & (word - 1u64)
+            if rel < md.dec_bits.n {
+                let old_idx = pin.dec_meta + rel
+                let _ = clone_dec_meta(h, old_idx, mut dst)
+            }
+        }
+        wi += 1
+    }
+}
+
+priv fn compact_copy_shapes(
+    h: Heap,
+    md: CompactMark,
+    mut dst: Heap,
+    ctx: CompactCopyCtx,
+) {
+    let pin = h.pin
+    let wi: u64 = 0
+    while wi < md.shape_bits.words.len() {
+        let word = md.shape_bits.words[wi]
+        while word != 0 {
+            let b = std.u64.trailing_zeros(word)
+            let rel = (wi << 6) + b
+            word = word & (word - 1u64)
+            if rel < md.shape_bits.n {
+                let old_idx = pin.shape_recs + rel
+                let rec = shape_rec_at(h, old_idx)
+                let key_off_local = dst.shape_keys.len()
+                let key_off = ctx.shape_keys_add + key_off_local
+                let ki: u64 = 0
+                while ki < rec.len.to_u64() {
+                    let old_k = shape_key_idx_at(h, rec, ki)
+                    let nk = compact_remap_val(pin, md, Val.str(old_k))
+                    let nidx = match nk.view() {
+                        .Str(x) => x,
+                        _ => 0u64,
+                    }
+                    Slab.push(mut dst.shape_keys, nidx)
+                    ki += 1
+                }
+                Slab.push(mut dst.shape_recs, ShapeRec {
+                    key_off,
+                    hash: rec.hash,
+                    len: rec.len,
+                })
+            }
+        }
+        wi += 1
+    }
+}
+
+/// Copies every marked ephemeral value into `dst` in rank order and rewrites
+/// `roots` in place. `dst` already contains the pinned prefix for the
+/// copy-prefix mode (ctx.keep_prefix false) or is empty for keep-prefix mode.
+priv fn compact_copy_all(
+    h: Heap,
+    mut md: CompactMark,
+    mut dst: Heap,
+    mut roots: Vec<Val>,
+    ctx: CompactCopyCtx,
+) {
+    compact_copy_strings(h, md, mut dst)
+    compact_copy_decs(h, md, mut dst)
+    compact_copy_shapes(h, md, mut dst, ctx)
+    compact_copy_backings(h, md, mut dst, ctx)
+    compact_prep_inline(h, mut md)
+    compact_copy_inline_groups(h, mut md, mut dst, ctx)
+    compact_copy_arrays(h, md, mut dst)
+    compact_copy_objects(h, md, mut dst, ctx)
+
+    let pin = h.pin
+    let rj: u64 = 0
+    while rj < roots.len() {
+        roots[rj] = compact_remap_val(pin, md, roots[rj])
+        rj += 1
+    }
+}
+
+priv fn compact_copy_pinned_prefix(mut dst: Heap, h: Heap, pin: HeapMark) {
+    compact_copy_pinned(mut dst, h, pin)
+    compact_copy_prefix(h.array_nodes, mut dst.array_nodes, pin.array_nodes)
+    compact_copy_prefix(h.array_backings, mut dst.array_backings, pin.array_backings)
+    compact_copy_prefix(h.array_vals, mut dst.array_vals, pin.array_vals)
+    compact_copy_prefix(h.array_grow, mut dst.array_grow, pin.array_grow)
+    compact_copy_prefix(h.array_chunks, mut dst.array_chunks, pin.array_chunks)
+    compact_copy_prefix(h.array_dirs, mut dst.array_dirs, pin.array_dirs)
+    compact_copy_prefix(h.obj_nodes, mut dst.obj_nodes, pin.obj_nodes)
+    compact_copy_prefix(h.obj_entries, mut dst.obj_entries, pin.obj_entries)
+    compact_copy_prefix(h.obj_chunks, mut dst.obj_chunks, pin.obj_chunks)
+    compact_copy_prefix(h.obj_dirs, mut dst.obj_dirs, pin.obj_dirs)
+    compact_copy_prefix(h.obj_index, mut dst.obj_index, pin.obj_index)
+    compact_copy_prefix(h.obj_hashes, mut dst.obj_hashes, pin.obj_hashes)
+    compact_copy_prefix(h.obj_vals, mut dst.obj_vals, pin.obj_vals)
+    compact_copy_prefix(h.shape_recs, mut dst.shape_recs, pin.shape_recs)
+    compact_copy_prefix(h.shape_keys, mut dst.shape_keys, pin.shape_keys)
+    compact_copy_prefix(h.key_slots, mut dst.key_slots, pin.key_slots)
+    compact_copy_prefix(h.shape_slots, mut dst.shape_slots, pin.shape_slots)
+}
