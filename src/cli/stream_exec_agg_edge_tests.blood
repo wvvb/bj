@@ -1,0 +1,355 @@
+/// Edge semantics for streaming aggregates: atomic errors/halts, ties,
+/// literals, reverse ordering, args, fallbacks and exit statuses.
+namespace bj.cli.stream_exec
+
+priv fn sagt_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn sagt_compile(src: str) -> bj.jq.vm.CompiledProgram needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    let res = bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+    assert res.is_ok()
+    bj.jq.vm.CompiledProgram.new(move res.program)
+}
+
+priv fn sagt_run_stride(
+    path: str,
+    filt: str,
+    min_bytes: u64,
+    root_min_bytes: u64,
+    stride: u64,
+) -> (StreamOutcome, Vec<u8>, Vec<u8>) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let opts = match bj.cli.options.parse_options(["-c", filt.clone(), path.clone()]) {
+        .Options(o) => o,
+        .Error(_) => return (.Fallback, Vec.new<u8>(), Vec.new<u8>()),
+    }
+    let cp = sagt_compile(filt)
+    let out_cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+    let in_cfg = bj.cli.input.InputConfig.new()
+    let io = bj.jq.native.IoState.none()
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let res = try_run_with_config(
+        cp, opts, out_cfg, in_cfg, io,
+        StreamConfig.new(min_bytes, root_min_bytes, stride),
+    )
+    (res, std.sys.Stdio.Capture.stdout_bytes(), std.sys.Stdio.Capture.stderr_bytes())
+}
+
+priv fn sagt_done(res: StreamOutcome, rc: u8) -> bool {
+    match res {
+        .Done(x) => x == rc,
+        .Fallback => false,
+    }
+}
+
+priv fn sagt_cli_on() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "0")
+    std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "0")
+    std.sys.Env.Test.set("BJ_STREAM_CHECKPOINT_STRIDE", "1")
+}
+
+priv fn sagt_cli_off() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.unset("BJ_STREAM_MIN_BYTES")
+    std.sys.Env.Test.unset("BJ_STREAM_ROOT_MIN_BYTES")
+    std.sys.Env.Test.unset("BJ_STREAM_CHECKPOINT_STRIDE")
+}
+
+priv fn sagt_cli(args: [str]) -> (u8, Vec<u8>, Vec<u8>) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = bj.cli.app.run(args)
+    (rc, std.sys.Stdio.Capture.stdout_bytes(), std.sys.Stdio.Capture.stderr_bytes())
+}
+
+test "stream aggregate runtime errors and halts are atomic" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sagt_write("/sagit",
+            std.bytes.of_str("{\"items\":[{\"id\":1,\"k\":3},{\"id\":2,\"k\":1},{\"id\":3,\"k\":2}]}"))?
+        let errs: [str; 6] = [
+            r#"[.items[] | if .id == 1 then error("boom") else .id end]"#,
+            r#"[.items[] | if .id == 2 then error("boom") else .id end]"#,
+            r#"[.items[] | if .id == 3 then error("boom") else .id end]"#,
+            r#".items | map(if .id == 2 then error("boom") else .id end)"#,
+            r#".items | reduce .[] as $x (0; if $x.id == 2 then error("boom") else . + $x.id end)"#,
+            r#".items | min_by(if .id == 2 then error("boom") else .k end)"#,
+        ]
+        let i: u64 = 0
+        while i < errs.len() {
+            let (res, out, err) = sagt_run_stride("/sagit", errs[i].clone(), 0u64, 0u64, 1u64)
+            assert sagt_done(res, 5u8)
+            assert out.len() == 0u64
+            assert err == std.bytes.of_str("jq: error (at /sagit:0): boom\n")
+            i += 1u64
+        }
+        // halt/halt_error stop with no stdout; error payload follows jq.
+        let (rh, oh, eh) = sagt_run_stride(
+            "/sagit", r#"[.items[] | if .id == 2 then halt else .id end]"#,
+            0u64, 0u64, 1u64,
+        )
+        assert sagt_done(rh, 0u8) && oh.len() == 0u64 && eh.len() == 0u64
+        let (rh2, oh2, eh2) = sagt_run_stride(
+            "/sagit", r#".items | reduce .[] as $x (0; if $x.id == 2 then halt_error(7) else . + $x.id end)"#,
+            0u64, 0u64, 1u64,
+        )
+        assert sagt_done(rh2, 7u8)
+        assert oh2.len() == 0u64
+        assert eh2 == std.bytes.of_str("1\n")
+    }
+}
+
+test "stream aggregate ties, literals and empty results" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sagt_write("/sagtie",
+            std.bytes.of_str("{\"items\":[{\"id\":\"a\",\"k\":1},{\"id\":\"b\",\"k\":1},{\"id\":\"c\",\"k\":1}]}"))?
+        let cases: [str; 4] = [
+            r#".items | min_by(.k)"#,
+            r#".items | max_by(.k)"#,
+            r#".items | min_by(empty)"#,
+            r#".items | max_by(empty)"#,
+        ]
+        let outs: [str; 4] = [
+            "{\"id\":\"a\",\"k\":1}\n",
+            "{\"id\":\"c\",\"k\":1}\n",
+            "{\"id\":\"a\",\"k\":1}\n",
+            "{\"id\":\"c\",\"k\":1}\n",
+        ]
+        let i: u64 = 0
+        while i < cases.len() {
+            let (res, out, _) = sagt_run_stride("/sagtie", cases[i].clone(), 0u64, 0u64, 1u64)
+            assert sagt_done(res, 0u8)
+            assert out == std.bytes.of_str(outs[i].clone())
+            i += 1u64
+        }
+        sagt_write("/saglit", std.bytes.of_str("[1.0,1]"))?
+        let (rmin, omin, _) = sagt_run_stride("/saglit", "min", 99999u64, 0u64, 1u64)
+        assert sagt_done(rmin, 0u8) && omin == std.bytes.of_str("1.0\n")
+        let (rmax, omax, _) = sagt_run_stride("/saglit", "max", 99999u64, 0u64, 1u64)
+        assert sagt_done(rmax, 0u8) && omax == std.bytes.of_str("1\n")
+
+        sagt_write("/sagempty", std.bytes.of_str("{\"items\":[]}"))?
+        let ecases: [str; 11] = [
+            r#"[.items[] | .id]"#,
+            r#".items | map(.id)"#,
+            r#".items | reduce .[] as $x (7; . + $x)"#,
+            r#".items | reduce .[] as $x (1.00; .)"#,
+            r#".items | reduce .[] as $x ({"b":1,"a":2}; .)"#,
+            r#".items | add"#,
+            r#".items | min"#,
+            r#".items | max"#,
+            r#".items | min_by(.k)"#,
+            r#".items | reverse"#,
+            r#".items | reverse[]"#,
+        ]
+        let eouts: [str; 11] = [
+            "[]\n",
+            "[]\n",
+            "7\n",
+            "1.00\n",
+            "{\"b\":1,\"a\":2}\n",
+            "null\n",
+            "null\n",
+            "null\n",
+            "null\n",
+            "[]\n",
+            "",
+        ]
+        let j: u64 = 0
+        while j < ecases.len() {
+            let (res, out, _) = sagt_run_stride("/sagempty", ecases[j].clone(), 0u64, 0u64, 1u64)
+            assert sagt_done(res, 0u8)
+            assert out == std.bytes.of_str(eouts[j].clone())
+            j += 1u64
+        }
+    }
+}
+
+test "stream reverse ordering across checkpoints and strides" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let doc = "{\n \"items\": [\n  \"a]b\",\n  {\"x\":[1,2]},\n  null,\n  true,\n  -1.5e3,\n  [1,[2,3]],\n  \"tail\"\n ]\n}\n"
+        sagt_write("/sagrev", std.bytes.of_str(doc))?
+        let expected = "[\"tail\",[1,[2,3]],-1.5E+3,true,null,{\"x\":[1,2]},\"a]b\"]\n"
+        let strides: [u64; 4] = [1u64, 2u64, 3u64, 5u64]
+        let i: u64 = 0
+        while i < strides.len() {
+            let (res, out, err) = sagt_run_stride(
+                "/sagrev", r#".items | reverse"#, 0u64, 0u64, strides[i],
+            )
+            assert sagt_done(res, 0u8)
+            assert out == std.bytes.of_str(expected)
+            assert err.len() == 0u64
+            i += 1u64
+        }
+        let (re, oe, ee) = sagt_run_stride(
+            "/sagrev", r#".items | reverse[]"#, 0u64, 0u64, 2u64,
+        )
+        assert sagt_done(re, 0u8)
+        assert oe == std.bytes.of_str(
+            "\"tail\"\n[1,[2,3]]\n-1.5E+3\ntrue\nnull\n{\"x\":[1,2]}\n\"a]b\"\n",
+        )
+        assert ee.len() == 0u64
+    }
+}
+
+test "stream aggregate args and CLI exit statuses" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sagt_cli_on()
+        sagt_write("/sagargs",
+            std.bytes.of_str("{\"items\":[{\"id\":1,\"k\":3},{\"id\":2,\"k\":1}]}"))?
+        let (r2, o2, e2) = sagt_cli([
+            "--argjson", "n", "5", "-c",
+            r#".items | map(.id + $n)"#, "/sagargs",
+        ])
+        assert r2 == 0u8 && o2 == std.bytes.of_str("[6,7]\n") && e2.len() == 0u64
+        let (r3, o3, e3) = sagt_cli([
+            "--argjson", "n", "5", "-c",
+            r#".items | reduce .[] as $x (0; . + $x.id + $n)"#, "/sagargs",
+        ])
+        assert r3 == 0u8 && o3 == std.bytes.of_str("13\n") && e3.len() == 0u64
+        let (r4, o4, e4) = sagt_cli([
+            "--argjson", "n", "2", "-c",
+            r#".items | min_by(.k + $n)"#, "/sagargs",
+        ])
+        assert r4 == 0u8 && o4 == std.bytes.of_str("{\"id\":2,\"k\":1}\n") && e4.len() == 0u64
+        let (r5, o5, _) = sagt_cli([
+            "--argjson", "n", "5", "-c",
+            r#"[.items[] | .id + $n]"#, "/sagargs",
+        ])
+        assert r5 == 0u8 && o5 == std.bytes.of_str("[6,7]\n")
+
+        sagt_write("/sagem", std.bytes.of_str("{\"items\":[]}"))?
+        let (re1, oe1, _) = sagt_cli(["-e", "-c", ".items | min", "/sagem"])
+        assert re1 == 1u8 && oe1 == std.bytes.of_str("null\n")
+        let (re2, oe2, _) = sagt_cli(["-e", "-c", ".items | add", "/sagem"])
+        assert re2 == 1u8 && oe2 == std.bytes.of_str("null\n")
+        let (re3, oe3, _) = sagt_cli(["-e", "-c", "[.items[] | .id]", "/sagem"])
+        assert re3 == 0u8 && oe3 == std.bytes.of_str("[]\n")
+        let (re4, oe4, _) = sagt_cli(["-e", "-c", ".items | reverse", "/sagem"])
+        assert re4 == 0u8 && oe4 == std.bytes.of_str("[]\n")
+        let (re5, oe5, _) = sagt_cli(["-e", "-c", ".items | reverse[]", "/sagem"])
+        assert re5 == 4u8 && oe5.len() == 0u64
+        sagt_cli_off()
+    }
+}
+
+test "stream aggregate parse atomicity and raw-output0 NUL parity" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sagt_cli_on()
+        sagt_write("/sagbad",
+            std.bytes.of_str("{\"items\":[{\"id\":1},{\"id\":2},{\"id\":}]}"))?
+        let (r1, o1, e1) = sagt_cli(["-c", "[.items[] | .id]", "/sagbad"])
+        assert r1 == 5u8 && o1.len() == 0u64
+        assert e1 == std.bytes.of_str(
+            "jq: parse error: Unmatched '}' at line 1, column 35\n",
+        )
+        let (r2, o2, e2) = sagt_cli(["-c", ".items | reverse", "/sagbad"])
+        assert r2 == 5u8 && o2.len() == 0u64
+        assert e2 == std.bytes.of_str(
+            "jq: parse error: Unmatched '}' at line 1, column 35\n",
+        )
+        let (r3, o3, _) = sagt_cli([
+            "-c", r#".items | reduce .[] as $x (0; . + $x.id)"#, "/sagbad",
+        ])
+        assert r3 == 5u8 && o3.len() == 0u64
+
+        sagt_write("/sagnul",
+            std.bytes.of_str("{\"items\":[\"a\",\"x\\u0000y\",\"b\"]}"))?
+        let (s1, so1, se1) = sagt_cli([
+            "--raw-output0", "-c", ".items | reverse[]", "/sagnul",
+        ])
+        // Run the canonical path for comparison while streaming is on via a
+        // raised threshold.
+        std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "999999999")
+        std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "999999999")
+        let (s2, so2, se2) = sagt_cli([
+            "--raw-output0", "-c", ".items | reverse[]", "/sagnul",
+        ])
+        assert s1 == s2 && so1 == so2 && se1 == se2
+        assert s1 == 5u8 && so1.len() > 0u64
+
+        std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "0")
+        std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "0")
+        let (n1, no1, ne1) = sagt_cli([
+            "--raw-output0", "-c",
+            r#".items | reduce .[] as $x (""; . + $x)"#, "/sagnul",
+        ])
+        std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "999999999")
+        std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "999999999")
+        let (n2, no2, ne2) = sagt_cli([
+            "--raw-output0", "-c",
+            r#".items | reduce .[] as $x (""; . + $x)"#, "/sagnul",
+        ])
+        assert n1 == n2 && no1 == no2 && ne1 == ne2
+        sagt_cli_off()
+    }
+}

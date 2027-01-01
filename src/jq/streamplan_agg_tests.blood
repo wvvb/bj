@@ -1,0 +1,115 @@
+/// Recognition tests for streaming aggregate plans.
+namespace bj.jq.streamplan
+
+priv fn spa_compile(src: str) -> bj.jq.compile.CompileResult needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+priv fn spa_plan(src: str) -> StreamPlan needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let c = spa_compile(src)
+    assert c.is_ok()
+    recognize(c.program)
+}
+
+test "streamplan recognizes collect and map aggregates" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let p = spa_plan("[.items[] | .x]")
+        assert p.kind == .Collect && p.path.len() == 1u64 && p.path[0] == "items"
+        let p2 = spa_plan("[.a.b[] | select(.x) | {k: .k}]")
+        assert p2.kind == .Collect && p2.path.len() == 2u64
+        assert p2.path[0] == "a" && p2.path[1] == "b"
+        let p3 = spa_plan("[.items[]? | .x]")
+        assert p3.kind == .Collect && p3.each_opt
+        let p4 = spa_plan("[.[] | .]")
+        assert p4.kind == .Collect && p4.path.len() == 0u64
+        let m = spa_plan(".items | map(.x + 1)")
+        assert m.kind == .Collect && m.path.len() == 1u64
+        let m2 = spa_plan("map(select(.a) | .b)")
+        assert m2.kind == .Collect && m2.path.len() == 0u64
+        let m3 = spa_plan(".a.b | map([.x, .y])")
+        assert m3.kind == .Collect && m3.path.len() == 2u64
+        let p5 = spa_plan(".items | [.[] | {id: .id}]")
+        assert p5.kind == .Collect && p5.path.len() == 1u64 && p5.path[0] == "items"
+        let p6 = spa_plan(".a | [.b[] | .c]")
+        assert p6.kind == .Collect && p6.path.len() == 2u64
+        // Nondeterministic two-pass tails fall back.
+        assert spa_plan("[.items[] | now]").kind == .None
+        assert spa_plan(".items | map(now)").kind == .None
+        assert spa_plan("[.items[] | input]").kind == .None
+        assert spa_plan("[.items[] | debug]").kind == .None
+    }
+}
+
+test "streamplan recognizes reduce, add, minmax and reverse" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let r = spa_plan(r#".items | reduce .[] as $x (0; . + $x.k)"#)
+        assert r.kind == .Reduce && !r.reduce_add && r.aux.is_some()
+        assert r.path.len() == 1u64 && r.path[0] == "items"
+        let r2 = spa_plan(r#".a | reduce .b[] as $x ({}; . + {($x.k): $x.v})"#)
+        assert r2.kind == .Reduce && r2.aux.is_some()
+        assert r2.path.len() == 2u64 && r2.path[0] == "a" && r2.path[1] == "b"
+        let r3 = spa_plan(r#"reduce .items[] as $x ([]; . + [$x])"#)
+        assert r3.kind == .Reduce && r3.path[0] == "items"
+        let a = spa_plan(".items | add")
+        assert a.kind == .Reduce && a.reduce_add && a.path.len() == 1u64
+        let a2 = spa_plan("add")
+        assert a2.kind == .Reduce && a2.reduce_add && a2.path.len() == 0u64
+        let ma = spa_plan(".items | map(.k) | add")
+        assert ma.kind == .Reduce && ma.reduce_map_add && ma.aux.is_some()
+        assert ma.path.len() == 1u64 && ma.path[0] == "items"
+        assert spa_plan(".items | map(now) | add").kind == .None
+
+        let mn = spa_plan(".items | min")
+        assert mn.kind == .MinMax && mn.minmax_is_min && !mn.minmax_has_key
+        let mx = spa_plan(".items | max")
+        assert mx.kind == .MinMax && !mx.minmax_is_min && !mx.minmax_has_key
+        let mb = spa_plan(".items | min_by(.k)")
+        assert mb.kind == .MinMax && mb.minmax_is_min && mb.minmax_has_key && mb.aux.is_some()
+        let xb = spa_plan("max_by(.k, .id)")
+        assert xb.kind == .MinMax && !xb.minmax_is_min && xb.minmax_has_key && xb.aux.is_some()
+        assert spa_plan(".items | min_by(.) | length").kind == .None
+
+        let rv = spa_plan(".items | reverse")
+        assert rv.kind == .Reverse && !rv.reverse_each && rv.path[0] == "items"
+        let rv2 = spa_plan(".a.b | reverse[]")
+        assert rv2.kind == .Reverse && rv2.reverse_each && rv2.path.len() == 2u64
+        let rv3 = spa_plan("reverse")
+        assert rv3.kind == .Reverse && rv3.path.len() == 0u64
+        assert spa_plan("reverse | .[0]").kind == .None
+    }
+}
+
+test "streamplan aggregate fallback shapes" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let defs: [str; 10] = [
+            ".items | map(.x) | length",
+            "[.items[] | .x] | length",
+            r#".items | reduce .[] as $x (length; .)"#,
+            r#".items | reduce .[] as $x (0; . + $x) | . + 1"#,
+            ".items | sort_by(.k)",
+            ".items | group_by(.k)",
+            ".items | unique_by(.k)",
+            ".items | min_by(.k) | length",
+            r#". as $y | .items | map(.id + $y)"#,
+            r#". as $y | .items | min_by(.k + $y)"#,
+        ]
+        let i: u64 = 0
+        while i < defs.len() {
+            assert spa_plan(defs[i].clone()).kind == .None
+            i += 1u64
+        }
+        // Shadowed helper definitions are not mistaken for builtins.
+        assert spa_plan("def map(f): 1; .items | map(.)").kind == .None
+        assert spa_plan("def min_by(f): 1; .items | min_by(.)").kind == .None
+        assert spa_plan("def reverse: .; .items | reverse").kind == .None
+        assert spa_plan("def add: 1; .items | add").kind == .None
+    }
+}
