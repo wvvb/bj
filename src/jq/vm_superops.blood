@@ -85,7 +85,7 @@ priv fn fast_const_bytes(cp: CompiledProgram, slot: u64) -> Option<[u8]> {
         .Some(v) => v,
         .None => return .None,
     }
-    match raw {
+    match raw.view() {
         .Str(_) => bj.value.string_bytes(cp.program.consts.heap, raw),
         _ => .None,
     }
@@ -94,8 +94,11 @@ priv fn fast_const_bytes(cp: CompiledProgram, slot: u64) -> Option<[u8]> {
 @inline(always)
 priv fn fast_const_num(cp: CompiledProgram, slot: u64) -> Option<f64> {
     match cp.cache.const_vals.get_cloned(slot) {
-        .Some(.Num(x)) => .Some(x),
-        _ => .None,
+        .Some(v) => match v.view() {
+            .Num(x) => .Some(x),
+            _ => .None,
+        },
+        .None => .None,
     }
 }
 
@@ -105,12 +108,12 @@ priv fn fast_field_get(
     container: bj.value.Val,
     key: [u8],
 ) -> Option<bj.value.Val> {
-    match container {
+    match container.view() {
         .Obj(_) => match bj.value.object_get_bytes(heap, container, key) {
             .Some(v) => .Some(v),
-            .None => .Some(bj.value.Val.Null),
+            .None => .Some(bj.value.Val.null()),
         },
-        .Null => .Some(bj.value.Val.Null),
+        .Null => .Some(bj.value.Val.null()),
         _ => .None,
     }
 }
@@ -122,7 +125,7 @@ priv fn fast_array_index_get(
     x: f64,
 ) -> Option<bj.value.Val> {
     if std.f64.is_nan(x) {
-        return .Some(bj.value.Val.Null)
+        return .Some(bj.value.Val.null())
     }
     let idx0: i64 = if x < -2147483648.0 {
         -2147483648
@@ -134,11 +137,11 @@ priv fn fast_array_index_get(
     let len = (bj.value.array_len(heap, container) ?? 0).to_i64()
     let idx = if idx0 < 0 { idx0 + len } else { idx0 }
     if idx < 0 || idx >= len {
-        return .Some(bj.value.Val.Null)
+        return .Some(bj.value.Val.null())
     }
     match bj.value.array_get(heap, container, idx.to_u64()) {
         .Some(v) => .Some(v),
-        .None => .Some(bj.value.Val.Null),
+        .None => .Some(bj.value.Val.null()),
     }
 }
 
@@ -148,9 +151,9 @@ priv fn fast_numeric_index_get(
     container: bj.value.Val,
     x: f64,
 ) -> Option<bj.value.Val> {
-    match container {
+    match container.view() {
         .Arr(_) => fast_array_index_get(heap, container, x),
-        .Null => .Some(bj.value.Val.Null),
+        .Null => .Some(bj.value.Val.null()),
         _ => .None,
     }
 }
@@ -161,19 +164,19 @@ priv fn fast_dynamic_get(
     container: bj.value.Val,
     key: bj.value.Val,
 ) -> Option<bj.value.Val> {
-    match container {
-        .Obj(_) => match key {
+    match container.view() {
+        .Obj(_) => match key.view() {
             .Str(_) => match bj.value.object_get(heap, container, key) {
                 .Some(v) => .Some(v),
-                .None => .Some(bj.value.Val.Null),
+                .None => .Some(bj.value.Val.null()),
             },
             _ => .None,
         },
-        .Null => match key {
-            .Str(_) | .Num(_) | .Dec(_) | .Obj(_) => .Some(bj.value.Val.Null),
+        .Null => match key.view() {
+            .Str(_) | .Num(_) | .Dec(_) | .Obj(_) => .Some(bj.value.Val.null()),
             _ => .None,
         },
-        .Arr(_) => match key {
+        .Arr(_) => match key.view() {
             .Num(x) => fast_array_index_get(heap, container, x),
             _ => .None,
         },

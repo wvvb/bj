@@ -47,7 +47,7 @@ priv fn materialize_slow(
         return .None
     }
     let raw = cp.cache.const_vals[slot]
-    let v = match raw {
+    let v = match raw.view() {
         .Null | .False | .True | .Num(_) => raw,
         _ => bj.value.clone_into(cp.program.consts.heap, raw, mut heap),
     }
@@ -55,7 +55,7 @@ priv fn materialize_slow(
     let extra = if need > st.const_cache.len() { need - st.const_cache.len() } else { 0 }
     st.const_cache.reserve(extra)
     while st.const_cache.len() < need {
-        st.const_cache.push(ConstSlot { ready: false, val: bj.value.Val.Null })
+        st.const_cache.push(ConstSlot { ready: false, val: bj.value.Val.null() })
     }
     st.const_cache[slot] = ConstSlot { ready: true, val: v }
     .Some(v)
@@ -71,7 +71,7 @@ priv fn set_error(mut st: VmState, payload: bj.value.Val) {
 @inline(always)
 priv fn clear_error(mut st: VmState) {
     st.has_error = false
-    st.err_value = bj.value.Val.Null
+    st.err_value = bj.value.Val.null()
     st.err_wrap = 0
 }
 
@@ -101,19 +101,19 @@ priv fn path_as_val(mut heap: bj.value.Heap, st: VmState) -> bj.value.Val {
     if st.path_is_array {
         bj.value.array_from_slice(mut heap, st.path.view_of())
     } else {
-        bj.value.Val.Null
+        bj.value.Val.null()
     }
 }
 
 priv fn restore_path(mut st: VmState, heap: bj.value.Heap, v: bj.value.Val) {
     st.path.clear()
-    match v {
+    match v.view() {
         .Arr(_) => {
             st.path_is_array = true
             let n = bj.value.array_len(heap, v) ?? 0
             let i: u64 = 0
             while i < n {
-                st.path.push(bj.value.array_get(heap, v, i) ?? bj.value.Val.Null)
+                st.path.push(bj.value.array_get(heap, v, i) ?? bj.value.Val.null())
                 i += 1
             }
         }
@@ -128,7 +128,7 @@ priv fn path_extend(mut st: VmState, heap: bj.value.Heap, p: bj.value.Val, value
         let n = bj.value.array_len(heap, p) ?? 0
         let i: u64 = 0
         while i < n {
-            st.path.push(bj.value.array_get(heap, p, i) ?? bj.value.Val.Null)
+            st.path.push(bj.value.array_get(heap, p, i) ?? bj.value.Val.null())
             i += 1
         }
     } else {
@@ -139,7 +139,7 @@ priv fn path_extend(mut st: VmState, heap: bj.value.Heap, p: bj.value.Val, value
 
 @inline(always)
 priv fn is_number_val(v: bj.value.Val) -> bool {
-    match v {
+    match v.view() {
         .Num(_) | .Dec(_) => true,
         _ => false,
     }
@@ -147,7 +147,7 @@ priv fn is_number_val(v: bj.value.Val) -> bool {
 
 @inline(always)
 priv fn is_truthy_val(v: bj.value.Val) -> bool {
-    match v {
+    match v.view() {
         .Null | .False => false,
         _ => true,
     }
@@ -155,7 +155,7 @@ priv fn is_truthy_val(v: bj.value.Val) -> bool {
 
 @inline(always)
 priv fn num_to_f64(h: bj.value.Heap, v: bj.value.Val) -> f64 needs { bj.ffi.decnumber.DecNumber } {
-    match v {
+    match v.view() {
         .Num(x) => x,
         .Dec(_) => match bj.value.fast_num_f64(h, v) {
             .Some(x) => x,
@@ -192,10 +192,10 @@ priv fn each_step(
 ) -> Flow needs { bj.ffi.decnumber.DecNumber } {
     let keep_going = false
     let is_last = false
-    let key = bj.value.Val.Null
-    let value = bj.value.Val.Null
+    let key = bj.value.Val.null()
+    let value = bj.value.Val.null()
     let next_idx: i64 = 0
-    match container {
+    match container.view() {
         .Arr(_) => {
             let idx = if fresh { 0 } else { prev_idx + 1 }
             let len = (bj.value.array_len(heap, container) ?? 0).to_i64()
@@ -203,8 +203,8 @@ priv fn each_step(
             is_last = idx == len - 1
             next_idx = idx
             if keep_going {
-                key = bj.value.Val.Num(idx.to_f64())
-                value = bj.value.array_get(heap, container, idx.to_u64()) ?? bj.value.Val.Null
+                key = bj.value.Val.num(idx.to_f64())
+                value = bj.value.array_get(heap, container, idx.to_u64()) ?? bj.value.Val.null()
             }
         }
         .Obj(_) => {
@@ -214,7 +214,7 @@ priv fn each_step(
             is_last = iter == len - 1
             next_idx = iter
             if keep_going {
-                let kv = bj.value.object_entry_at(heap, container, iter.to_u64()) ?? (bj.value.Val.Null, bj.value.Val.Null)
+                let kv = bj.value.object_entry_at(heap, container, iter.to_u64()) ?? (bj.value.Val.null(), bj.value.Val.null())
                 key = kv.0
                 value = kv.1
             }
@@ -239,7 +239,7 @@ priv fn each_step(
     let sp_data = st.data_top
     let sp_frame = st.curr_frame
     stack_push(mut st, container)
-    stack_push(mut st, bj.value.Val.Num(next_idx.to_f64()))
+    stack_push(mut st, bj.value.Val.num(next_idx.to_f64()))
     stack_save(mut st, op_index, sp_data, sp_frame)
     path_append(mut st, key, value)
     stack_push(mut st, value)
