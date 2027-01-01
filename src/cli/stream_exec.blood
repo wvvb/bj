@@ -15,6 +15,9 @@ const DEFAULT_MIN_BYTES: u64 = 1048576
 // still stream with bounded memory.
 const DEFAULT_ROOT_MIN_BYTES: u64 = 67108864
 const DEFAULT_CHECKPOINT_STRIDE: u64 = 4096
+// Parallel Pass 2 wants enough checkpoint ranges to stripe across workers
+// while keeping the checkpoint list tiny; an explicit env/config stride wins.
+const PARALLEL_CHECKPOINT_STRIDE: u64 = 512
 // Test/override configuration is read from BJ_STREAM_MIN_BYTES,
 // BJ_STREAM_ROOT_MIN_BYTES, and BJ_STREAM_CHECKPOINT_STRIDE (0 min_bytes
 // enables all regular files for non-root navigation paths; root-array plans
@@ -25,6 +28,9 @@ pub struct StreamConfig {
     pub min_bytes: u64,
     pub root_min_bytes: u64,
     pub checkpoint_stride: u64,
+    /// True when checkpoint_stride came from an explicit env/config override
+    /// (parallel runs cap only the default stride).
+    pub checkpoint_stride_explicit: bool,
 }
 
 pub fn StreamConfig.new(
@@ -36,6 +42,7 @@ pub fn StreamConfig.new(
         min_bytes: min_bytes,
         root_min_bytes: root_min_bytes,
         checkpoint_stride: checkpoint_stride,
+        checkpoint_stride_explicit: true,
     }
 }
 
@@ -44,6 +51,7 @@ pub fn StreamConfig.default() -> StreamConfig {
         min_bytes: DEFAULT_MIN_BYTES,
         root_min_bytes: DEFAULT_ROOT_MIN_BYTES,
         checkpoint_stride: DEFAULT_CHECKPOINT_STRIDE,
+        checkpoint_stride_explicit: false,
     }
 }
 
@@ -86,7 +94,10 @@ pub fn StreamConfig.from_env() -> StreamConfig needs { std.sys.Env } {
     }
     match std.sys.Env.var("BJ_STREAM_CHECKPOINT_STRIDE") {
         .Some(s) => match parse_u64_str(s) {
-            .Some(v) => cfg.checkpoint_stride = v,
+            .Some(v) => {
+                cfg.checkpoint_stride = v
+                cfg.checkpoint_stride_explicit = true
+            }
             .None => {}
         },
         .None => {}
@@ -98,6 +109,13 @@ pub fn StreamConfig.from_env() -> StreamConfig needs { std.sys.Env } {
 pub enum StreamOutcome {
     Done(u8),
     Fallback,
+}
+
+/// Owned-program result used by the CLI parallel dispatcher: fallback hands
+/// the compiled program back to the caller's canonical/general path.
+pub enum StreamRun {
+    Done(u8),
+    Fallback { cp: bj.jq.vm.CompiledProgram },
 }
 
 priv fn write_stderr_bytes(bytes: [u8]) needs { std.sys.Stdio } {
@@ -120,7 +138,7 @@ priv fn make_pos(filename: str, line: u64) -> str {
     s
 }
 
-priv fn clone_io_for_stream(
+pub fn clone_io_for_stream(
     src: bj.jq.native.IoState,
     path: str,
     runtime_line: u64,
@@ -158,7 +176,7 @@ priv fn static_eligible(
     }
     if opts.null_input || opts.raw_input || opts.slurp || opts.seq || opts.stream
         || opts.stream_errors || opts.debug_trace || opts.debug_dump_disasm
-        || opts.unbuffered || opts.parallel != 0 {
+        || opts.unbuffered {
         return false
     }
     if in_cfg.raw_input || in_cfg.slurp || in_cfg.seq || in_cfg.stream
@@ -221,6 +239,79 @@ priv fn parse_element(
     }
 }
 
+priv struct StreamSetup {
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+}
+
+priv enum PrepOutcome {
+    Fallback,
+    Done(u8),
+    Run(StreamSetup),
+}
+
+/// Pass 1: mode/plan/threshold checks + one full validation/locate scan.
+priv fn prepare_stream(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    in_cfg: bj.cli.input.InputConfig,
+    cfg: StreamConfig,
+    workers: u64,
+) -> PrepOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if !static_eligible(opts, in_cfg) {
+        return .Fallback
+    }
+    let plan = cp.stream_plan()
+    if !plan.is_valid() {
+        return .Fallback
+    }
+    if workers > 1 && plan.kind == .Each {
+        // Per-element parallel tails must not touch host side effects,
+        // per-position context, or nondeterministic clocks.
+        if !plan.parallel_safe()
+            || !bj.jq.vm.CompiledProgram.worker_eligible_with_context(cp) {
+            return .Fallback
+        }
+    }
+    let path = opts.files[0].clone()
+    let min_bytes = if plan.path.len() == 0 { cfg.root_min_bytes } else { cfg.min_bytes }
+    if !file_eligible(path, min_bytes) {
+        return .Fallback
+    }
+    let stride = if workers > 1 && plan.kind == .Each
+        && !cfg.checkpoint_stride_explicit {
+        let s = cfg.checkpoint_stride
+        if s > PARALLEL_CHECKPOINT_STRIDE { PARALLEL_CHECKPOINT_STRIDE } else { s }
+    } else {
+        cfg.checkpoint_stride
+    }
+    let scan = bj.json.docscan.scan_file(
+        path,
+        plan.path.view_of(),
+        bj.json.docscan.ScanConfig.new(stride),
+    )
+    if scan.status != .Ok || !scan.target_found || !scan.target_is_array {
+        return .Fallback
+    }
+    if plan.kind == .Length {
+        return .Done(match output_length(scan.element_count, opts, out_cfg) {
+            .Done(rc) => rc,
+            .Fallback => 0,
+        })
+    }
+    if scan.element_count == 0 {
+        let last_result: i32 = -1
+        return .Done(bj.cli.app.final_exit_code(-4, opts.exit_status, last_result))
+    }
+    .Run(StreamSetup { plan: plan, path: path, scan: scan })
+}
+
 pub fn try_run(
     cp: bj.jq.vm.CompiledProgram,
     opts: bj.cli.options.CliOptions,
@@ -255,162 +346,78 @@ pub fn try_run_with_config(
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    if !static_eligible(opts, in_cfg) {
-        return .Fallback
+    match prepare_stream(cp, opts, out_cfg, in_cfg, cfg, 1u64) {
+        .Fallback => StreamOutcome.Fallback,
+        .Done(rc) => StreamOutcome.Done(rc),
+        .Run(setup) => run_sequential_scan(cp, opts, out_cfg, move setup, io),
     }
-    let plan = cp.stream_plan()
-    if !plan.is_valid() {
-        return .Fallback
-    }
-    let path = opts.files[0]
-    let min_bytes = if plan.path.len() == 0 { cfg.root_min_bytes } else { cfg.min_bytes }
-    if !file_eligible(path, min_bytes) {
-        return .Fallback
-    }
-    let scan = bj.json.docscan.scan_file(
-        path,
-        plan.path.view_of(),
-        bj.json.docscan.ScanConfig.new(cfg.checkpoint_stride),
-    )
-    if scan.status != .Ok || !scan.target_found || !scan.target_is_array {
-        return .Fallback
-    }
-    if plan.kind == .Length {
-        return output_length(scan.element_count, opts, out_cfg)
-    }
-    if scan.element_count == 0 {
-        // Empty target array yields no results; still match final exit status.
-        let last_result: i32 = -1
-        return .Done(bj.cli.app.final_exit_code(-4, opts.exit_status, last_result))
-    }
-    let heap = bj.value.Heap.new()
-    let vmst = bj.jq.vm.VmState.new_for_worker()
-    let const_mark = bj.jq.vm.VmState.pin_constants(mut vmst, cp, mut heap)
-    bj.jq.vm.VmState.set_gc_enabled(mut vmst, true)
-    let mut_io = clone_io_for_stream(io, path, scan.runtime_line)
-    let out = bj.cli.app.OutputBuffer.new()
-    let parser = bj.json.Parser.new()
-    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
-    let fast_state = bj.jq.fastplan.FastState.start(bj.value.Val.null())
-    let use_fast = plan.has_fast_single()
-    let use_proj = use_fast && plan.has_object_projection()
-    let cursor_opt = bj.json.docscan.ElementCursor.new(path, scan.array_start)
-    let cursor = match cursor_opt {
-        .Some(c) => c,
-        .None => return .Fallback,
-    }
-    let raw = out_cfg.raw_output || out_cfg.join_output || out_cfg.raw_output0
-    let pos = make_pos(path, scan.runtime_line)
-    let ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
-    let stop = false
-    let emitted_any = false
-    let i: u64 = 0
-    while i < scan.element_count && !stop {
-        if !cursor.next(mut elem_bytes) {
-            if !emitted_any {
-                cursor.close()
-                return .Fallback
-            }
-            ret = 2
-            stop = true
-        } else {
-            bj.value.Heap.reset_to(mut heap, const_mark)
-            let elem_opt = parse_element(mut parser, mut heap, elem_bytes.view_of())
-            let proj_used = false
-            if use_proj {
-                match bj.json.project.materialize_with_parser(
-                    plan.tail_projection, elem_bytes.view_of(), 0, mut heap, mut parser,
+}
+
+/// Owned-program entry used by the CLI dispatcher so a parallel run can
+/// share the compiled program and still hand it back on pre-output fallback.
+pub fn try_run_owned(
+    move cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    in_cfg: bj.cli.input.InputConfig,
+    io: bj.jq.native.IoState,
+    workers: u64,
+) -> StreamRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let cfg = StreamConfig.from_env()
+    try_run_owned_with_config(move cp, opts, out_cfg, in_cfg, io, workers, cfg)
+}
+
+pub fn try_run_owned_with_config(
+    move cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    in_cfg: bj.cli.input.InputConfig,
+    io: bj.jq.native.IoState,
+    workers: u64,
+    cfg: StreamConfig,
+) -> StreamRun needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    match prepare_stream(cp, opts, out_cfg, in_cfg, cfg, workers) {
+        .Fallback => StreamRun.Fallback { cp: cp },
+        .Done(rc) => StreamRun.Done(rc),
+        .Run(setup) => {
+            let StreamSetup { plan, path, scan } = move setup
+            if workers > 1u64 && plan.kind == .Each && scan.checkpoints.len() > 1u64 {
+                match bj.cli.parallel.run_stream_parallel(
+                    move cp,
+                    move plan,
+                    path,
+                    move scan,
+                    out_cfg,
+                    opts.exit_status,
+                    io,
+                    workers,
                 ) {
-                    .Value { consumed, value } => if consumed == elem_bytes.len() {
-                        elem_opt = .Some(value)
-                        proj_used = true
-                    },
-                    _ => {}
+                    .Done(rc) => StreamRun.Done(rc),
+                    .Fallback { cp: cp_back } => StreamRun.Fallback { cp: cp_back },
                 }
-                if !proj_used {
-                    bj.value.Heap.reset_to(mut heap, const_mark)
-                    elem_opt = parse_element(mut parser, mut heap, elem_bytes.view_of())
-                }
-            }
-            match elem_opt {
-                .None => {
-                    if !emitted_any {
-                        cursor.close()
-                        return .Fallback
-                    }
-                    ret = 5
-                    stop = true
-                }
-                .Some(elem) => {
-                    let tout = TailOut {
-                        ret: ret, stop: false, emitted: false, fallback: false,
-                    }
-                    if use_fast {
-                        let f = eval_fast_tail(
-                            cp, plan.tail_fast, mut fast_state, mut heap, elem,
-                            mut out, out_cfg, raw, pos,
-                        )
-                        if !f.fallback {
-                            tout = f
-                        } else {
-                            let vo = TailOut {
-                                ret: ret, stop: false, emitted: false, fallback: false,
-                            }
-                            if proj_used {
-                                bj.value.Heap.reset_to(mut heap, const_mark)
-                                match parse_element(mut parser, mut heap, elem_bytes.view_of()) {
-                                    .Some(e2) => vo = eval_vm_tail(
-                                        cp, mut vmst, mut heap, e2, plan.tail_start,
-                                        plan.pre_slots.view_of(), mut mut_io, mut out,
-                                        out_cfg, raw, pos,
-                                    ),
-                                    .None => vo = TailOut {
-                                        ret: 5, stop: true, emitted: false, fallback: false,
-                                    },
-                                }
-                            } else {
-                                vo = eval_vm_tail(
-                                    cp, mut vmst, mut heap, elem, plan.tail_start,
-                                    plan.pre_slots.view_of(), mut mut_io, mut out,
-                                    out_cfg, raw, pos,
-                                )
-                            }
-                            tout = vo
-                        }
-                    } else {
-                        tout = eval_vm_tail(
-                            cp, mut vmst, mut heap, elem, plan.tail_start,
-                            plan.pre_slots.view_of(), mut mut_io, mut out,
-                            out_cfg, raw, pos,
-                        )
-                    }
-                    if tout.stop || tout.emitted {
-                        ret = tout.ret
-                    }
-                    if tout.emitted {
-                        emitted_any = true
-                    }
-                    if tout.stop {
-                        stop = true
-                    }
+            } else {
+                let setup2 = StreamSetup { plan: plan, path: path, scan: scan }
+                match run_sequential_scan(cp, opts, out_cfg, move setup2, io) {
+                    .Done(rc) => StreamRun.Done(rc),
+                    .Fallback => StreamRun.Fallback { cp: cp },
                 }
             }
-            i += 1
         }
     }
-    bj.jq.fastplan.FastState.clear_cache(mut fast_state)
-    cursor.close()
-    bj.jq.vm.VmState.clear_regex_cache(mut vmst)
-    out.flush()
-    if out.failed {
-        write_stderr_text("jq: error: writing output failed: ")
-        write_stderr_text(out.error)
-        write_stderr_text("\n")
-        ret = 2
-    }
-    let last_result: i32 = -1
-    if ret <= 0 && ret != bj.cli.app.JQ_OK_NO_OUTPUT {
-        last_result = if ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
-    }
-    .Done(bj.cli.app.final_exit_code(ret, opts.exit_status, last_result))
 }

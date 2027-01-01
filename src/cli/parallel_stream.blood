@@ -1,0 +1,262 @@
+/// Parallel Pass 2 execution for P1 single-document streaming.
+///
+/// Pass 1 (`bj.json.docscan.scan_file`) has already validated the whole
+/// document and recorded checkpoint element spans. Workers each own a
+/// private fd/reader, parser, heap, VM state, fast state and dump scratch;
+/// they process checkpoint ranges dynamically, emit bounded output chunks
+/// through a credit-token channel, and the caller thread's ordered writer
+/// emits results in array order with exact sequential error/halt/exit
+/// semantics.
+namespace bj.cli.parallel
+
+pub enum StreamParallelOutcome {
+    Done(u8),
+    Fallback { cp: bj.jq.vm.CompiledProgram },
+}
+
+@derive(Copy)
+priv enum PsCoreOutcome {
+    Done(u8),
+    Fallback,
+}
+
+priv fn ps_make_pos(path: str, line: u64) -> str {
+    let s = ""
+    s.push(path)
+    s.push(":")
+    std.text.push_u64(mut s, line)
+    s
+}
+
+priv fn run_stream_core(
+    path: str,
+    pos: str,
+    element_count: u64,
+    range_count: u64,
+    active: u64,
+    window: u64,
+    cp_sh: std.sync.Shared<bj.jq.vm.CompiledProgram>,
+    bounds_sh: std.sync.Shared<Vec<bj.json.docscan.ScanCheckpoint>>,
+    plan_sh: std.sync.Shared<bj.jq.streamplan.StreamPlan>,
+    io_sh: std.sync.Shared<bj.jq.native.IoState>,
+    stop: std.sync.Atomic<bool>,
+    next_idx: std.sync.Atomic<u64>,
+    current_seq: std.sync.Atomic<u64>,
+    out_cfg: bj.cli.output.OutputConfig,
+    exit_status: bool,
+    result_ch: std.sync.Channel<StreamMsg>,
+    credit_ch: std.sync.Channel<std.bytes.Bytes>,
+    credit_rx: std.sync.Receiver<std.bytes.Bytes>,
+) -> PsCoreOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let result_sink = result_ch.sink()
+    let credit_sink = credit_ch.sink()
+    let ci: u64 = 0
+    while ci < window {
+        let tok = std.bytes.Bytes.with_capacity(PS_CHUNK_BYTES)
+        match credit_sink.try_send(tok) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        ci += 1u64
+    }
+    let outcome = PsCoreOutcome.Fallback
+    let scope_res: u8 = scope {
+        let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let wi: u64 = 0
+        while wi < active {
+            let wt = fork {
+                ps_worker_main(
+                    path.clone(),
+                    bounds_sh.share(),
+                    element_count,
+                    range_count,
+                    cp_sh.share(),
+                    plan_sh.share(),
+                    io_sh.share(),
+                    credit_rx.share(),
+                    result_sink.share(),
+                    next_idx,
+                    stop,
+                    current_seq,
+                    out_cfg,
+                    pos.clone(),
+                )
+            }
+            tasks.push_linear(wt)
+            wi += 1u64
+        }
+        let ws = PsWriterState {
+            out: bj.cli.app.OutputBuffer.new(),
+            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+            emitted_any: false,
+            fatal: false,
+            fallback: false,
+        }
+        let slots = Vec.with_capacity<PsRingSlot>(window)
+        let zi: u64 = 0
+        while zi < window {
+            slots.push(ps_ring_slot_new())
+            zi += 1u64
+        }
+        let next_seq: u64 = 0
+        let writer_running = true
+        while writer_running && next_seq < range_count && !ws.fatal && !ws.fallback {
+            match (try result_ch.recv()) {
+                .Err(_) => {
+                    writer_running = false
+                }
+                .Ok(msg) => {
+                    if msg.seq >= next_seq && msg.seq < next_seq + window {
+                        let idx = msg.seq % window
+                        ps_ring_push(mut slots[idx], move msg)
+                        let draining = true
+                        while draining && !ws.fatal && !ws.fallback && next_seq < range_count {
+                            let qidx = next_seq % window
+                            match ps_ring_pop(mut slots[qidx]) {
+                                .None => {
+                                    draining = false
+                                }
+                                .Some(m) => {
+                                    match ps_emit_msg(mut ws, move m, credit_sink) {
+                                        .Continue => {}
+                                        .NextSeq => {
+                                            next_seq += 1u64
+                                            current_seq.store(next_seq, std.sync.Ordering.Release)
+                                        }
+                                        .Fatal => {
+                                            draining = false
+                                        }
+                                        .Fallback => {
+                                            draining = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        std.sync.Channel.close(result_ch)
+        std.sync.Channel.close(credit_ch)
+        std.sync.Sink.close(credit_sink)
+        tasks.drain_with { move t => t.join_ok() }
+        if ws.fallback {
+            outcome = PsCoreOutcome.Fallback
+        } else if ws.fatal || next_seq < range_count {
+            let rc = ps_final_exit(mut ws.out, ws.ret, exit_status)
+            outcome = PsCoreOutcome.Done(rc)
+        } else {
+            let rc = ps_final_exit(mut ws.out, ws.ret, exit_status)
+            outcome = PsCoreOutcome.Done(rc)
+        }
+        0
+    }
+    let _ = scope_res
+    std.sync.Sink.release(move result_sink)
+    std.sync.Sink.release(move credit_sink)
+    outcome
+}
+
+pub fn run_stream_parallel(
+    move cp: bj.jq.vm.CompiledProgram,
+    move plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    move scan: bj.json.docscan.ScanResult,
+    out_cfg: bj.cli.output.OutputConfig,
+    exit_status: bool,
+    io: bj.jq.native.IoState,
+    workers: u64,
+) -> StreamParallelOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let bj.json.docscan.ScanResult {
+        status: _,
+        target_found: _,
+        target_is_array: _,
+        array_start: _,
+        array_end: _,
+        element_count,
+        checkpoints,
+        runtime_line,
+        root_end: _,
+    } = move scan
+    let range_count = checkpoints.len()
+    if range_count <= 1u64 || workers <= 1u64 {
+        return StreamParallelOutcome.Fallback { cp: cp }
+    }
+    let pos = ps_make_pos(path, runtime_line)
+    let io_tpl = bj.cli.stream_exec.clone_io_for_stream(io, path, runtime_line)
+    let active = if workers < range_count { workers } else { range_count }
+    let window = active * 2u64 + 4u64
+    let stop = std.sync.Atomic.new(false)
+    let next_idx = std.sync.Atomic.new(0u64)
+    let current_seq = std.sync.Atomic.new(0u64)
+    let result_ch = std.sync.Channel.new<StreamMsg>(window)
+    let credit_ch = std.sync.Channel.new<std.bytes.Bytes>(window)
+    let cp_sh = std.sync.Shared.new(move cp)
+    let bounds_sh = std.sync.Shared.new(checkpoints)
+    let plan_sh = std.sync.Shared.new(move plan)
+    let io_sh = std.sync.Shared.new(io_tpl)
+    let core = credit_ch.with_receiver { credit_rx =>
+        run_stream_core(
+            path,
+            pos,
+            element_count,
+            range_count,
+            active,
+            window,
+            cp_sh,
+            bounds_sh,
+            plan_sh,
+            io_sh,
+            stop,
+            next_idx,
+            current_seq,
+            out_cfg,
+            exit_status,
+            result_ch,
+            credit_ch,
+            credit_rx,
+        )
+    }
+    std.sync.Channel.release(move result_ch)
+    std.sync.Channel.release(move credit_ch)
+    std.sync.Shared.release(move bounds_sh)
+    std.sync.Shared.release(move plan_sh)
+    std.sync.Shared.release(move io_sh)
+    match core {
+        .Done(rc) => {
+            std.sync.Shared.release(move cp_sh)
+            StreamParallelOutcome.Done(rc)
+        }
+        .Fallback => {
+            match std.sync.Shared.try_unwrap(move cp_sh) {
+                .Ok(cp_back) => StreamParallelOutcome.Fallback { cp: cp_back },
+                .Err(sh_left) => {
+                    std.sync.Shared.release(move sh_left)
+                    let msg = std.bytes.of_str("jq: error: parallel fallback failed\n")
+                    match (try std.sys.Stdio.write_err_bytes(msg.view_of())) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    StreamParallelOutcome.Done(2)
+                }
+            }
+        }
+    }
+}

@@ -25,6 +25,10 @@ pub struct StreamPlan {
     pub pre_slots: Vec<u64>,
     pub tail_fast: bj.jq.fastplan.FastPlan,
     pub tail_projection: bj.json.project.ProjectionPlan,
+    /// Tail builtins are safe to execute concurrently per element: no
+    /// host side effects, nondeterministic clock reads, or per-position
+    /// context values that differ across workers.
+    pub parallel_ok: bool,
 }
 
 pub fn StreamPlan.none() -> StreamPlan {
@@ -37,6 +41,7 @@ pub fn StreamPlan.none() -> StreamPlan {
         pre_slots: Vec.new<u64>(),
         tail_fast: bj.jq.fastplan.FastPlan.none(),
         tail_projection: bj.json.project.ProjectionPlan.none(),
+        parallel_ok: false,
     }
 }
 
@@ -53,6 +58,54 @@ pub fn StreamPlan.has_fast_single(p: StreamPlan) -> bool {
 
 pub fn StreamPlan.has_object_projection(p: StreamPlan) -> bool {
     p.tail_projection.is_eligible() && p.tail_projection.kind == .ObjectSparse
+}
+
+/// True when the recognized Each tail may run in independent per-element
+/// parallel workers without changing observable behavior.
+pub fn StreamPlan.parallel_safe(p: StreamPlan) -> bool {
+    p.kind == .Each && p.parallel_ok
+}
+
+priv fn parallel_builtins_ok(program: bj.jq.bytecode.Program) -> bool {
+    let nf = program.funcs.len()
+    let fid: u64 = 0
+    while fid < nf {
+        match program.funcs.get_view(fid) {
+            .Some(f) => {
+                let code = f.code.view_of()
+                let clen = f.code.len()
+                let pc: u64 = 0
+                while pc < clen {
+                    match bj.jq.bytecode.code_op(code[pc]) {
+                        .Some(.CallBuiltin) => {
+                            if pc + 2 < clen {
+                                let cidx = code[pc + 2].to_u64()
+                                match program.cfuncs.get_view(cidx) {
+                                    .Some(c) => match c.native {
+                                        .Some(.Input) | .Some(.Debug) | .Some(.Stderr)
+                                        | .Some(.Modulemeta) | .Some(.InputLineNumber)
+                                        | .Some(.InputFilename) | .Some(.Now) => return false,
+                                        _ => {}
+                                    },
+                                    .None => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+                    if step == 0 {
+                        pc += 1
+                    } else {
+                        pc += step
+                    }
+                }
+            }
+            .None => {}
+        }
+        fid += 1
+    }
+    true
 }
 
 @derive(Copy)
@@ -133,6 +186,7 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> StreamPlan {
     if !program.is_valid() || !reject_unsafe_builtins(program) {
         return StreamPlan.none()
     }
+    let parallel_ok = parallel_builtins_ok(program)
     let root = program.root
     let f = match program.funcs.get_view(root) {
         .Some(x) => x,
@@ -259,6 +313,7 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> StreamPlan {
                     pre_slots: pre,
                     tail_fast: tail_fast,
                     tail_projection: tail_projection,
+                    parallel_ok: parallel_ok,
                 }
             }
             .CallBuiltin => {
@@ -292,6 +347,7 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> StreamPlan {
                     pre_slots: Vec.new<u64>(),
                     tail_fast: bj.jq.fastplan.FastPlan.none(),
                     tail_projection: bj.json.project.ProjectionPlan.none(),
+                    parallel_ok: parallel_ok,
                 }
             }
             _ => return StreamPlan.none(),

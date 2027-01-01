@@ -1,0 +1,298 @@
+/// Shared types, plan cloning and captured per-element evaluation for parallel streaming.
+namespace bj.cli.parallel
+
+const PS_CHUNK_BYTES: u64 = 65536
+const PS_MAX_TOKEN_CAP: u64 = 1048576
+
+struct PsWorkerPlan {
+    tail_start: u64,
+    tail_end: u64,
+    pre_slots: Vec<u64>,
+    tail_fast: bj.jq.fastplan.FastPlan,
+    tail_projection: bj.json.project.ProjectionPlan,
+    use_fast: bool,
+    use_proj: bool,
+}
+
+priv fn ps_clone_fast_plan(
+    src: bj.jq.fastplan.FastPlan,
+) -> bj.jq.fastplan.FastPlan {
+    let exprs = Vec.with_capacity<bj.jq.fastplan.FastExpr>(src.exprs.len())
+    let i: u64 = 0
+    while i < src.exprs.len() {
+        exprs.push(src.exprs[i])
+        i += 1
+    }
+    let args = Vec.with_capacity<u32>(src.arg_exprs.len())
+    let j: u64 = 0
+    while j < src.arg_exprs.len() {
+        args.push(src.arg_exprs[j])
+        j += 1
+    }
+    bj.jq.fastplan.FastPlan {
+        kind: src.kind,
+        exprs: exprs,
+        arg_exprs: args,
+    }
+}
+
+priv fn ps_clone_worker_plan(p: bj.jq.streamplan.StreamPlan) -> PsWorkerPlan {
+    let pre = Vec.with_capacity<u64>(p.pre_slots.len())
+    let i: u64 = 0
+    while i < p.pre_slots.len() {
+        pre.push(p.pre_slots[i])
+        i += 1
+    }
+    let use_fast = p.has_fast_single()
+    let use_proj = use_fast && p.has_object_projection()
+    PsWorkerPlan {
+        tail_start: p.tail_start,
+        tail_end: p.tail_end,
+        pre_slots: pre,
+        tail_fast: ps_clone_fast_plan(p.tail_fast),
+        tail_projection: clone_projection_plan(p.tail_projection),
+        use_fast: use_fast,
+        use_proj: use_proj,
+    }
+}
+
+@derive(Copy)
+struct PsEvalOut {
+    ret: i32,
+    stop: bool,
+    emitted: bool,
+    fallback: bool,
+    cancelled: bool,
+}
+
+struct StreamMsg {
+    seq: u64,
+    final: bool,
+    out: std.bytes.Bytes,
+    err: std.bytes.Bytes,
+    emitted: bool,
+    ret: i32,
+    stop: bool,
+    anomaly: u8, // 0 none, 2 element read/cursor failure, 5 element parse failure
+}
+
+priv fn ps_msg_nonfinal(seq: u64, move out: std.bytes.Bytes) -> StreamMsg {
+    StreamMsg {
+        seq: seq,
+        final: false,
+        out: out,
+        err: std.bytes.Bytes.new(),
+        emitted: false,
+        ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+        stop: false,
+        anomaly: 0u8,
+    }
+}
+
+priv fn ps_msg_anomaly(seq: u64, move out: std.bytes.Bytes, code: u8) -> StreamMsg {
+    StreamMsg {
+        seq: seq,
+        final: true,
+        out: out,
+        err: std.bytes.Bytes.new(),
+        emitted: false,
+        ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+        stop: false,
+        anomaly: code,
+    }
+}
+
+priv fn ps_parse_element(
+    mut parser: bj.json.Parser,
+    mut heap: bj.value.Heap,
+    data: [u8],
+) -> Option<bj.value.Val> needs { bj.ffi.decnumber.DecNumber } {
+    match bj.json.Parser.parse_slice_step(
+        mut parser, mut heap, data, true, 1u64, 0u64, 0u64,
+    ) {
+        .Value { value: v, consumed } => if consumed == data.len() { .Some(v) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn ps_emit_capture(
+    mut out_bytes: std.bytes.Bytes,
+    mut scratch: bj.json.DumpScratch,
+    mut heap: bj.value.Heap,
+    v: bj.value.Val,
+    out_cfg: bj.cli.output.OutputConfig,
+    raw: bool,
+    mut err: std.bytes.Bytes,
+    pos: str,
+) -> i32 needs { bj.ffi.decnumber.DecNumber } {
+    match bj.cli.app.append_result_fields(
+        mut scratch, mut out_bytes, heap, v, out_cfg,
+    ) {
+        .Ok(falsy) => if raw && bj.value.kind(v) == .String {
+            0
+        } else if falsy {
+            -1
+        } else {
+            0
+        },
+        .Err(_) => {
+            let msg = bj.value.string_from_str(
+                mut heap,
+                "Cannot dump a string containing NUL with --raw-output0 option",
+            )
+            let line = bj.cli.app.format_runtime_error(heap, pos, msg)
+            err.push_bytes(line.view_of())
+            5
+        }
+    }
+}
+
+priv fn ps_eval_fast(
+    cp: bj.jq.vm.CompiledProgram,
+    fast_plan: bj.jq.fastplan.FastPlan,
+    mut state: bj.jq.fastplan.FastState,
+    mut heap: bj.value.Heap,
+    elem: bj.value.Val,
+    mut out_bytes: std.bytes.Bytes,
+    mut scratch: bj.json.DumpScratch,
+    out_cfg: bj.cli.output.OutputConfig,
+    raw: bool,
+    pos: str,
+    mut err: std.bytes.Bytes,
+    stop: std.sync.Atomic<bool>,
+) -> PsEvalOut needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+} {
+    if stop.load(std.sync.Ordering.Relaxed) {
+        return PsEvalOut {
+            ret: bj.cli.app.JQ_OK_NO_OUTPUT, stop: false, emitted: false,
+            fallback: false, cancelled: true,
+        }
+    }
+    bj.jq.fastplan.FastState.reset(mut state, elem)
+    let ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+    let stopped = false
+    let emitted = false
+    let fallback = false
+    match cp.fast_eval_single(fast_plan, mut state, mut heap, elem) {
+        .Value(rv) => {
+            let nr = ps_emit_capture(
+                mut out_bytes, mut scratch, mut heap, rv, out_cfg, raw, mut err, pos,
+            )
+            ret = nr
+            if nr == 5 {
+                stopped = true
+            } else {
+                emitted = true
+            }
+        }
+        .Done => {}
+        .Error(e) => {
+            let line = bj.cli.app.format_runtime_error(heap, pos, e)
+            err.push_bytes(line.view_of())
+            ret = 5
+            stopped = true
+        }
+        .Fallback => {
+            fallback = true
+        }
+    }
+    PsEvalOut {
+        ret: ret, stop: stopped, emitted: emitted, fallback: fallback,
+        cancelled: stop.load(std.sync.Ordering.Relaxed),
+    }
+}
+
+priv fn ps_eval_vm(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    elem: bj.value.Val,
+    plan: PsWorkerPlan,
+    mut io: bj.jq.native.IoState,
+    mut out_bytes: std.bytes.Bytes,
+    mut scratch: bj.json.DumpScratch,
+    out_cfg: bj.cli.output.OutputConfig,
+    raw: bool,
+    pos: str,
+    mut err: std.bytes.Bytes,
+    stop: std.sync.Atomic<bool>,
+) -> PsEvalOut needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    bj.jq.vm.VmState.start_at_with(
+        mut vmst, cp, mut heap, elem, plan.tail_start, plan.pre_slots.view_of(),
+    )
+    let ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+    let stopped = false
+    let emitted = false
+    let cancelled = false
+    let running = true
+    let checks: u64 = 0
+    while running {
+        checks += 1
+        if (checks & 63u64) == 0u64 && stop.load(std.sync.Ordering.Relaxed) {
+            cancelled = true
+            running = false
+        } else {
+            match bj.jq.vm.exec_next(cp, mut vmst, mut heap, mut io) {
+                .Value(rv) => {
+                    let nr = ps_emit_capture(
+                        mut out_bytes, mut scratch, mut heap, rv, out_cfg, raw,
+                        mut err, pos,
+                    )
+                    if nr == 5 {
+                        ret = 5
+                        stopped = true
+                        running = false
+                    } else {
+                        ret = nr
+                        emitted = true
+                    }
+                }
+                .Done => {
+                    running = false
+                }
+                .Error(e) => {
+                    let line = bj.cli.app.format_runtime_error(heap, pos, e.payload)
+                    err.push_bytes(line.view_of())
+                    ret = 5
+                    stopped = true
+                    running = false
+                }
+                .Halted => {
+                    match bj.jq.vm.VmState.exit_code(vmst) {
+                        .None => ret = 0,
+                        .Some(code) => {
+                            if bj.value.kind(code) == .Number {
+                                ret = bj.cli.app.halt_number_to_i32(heap, code)
+                            } else {
+                                ret = 5
+                            }
+                        },
+                    }
+                    match bj.jq.vm.VmState.error_message(vmst) {
+                        .Some(msg) => {
+                            let eb = std.bytes.Bytes.new()
+                            bj.cli.output.append_halt_error(mut eb, heap, msg)
+                            if eb.len() > 0 {
+                                err.push_bytes(eb.view_of())
+                            }
+                        }
+                        .None => {}
+                    }
+                    stopped = true
+                    running = false
+                }
+            }
+        }
+    }
+    PsEvalOut {
+        ret: ret, stop: stopped, emitted: emitted, fallback: false,
+        cancelled: cancelled,
+    }
+}
+

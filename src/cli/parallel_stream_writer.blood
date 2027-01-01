@@ -1,0 +1,166 @@
+/// Ordered writer state and message emission for parallel streaming.
+namespace bj.cli.parallel
+
+const PS_WRITE_BUF_BYTES: u64 = 262144
+
+@derive(Copy, Eq)
+priv enum PsEmit {
+    Continue,
+    NextSeq,
+    Fatal,
+    Fallback,
+}
+
+struct PsWriterState {
+    out: bj.cli.app.OutputBuffer,
+    ret: i32,
+    emitted_any: bool,
+    fatal: bool,
+    fallback: bool,
+}
+
+struct PsRingSlot {
+    msgs: Vec<Option<StreamMsg>>,
+    head: u64,
+}
+
+priv fn ps_ring_slot_new() -> PsRingSlot {
+    PsRingSlot { msgs: Vec.new<Option<StreamMsg>>(), head: 0u64 }
+}
+
+priv fn ps_ring_push(mut s: PsRingSlot, move msg: StreamMsg) {
+    s.msgs.push(.Some(msg))
+}
+
+priv fn ps_ring_pop(mut s: PsRingSlot) -> Option<StreamMsg> {
+    if s.head >= s.msgs.len() {
+        return .None
+    }
+    let m = std.mem.replace(mut s.msgs[s.head], .None)
+    s.head += 1u64
+    if s.head >= s.msgs.len() {
+        s.msgs.clear()
+        s.head = 0u64
+    }
+    m
+}
+
+priv fn ps_write_stderr(bytes: [u8]) needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_err_bytes(bytes)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn ps_write_stderr_text(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    ps_write_stderr(b.view_of())
+}
+
+priv fn ps_write_out(mut ws: PsWriterState, bytes: [u8]) needs { std.sys.Stdio } {
+    if bytes.len() >= PS_WRITE_BUF_BYTES {
+        ws.out.write_direct(bytes)
+    } else if bytes.len() > 0u64 {
+        ws.out.push_bytes(bytes)
+        ws.out.maybe_flush(false)
+    }
+}
+
+priv fn ps_recycle_token(
+    credit_sink: std.sync.Sink<std.bytes.Bytes>,
+    move tok: std.bytes.Bytes,
+) {
+    if tok.cap() > PS_MAX_TOKEN_CAP {
+        let fresh = std.bytes.Bytes.with_capacity(PS_CHUNK_BYTES)
+        match credit_sink.try_send(fresh) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    } else {
+        tok.clear()
+        match credit_sink.try_send(tok) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn ps_emit_msg(
+    mut ws: PsWriterState,
+    move msg: StreamMsg,
+    credit_sink: std.sync.Sink<std.bytes.Bytes>,
+) -> PsEmit needs { std.sys.Stdio } {
+    let StreamMsg {
+        seq: _,
+        final,
+        out,
+        err,
+        emitted,
+        ret,
+        stop,
+        anomaly,
+    } = move msg
+    if final && anomaly != 0u8 {
+        if !emitted && !ws.emitted_any && out.len() == 0u64 {
+            ws.fallback = true
+            return .Fallback
+        }
+        ps_write_out(mut ws, out.view_of())
+        if emitted {
+            ws.emitted_any = true
+        }
+        ws.ret = if anomaly == 2u8 { 2 } else { 5 }
+        ws.fatal = true
+        return .Fatal
+    }
+    ps_write_out(mut ws, out.view_of())
+    if !final {
+        if ws.out.failed {
+            ws.fatal = true
+            return .Fatal
+        }
+        ps_recycle_token(credit_sink, out)
+        return .Continue
+    }
+    if err.len() > 0u64 {
+        ws.out.flush()
+        ps_write_stderr(err.view_of())
+    }
+    if emitted || stop {
+        ws.ret = ret
+    }
+    if emitted {
+        ws.emitted_any = true
+    }
+    if stop {
+        ws.fatal = true
+    }
+    if ws.out.failed {
+        ws.fatal = true
+    }
+    if ws.fatal {
+        return .Fatal
+    }
+    ps_recycle_token(credit_sink, out)
+    .NextSeq
+}
+
+priv fn ps_final_exit(
+    mut out: bj.cli.app.OutputBuffer,
+    ret_in: i32,
+    exit_status: bool,
+) -> u8 needs { std.sys.Stdio } {
+    let ret = ret_in
+    out.flush()
+    if out.failed {
+        ps_write_stderr_text("jq: error: writing output failed: ")
+        ps_write_stderr_text(out.error)
+        ps_write_stderr_text("\n")
+        ret = bj.cli.app.JQ_ERROR_SYSTEM
+    }
+    let last_result: i32 = -1
+    if ret <= 0 && ret != bj.cli.app.JQ_OK_NO_OUTPUT {
+        last_result = if ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
+    }
+    bj.cli.app.final_exit_code(ret, exit_status, last_result)
+}

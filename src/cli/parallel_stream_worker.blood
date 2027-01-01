@@ -1,0 +1,121 @@
+/// Worker task entry for parallel P1 single-document streaming.
+namespace bj.cli.parallel
+
+pub fn ps_worker_main(
+    path: str,
+    move bounds_sh: std.sync.Shared<Vec<bj.json.docscan.ScanCheckpoint>>,
+    element_count: u64,
+    range_count: u64,
+    move cp_sh: std.sync.Shared<bj.jq.vm.CompiledProgram>,
+    move plan_sh: std.sync.Shared<bj.jq.streamplan.StreamPlan>,
+    move io_sh: std.sync.Shared<bj.jq.native.IoState>,
+    move credit_rx: std.sync.Receiver<std.bytes.Bytes>,
+    move result_sink: std.sync.Sink<StreamMsg>,
+    next_idx: std.sync.Atomic<u64>,
+    stop: std.sync.Atomic<bool>,
+    current_seq: std.sync.Atomic<u64>,
+    out_cfg: bj.cli.output.OutputConfig,
+    pos: str,
+) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let plan = std.sync.Shared.with(plan_sh) { p => ps_clone_worker_plan(p) }
+    std.sync.Shared.release(move plan_sh)
+    let io = std.sync.Shared.with(io_sh) { src => clone_io(src) }
+    std.sync.Shared.release(move io_sh)
+    let raw = out_cfg.raw_output || out_cfg.join_output || out_cfg.raw_output0
+    let cur_opt = ps_elem_cursor_new(path)
+    match cur_opt {
+        .None => {
+            let running = true
+            while running && !stop.load(std.sync.Ordering.Relaxed) {
+                match (try credit_rx.recv()) {
+                    .Err(_) => running = false,
+                    .Ok(tok) => {
+                        if stop.load(std.sync.Ordering.Relaxed) {
+                            let _ = tok
+                            running = false
+                        } else {
+                            let seq = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                            if seq >= range_count {
+                                let _ = tok
+                                running = false
+                            } else {
+                                let msg = ps_msg_anomaly(seq, tok, 2u8)
+                                match result_sink.send(msg) {
+                                    .Ok(_) => {}
+                                    .Err(_) => running = false,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Some(cur) => {
+            std.sync.Shared.with(cp_sh) { cp =>
+                let heap = bj.value.Heap.new()
+                let vmst = bj.jq.vm.VmState.new_for_worker()
+                let const_mark = bj.jq.vm.VmState.pin_constants(mut vmst, cp, mut heap)
+                bj.jq.vm.VmState.set_gc_enabled(mut vmst, true)
+                let fast_state = bj.jq.fastplan.FastState.start(bj.value.Val.null())
+                let parser = bj.json.Parser.new()
+                let scratch = bj.json.DumpScratch.new()
+                let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+                let running = true
+                while running && !stop.load(std.sync.Ordering.Relaxed) {
+                    match (try credit_rx.recv()) {
+                        .Err(_) => running = false,
+                        .Ok(tok) => {
+                            if stop.load(std.sync.Ordering.Relaxed) {
+                                let _ = tok
+                                running = false
+                            } else {
+                                let seq = next_idx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                                if seq >= range_count {
+                                    let _ = tok
+                                    running = false
+                                } else {
+                                    let start_byte = std.sync.Shared.with(bounds_sh) { b =>
+                                        b[seq].start
+                                    }
+                                    let first_idx = std.sync.Shared.with(bounds_sh) { b =>
+                                        b[seq].index
+                                    }
+                                    let next_elem = std.sync.Shared.with(bounds_sh) { b =>
+                                        if seq + 1u64 < b.len() {
+                                            b[seq + 1u64].index
+                                        } else {
+                                            element_count
+                                        }
+                                    }
+                                    let count = next_elem - first_idx
+                                    let ended = ps_worker_run_range(
+                                        cp, plan, mut cur, start_byte, count,
+                                        mut vmst, const_mark, mut heap, mut fast_state,
+                                        mut parser, mut scratch, mut elem_bytes,
+                                        mut io, out_cfg, raw, pos, stop, current_seq, seq, move tok,
+                                        credit_rx, result_sink,
+                                    )
+                                    if ended {
+                                        running = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bj.jq.fastplan.FastState.clear_cache(mut fast_state)
+                bj.jq.vm.VmState.clear_regex_cache(mut vmst)
+            }
+        }
+    }
+    std.sync.Shared.release(move bounds_sh)
+    std.sync.Shared.release(move cp_sh)
+    std.sync.Receiver.release(move credit_rx)
+    std.sync.Sink.release(move result_sink)
+}

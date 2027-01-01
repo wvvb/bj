@@ -1,0 +1,149 @@
+/// Sequential Pass 2 execution over a validated Pass 1 scan result.
+namespace bj.cli.stream_exec
+
+priv fn run_sequential_scan(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    move setup: StreamSetup,
+    io: bj.jq.native.IoState,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let StreamSetup { plan, path, scan } = move setup
+    let heap = bj.value.Heap.new()
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    let const_mark = bj.jq.vm.VmState.pin_constants(mut vmst, cp, mut heap)
+    bj.jq.vm.VmState.set_gc_enabled(mut vmst, true)
+    let mut_io = clone_io_for_stream(io, path, scan.runtime_line)
+    let out = bj.cli.app.OutputBuffer.new()
+    let parser = bj.json.Parser.new()
+    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+    let fast_state = bj.jq.fastplan.FastState.start(bj.value.Val.null())
+    let use_fast = plan.has_fast_single()
+    let use_proj = use_fast && plan.has_object_projection()
+    let cursor_opt = bj.json.docscan.ElementCursor.new(path, scan.array_start)
+    let cursor = match cursor_opt {
+        .Some(c) => c,
+        .None => return .Fallback,
+    }
+    let raw = out_cfg.raw_output || out_cfg.join_output || out_cfg.raw_output0
+    let pos = make_pos(path, scan.runtime_line)
+    let ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+    let stop = false
+    let emitted_any = false
+    let i: u64 = 0
+    while i < scan.element_count && !stop {
+        if !cursor.next(mut elem_bytes) {
+            if !emitted_any {
+                cursor.close()
+                return .Fallback
+            }
+            ret = 2
+            stop = true
+        } else {
+            bj.value.Heap.reset_to(mut heap, const_mark)
+            let elem_opt = parse_element(mut parser, mut heap, elem_bytes.view_of())
+            let proj_used = false
+            if use_proj {
+                match bj.json.project.materialize_with_parser(
+                    plan.tail_projection, elem_bytes.view_of(), 0, mut heap, mut parser,
+                ) {
+                    .Value { consumed, value } => if consumed == elem_bytes.len() {
+                        elem_opt = .Some(value)
+                        proj_used = true
+                    },
+                    _ => {}
+                }
+                if !proj_used {
+                    bj.value.Heap.reset_to(mut heap, const_mark)
+                    elem_opt = parse_element(mut parser, mut heap, elem_bytes.view_of())
+                }
+            }
+            match elem_opt {
+                .None => {
+                    if !emitted_any {
+                        cursor.close()
+                        return .Fallback
+                    }
+                    ret = 5
+                    stop = true
+                }
+                .Some(elem) => {
+                    let tout = TailOut {
+                        ret: ret, stop: false, emitted: false, fallback: false,
+                    }
+                    if use_fast {
+                        let f = eval_fast_tail(
+                            cp, plan.tail_fast, mut fast_state, mut heap, elem,
+                            mut out, out_cfg, raw, pos,
+                        )
+                        if !f.fallback {
+                            tout = f
+                        } else {
+                            let vo = TailOut {
+                                ret: ret, stop: false, emitted: false, fallback: false,
+                            }
+                            if proj_used {
+                                bj.value.Heap.reset_to(mut heap, const_mark)
+                                match parse_element(mut parser, mut heap, elem_bytes.view_of()) {
+                                    .Some(e2) => vo = eval_vm_tail(
+                                        cp, mut vmst, mut heap, e2, plan.tail_start,
+                                        plan.pre_slots.view_of(), mut mut_io, mut out,
+                                        out_cfg, raw, pos,
+                                    ),
+                                    .None => vo = TailOut {
+                                        ret: 5, stop: true, emitted: false, fallback: false,
+                                    },
+                                }
+                            } else {
+                                vo = eval_vm_tail(
+                                    cp, mut vmst, mut heap, elem, plan.tail_start,
+                                    plan.pre_slots.view_of(), mut mut_io, mut out,
+                                    out_cfg, raw, pos,
+                                )
+                            }
+                            tout = vo
+                        }
+                    } else {
+                        tout = eval_vm_tail(
+                            cp, mut vmst, mut heap, elem, plan.tail_start,
+                            plan.pre_slots.view_of(), mut mut_io, mut out,
+                            out_cfg, raw, pos,
+                        )
+                    }
+                    if tout.stop || tout.emitted {
+                        ret = tout.ret
+                    }
+                    if tout.emitted {
+                        emitted_any = true
+                    }
+                    if tout.stop {
+                        stop = true
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    bj.jq.fastplan.FastState.clear_cache(mut fast_state)
+    cursor.close()
+    bj.jq.vm.VmState.clear_regex_cache(mut vmst)
+    out.flush()
+    if out.failed {
+        write_stderr_text("jq: error: writing output failed: ")
+        write_stderr_text(out.error)
+        write_stderr_text("\n")
+        ret = 2
+    }
+    let last_result: i32 = -1
+    if ret <= 0 && ret != bj.cli.app.JQ_OK_NO_OUTPUT {
+        last_result = if ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
+    }
+    .Done(bj.cli.app.final_exit_code(ret, opts.exit_status, last_result))
+}

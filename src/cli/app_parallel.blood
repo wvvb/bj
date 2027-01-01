@@ -39,7 +39,7 @@ priv struct ParallelPlan {
 /// Canonical identity and opt-in parallel dispatch, plus sequential bulk
 /// eligibility. Returns an early exit code for completed fast paths.
 priv fn dispatch_parallel_path(
-    move cp: bj.jq.vm.CompiledProgram,
+    move cp_in: bj.jq.vm.CompiledProgram,
     opts: bj.cli.options.CliOptions,
     out_cfg: bj.cli.output.OutputConfig,
     in_cfg: bj.cli.input.InputConfig,
@@ -60,10 +60,17 @@ priv fn dispatch_parallel_path(
     // array in Pass 1, then execute each element independently from its byte
     // span in Pass 2. Falls back byte-exactly before writing any stdout when
     // the filter/mode/input is unsupported or the document is not valid.
-    match bj.cli.stream_exec.try_run(cp, opts, out_cfg, in_cfg, io) {
-        .Done(rc) => return .Err(rc),
-        .Fallback => {}
+    let stream_workers: u64 = if opts.parallel != 0u64 {
+        bj.cli.parallel.effective_workers(opts.parallel)
+    } else {
+        0u64
     }
+    let cp = match bj.cli.stream_exec.try_run_owned(
+        move cp_in, opts, out_cfg, in_cfg, io, stream_workers,
+    ) {
+        .Done(rc) => return .Err(rc),
+        .Fallback { cp: cp_back } => cp_back,
+    };
 
     // Canonical compact identity (`-c .` on a regular file): validate the
     // stream is strictly canonical so `-c .` reproduces it byte-for-byte
