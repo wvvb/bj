@@ -1,0 +1,70 @@
+// Capability scan helpers for `CompiledProgram.fast_ints_safe`.
+namespace bj.jq.vm
+
+/// Rejects the bytecode opcodes/builtins that can observe exact literal
+/// versus native f64 number semantics.
+priv fn fast_int_safe_op(
+    cp: CompiledProgram,
+    code: [u16],
+    clen: u64,
+    pc: u64,
+) -> bool {
+    match bj.jq.bytecode.code_op(code[pc]) {
+        .Some(.DestructureAlt) => false,
+        .Some(.CallBuiltin) => {
+            if pc + 2 >= clen {
+                return false
+            }
+            let cidx = code[pc + 2].to_u64()
+            match cp.program.cfuncs.get_view(cidx) {
+                .Some(c) => match c.native {
+                    .Some(id) => fast_int_safe_builtin(id),
+                    .None => false,
+                },
+                .None => false,
+            }
+        }
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Builtins whose result is byte-identical whether parsed safe-int literals
+/// are native f64 or exact literal handles. Exhaustive so new number-aware
+/// builtins must make an explicit choice; anything not listed is rejected.
+priv fn fast_int_safe_builtin(id: bj.jq.builtins.NativeBuiltin) -> bool {
+    match id {
+        // Output/formatting and type/collection introspection (no comparisons).
+        .Type | .Length | .Utf8bytelength | .Tostring | .Tojson
+        | .Toboolean | .Keys | .KeysUnsorted | .Has | .Format
+        | .Startswith | .Endswith | .Split | .Explode | .Implode
+        | .Strindices | .Trim | .Ltrim | .Rtrim
+        | .Infinite | .Nan | .Isinfinite | .Isnan | .Isnormal
+        | .HaveDecnum | .HaveLiteralNumbers
+        | .Error | .Halt | .HaltError | .Debug | .Stderr | .Input
+        | .Env | .GetSearchList | .GetProgOrigin | .GetJqOrigin
+        | .InputFilename | .InputLineNumber | .Modulemeta
+        | .MatchImpl | .Strptime | .Strftime | .Strflocaltime
+        | .Mktime | .Gmtime | .Localtime | .Now => true,
+        // Number comparison/ordering/arithmetic/math.
+        .Plus | .Minus | .Multiply | .Divide | .Mod
+        | .Equal | .Notequal | .Less | .Lesseq | .Greater | .Greatereq
+        | .Negate
+        | .Acos | .Acosh | .Asin | .Asinh | .Atan | .Atan2 | .Atanh
+        | .Cbrt | .Cos | .Cosh | .Exp | .Exp2 | .Floor | .Hypot
+        | .J0 | .J1 | .Log | .Log10 | .Log2 | .Pow | .Remainder
+        | .Sin | .Sinh | .Sqrt | .Tan | .Tanh | .Tgamma | .Y0 | .Y1
+        | .Jn | .Yn | .Ceil | .Copysign | .Drem | .Erf | .Erfc
+        | .Exp10 | .Expm1 | .Fabs | .Fdim | .Fma | .Fmax | .Fmin
+        | .Fmod | .Gamma | .Lgamma | .Log1p | .Logb | .Nearbyint
+        | .Nextafter | .Nexttoward | .Rint | .Round | .Scalb | .Scalbln
+        | .Significand | .Trunc | .Ldexp | .Modf | .Frexp | .LgammaR => false,
+        // Number literals produced at runtime or number-sensitive equality.
+        .Tonumber | .Fromjson
+        | .Contains | .Sort | .SortByImpl | .GroupByImpl
+        | .Unique | .UniqueByImpl | .Bsearch | .Min | .Max
+        | .MinByImpl | .MaxByImpl => false,
+        // Path mutation/deletion compares path elements in jq's value order.
+        .Getpath | .Setpath | .Delpaths => false,
+    }
+}

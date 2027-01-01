@@ -311,6 +311,40 @@ pub fn CompiledProgram.identity_safe(cp: CompiledProgram) -> bool {
     true
 }
 
+/// Conservative capability gate for the parser's safe-integer fast path.
+/// Parsed literals in `1..=2^53-1` may be stored as native f64 values only
+/// when the program cannot observe literal-vs-native number differences.
+/// Disables fast_ints for comparisons, arithmetic, sorting, containment,
+/// runtime number parsing (`tonumber`/`fromjson`) and path tracking; pure
+/// field extraction, length/type/string/format/output filters retain it.
+/// Includes `identity_safe`, so callers can gate `Heap.set_fast_ints` on it.
+pub fn CompiledProgram.fast_ints_safe(cp: CompiledProgram) -> bool {
+    if !identity_safe(cp) {
+        return false
+    }
+    let nf = cp.program.funcs.len()
+    let fid: u64 = 0
+    while fid < nf {
+        match cp.program.funcs.get_view(fid) {
+            .Some(f) => {
+                let code = f.code.view_of()
+                let clen = f.code.len()
+                let pc: u64 = 0
+                while pc < clen {
+                    if !fast_int_safe_op(cp, code, clen, pc) {
+                        return false
+                    }
+                    let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+                    pc = if step == 0 { pc + 1 } else { pc + step }
+                }
+            }
+            .None => {}
+        }
+        fid += 1
+    }
+    true
+}
+
 /// Materializes every constant referenced by bytecode into `heap` once,
 /// fills the state constant cache, pins the arena prefix, and keeps those
 /// cache entries across `VmState.start` calls. Call on a fresh document heap

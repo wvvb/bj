@@ -16,6 +16,16 @@ priv fn dit_safe(src: str) -> bool needs { bj.ffi.decnumber.DecNumber, std.sys.E
     cp.identity_safe()
 }
 
+priv fn dit_fast_ints_safe(src: str) -> bool needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let c = dit_compile(src)
+    assert c.is_ok()
+    let cp = CompiledProgram.new(move c.program)
+    cp.fast_ints_safe()
+}
+
 priv fn dit_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs {
     bj.ffi.decnumber.DecNumber,
 } {
@@ -32,7 +42,7 @@ priv fn dit_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs {
 }
 
 /// flags bit 1 = fast_ints, bit 2 = value_intern.
-priv fn dit_run_flags(src: str, input_json: str, flags: u64) -> str needs {
+priv fn dit_eval_vm(mut vm: Vm, input_json: str, flags: u64) -> str needs {
     bj.ffi.decnumber.DecNumber,
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
@@ -40,8 +50,6 @@ priv fn dit_run_flags(src: str, input_json: str, flags: u64) -> str needs {
     std.sys.Fs,
     std.sys.Stdio,
 } {
-    let c = dit_compile(src)
-    assert c.is_ok()
     let heap = bj.value.Heap.new()
     if (flags & 1u64) != 0 {
         bj.value.Heap.set_fast_ints(mut heap, true)
@@ -50,7 +58,6 @@ priv fn dit_run_flags(src: str, input_json: str, flags: u64) -> str needs {
         bj.value.Heap.set_value_intern(mut heap, true)
     }
     let input = dit_parse(mut heap, input_json)
-    let vm = Vm.new(move c.program)
     vm.start(input)
     let io = bj.jq.native.IoState.none()
     let outs = ""
@@ -80,6 +87,151 @@ priv fn dit_run_flags(src: str, input_json: str, flags: u64) -> str needs {
     }
     vm.clear_regex_cache()
     outs
+}
+
+priv fn dit_run_flags(src: str, input_json: str, flags: u64) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let c = dit_compile(src)
+    assert c.is_ok()
+    let vm = Vm.new(move c.program)
+    dit_eval_vm(mut vm, input_json, flags)
+}
+
+/// Mirrors the app/libbj hook: value interning follows identity_safe and
+/// fast_ints follows fast_ints_safe.
+priv fn dit_run_auto(src: str, input_json: str) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let c = dit_compile(src)
+    assert c.is_ok()
+    let cp = CompiledProgram.new(move c.program)
+    let flags: u64 = 0
+    if cp.identity_safe() {
+        flags = flags | 2u64
+    }
+    if cp.fast_ints_safe() {
+        flags = flags | 1u64
+    }
+    let vm = Vm.new_compiled(move cp)
+    dit_eval_vm(mut vm, input_json, flags)
+}
+
+test "fast_ints_safe gates number-observing programs and preserves exact parity" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        // Safe extract/output/structural filters keep the fast-int memory win.
+        let safe: Vec<str> = [
+            ".", ".id", "length", "map(.id)", ".[].name",
+            "[.[] | select(.active)] | length", "map(.name | length)",
+            "keys", "keys_unsorted", "to_entries", "type", "tostring",
+            "tojson", "toboolean", "has(\"a\")", "startswith(\"a\")",
+            "endswith(\"a\")", "split(\",\")", "utf8bytelength",
+            "format(\"json\")", "range(0; 3)", "empty", ". as $$x | $$x.id",
+        ]
+        let i: u64 = 0
+        while i < safe.len() {
+            assert dit_fast_ints_safe(safe[i])
+            i += 1
+        }
+        // Equality/ordering/arithmetic/sort/unique/contains/tonumber/paths
+        // can observe exact literal vs native number semantics.
+        let unsafe: Vec<str> = [
+            ". == 1", ". != 1", ". < 1", ". <= 1", ". > 1", ". >= 1",
+            ". + 1", ". - 1", ". * 2", ". / 2", ". % 2", "-.",
+            "sort", "sort_by(.x)", "group_by(.)", "unique",
+            "unique_by(.id)", "min", "max", "min_by(.x)", "max_by(.x)",
+            "bsearch(1)", "contains([1])", "inside([1])",
+            "tonumber", "fromjson", "path(.a)", "paths",
+            "del(.a)", ".a = 1", "getpath([\"a\"])", "setpath([\"a\"]; 1)",
+            "delpaths([[\"a\"]])", "test(\"a\")", "map(.) | sort",
+        ]
+        i = 0
+        while i < unsafe.len() {
+            assert !dit_fast_ints_safe(unsafe[i])
+            i += 1
+        }
+
+        // Exact decNumber parity for the critical repros when the helper uses
+        // the compiled-program capability gate.
+        assert dit_run_auto(
+            "[.[0]==.[1], .[0]<.[1], unique]",
+            "[1, 1.00000000000000000001]",
+        ) == "[false,true,[1,1.00000000000000000001]]"
+        assert dit_run_auto(
+            "sort",
+            "[1.0000000000000001,1,0.99999999999999995]",
+        ) == "[0.99999999999999995,1,1.0000000000000001]"
+        assert dit_run_auto(
+            "unique",
+            "[1.0000000000000001,1,0.99999999999999995]",
+        ) == "[0.99999999999999995,1,1.0000000000000001]"
+        assert dit_run_auto(
+            "group_by(.)",
+            "[1.0000000000000001,1,0.99999999999999995]",
+        ) == "[[0.99999999999999995],[1],[1.0000000000000001]]"
+        assert dit_run_auto(
+            "[min, max, contains([1.00000000000000000001])]",
+            "[1.0000000000000001,1,0.99999999999999995]",
+        ) == "[0.99999999999999995,1.0000000000000001,false]"
+        assert dit_run_auto(
+            "[.[0]==.[1], unique, sort, min, max]",
+            "[-1,-1.00000000000000000001]",
+        ) == "[false,[-1.00000000000000000001,-1],[-1.00000000000000000001,-1],-1.00000000000000000001,-1]"
+        assert dit_run_auto(
+            "[.[0]] - [.[1]]",
+            "[1, 1.00000000000000000001]",
+        ) == "[1]"
+        assert dit_run_auto(
+            "[.[0]] - [.[1]]",
+            "[-1, -1.00000000000000000001]",
+        ) == "[-1]"
+        assert dit_run_auto(
+            "[.[0]] - [.[1]]",
+            "[1.0000000000000001, 1]",
+        ) == "[1.0000000000000001]"
+        // Nested contains observes exact literal equality too.
+        assert dit_run_auto(
+            ". as $$x | $$x[0] | contains($$x[1])",
+            "[[1.00000000000000000001],[1]]",
+        ) == "false"
+        assert dit_run_auto(
+            ". as $$x | $$x[0] | contains($$x[1])",
+            "[[1],[1.00000000000000000001]]",
+        ) == "false"
+        // Safe output path still prints identical values with fast_ints on.
+        assert dit_run_auto(".id", "{\"id\":9007199254740991}") == "9007199254740991"
+        assert dit_run_auto("[.a, .b]", "{\"a\":1,\"b\":1}") == "[1,1]"
+
+        // Runtime string-to-number conversion also preserves literal handles
+        // when the program contains comparisons (tonumber disables inlining).
+        assert dit_run_auto(
+            "map(tonumber) | [.[0]==.[1], unique]",
+            "[\"1\",\"1.00000000000000000001\"]",
+        ) == "[false,[1,1.00000000000000000001]]"
+        // Tonumber itself is gated off, so keep literal handles for any
+        // downstream equality even when the filter is shipped in one program.
+        assert dit_run_auto(
+            "map(tonumber) | .[0] == .[1]",
+            "[\"1\",\"1.00000000000000000001\"]",
+        ) == "false"
+    }
 }
 
 test "identity_safe classifies path-dependent and independent programs" {
