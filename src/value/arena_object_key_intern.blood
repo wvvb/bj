@@ -29,18 +29,28 @@ priv fn key_hash_bytes(bytes: [u8]) -> u64 {
     if n == 0 {
         return mix64(0x9E3779B97F4A7C15)
     }
-    let a0 = bytes[0].to_u64()
-    let a1 = if n > 1 { bytes[1].to_u64() } else { 0u64 }
-    let a2 = if n > 2 { bytes[2].to_u64() } else { 0u64 }
-    let a3 = if n > 3 { bytes[3].to_u64() } else { 0u64 }
-    let b0 = if n > 4 { bytes[n - 1u64].to_u64() } else { 0u64 }
-    let b1 = if n > 5 { bytes[n - 2u64].to_u64() } else { 0u64 }
-    let b2 = if n > 6 { bytes[n - 3u64].to_u64() } else { 0u64 }
-    let b3 = if n > 7 { bytes[n - 4u64].to_u64() } else { 0u64 }
-    let mid = if n > 8 { bytes[n >> 1].to_u64() } else { 0u64 }
-    let packed = a0 | (a1 << 8) | (a2 << 16) | (a3 << 24) |
-        (b0 << 32) | (b1 << 40) | (b2 << 48) | (b3 << 56)
-    mix64(packed ^ (n * 0x9E3779B97F4A7C15) ^ (mid << 17))
+    if n <= 8 {
+        let a0 = bytes[0].to_u64()
+        let a1 = if n > 1 { bytes[1].to_u64() } else { 0u64 }
+        let a2 = if n > 2 { bytes[2].to_u64() } else { 0u64 }
+        let a3 = if n > 3 { bytes[3].to_u64() } else { 0u64 }
+        let b0 = if n > 4 { bytes[n - 1u64].to_u64() } else { 0u64 }
+        let b1 = if n > 5 { bytes[n - 2u64].to_u64() } else { 0u64 }
+        let b2 = if n > 6 { bytes[n - 3u64].to_u64() } else { 0u64 }
+        let b3 = if n > 7 { bytes[n - 4u64].to_u64() } else { 0u64 }
+        let packed = a0 | (a1 << 8) | (a2 << 16) | (a3 << 24) |
+            (b0 << 32) | (b1 << 40) | (b2 << 48) | (b3 << 56)
+        return mix64(packed ^ (n * 0x9E3779B97F4A7C15))
+    }
+    // Longer keys/values: sample first 12, last 8 and middle 8 bytes so
+    // templates with shared prefixes/suffixes still distribute across buckets
+    // while staying one mix64 for the common <=64-byte value case.
+    let p0 = std.bytes.load_u64_le(bytes, 0)
+    let p1 = std.bytes.load_u64_le(bytes, n - 8)
+    let p2 = if n >= 12 { std.bytes.load_u64_le(bytes, 4) } else { 0u64 }
+    let p3 = if n >= 20 { std.bytes.load_u64_le(bytes, (n >> 1) - 4) } else { 0u64 }
+    mix64(p0 ^ (p1 * 0xBF58476D1CE4E5B9) ^ (p2 * 0x94D049BB133111EB) ^
+        (p3 * 0xD6E8FEB86659FD93) ^ (n * 0x9E3779B97F4A7C15))
 }
 
 @overflow(wrap)
@@ -185,41 +195,56 @@ priv const VAL_INTERN_MAX_KEYS: u64 = 8192
 priv const VAL_INTERN_MAX_BYTES: u64 = 256 * 1024
 priv const VAL_INTERN_MAX_LEN: u64 = 64
 
+@inline
+priv fn val_table_place(mut h: Heap, kh: u64, sidx: u64) {
+    let mask = h.val_table_len - 1
+    let bucket = kh & mask
+    let placed = false
+    while !placed {
+        let cur = Slab.get_cloned(h.key_slots, h.val_table_off + bucket) ?? 0u64
+        if cur == 0 {
+            Slab.set(mut h.key_slots, h.val_table_off + bucket, sidx + 1)
+            placed = true
+        } else {
+            bucket = (bucket + 1) & mask
+        }
+    }
+}
+
 @overflow(wrap)
 priv fn val_table_grow(mut h: Heap) {
-    let new_cap = if h.val_table_len == 0 { 16u64 } else { h.val_table_len * 2u64 }
+    let old_off = h.val_table_off
+    let old_cap = h.val_table_len
+    let new_cap = if old_cap == 0 { 16u64 } else { old_cap * 2u64 }
     let new_off = Slab.len(h.key_slots)
     let z: u64 = 0
     while z < new_cap {
         Slab.push(mut h.key_slots, 0u64)
         z += 1
     }
-    let old_off = h.val_table_off
-    let old_cap = h.val_table_len
+    h.val_table_off = new_off
+    h.val_table_len = new_cap
     if old_cap > 0 {
-        let mask = new_cap - 1
         let i: u64 = 0
         while i < old_cap {
             let ent = Slab.get_cloned(h.key_slots, old_off + i) ?? 0u64
             if ent != 0 {
                 let kh = key_hash_string(h, ent - 1)
-                let bucket = kh & mask
-                let placed = false
-                while !placed {
-                    let cur = Slab.get_cloned(h.key_slots, new_off + bucket) ?? 0u64
-                    if cur == 0 {
-                        Slab.set(mut h.key_slots, new_off + bucket, ent)
-                        placed = true
-                    } else {
-                        bucket = (bucket + 1) & mask
-                    }
-                }
+                val_table_place(mut h, kh, ent - 1)
             }
             i += 1
         }
     }
-    h.val_table_off = new_off
-    h.val_table_len = new_cap
+}
+
+priv fn val_migrate_small(mut h: Heap) {
+    let n = h.val_count
+    val_table_grow(mut h)
+    let i: u64 = 0
+    while i < n {
+        val_table_place(mut h, h.val_small_hash[i], h.val_small_sidx[i])
+        i += 1
+    }
 }
 
 priv fn val_table_probe(h: Heap, kh: u64, bytes: [u8]) -> u64 {
@@ -247,11 +272,13 @@ priv fn val_table_probe(h: Heap, kh: u64, bytes: [u8]) -> u64 {
     0u64
 }
 
-/// True while value-string interning is configured and the per-document cap
-/// has not been hit. Parser paths check this before routing value strings.
+/// True when value-string interning is configured. Even after the per-document
+/// cap saturates (`val_disabled`), parser paths keep routing through the table
+/// so repeated values already interned before saturation still share handles;
+/// misses fall back to ordinary uninterned strings without growing the table.
 @inline(always)
 pub fn intern_values_enabled(h: Heap) -> bool {
-    h.value_intern && !h.val_disabled
+    h.value_intern
 }
 
 /// Interns a non-key value string from bytes already known valid UTF-8.
@@ -262,39 +289,65 @@ pub fn intern_value_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
         return string_from_valid_utf8(mut h, bytes)
     }
     let n = bytes.len()
-    if h.val_disabled || n > VAL_INTERN_MAX_LEN {
+    if n > VAL_INTERN_MAX_LEN {
         return string_from_valid_utf8(mut h, bytes)
     }
     let kh = key_hash_bytes(bytes)
-    let ent = val_table_probe(h, kh, bytes)
-    if ent != 0 {
-        return Val.str(ent - 1)
-    }
-    if h.val_count >= VAL_INTERN_MAX_KEYS ||
-        h.val_bytes + n > VAL_INTERN_MAX_BYTES {
-        h.val_disabled = true
-        return string_from_valid_utf8(mut h, bytes)
-    }
-    if h.val_table_len == 0 || (h.val_count + 1) * 2 > h.val_table_len {
-        val_table_grow(mut h)
+    if h.val_table_len == 0 {
+        // Small documents probe the inline cache without touching key_slots.
+        let i: u64 = 0
+        while i < h.val_count {
+            if h.val_small_hash[i] == kh {
+                let sidx = h.val_small_sidx[i]
+                let eq = match string_bytes(h, Val.str(sidx)) {
+                    .Some(b) => b == bytes,
+                    .None => false,
+                }
+                if eq {
+                    return Val.str(sidx)
+                }
+            }
+            i += 1
+        }
+        if h.val_disabled || h.val_count >= VAL_INTERN_MAX_KEYS ||
+            h.val_bytes + n > VAL_INTERN_MAX_BYTES {
+            h.val_disabled = true
+            return string_from_valid_utf8(mut h, bytes)
+        }
+        if h.val_count < 8 {
+            let v = string_from_valid_utf8(mut h, bytes)
+            let sidx = match v.view() {
+                .Str(x) => x,
+                _ => 0u64,
+            }
+            let slot = h.val_count
+            h.val_small_hash[slot] = kh
+            h.val_small_sidx[slot] = sidx
+            h.val_count += 1
+            h.val_bytes += n
+            return v
+        }
+        val_migrate_small(mut h)
+    } else {
+        let ent = val_table_probe(h, kh, bytes)
+        if ent != 0 {
+            return Val.str(ent - 1)
+        }
+        if h.val_disabled || h.val_count >= VAL_INTERN_MAX_KEYS ||
+            h.val_bytes + n > VAL_INTERN_MAX_BYTES {
+            h.val_disabled = true
+            return string_from_valid_utf8(mut h, bytes)
+        }
+        if (h.val_count + 1) * 4 > h.val_table_len * 3 {
+            val_table_grow(mut h)
+        }
     }
     let v = string_from_valid_utf8(mut h, bytes)
     let sidx = match v.view() {
         .Str(x) => x,
         _ => 0u64,
     }
-    let mask = h.val_table_len - 1
-    let bucket = kh & mask
-    let placed = false
-    while !placed {
-        let cur = Slab.get_cloned(h.key_slots, h.val_table_off + bucket) ?? 0u64
-        if cur == 0 {
-            Slab.set(mut h.key_slots, h.val_table_off + bucket, sidx + 1)
-            placed = true
-        } else {
-            bucket = (bucket + 1) & mask
-        }
-    }
+    val_table_place(mut h, kh, sidx)
     h.val_count += 1
     h.val_bytes += n
     v
@@ -304,10 +357,7 @@ pub fn intern_value_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
 /// sanitization before the lookup so equivalent invalid spellings share one
 /// handle.
 pub fn intern_value_bytes(mut h: Heap, bytes: [u8]) -> Val {
-    if !h.value_intern {
-        return string_from_bytes(mut h, bytes)
-    }
-    if h.val_disabled || bytes.len() > VAL_INTERN_MAX_LEN {
+    if !h.value_intern || bytes.len() > VAL_INTERN_MAX_LEN {
         return string_from_bytes(mut h, bytes)
     }
     if bj.value.utf8.is_valid(bytes) {
@@ -317,4 +367,3 @@ pub fn intern_value_bytes(mut h: Heap, bytes: [u8]) -> Val {
     bj.value.utf8.sanitize_into(bytes, mut clean)
     intern_value_valid_utf8(mut h, clean.view_of())
 }
-

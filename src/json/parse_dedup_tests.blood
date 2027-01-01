@@ -321,19 +321,25 @@ test "parser value intern cap overflow falls back cleanly" {
             b.push_byte('"')
             i += 1
         }
+        // Repeat the first interned value after saturation for a cache hit.
+        b.push_byte(',')
+        b.push_byte('"')
+        b.push_bytes(std.bytes.of_str(pdtj_pad(0u64, 12u64)).view_of())
+        b.push_byte('"')
         b.push_byte(']')
         let h = bj.value.Heap.new()
         pdtj_setup(mut h, true, false)
         match pdtj_parse(mut h, b.view_of(), 0) {
             .Value(v) => {
-                assert (bj.value.array_len(h, v) ?? 0u64) == 8200u64
+                assert (bj.value.array_len(h, v) ?? 0u64) == 8201u64
                 assert h.val_count == 8192u64
                 assert h.val_disabled
-                assert !bj.value.intern_values_enabled(h)
+                assert bj.value.intern_values_enabled(h)
                 let first = bj.value.array_get(h, v, 0) ?? bj.value.Val.null()
-                let last = bj.value.array_get(h, v, 8199) ?? bj.value.Val.null()
-                assert pdtj_str_is(h, first, std.bytes.of_str(pdtj_pad(0u64, 12u64)).view_of())
-                assert pdtj_str_is(h, last, std.bytes.of_str(pdtj_pad(8199u64, 12u64)).view_of())
+                let last = bj.value.array_get(h, v, 8200) ?? bj.value.Val.null()
+                assert bj.value.identical(h, first, last)
+                let missed = bj.value.array_get(h, v, 8199) ?? bj.value.Val.null()
+                assert pdtj_str_is(h, missed, std.bytes.of_str(pdtj_pad(8199u64, 12u64)).view_of())
             }
             _ => assert false,
         }

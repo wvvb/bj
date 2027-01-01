@@ -150,7 +150,9 @@ test "value intern caps, disable fallback, reset and byte cap" {
     let h = Heap.new()
     Heap.set_value_intern(mut h, true)
     let mark = Heap.mark(h)
-    let i: u64 = 0
+    let first_s = pdt_pad(0u64, 8u64)
+    let first = intern_value_valid_utf8(mut h, std.bytes.of_str(first_s).view_of())
+    let i: u64 = 1
     while i < 8192u64 {
         let s = pdt_pad(i, 8u64)
         let _ = intern_value_valid_utf8(mut h, std.bytes.of_str(s).view_of())
@@ -161,9 +163,12 @@ test "value intern caps, disable fallback, reset and byte cap" {
     assert intern_values_enabled(h)
     let extra = intern_value_valid_utf8(mut h, b"overflow-key")
     assert h.val_disabled
-    assert !intern_values_enabled(h)
+    assert intern_values_enabled(h)
     assert h.val_count == 8192u64
-    // Once disabled, even previously interned values allocate fresh handles.
+    // Saturated table still answers cache hits for already interned values.
+    let first_again = intern_value_valid_utf8(mut h, std.bytes.of_str(first_s).view_of())
+    assert identical(h, first, first_again)
+    // New misses after saturation fall back to fresh uninterned handles.
     let again = intern_value_valid_utf8(mut h, b"overflow-key")
     assert !identical(h, extra, again)
     // reset_to(mark) drops buckets and re-enables for the next document.
@@ -193,6 +198,9 @@ test "value intern caps, disable fallback, reset and byte cap" {
     assert hb.val_disabled
     assert hb.val_count == 4096u64
     assert !identical(hb, over, intern_value_valid_utf8(mut hb, b"over-byte-cap"))
+    let hit = intern_value_valid_utf8(mut hb, std.bytes.of_str(pdt_pad(5u64, 64u64)).view_of())
+    let hit2 = intern_value_valid_utf8(mut hb, std.bytes.of_str(pdt_pad(5u64, 64u64)).view_of())
+    assert identical(hb, hit, hit2)
 }
 
 test "value intern persists across compact clone and pin boundaries" {
