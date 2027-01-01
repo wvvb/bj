@@ -1,6 +1,8 @@
 /// Sequential byte-span extractor for elements of a validated target array.
 namespace bj.json.docscan
 
+priv const ELEM_QUOTE_BS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\"\\")
+
 pub struct ElementCursor {
     rm: bj.cli.readmap.ReadMap,
     array_end: u64,
@@ -25,27 +27,21 @@ pub fn ElementCursor.io_error(c: ElementCursor) -> bool {
 }
 
 priv fn skip_ws_elem(mut c: ElementCursor) needs { std.sys.Fs } {
-    let running = true
-    while running {
-        match c.rm.peek() {
-            .Some(b) => if is_ws(b) {
-                c.rm.advance()
-            } else {
-                running = false
-            },
-            .None => running = false,
+    while true {
+        if !c.rm.ensure_window() {
+            return
         }
-    }
-}
-
-fn take_byte(mut c: ElementCursor, mut out: std.bytes.Bytes) -> Option<u8> needs { std.sys.Fs } {
-    match c.rm.peek() {
-        .Some(b) => {
-            c.rm.advance()
-            out.push_byte(b)
-            .Some(b)
+        let off = c.rm.window_off()
+        let w = c.rm.window()
+        let n = w.len()
+        let i = off
+        while i < n && is_ws(w[i]) {
+            i += 1u64
         }
-        .None => .None,
+        c.rm.consume_no_nl(i - off)
+        if i < n {
+            return
+        }
     }
 }
 
@@ -55,88 +51,143 @@ pub fn ElementCursor.next(mut c: ElementCursor, mut out: std.bytes.Bytes) -> boo
     out.clear()
     skip_ws_elem(mut c)
     if c.need_comma {
-        match c.rm.peek() {
-            .Some(b) => if b == ',' {
-                c.rm.advance()
-            } else {
-                return false
-            },
-            .None => return false,
+        if !c.rm.ensure_window() {
+            return false
         }
+        let off = c.rm.window_off()
+        if c.rm.window()[off] != ',' {
+            return false
+        }
+        c.rm.consume_no_nl(1)
         skip_ws_elem(mut c)
     }
-    let first = match c.rm.peek() {
-        .Some(b) => b,
-        .None => return false,
+    if !c.rm.ensure_window() {
+        return false
     }
+    let off0 = c.rm.window_off()
+    let first = c.rm.window()[off0]
     if first == ']' {
         return false
     }
     if first == '"' {
-        let _ = take_byte(mut c, mut out) ?? return false
-        let escaped = false
-        let running = true
-        while running {
-            let b = match take_byte(mut c, mut out) {
-                .Some(x) => x,
-                .None => return false,
+        out.push_byte('"')
+        c.rm.consume_no_nl(1)
+        let carry_escaped = false
+        while true {
+            if !c.rm.ensure_window() {
+                return false
             }
-            if escaped {
-                escaped = false
-            } else if b == '\\' {
-                escaped = true
-            } else if b == '"' {
-                running = false
+            let base = c.rm.window_start()
+            let off = c.rm.window_off()
+            let w = c.rm.window()
+            let n = w.len()
+            let i = off
+            if carry_escaped {
+                i += 1u64
+                carry_escaped = false
+            }
+            let carry = false
+            while i < n {
+                let stop = match ELEM_QUOTE_BS.find_first(w, i) {
+                    .Some(p) => p,
+                    .None => n,
+                }
+                if stop >= n {
+                    break
+                }
+                if w[stop] == '"' {
+                    out.push_bytes(w[off..stop + 1u64])
+                    c.rm.move_to(base + stop + 1u64)
+                    c.need_comma = true
+                    return true
+                }
+                // Backslash: skip the escaped byte, carrying if it is in the
+                // next window.
+                if stop + 1u64 < n {
+                    i = stop + 2u64
+                } else {
+                    carry = true
+                    i = n
+                }
+            }
+            out.push_bytes(w[off..n])
+            c.rm.move_to(base + n)
+            if carry {
+                carry_escaped = true
             }
         }
-        c.need_comma = true
-        return true
+        return false
     }
     if first == '{' || first == '[' {
         let depth: u64 = 0
         let in_string = false
         let escaped = false
-        let running = true
-        while running {
-            let b = match take_byte(mut c, mut out) {
-                .Some(x) => x,
-                .None => return false,
+        while true {
+            if !c.rm.ensure_window() {
+                return false
             }
-            if in_string {
-                if escaped {
-                    escaped = false
-                } else if b == '\\' {
-                    escaped = true
+            let base = c.rm.window_start()
+            let off = c.rm.window_off()
+            let w = c.rm.window()
+            let n = w.len()
+            let i = off
+            let found = false
+            while i < n {
+                let b = w[i]
+                i += 1u64
+                if in_string {
+                    if escaped {
+                        escaped = false
+                    } else if b == '\\' {
+                        escaped = true
+                    } else if b == '"' {
+                        in_string = false
+                    }
                 } else if b == '"' {
-                    in_string = false
+                    in_string = true
+                } else if b == '{' || b == '[' {
+                    depth += 1u64
+                } else if b == '}' || b == ']' {
+                    if depth > 0 {
+                        depth -= 1u64
+                    }
+                    if depth == 0 {
+                        found = true
+                        break
+                    }
                 }
-            } else if b == '"' {
-                in_string = true
-            } else if b == '{' || b == '[' {
-                depth += 1
-            } else if b == '}' || b == ']' {
-                if depth > 0 {
-                    depth -= 1
-                }
-                if depth == 0 {
-                    running = false
-                }
+            }
+            out.push_bytes(w[off..i])
+            c.rm.move_to(base + i)
+            if found {
+                c.need_comma = true
+                return true
             }
         }
-        c.need_comma = true
-        return true
+        return false
     }
-    let running = true
-    while running {
-        match c.rm.peek() {
-            .Some(b) => {
-                if is_ws(b) || b == '"' || is_struct(b) {
-                    running = false
-                } else {
-                    let _ = take_byte(mut c, mut out) ?? return false
-                }
+    while true {
+        if !c.rm.ensure_window() {
+            break
+        }
+        let base = c.rm.window_start()
+        let off = c.rm.window_off()
+        let w = c.rm.window()
+        let n = w.len()
+        let i = off
+        while i < n {
+            let b = w[i]
+            if is_ws(b) || b == '"' || is_struct(b) {
+                break
             }
-            .None => running = false,
+            i += 1u64
+        }
+        if i > off {
+            out.push_bytes(w[off..i])
+            c.rm.move_to(base + i)
+        }
+        if i < n {
+            break
         }
     }
     if out.len() == 0 {
