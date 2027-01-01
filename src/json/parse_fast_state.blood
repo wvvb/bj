@@ -65,7 +65,7 @@ priv struct FastStr {
 
 @overflow(wrap)
 @inline(always)
-priv fn fast_parse_string(mut h: bj.value.Heap, data: [u8], start: u64, end: u64, intern_key: bool) -> FastStr {
+priv fn fast_parse_string(mut h: bj.value.Heap, data: [u8], start: u64, end: u64, is_key: bool, intern_key: bool) -> FastStr {
     let content = start + 1
     if content > end {
         return FastStr {
@@ -85,16 +85,20 @@ priv fn fast_parse_string(mut h: bj.value.Heap, data: [u8], start: u64, end: u64
             val: bj.value.Val.null(), next: 0, hit: hit, non_ascii: scan.non_ascii,
         }
     }
-    let v = if intern_key {
-        if !scan.non_ascii {
-            bj.value.intern_key_valid_utf8(mut h, data[content..hit])
+    let v = if is_key {
+        if intern_key {
+            if !scan.non_ascii {
+                bj.value.intern_key_valid_utf8(mut h, data[content..hit])
+            } else {
+                bj.value.intern_key_bytes(mut h, data[content..hit])
+            }
+        } else if !scan.non_ascii {
+            bj.value.string_from_valid_utf8(mut h, data[content..hit])
         } else {
-            bj.value.intern_key_bytes(mut h, data[content..hit])
+            bj.value.string_from_bytes(mut h, data[content..hit])
         }
-    } else if !scan.non_ascii {
-        bj.value.string_from_valid_utf8(mut h, data[content..hit])
     } else {
-        bj.value.string_from_bytes(mut h, data[content..hit])
+        parse_string_value(mut h, data[content..hit], scan.non_ascii)
     }
     FastStr { val: v, next: hit + 1, hit: hit, non_ascii: scan.non_ascii }
 }

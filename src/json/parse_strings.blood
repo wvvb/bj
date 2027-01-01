@@ -145,6 +145,28 @@ priv fn accept_value(mut p: Parser, val: bj.value.Val, at_eof: bool) -> Option<P
     .None
 }
 
+/// Non-key string value constructor shared by parser paths: routes through
+/// the value intern table when enabled, otherwise uses the fastest valid/raw
+/// constructor. `non_ascii` means bytes need validation/sanitization.
+@inline
+priv fn parse_string_value(
+    mut h: bj.value.Heap,
+    bytes: [u8],
+    non_ascii: bool,
+) -> bj.value.Val {
+    if bj.value.intern_values_enabled(h) {
+        if non_ascii {
+            bj.value.intern_value_bytes(mut h, bytes)
+        } else {
+            bj.value.intern_value_valid_utf8(mut h, bytes)
+        }
+    } else if non_ascii {
+        bj.value.string_from_bytes(mut h, bytes)
+    } else {
+        bj.value.string_from_valid_utf8(mut h, bytes)
+    }
+}
+
 /// True when the next string token in the canonical parser is an object key
 /// at nesting depth >= 2 (top-level object keys appear only once and skip the
 /// intern table to keep single-record documents allocation-free).
@@ -165,7 +187,7 @@ priv fn found_string(mut p: Parser, mut h: bj.value.Heap) -> Option<ParseError> 
         let sv = if as_key {
             bj.value.intern_key_bytes(mut h, p.token.view_of())
         } else {
-            bj.value.string_from_bytes(mut h, p.token.view_of())
+            parse_string_value(mut h, p.token.view_of(), true)
         }
         match accept_value(mut p, sv, false) {
             .Some(err) => return .Some(err),
@@ -186,7 +208,7 @@ priv fn found_string(mut p: Parser, mut h: bj.value.Heap) -> Option<ParseError> 
     let sv = if as_key {
         bj.value.intern_key_bytes(mut h, p.token.view_of())
     } else {
-        bj.value.string_from_bytes(mut h, p.token.view_of())
+        parse_string_value(mut h, p.token.view_of(), true)
     }
     match accept_value(mut p, sv, false) {
         .Some(err) => return .Some(err),
