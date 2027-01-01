@@ -1,0 +1,316 @@
+namespace bj.value
+
+priv fn ast_bytes(n: u64, seed: u8) -> Vec<u8> {
+    let unit_len: u64 = 4096
+    let unit = std.bytes.Bytes.with_capacity(unit_len)
+    let i: u64 = 0
+    while i < unit_len {
+        unit.push_byte(seed + (i % 7u64).to_u8())
+        i += 1
+    }
+    let out = Vec.with_capacity<u8>(n)
+    let rem = n
+    while rem > 0 {
+        let take = if rem < unit_len { rem } else { unit_len }
+        out.push_bytes(unit.view_of()[0..take])
+        rem -= take
+    }
+    out
+}
+
+priv fn ast_num_ok(v: Val, x: f64) -> bool {
+    match v {
+        .Num(y) => y == x,
+        _ => false,
+    }
+}
+
+test "slab storage spans slabs and releases trailing chunks on truncate" {
+    let h = Heap.new()
+    let n: u64 = 140000
+    let ab = ArrayBuilder.new()
+    let i: u64 = 0
+    while i < n {
+        ArrayBuilder.push(mut ab, num(i.to_f64()))
+        i += 1
+    }
+    let arr = array_finish(mut h, ab)
+    assert (array_len(h, arr) ?? 0u64) == n
+    assert ast_num_ok(array_get(h, arr, 0) ?? Val.Null, 0.0)
+    assert ast_num_ok(array_get(h, arr, 4095) ?? Val.Null, 4095.0)
+    assert ast_num_ok(array_get(h, arr, 4096) ?? Val.Null, 4096.0)
+    assert ast_num_ok(array_get(h, arr, 69631) ?? Val.Null, 69631.0)
+    assert ast_num_ok(array_get(h, arr, 69632) ?? Val.Null, 69632.0)
+    assert ast_num_ok(array_get(h, arr, n - 1u64) ?? Val.Null, (n - 1u64).to_f64())
+
+    let full_len = Heap.byte_len(h)
+    let full_cap = Heap.byte_cap(h)
+    assert full_cap >= full_len
+    assert full_cap < full_len * 2u64
+    let pin = Heap.pin(mut h)
+    assert Heap.pin_mark(h) == pin
+
+    // Grow another vector of the same kind past the pin so multiple trailing
+    // slabs exist, then truncate back to the pin.
+    let ab2 = ArrayBuilder.new()
+    let j: u64 = 0
+    while j < 140000 {
+        ArrayBuilder.push(mut ab2, num((j + 1000000u64).to_f64()))
+        j += 1
+    }
+    let _arr2 = array_finish(mut h, ab2)
+    let grown_cap = Heap.byte_cap(h)
+    assert grown_cap > full_cap
+
+    Heap.reset_to(mut h, pin)
+    assert Heap.mark(h) == pin
+    assert Heap.byte_len(h) == full_len
+    assert Heap.byte_cap(h) <= full_cap
+    assert ast_num_ok(array_get(h, arr, 0) ?? Val.Null, 0.0)
+    assert ast_num_ok(array_get(h, arr, 4096) ?? Val.Null, 4096.0)
+    assert ast_num_ok(array_get(h, arr, 69632) ?? Val.Null, 69632.0)
+    assert ast_num_ok(array_get(h, arr, n - 1u64) ?? Val.Null, (n - 1u64).to_f64())
+
+    // Pin reset drops later slabs too; clearing retains only the small head.
+    let ab3 = ArrayBuilder.new()
+    let k: u64 = 0
+    while k < 140000 {
+        ArrayBuilder.push(mut ab3, num(k.to_f64()))
+        k += 1
+    }
+    let _arr3 = array_finish(mut h, ab3)
+    assert Heap.byte_cap(h) > full_cap
+    Heap.reset_to_pin(mut h)
+    assert Heap.mark(h) == pin
+    assert Heap.byte_cap(h) <= full_cap
+
+    Heap.reset(mut h)
+    assert Heap.byte_len(h) == 0u64
+    assert Heap.byte_cap(h) > 0u64
+    assert Heap.byte_cap(h) < full_cap / 2u64
+}
+
+test "slab object cold metadata persists across updates and compaction" {
+    let h = Heap.new()
+    let ob = ObjectBuilder.new()
+    let keys = Vec.with_capacity<Val>(24)
+    let i: u64 = 0
+    while i < 24 {
+        let s = "cold-key-"
+        std.text.push_u64(mut s, i)
+        let k = string_from_str(mut h, s)
+        keys.push(k)
+        object_builder_set(mut ob, h, k, num(i.to_f64()))?
+        i += 1
+    }
+    let obj = object_finish(mut h, ob)
+    assert (object_len(h, obj) ?? 0u64) == 24u64
+    assert ast_num_ok(object_get_bytes(h, obj, b"cold-key-0") ?? Val.Null, 0.0)
+    assert ast_num_ok(object_get_bytes(h, obj, b"cold-key-23") ?? Val.Null, 23.0)
+
+    let upd = object_set(mut h, obj, keys.get_cloned(5) ?? Val.Null, num(555.0))?
+    assert ast_num_ok(object_get_bytes(h, upd, b"cold-key-5") ?? Val.Null, 555.0)
+    assert ast_num_ok(object_get_bytes(h, obj, b"cold-key-5") ?? Val.Null, 5.0)
+    let del = object_delete(mut h, upd, keys.get_cloned(0) ?? Val.Null)?
+    assert object_get_bytes(h, del, b"cold-key-0").is_none()
+    assert (object_len(h, del) ?? 0u64) == 23u64
+
+    let pin = Heap.pin(mut h)
+    let base = Heap.byte_len(h)
+    let roots = Vec.new<Val>()
+    roots.push(del)
+    let out = Heap.compact_ephemeral(mut h, move roots)
+    assert Heap.pin_mark(h) == pin
+    assert Heap.byte_len(h) <= base
+    let kept = out[0]
+    assert (object_len(h, kept) ?? 0u64) == 23u64
+    assert ast_num_ok(object_get_bytes(h, kept, b"cold-key-5") ?? Val.Null, 555.0)
+    assert object_get_bytes(h, kept, b"cold-key-0").is_none()
+    assert ast_num_ok(object_get_bytes(h, kept, b"cold-key-23") ?? Val.Null, 23.0)
+}
+
+test "string threshold boundary packs below 1 MiB and sides at 1 MiB" {
+    let below_n = 1024u64 * 1024u64 - 1u64
+    let below_bytes = ast_bytes(below_n, 11u8)
+    let h = Heap.new()
+    let s1 = string_from_valid_utf8(mut h, below_bytes.view_of())
+    let s2 = string_from_valid_utf8(mut h, below_bytes.view_of())
+    match string_bytes(h, s1) {
+        .Some(b) => assert b == below_bytes.view_of(),
+        .None => assert false,
+    }
+    match string_bytes(h, s2) {
+        .Some(b) => {
+            assert b.len() == below_n
+            assert b[0] == 11u8
+            assert b[below_n - 1u64] == (11u8 + 6u8)
+        }
+        .None => assert false,
+    }
+    assert Heap.byte_cap(h) >= Heap.byte_len(h)
+    let cap = Heap.byte_cap(h)
+    let pin = Heap.pin(mut h)
+    let base = Heap.byte_len(h)
+    let edge_bytes = ast_bytes(1024u64 * 1024u64, 12u8)
+    let side = string_from_valid_utf8(mut h, edge_bytes.view_of())
+    assert (string_len(h, side) ?? 0u64) == 1024u64 * 1024u64
+    assert Heap.byte_cap(h) > cap
+    match string_bytes(h, side) {
+        .Some(b) => assert b == edge_bytes.view_of(),
+        .None => assert false,
+    }
+    Heap.reset_to(mut h, pin)
+    assert Heap.mark(h) == pin
+    assert Heap.byte_len(h) == base
+    assert Heap.byte_cap(h) <= cap
+    match string_bytes(h, s2) {
+        .Some(b) => assert b == below_bytes.view_of(),
+        .None => assert false,
+    }
+}
+
+test "large strings use side chunks, survive reset, clone, and compaction" {
+    let big_n = 3u64 * 1024u64 * 1024u64 + 1234u64
+    let big_bytes = ast_bytes(big_n, 65u8)
+    let next_bytes = ast_bytes(4096u64, 90u8)
+    let side_bytes = ast_bytes(1024u64 * 1024u64 + 1234u64, 66u8)
+
+    let h = Heap.new()
+    let big = string_from_valid_utf8(mut h, big_bytes.view_of())
+    assert (string_len(h, big) ?? 0u64) == big_n
+    match string_bytes(h, big) {
+        .Some(b) => assert b == big_bytes.view_of(),
+        .None => assert false,
+    }
+    let len1 = Heap.byte_len(h)
+    let cap1 = Heap.byte_cap(h)
+    assert cap1 >= len1
+    assert cap1 <= len1 + 1024u64
+
+    // A following key/large string must not double the side chunk or the
+    // small packed arena.
+    let next_s = string_from_str(mut h, "next-key")
+    assert (string_len(h, next_s) ?? 0u64) == 8u64
+    assert Heap.byte_cap(h) <= cap1 + 4096u64
+    assert (string_cmp(h, next_s, string_from_str(mut h, "next-key"))?) == .Equal
+
+    // Repeated large side strings add exact-sized chunks; reset frees the
+    // trailing ones promptly and keeps the pinned prefix.
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+    let base_cap = Heap.byte_cap(h)
+    let e1 = string_from_valid_utf8(mut h, side_bytes.view_of())
+    let e2 = string_from_valid_utf8(mut h, side_bytes.view_of())
+    assert Heap.byte_cap(h) > base_cap + 1024u64 * 1024u64
+    Heap.reset_to(mut h, pin)
+    assert Heap.mark(h) == pin
+    assert Heap.byte_len(h) == base_len
+    assert Heap.byte_cap(h) <= base_cap + 1024u64
+    match string_bytes(h, big) {
+        .Some(b) => assert b == big_bytes.view_of(),
+        .None => assert false,
+    }
+    assert string_len(h, e1).is_none()
+    assert string_len(h, e2).is_none()
+
+    // Cross-heap clone preserves large string bytes.
+    let dst = Heap.new()
+    let cbig = clone_into(h, big, mut dst)
+    let cnext = clone_into(h, next_s, mut dst)
+    match string_bytes(dst, cbig) {
+        .Some(b) => assert b == big_bytes.view_of(),
+        .None => assert false,
+    }
+    assert (string_len(dst, cnext) ?? 0u64) == 8u64
+    assert Heap.byte_cap(dst) >= Heap.byte_len(dst)
+
+    // GC compaction keeps a pinned large string and copies only reachable
+    // ephemeral large strings.
+    let hc = Heap.new()
+    let prefix = string_from_str(mut hc, "prefix")
+    let pinned_big = string_from_valid_utf8(mut hc, big_bytes.view_of())
+    let cpin = Heap.pin(mut hc)
+    let cbase = Heap.byte_len(hc)
+    let ephem = string_from_valid_utf8(mut hc, next_bytes.view_of())
+    let _garbage = string_from_valid_utf8(mut hc, next_bytes.view_of())
+    let _garbage_small = string_from_str(mut hc, "unreachable-garbage")
+    let roots = Vec.new<Val>()
+    roots.push(ephem)
+    let out = Heap.compact_ephemeral(mut hc, move roots)
+    assert Heap.pin_mark(hc) == cpin
+    assert Heap.byte_len(hc) < cbase + 4096u64 * 4u64 + 65536u64
+    match string_bytes(hc, pinned_big) {
+        .Some(b) => assert b == big_bytes.view_of(),
+        .None => assert false,
+    }
+    match string_bytes(hc, out[0]) {
+        .Some(b) => assert b == next_bytes.view_of(),
+        .None => assert false,
+    }
+    assert (string_len(hc, prefix) ?? 0u64) == 6u64
+
+    // Dropping the ephemeral root reclaims all ephemeral string storage.
+    let none = Vec.new<Val>()
+    let dropped = Heap.compact_ephemeral(mut hc, move none)
+    assert dropped.len() == 0u64
+    assert Heap.byte_len(hc) == cbase
+    match string_bytes(hc, pinned_big) {
+        .Some(b) => assert b == big_bytes.view_of(),
+        .None => assert false,
+    }
+}
+
+test "string raw accumulation preserves view/truncate/finish and large commits" {
+    let h = Heap.new()
+    let off = string_raw_start(h)
+    string_raw_append(mut h, b"hello")
+    string_raw_append(mut h, b" world")
+    assert string_raw_view(h, off) == b"hello world"
+    string_raw_truncate(mut h, off + 5u64)
+    assert string_raw_view(h, off) == b"hello"
+    let s = string_raw_finish(mut h, off, true)
+    match string_bytes(h, s) {
+        .Some(b) => assert b == b"hello",
+        .None => assert false,
+    }
+
+    let bad_off = string_raw_start(h)
+    string_raw_append(mut h, b"a\x80b")
+    let bs = string_raw_finish(mut h, bad_off, false)
+    match string_bytes(h, bs) {
+        .Some(b) => assert b == b"a\xEF\xBF\xBDb",
+        .None => assert false,
+    }
+
+    let big_n = 1536u64 * 1024u64
+    let chunk = ast_bytes(4096u64, 40u8)
+    let big_off = string_raw_start(h)
+    let rem = big_n
+    while rem > 0 {
+        let take = if rem < 4096u64 { rem } else { 4096u64 }
+        string_raw_append(mut h, chunk.view_of()[0..take])
+        rem -= take
+    }
+    assert string_raw_view(h, big_off).len() == big_n
+    let big = string_raw_finish(mut h, big_off, true)
+    assert (string_len(h, big) ?? 0u64) == big_n
+    match string_bytes(h, big) {
+        .Some(b) => {
+            assert b.len() == big_n
+            assert b[0] == 40u8
+            assert b[4096] == 40u8
+            assert b[big_n - 1u64] == 40u8
+        }
+        .None => assert false,
+    }
+    let cap_big = Heap.byte_cap(h)
+    Heap.reset_to(mut h, Heap.mark(h))
+    assert Heap.byte_cap(h) <= cap_big
+
+    // A large uncommitted raw tail can be dropped without committing.
+    let tmp_off = string_raw_start(h)
+    string_raw_append(mut h, chunk.view_of())
+    assert string_raw_view(h, tmp_off).len() == 4096u64
+    string_raw_truncate(mut h, tmp_off)
+    assert string_raw_view(h, tmp_off).len() == 0u64
+}
