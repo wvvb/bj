@@ -1,0 +1,168 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Per-document key interning table (bounded scratch cache)
+// ---------------------------------------------------------------------------
+// The bucket array lives in arena slabs (key_slots) so marks and byte
+// accounting track it, while the Heap metadata describes only the active
+// table. Any reset/truncate or compaction invalidates that metadata, so no
+// table entry can outlive the strings it references.
+
+priv const KEY_INTERN_MAX_KEYS: u64 = 16384
+priv const KEY_INTERN_MAX_BYTES: u64 = 512 * 1024
+priv const KEY_INTERN_MAX_LEN: u64 = 256
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+// Loop-free sampling hash for short keys: covers all bytes for length <= 8,
+// and first 4 / last 4 / middle byte for longer keys. Collisions are always
+// verified by full byte comparison, so only probe clustering depends on it.
+@overflow(wrap)
+priv fn key_hash_bytes(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0 {
+        return mix64(0x9E3779B97F4A7C15)
+    }
+    let a0 = bytes[0].to_u64()
+    let a1 = if n > 1 { bytes[1].to_u64() } else { 0u64 }
+    let a2 = if n > 2 { bytes[2].to_u64() } else { 0u64 }
+    let a3 = if n > 3 { bytes[3].to_u64() } else { 0u64 }
+    let b0 = if n > 4 { bytes[n - 1u64].to_u64() } else { 0u64 }
+    let b1 = if n > 5 { bytes[n - 2u64].to_u64() } else { 0u64 }
+    let b2 = if n > 6 { bytes[n - 3u64].to_u64() } else { 0u64 }
+    let b3 = if n > 7 { bytes[n - 4u64].to_u64() } else { 0u64 }
+    let mid = if n > 8 { bytes[n >> 1].to_u64() } else { 0u64 }
+    let packed = a0 | (a1 << 8) | (a2 << 16) | (a3 << 24) |
+        (b0 << 32) | (b1 << 40) | (b2 << 48) | (b3 << 56)
+    mix64(packed ^ (n * 0x9E3779B97F4A7C15) ^ (mid << 17))
+}
+
+@overflow(wrap)
+priv fn key_hash_string(h: Heap, sidx: u64) -> u64 {
+    match string_bytes(h, Val.Str(sidx)) {
+        .Some(b) => key_hash_bytes(b),
+        .None => 0u64,
+    }
+}
+
+priv fn key_table_grow(mut h: Heap) {
+    let new_cap = if h.key_table_len == 0 { 16u64 } else { h.key_table_len * 2u64 }
+    let new_off = Slab.len(h.key_slots)
+    let z: u64 = 0
+    while z < new_cap {
+        Slab.push(mut h.key_slots, 0u64)
+        z += 1
+    }
+    let old_off = h.key_table_off
+    let old_cap = h.key_table_len
+    if old_cap > 0 {
+        let mask = new_cap - 1
+        let i: u64 = 0
+        while i < old_cap {
+            let ent = Slab.get_cloned(h.key_slots, old_off + i) ?? 0u64
+            if ent != 0 {
+                let kh = key_hash_string(h, ent - 1)
+                let bucket = kh & mask
+                let placed = false
+                while !placed {
+                    let cur = Slab.get_cloned(h.key_slots, new_off + bucket) ?? 0u64
+                    if cur == 0 {
+                        Slab.set(mut h.key_slots, new_off + bucket, ent)
+                        placed = true
+                    } else {
+                        bucket = (bucket + 1) & mask
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    h.key_table_off = new_off
+    h.key_table_len = new_cap
+}
+
+priv fn key_table_probe(h: Heap, kh: u64, bytes: [u8]) -> u64 {
+    if h.key_table_len == 0 {
+        return 0u64
+    }
+    let mask = h.key_table_len - 1
+    let bucket = kh & mask
+    let steps: u64 = 0
+    while steps < h.key_table_len {
+        let ent = Slab.get_cloned(h.key_slots, h.key_table_off + bucket) ?? 0u64
+        if ent == 0 {
+            return 0u64
+        }
+        let eq = match string_bytes(h, Val.Str(ent - 1)) {
+            .Some(b) => b == bytes,
+            .None => false,
+        }
+        if eq {
+            return ent
+        }
+        bucket = (bucket + 1) & mask
+        steps += 1
+    }
+    0u64
+}
+
+/// Interns a key from bytes already known to be valid UTF-8. Repeated keys
+/// return the same Val/string handle; once the table caps are reached new
+/// keys fall back to ordinary uninterned strings.
+pub fn intern_key_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
+    let n = bytes.len()
+    if h.key_disabled || n > KEY_INTERN_MAX_LEN {
+        return string_from_valid_utf8(mut h, bytes)
+    }
+    let kh = key_hash_bytes(bytes)
+    let ent = key_table_probe(h, kh, bytes)
+    if ent != 0 {
+        return Val.Str(ent - 1)
+    }
+    if h.key_count >= KEY_INTERN_MAX_KEYS || h.key_bytes + n > KEY_INTERN_MAX_BYTES {
+        h.key_disabled = true
+        return string_from_valid_utf8(mut h, bytes)
+    }
+    if h.key_table_len == 0 || (h.key_count + 1) * 2 > h.key_table_len {
+        key_table_grow(mut h)
+    }
+    let v = string_from_valid_utf8(mut h, bytes)
+    let sidx = match v {
+        .Str(x) => x,
+        _ => 0u64,
+    }
+    let mask = h.key_table_len - 1
+    let bucket = kh & mask
+    let placed = false
+    while !placed {
+        let cur = Slab.get_cloned(h.key_slots, h.key_table_off + bucket) ?? 0u64
+        if cur == 0 {
+            Slab.set(mut h.key_slots, h.key_table_off + bucket, sidx + 1)
+            placed = true
+        } else {
+            bucket = (bucket + 1) & mask
+        }
+    }
+    h.key_count += 1
+    h.key_bytes += n
+    v
+}
+
+/// Interns a key from raw bytes, applying jq's UTF-8 sanitization on invalid
+/// input before the intern lookup (so distinct invalid spellings that sanitize
+/// to the same bytes share one handle).
+pub fn intern_key_bytes(mut h: Heap, bytes: [u8]) -> Val {
+    if bj.value.utf8.is_valid(bytes) {
+        return intern_key_valid_utf8(mut h, bytes)
+    }
+    let clean = Vec.with_capacity<u8>(bytes.len())
+    bj.value.utf8.sanitize_into(bytes, mut clean)
+    intern_key_valid_utf8(mut h, clean.view_of())
+}
+

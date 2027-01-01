@@ -13,7 +13,7 @@ priv fn object_chunked_update(mut h: Heap, node: ObjectNode, rel: u64, new_value
     while s < count {
         let e = obj_chunk_entry(h, old_cid, s)
         let ne = if s == slot {
-            Entry { key: e.key, value: new_value, hash: e.hash }
+            ChunkEntry { key: e.key, value: new_value, hash: e.hash }
         } else {
             e
         }
@@ -54,7 +54,7 @@ priv fn object_chunked_append(
     let new_len = node.len + 1
     let c = node.len / CHUNK_SIZE
     let slot = node.len % CHUNK_SIZE
-    let new_entry = Entry { key, value, hash }
+    let new_entry = ChunkEntry { key, value, hash }
     if slot != 0 {
         let old_cid = obj_chunk_id(h, node, c)
         let existing = obj_chunk_entry(h, old_cid, slot)
@@ -149,9 +149,34 @@ priv fn object_lookup_rel(h: Heap, node: ObjectNode, key_bytes: [u8], hash: u64)
         return .None
     }
     if node.index_len == 0 {
+        if node.shape != OBJ_NO_SHAPE {
+            match Slab.view_range(h.shape_keys, node.shape_key_off, node.len) {
+                .Some(ks) => {
+                    let i: u64 = 0
+                    while i < node.len {
+                        if string_eq_bytes(h, Val.Str(ks[i]), key_bytes) {
+                            return .Some(i)
+                        }
+                        i += 1
+                    }
+                    return .None
+                }
+                .None => {}
+            }
+            let rec = ShapeRec { key_off: node.shape_key_off, hash: 0, len: node.len.to_u32() }
+            let i: u64 = 0
+            while i < node.len {
+                let sidx = shape_key_idx_at(h, rec, i)
+                if string_eq_bytes(h, Val.Str(sidx), key_bytes) {
+                    return .Some(i)
+                }
+                i += 1
+            }
+            return .None
+        }
         let i: u64 = 0
         while i < node.len {
-            let e = object_entry_rel(h, node, i)
+            let e = flat_entry_at(h, node.entry_off + i)
             if string_eq_bytes(h, e.key, key_bytes) {
                 return .Some(i)
             }
@@ -182,7 +207,14 @@ priv fn object_lookup_rel(h: Heap, node: ObjectNode, key_bytes: [u8], hash: u64)
 pub fn object_new(mut h: Heap) -> Val {
     let entry_off = h.obj_entries.len()
     let node = object_node_push(mut h, ObjectNode {
-        entry_off, len: 0, index_off: 0, index_len: 0, chunked: false, dir_off: 0,
+        entry_off,
+        len: 0,
+        index_off: 0,
+        index_len: 0,
+        chunked: false,
+        dir_off: 0,
+        shape: OBJ_NO_SHAPE,
+        shape_key_off: 0,
     })
     Val.Obj(node)
 }
@@ -207,22 +239,35 @@ pub fn object_from_small_pairs(mut h: Heap, pairs: [SmallPair]) -> Val fails { V
     if n > HASH_THRESHOLD {
         fail ValueError.ArrayIndexTooLarge
     }
-    let entry_off = h.obj_entries.len()
-    h.obj_entries.reserve(n)
     let i: u64 = 0
     while i < n {
         match pairs[i].key {
             .Str(_) => {}
-            _ => {
-                h.obj_entries.truncate(entry_off)
-                fail ValueError.NotString
-            }
+            _ => fail ValueError.NotString,
         }
-        h.obj_entries.push(Entry { key: pairs[i].key, value: pairs[i].value, hash: 0 })
+        i += 1
+    }
+    match shape_intern_pairs(mut h, pairs) {
+        .Some(sk) => return shape_push_pairs(mut h, sk.0, sk.1, pairs),
+        .None => {}
+    }
+    // Shape cap fallback: flat hashless storage (no hash inline).
+    let entry_off = h.obj_entries.len()
+    h.obj_entries.reserve(n)
+    i = 0
+    while i < n {
+        h.obj_entries.push(FlatEntry { key: pairs[i].key, value: pairs[i].value })
         i += 1
     }
     let node = object_node_push(mut h, ObjectNode {
-        entry_off, len: n, index_off: 0, index_len: 0, chunked: false, dir_off: 0,
+        entry_off,
+        len: n,
+        index_off: 0,
+        index_len: 0,
+        chunked: false,
+        dir_off: 0,
+        shape: OBJ_NO_SHAPE,
+        shape_key_off: 0,
     })
     Val.Obj(node)
 }
@@ -247,9 +292,34 @@ pub fn object_get_bytes(h: Heap, obj: Val, key: [u8]) -> Option<Val> {
         return .None
     }
     if node.index_len == 0 {
+        if node.shape != OBJ_NO_SHAPE {
+            match Slab.view_range(h.shape_keys, node.shape_key_off, node.len) {
+                .Some(ks) => {
+                    let i: u64 = 0
+                    while i < node.len {
+                        if string_eq_bytes(h, Val.Str(ks[i]), key) {
+                            return h.obj_vals.get_cloned(node.entry_off + i)
+                        }
+                        i += 1
+                    }
+                    return .None
+                }
+                .None => {}
+            }
+            let rec = ShapeRec { key_off: node.shape_key_off, hash: 0, len: node.len.to_u32() }
+            let i: u64 = 0
+            while i < node.len {
+                let sidx = shape_key_idx_at(h, rec, i)
+                if string_eq_bytes(h, Val.Str(sidx), key) {
+                    return h.obj_vals.get_cloned(node.entry_off + i)
+                }
+                i += 1
+            }
+            return .None
+        }
         let i: u64 = 0
         while i < node.len {
-            let e = object_entry_rel(h, node, i)
+            let e = flat_entry_at(h, node.entry_off + i)
             if string_eq_bytes(h, e.key, key) {
                 return .Some(e.value)
             }

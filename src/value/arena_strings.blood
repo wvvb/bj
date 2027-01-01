@@ -127,6 +127,31 @@ pub fn string_raw_truncate(mut h: Heap, off: u64) {
     StrArena.raw_truncate(mut h.str_bytes, off)
 }
 
+/// Commits raw arena bytes as an interned object key (validating/sanitizing
+/// non-ASCII tails exactly like `string_raw_finish`).
+pub fn string_raw_finish_key(mut h: Heap, off: u64, ascii_only: bool) -> Val {
+    let base = StrArena.committed_len(h.str_bytes)
+    let raw = StrArena.take_raw(mut h.str_bytes)
+    let start = if off > base { off - base } else { 0 }
+    let k = if start <= raw.len() { start } else { raw.len() }
+    let tail = raw.view_of()[k..]
+    let ok = if ascii_only {
+        true
+    } else {
+        bj.value.utf8.is_valid(tail)
+    }
+    let v: Val = if ok {
+        intern_key_valid_utf8(mut h, tail)
+    } else {
+        let bad = Vec.with_capacity<u8>(tail.len())
+        bj.value.utf8.sanitize_into(tail, mut bad)
+        intern_key_valid_utf8(mut h, bad.view_of())
+    }
+    raw.clear()
+    StrArena.restore_raw(mut h.str_bytes, raw)
+    v
+}
+
 /// Commits raw arena bytes as a string value. Caller-proven ASCII skips UTF-8
 /// validation; non-ASCII tails validate (or sanitize on invalid).
 pub fn string_raw_finish(mut h: Heap, off: u64, ascii_only: bool) -> Val {

@@ -89,6 +89,38 @@ pub fn Slab.push<T: Copy>(mut s: Slab<T>, move x: T) {
     s.len += 1
 }
 
+/// Borrows a contiguous range when it lies inside the head buffer or one tail
+/// chunk; used by hot shape-key comparisons to avoid per-element Slab probes.
+pub fn Slab.view_range<T: Copy>(s: Slab<T>, start: u64, n: u64) -> Option<[T]> {
+    if n == 0 {
+        return .Some(s.head.view_of()[0..0])
+    }
+    let end = std.u64.saturating_add(start, n)
+    if end > s.len {
+        return .None
+    }
+    if s.tail.len() == 0 || end <= s.head_cap {
+        if end <= s.head.len() {
+            return .Some(s.head.view_of()[start..end])
+        }
+        return .None
+    }
+    if start < s.head_cap {
+        return .None
+    }
+    let j = start - s.head_cap
+    let shift = s.slab_shift.to_u64()
+    let ci = j >> shift
+    let off = j & ((1u64 << shift) - 1u64)
+    if ci < s.tail.len() {
+        let chunk = s.tail[ci].view_of()
+        if off + n <= chunk.len() {
+            return .Some(chunk[off..off + n])
+        }
+    }
+    .None
+}
+
 @inline(always)
 pub fn Slab.get_cloned<T: Copy>(s: Slab<T>, i: u64) -> Option<T> {
     let out: Option<T> = .None

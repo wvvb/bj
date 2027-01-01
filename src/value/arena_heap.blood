@@ -17,13 +17,29 @@ pub fn Heap.with_hash_keys(k0: u64, k1: u64) -> Heap {
         array_chunks: Slab.new<Val>(),
         array_dirs: Slab.new<u64>(),
         obj_nodes: Slab.new<ObjectRec>(),
-        obj_entries: Slab.new<Entry>(),
-        obj_chunks: Slab.new<Entry>(),
+        obj_entries: Slab.new<FlatEntry>(),
+        obj_chunks: Slab.new<ChunkEntry>(),
         obj_dirs: Slab.new<u64>(),
         obj_index: Slab.new<u64>(),
+        obj_hashes: Slab.new<u64>(),
+        obj_vals: Slab.new<Val>(),
+        shape_recs: Slab.new<ShapeRec>(),
+        shape_keys: Slab.new<u64>(),
+        key_slots: Slab.new<u64>(),
+        shape_slots: Slab.new<u64>(),
         dec_meta: Slab.new<DecMeta>(),
         dec_words: WordArena.new(),
         dec_raw: ByteArena.new(),
+        key_table_off: 0,
+        key_table_len: 0,
+        key_count: 0,
+        key_bytes: 0,
+        key_disabled: false,
+        shape_table_off: 0,
+        shape_table_len: 0,
+        shape_count: 0,
+        last_shape: OBJ_NO_SHAPE,
+        shape_cache: Vec.filled<u64>(16, OBJ_NO_SHAPE),
         hash_k0: k0,
         hash_k1: k1,
         pin: zero_mark(),
@@ -47,6 +63,22 @@ pub fn Heap.reset(mut h: Heap) {
     h.obj_chunks.clear()
     h.obj_dirs.clear()
     h.obj_index.clear()
+    h.obj_hashes.clear()
+    h.obj_vals.clear()
+    h.shape_recs.clear()
+    h.shape_keys.clear()
+    h.key_slots.clear()
+    h.shape_slots.clear()
+    h.key_table_off = 0
+    h.key_table_len = 0
+    h.key_count = 0
+    h.key_bytes = 0
+    h.key_disabled = false
+    h.shape_table_off = 0
+    h.shape_table_len = 0
+    h.shape_count = 0
+    h.last_shape = OBJ_NO_SHAPE
+    shape_cache_clear(mut h)
     h.dec_meta.clear()
     h.dec_words.clear()
     h.dec_raw.clear()
@@ -74,6 +106,12 @@ pub fn Heap.mark(h: Heap) -> HeapMark {
         obj_chunks: h.obj_chunks.len(),
         obj_dirs: h.obj_dirs.len(),
         obj_index: h.obj_index.len(),
+        obj_hashes: h.obj_hashes.len(),
+        obj_vals: h.obj_vals.len(),
+        shape_recs: h.shape_recs.len(),
+        shape_keys: h.shape_keys.len(),
+        key_slots: h.key_slots.len(),
+        shape_slots: h.shape_slots.len(),
         dec_meta: h.dec_meta.len(),
         dec_words: h.dec_words.len(),
         dec_raw: h.dec_raw.len(),
@@ -123,10 +161,16 @@ pub fn Heap.byte_len(h: Heap) -> u64 {
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.array_chunks.len(), std.mem.size_of<Val>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.array_dirs.len(), std.mem.size_of<u64>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_nodes.len(), std.mem.size_of<ObjectRec>()))
-    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_entries.len(), std.mem.size_of<Entry>()))
-    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_chunks.len(), std.mem.size_of<Entry>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_entries.len(), std.mem.size_of<FlatEntry>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_chunks.len(), std.mem.size_of<ChunkEntry>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_dirs.len(), std.mem.size_of<u64>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_index.len(), std.mem.size_of<u64>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_hashes.len(), std.mem.size_of<u64>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_vals.len(), std.mem.size_of<Val>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.shape_recs.len(), std.mem.size_of<ShapeRec>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.shape_keys.len(), std.mem.size_of<u64>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.key_slots.len(), std.mem.size_of<u64>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.shape_slots.len(), std.mem.size_of<u64>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.dec_meta.len(), std.mem.size_of<DecMeta>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.dec_words.len(), std.mem.size_of<u32>()))
     total = std.u64.saturating_add(total, h.dec_raw.len())
@@ -144,10 +188,16 @@ pub fn Heap.byte_cap(h: Heap) -> u64 {
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.array_chunks.cap(), std.mem.size_of<Val>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.array_dirs.cap(), std.mem.size_of<u64>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_nodes.cap(), std.mem.size_of<ObjectRec>()))
-    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_entries.cap(), std.mem.size_of<Entry>()))
-    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_chunks.cap(), std.mem.size_of<Entry>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_entries.cap(), std.mem.size_of<FlatEntry>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_chunks.cap(), std.mem.size_of<ChunkEntry>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_dirs.cap(), std.mem.size_of<u64>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_index.cap(), std.mem.size_of<u64>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_hashes.cap(), std.mem.size_of<u64>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_vals.cap(), std.mem.size_of<Val>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.shape_recs.cap(), std.mem.size_of<ShapeRec>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.shape_keys.cap(), std.mem.size_of<u64>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.key_slots.cap(), std.mem.size_of<u64>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.shape_slots.cap(), std.mem.size_of<u64>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.dec_meta.cap(), std.mem.size_of<DecMeta>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.dec_words.cap(), std.mem.size_of<u32>()))
     total = std.u64.saturating_add(total, h.dec_raw.cap())
@@ -174,6 +224,12 @@ priv fn clamp_mark(m: HeapMark, floor: HeapMark, ceil: HeapMark) -> HeapMark {
         obj_chunks: clamp_mark_component(m.obj_chunks, floor.obj_chunks, ceil.obj_chunks),
         obj_dirs: clamp_mark_component(m.obj_dirs, floor.obj_dirs, ceil.obj_dirs),
         obj_index: clamp_mark_component(m.obj_index, floor.obj_index, ceil.obj_index),
+        obj_hashes: clamp_mark_component(m.obj_hashes, floor.obj_hashes, ceil.obj_hashes),
+        obj_vals: clamp_mark_component(m.obj_vals, floor.obj_vals, ceil.obj_vals),
+        shape_recs: clamp_mark_component(m.shape_recs, floor.shape_recs, ceil.shape_recs),
+        shape_keys: clamp_mark_component(m.shape_keys, floor.shape_keys, ceil.shape_keys),
+        key_slots: clamp_mark_component(m.key_slots, floor.key_slots, ceil.key_slots),
+        shape_slots: clamp_mark_component(m.shape_slots, floor.shape_slots, ceil.shape_slots),
         dec_meta: clamp_mark_component(m.dec_meta, floor.dec_meta, ceil.dec_meta),
         dec_words: clamp_mark_component(m.dec_words, floor.dec_words, ceil.dec_words),
         dec_raw: clamp_mark_component(m.dec_raw, floor.dec_raw, ceil.dec_raw),
@@ -226,6 +282,12 @@ priv fn shrink_arena(mut h: Heap, m: HeapMark, pol: ShrinkPolicy) {
     shrink_slab_if(mut h.obj_chunks, m.obj_chunks, pol)
     shrink_slab_if(mut h.obj_dirs, m.obj_dirs, pol)
     shrink_slab_if(mut h.obj_index, m.obj_index, pol)
+    shrink_slab_if(mut h.obj_hashes, m.obj_hashes, pol)
+    shrink_slab_if(mut h.obj_vals, m.obj_vals, pol)
+    shrink_slab_if(mut h.shape_recs, m.shape_recs, pol)
+    shrink_slab_if(mut h.shape_keys, m.shape_keys, pol)
+    shrink_slab_if(mut h.key_slots, m.key_slots, pol)
+    shrink_slab_if(mut h.shape_slots, m.shape_slots, pol)
     shrink_slab_if(mut h.dec_meta, m.dec_meta, pol)
     let words_cap = WordArena.cap(h.dec_words)
     let words_cap_bytes = std.u64.saturating_mul(words_cap, std.mem.size_of<u32>())
@@ -278,6 +340,24 @@ priv fn truncate_arena(mut h: Heap, target: HeapMark) {
     h.obj_chunks.truncate(target.obj_chunks)
     h.obj_dirs.truncate(target.obj_dirs)
     h.obj_index.truncate(target.obj_index)
+    h.obj_hashes.truncate(target.obj_hashes)
+    h.obj_vals.truncate(target.obj_vals)
+    h.shape_recs.truncate(target.shape_recs)
+    h.shape_keys.truncate(target.shape_keys)
+    h.key_slots.truncate(target.key_slots)
+    h.shape_slots.truncate(target.shape_slots)
+    // Tables are scratch caches; every reset/truncate invalidates the active
+    // region so no table entry can reference a dropped/remapped value.
+    h.key_table_off = 0
+    h.key_table_len = 0
+    h.key_count = 0
+    h.key_bytes = 0
+    h.key_disabled = false
+    h.shape_table_off = 0
+    h.shape_table_len = 0
+    h.shape_count = 0
+    h.last_shape = OBJ_NO_SHAPE
+    shape_cache_clear(mut h)
 }
 
 // Fast capacity sum for reset_to_pin's shrink bypass. Wrapping is safe here:
@@ -295,10 +375,16 @@ priv fn heap_cap_bytes_fast(h: Heap) -> u64 {
     total += h.array_chunks.cap() * std.mem.size_of<Val>()
     total += h.array_dirs.cap() * std.mem.size_of<u64>()
     total += h.obj_nodes.cap() * std.mem.size_of<ObjectRec>()
-    total += h.obj_entries.cap() * std.mem.size_of<Entry>()
-    total += h.obj_chunks.cap() * std.mem.size_of<Entry>()
+    total += h.obj_entries.cap() * std.mem.size_of<FlatEntry>()
+    total += h.obj_chunks.cap() * std.mem.size_of<ChunkEntry>()
     total += h.obj_dirs.cap() * std.mem.size_of<u64>()
     total += h.obj_index.cap() * std.mem.size_of<u64>()
+    total += h.obj_hashes.cap() * std.mem.size_of<u64>()
+    total += h.obj_vals.cap() * std.mem.size_of<Val>()
+    total += h.shape_recs.cap() * std.mem.size_of<ShapeRec>()
+    total += h.shape_keys.cap() * std.mem.size_of<u64>()
+    total += h.key_slots.cap() * std.mem.size_of<u64>()
+    total += h.shape_slots.cap() * std.mem.size_of<u64>()
     total += h.dec_meta.cap() * std.mem.size_of<DecMeta>()
     total += h.dec_words.cap() * std.mem.size_of<u32>()
     total += h.dec_raw.cap()

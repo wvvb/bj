@@ -19,6 +19,7 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
     let old_arr_nodes_len = h.array_nodes.len()
     let old_arr_backings_len = h.array_backings.len()
     let old_obj_nodes_len = h.obj_nodes.len()
+    let old_shape_len = h.shape_recs.len()
     let pin = h.pin
 
     let dst = Heap.with_hash_keys(h.hash_k0, h.hash_k1)
@@ -31,6 +32,7 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
         obj_map: Vec.filled<u64>(compact_delta(old_obj_nodes_len, pin.obj_nodes), COMPACT_NONE),
         arr_map: Vec.filled<u64>(compact_delta(old_arr_nodes_len, pin.array_nodes), COMPACT_NONE),
         backing_map: Vec.filled<u64>(compact_delta(old_arr_backings_len, pin.array_backings), COMPACT_NONE),
+        shape_map: Vec.filled<u64>(compact_delta(old_shape_len, pin.shape_recs), COMPACT_NONE),
     }
     let cov = CompactCover {
         heads: Vec.filled<u64>(compact_delta(old_arr_backings_len, pin.array_backings), COMPACT_NONE),
@@ -98,11 +100,15 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                     .None => ObjectNode {
                         entry_off: 0, len: 0, index_off: 0, index_len: 0,
                         chunked: false, dir_off: 0,
+                        shape: OBJ_NO_SHAPE,
+                            shape_key_off: 0,
                     },
                 }
                 let new_local = object_node_push(mut dst, ObjectNode {
                     entry_off: 0, len: old_node.len, index_off: 0, index_len: 0,
                     chunked: false, dir_off: 0,
+                    shape: OBJ_NO_SHAPE,
+                        shape_key_off: 0,
                 })
                 maps.obj_map[rel] = pin.obj_nodes + new_local
                 reach_objs.push(old_idx)
@@ -166,8 +172,8 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
         }
     }
 
-    // Objects were mapped as placeholders in pass 1; fill canonical flat
-    // entries/indexes now that every reachable string/dec mapping exists.
+    // Objects were mapped as placeholders in pass 1; fill compact shapes or
+    // canonical flat entries/indexes now that every string/dec map exists.
     let oi: u64 = 0
     while oi < reach_objs.len() {
         let old_idx = reach_objs[oi]
@@ -178,37 +184,108 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
             .None => ObjectNode {
                 entry_off: 0, len: 0, index_off: 0, index_len: 0,
                 chunked: false, dir_off: 0,
+                shape: OBJ_NO_SHAPE,
+                    shape_key_off: 0,
             },
         }
-        let local_entry_off = dst.obj_entries.len()
-        let need_hash = old_node.len > HASH_THRESHOLD
-        let j: u64 = 0
-        while j < old_node.len {
-            let e = object_entry_rel(h, old_node, j)
-            let nk = compact_remap(pin, maps, e.key)
-            let nv = compact_remap(pin, maps, e.value)
-            let hash: u64 = if need_hash {
-                hash_bytes(dst, str_bytes_or_empty(h, e.key))
+        if old_node.shape != OBJ_NO_SHAPE {
+            let final_shape = old_node.shape
+            let final_key_off: u64 = 0
+            if old_node.shape < pin.shape_recs {
+                final_key_off = shape_rec_at(h, old_node.shape).key_off
+            } else {
+                let srel = old_node.shape - pin.shape_recs
+                let mapped = if srel < maps.shape_map.len() {
+                    maps.shape_map.get_cloned(srel) ?? COMPACT_NONE
+                } else {
+                    COMPACT_NONE
+                }
+                if mapped != COMPACT_NONE {
+                    final_shape = mapped
+                    let lsid = final_shape - pin.shape_recs
+                    final_key_off = shape_rec_at(dst, lsid).key_off
+                } else {
+                    let orec = shape_rec_at(h, old_node.shape)
+                    let n = orec.len.to_u64()
+                    let local_key_off = dst.shape_keys.len()
+                    let ki: u64 = 0
+                    while ki < n {
+                        let old_k = shape_key_idx_at(h, orec, ki)
+                        let nk = compact_remap(pin, maps, Val.Str(old_k))
+                        let nidx = match nk {
+                            .Str(x) => x,
+                            _ => 0u64,
+                        }
+                        dst.shape_keys.push(nidx)
+                        ki += 1
+                    }
+                    let local_sid = dst.shape_recs.len()
+                    dst.shape_recs.push(ShapeRec {
+                        key_off: pin.shape_keys + local_key_off,
+                        hash: orec.hash,
+                        len: orec.len,
+                    })
+                    final_shape = pin.shape_recs + local_sid
+                    final_key_off = pin.shape_keys + local_key_off
+                    maps.shape_map[srel] = final_shape
+                }
+            }
+            let local_val_off = dst.obj_vals.len()
+            let vj: u64 = 0
+            while vj < old_node.len {
+                let ov = object_value_rel(h, old_node, vj)
+                dst.obj_vals.push(compact_remap(pin, maps, ov))
+                vj += 1
+            }
+            object_node_set(mut dst, local_new, ObjectNode {
+                entry_off: pin.obj_vals + local_val_off,
+                len: old_node.len,
+                index_off: 0,
+                index_len: 0,
+                chunked: false,
+                dir_off: 0,
+                shape: final_shape,
+                shape_key_off: final_key_off,
+            })
+        } else {
+            let local_entry_off = dst.obj_entries.len()
+            let need_hash = old_node.len > HASH_THRESHOLD
+            let local_hash_off: u64 = if need_hash { dst.obj_hashes.len() } else { OBJ_NO_HASH }
+            let j: u64 = 0
+            while j < old_node.len {
+                let e = object_entry_rel(h, old_node, j)
+                let nk = compact_remap(pin, maps, e.key)
+                let nv = compact_remap(pin, maps, e.value)
+                dst.obj_entries.push(FlatEntry { key: nk, value: nv })
+                if need_hash {
+                    dst.obj_hashes.push(hash_bytes(dst, str_bytes_or_empty(h, e.key)))
+                }
+                j += 1
+            }
+            let local_index_off: u64 = 0
+            let index_len: u64 = 0
+            if need_hash {
+                let idx = build_flat_index(mut dst, local_hash_off, old_node.len)
+                local_index_off = idx.0
+                index_len = idx.1
+            }
+            let final_index_off = if index_len > 0 {
+                pin.obj_index + local_index_off
             } else {
                 0
             }
-            dst.obj_entries.push(Entry { key: nk, value: nv, hash })
-            j += 1
+            let final_hash_off = if need_hash { pin.obj_hashes + local_hash_off } else { 0u64 }
+            object_node_set(mut dst, local_new, ObjectNode {
+                entry_off: pin.obj_entries + local_entry_off,
+                len: old_node.len,
+                index_off: final_index_off,
+                index_len,
+                chunked: false,
+                dir_off: final_hash_off,
+                shape: OBJ_NO_SHAPE,
+                    shape_key_off: 0,
+            })
         }
-        let (local_index_off, index_len) = build_object_index(mut dst, local_entry_off, old_node.len)
-        let final_index_off = if index_len > 0 {
-            pin.obj_index + local_index_off
-        } else {
-            0
-        }
-        object_node_set(mut dst, local_new, ObjectNode {
-            entry_off: pin.obj_entries + local_entry_off,
-            len: old_node.len,
-            index_off: final_index_off,
-            index_len,
-            chunked: false,
-            dir_off: 0,
-        })
         oi += 1
     }
 
@@ -274,6 +351,10 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
     h.obj_entries.append_move(dst.obj_entries)
     h.obj_chunks.append_move(dst.obj_chunks)
     h.obj_index.append_move(dst.obj_index)
+    h.obj_hashes.append_move(dst.obj_hashes)
+    h.obj_vals.append_move(dst.obj_vals)
+    h.shape_recs.append_move(dst.shape_recs)
+    h.shape_keys.append_move(dst.shape_keys)
     h.pin = pin
     roots
 }

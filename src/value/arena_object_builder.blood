@@ -219,20 +219,72 @@ pub fn object_builder_delete(mut b: ObjectBuilder, h: Heap, key: Val) -> bool fa
 }
 
 pub fn object_finish(mut h: Heap, b: ObjectBuilder) -> Val {
-    let entry_off = h.obj_entries.len()
     let i: u64 = 0
     let count: u64 = 0
     while i < b.entries.len() {
         let e = builder_entry_at(b, i)
         if e.alive {
-            h.obj_entries.push(Entry { key: e.key, value: e.value, hash: e.hash })
             count += 1
         }
         i += 1
     }
-    let (index_off, index_len) = build_object_index(mut h, entry_off, count)
+    if count <= HASH_THRESHOLD {
+        let keys: [Val; 16] = [Val.Null; 16]
+        let vals: [Val; 16] = [Val.Null; 16]
+        let k: u64 = 0
+        i = 0
+        while i < b.entries.len() {
+            let e = builder_entry_at(b, i)
+            if e.alive {
+                keys[k] = e.key
+                vals[k] = e.value
+                k += 1
+            }
+            i += 1
+        }
+        match shape_intern_keys(mut h, keys[0..count]) {
+            .Some(sid) => return shape_push_object(mut h, sid, vals[0..count]),
+            .None => {}
+        }
+        let entry_off = h.obj_entries.len()
+        k = 0
+        while k < count {
+            h.obj_entries.push(FlatEntry { key: keys[k], value: vals[k] })
+            k += 1
+        }
+        let node = object_node_push(mut h, ObjectNode {
+            entry_off,
+            len: count,
+            index_off: 0,
+            index_len: 0,
+            chunked: false,
+            dir_off: 0,
+            shape: OBJ_NO_SHAPE,
+            shape_key_off: 0,
+        })
+        return Val.Obj(node)
+    }
+    let entry_off = h.obj_entries.len()
+    let hash_off = h.obj_hashes.len()
+    i = 0
+    while i < b.entries.len() {
+        let e = builder_entry_at(b, i)
+        if e.alive {
+            h.obj_entries.push(FlatEntry { key: e.key, value: e.value })
+            h.obj_hashes.push(e.hash)
+        }
+        i += 1
+    }
+    let (index_off, index_len) = build_flat_index(mut h, hash_off, count)
     let node = object_node_push(mut h, ObjectNode {
-        entry_off, len: count, index_off, index_len, chunked: false, dir_off: 0,
+        entry_off,
+        len: count,
+        index_off,
+        index_len,
+        chunked: false,
+        dir_off: hash_off,
+        shape: OBJ_NO_SHAPE,
+            shape_key_off: 0,
     })
     Val.Obj(node)
 }

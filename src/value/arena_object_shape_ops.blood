@@ -1,0 +1,145 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Shape-object mutations (persistent CoW copies)
+// ---------------------------------------------------------------------------
+
+priv fn shape_collect_entries(h: Heap, node: ObjectNode) -> (Vec<Val>, Vec<Val>) {
+    let keys = Vec.with_capacity<Val>(node.len)
+    let vals = Vec.with_capacity<Val>(node.len)
+    let rec = ShapeRec { key_off: node.shape_key_off, hash: 0, len: node.len.to_u32() }
+    let i: u64 = 0
+    while i < node.len {
+        keys.push(Val.Str(shape_key_idx_at(h, rec, i)))
+        vals.push(h.obj_vals.get_cloned(node.entry_off + i) ?? Val.Null)
+        i += 1
+    }
+    (keys, vals)
+}
+
+/// Builds a compact object from ordered key/value vectors: shared shape when
+/// internable, else hashless flat fallback.
+priv fn object_from_key_vals(mut h: Heap, keys: Vec<Val>, vals: Vec<Val>) -> Val {
+    let n = keys.len()
+    let key_slice = keys.view_of()
+    if n <= HASH_THRESHOLD {
+        match shape_intern_keys(mut h, key_slice) {
+            .Some(sid) => return shape_push_object(mut h, sid, vals.view_of()),
+            .None => {}
+        }
+    }
+    let off = Slab.len(h.obj_entries)
+    let i: u64 = 0
+    while i < n {
+        Slab.push(mut h.obj_entries, FlatEntry { key: keys[i], value: vals[i] })
+        i += 1
+    }
+    let node = object_node_push(mut h, ObjectNode {
+        entry_off: off,
+        len: n,
+        index_off: 0,
+        index_len: 0,
+        chunked: false,
+        dir_off: 0,
+        shape: OBJ_NO_SHAPE,
+        shape_key_off: 0,
+    })
+    Val.Obj(node)
+}
+
+priv fn object_shape_update(mut h: Heap, node: ObjectNode, rel: u64, value: Val) -> Val {
+    let off = Slab.len(h.obj_vals)
+    let i: u64 = 0
+    while i < node.len {
+        let v = if i == rel {
+            value
+        } else {
+            h.obj_vals.get_cloned(node.entry_off + i) ?? Val.Null
+        }
+        Slab.push(mut h.obj_vals, v)
+        i += 1
+    }
+    let idx = Slab.len(h.obj_nodes)
+    Slab.push(mut h.obj_nodes, ObjectRec {
+        entry_off: off,
+        len: node.len,
+        cold_off: OBJ_SHAPE_TAG | (node.shape << OBJ_SHAPE_KEY_BITS) | node.shape_key_off,
+    })
+    Val.Obj(idx)
+}
+
+priv fn object_shape_append(mut h: Heap, node: ObjectNode, key: Val, value: Val) -> Val fails { ValueError } {
+    if node.len >= HASH_THRESHOLD {
+        // Grow into the wide/chunked layout through the generic flat path.
+        let flat = object_shape_to_flat(mut h, node)
+        let tmp = ObjectNode {
+            entry_off: flat.entry_off,
+            len: flat.len,
+            index_off: 0,
+            index_len: 0,
+            chunked: false,
+            dir_off: 0,
+            shape: OBJ_NO_SHAPE,
+            shape_key_off: 0,
+        }
+        let tmp_idx = object_node_push(mut h, tmp)
+        return object_set(mut h, Val.Obj(tmp_idx), key, value)?
+    }
+    let rec = ShapeRec { key_off: node.shape_key_off, hash: 0, len: node.len.to_u32() }
+    let keys = Vec.with_capacity<Val>(node.len + 1)
+    let vals = Vec.with_capacity<Val>(node.len + 1)
+    let i: u64 = 0
+    while i < node.len {
+        keys.push(Val.Str(shape_key_idx_at(h, rec, i)))
+        vals.push(h.obj_vals.get_cloned(node.entry_off + i) ?? Val.Null)
+        i += 1
+    }
+    keys.push(key)
+    vals.push(value)
+    object_from_key_vals(mut h, keys, vals)
+}
+
+priv fn object_shape_delete(mut h: Heap, node: ObjectNode, rel: u64) -> Val {
+    if node.len <= 1 {
+        return object_new(mut h)
+    }
+    let (keys, vals) = shape_collect_entries(h, node)
+    let out_k = Vec.with_capacity<Val>(node.len - 1)
+    let out_v = Vec.with_capacity<Val>(node.len - 1)
+    let i: u64 = 0
+    while i < node.len {
+        if i != rel {
+            out_k.push(keys[i])
+            out_v.push(vals[i])
+        }
+        i += 1
+    }
+    object_from_key_vals(mut h, out_k, out_v)
+}
+
+priv fn object_shape_delete_filtered(
+    mut h: Heap,
+    node: ObjectNode,
+    remove: [u8],
+) -> Val {
+    let (keys, vals) = shape_collect_entries(h, node)
+    let out_k = Vec.with_capacity<Val>(node.len)
+    let out_v = Vec.with_capacity<Val>(node.len)
+    let i: u64 = 0
+    while i < node.len {
+        let drop = if i < remove.len() { remove[i] != 0u8 } else { false }
+        if !drop {
+            out_k.push(keys[i])
+            out_v.push(vals[i])
+        }
+        i += 1
+    }
+    object_from_key_vals(mut h, out_k, out_v)
+}
+
+priv fn object_shape_set(mut h: Heap, node: ObjectNode, has_rel: bool, rel: u64, key: Val, value: Val) -> Val fails { ValueError } {
+    if has_rel {
+        return object_shape_update(mut h, node, rel, value)
+    }
+    object_shape_append(mut h, node, key, value)?
+}
