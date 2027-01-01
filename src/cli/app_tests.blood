@@ -408,3 +408,68 @@ test "app CLI clears regex cache across runs" {
         }
     }
 }
+
+test "app CLI split parse dedup preserves exact numeric semantics" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("[1, 1.00000000000000000001]")
+        let rc = bj.cli.app.run(["-c", "[.[0]==.[1], unique]"])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()? ==
+            "[false,[1,1.00000000000000000001]]\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("[1.0000000000000001,1,0.99999999999999995]")
+        let rc2 = bj.cli.app.run(["-c", "sort"])
+        assert rc2 == 0
+        assert std.sys.Stdio.Capture.stdout_text()? ==
+            "[0.99999999999999995,1,1.0000000000000001]\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "app help ignores broken pipe while version modes exit 2" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.BrokenPipe,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        match prepare_app(["--help"]) {
+            .Err(code) => assert code == 0u8,
+            .Ok(_) => assert false,
+        }
+        match prepare_app(["-h"]) {
+            .Err(code) => assert code == 0u8,
+            .Ok(_) => assert false,
+        }
+        match prepare_app(["--version"]) {
+            .Err(code) => assert code == 2u8,
+            .Ok(_) => assert false,
+        }
+        match prepare_app(["--build-configuration"]) {
+            .Err(code) => assert code == 2u8,
+            .Ok(_) => assert false,
+        }
+        match prepare_app(["--run-tests"]) {
+            .Err(code) => assert code == 2u8,
+            .Ok(_) => assert false,
+        }
+    }
+}
