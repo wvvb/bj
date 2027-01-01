@@ -1,186 +1,26 @@
-/// Private-fd element reader and range execution for parallel streaming.
+/// Worker range execution for parallel streaming over a validated scan.
 namespace bj.cli.parallel
 
-priv struct PsElemCursor {
-    rm: bj.cli.readmap.ReadMap,
-    need_comma: bool,
+priv fn ps_elem_cursor_new(
+    path: str,
+) -> Option<bj.cli.stream_exec.SeElemCursor> needs { std.sys.Fs } {
+    bj.cli.stream_exec.SeElemCursor.new_at(path, 0u64)
 }
 
-priv fn ps_elem_cursor_new(path: str) -> Option<PsElemCursor> needs { std.sys.Fs } {
-    match bj.cli.readmap.ReadMap.open(path) {
-        .Some(rm) => .Some(PsElemCursor { rm: rm, need_comma: false }),
-        .None => .None,
-    }
+priv fn ps_elem_cursor_start(
+    mut c: bj.cli.stream_exec.SeElemCursor,
+    pos: u64,
+) {
+    c.seek_start(pos)
 }
 
-priv fn ps_elem_cursor_start(mut c: PsElemCursor, pos: u64) {
-    c.rm.seek(pos)
-    c.need_comma = false
-}
-
-priv fn ps_skip_ws(mut c: PsElemCursor) needs { std.sys.Fs } {
-    let running = true
-    while running {
-        match c.rm.peek() {
-            .Some(b) => if bj.json.docscan.is_ws(b) {
-                c.rm.advance()
-            } else {
-                running = false
-            },
-            .None => running = false,
-        }
-    }
-}
-
-priv fn ps_take_byte(mut c: PsElemCursor, mut out: std.bytes.Bytes) -> Option<u8> needs {
-    std.sys.Fs,
-} {
-    match c.rm.peek() {
-        .Some(b) => {
-            c.rm.advance()
-            out.push_byte(b)
-            .Some(b)
-        }
-        .None => .None,
-    }
-}
-
-/// Extracts one element span from the worker's private fd, mirroring
-/// docscan.ElementCursor byte-for-byte. Stops by element count externally.
-priv fn ps_elem_next(mut c: PsElemCursor, mut out: std.bytes.Bytes) -> bool needs {
-    std.sys.Fs,
-} {
-    out.clear()
-    ps_skip_ws(mut c)
-    if c.need_comma {
-        match c.rm.peek() {
-            .Some(b) => if b == ',' {
-                c.rm.advance()
-            } else {
-                return false
-            },
-            .None => return false,
-        }
-        ps_skip_ws(mut c)
-    }
-    let first = match c.rm.peek() {
-        .Some(b) => b,
-        .None => return false,
-    }
-    if first == ']' {
-        return false
-    }
-    if first == '"' {
-        let _ = ps_take_byte(mut c, mut out) ?? return false
-        let escaped = false
-        let running = true
-        while running {
-            let b = match ps_take_byte(mut c, mut out) {
-                .Some(x) => x,
-                .None => return false,
-            }
-            if escaped {
-                escaped = false
-            } else if b == '\\' {
-                escaped = true
-            } else if b == '"' {
-                running = false
-            }
-        }
-        c.need_comma = true
-        return true
-    }
-    if first == '{' || first == '[' {
-        let depth: u64 = 0
-        let in_string = false
-        let escaped = false
-        let running = true
-        while running {
-            let b = match ps_take_byte(mut c, mut out) {
-                .Some(x) => x,
-                .None => return false,
-            }
-            if in_string {
-                if escaped {
-                    escaped = false
-                } else if b == '\\' {
-                    escaped = true
-                } else if b == '"' {
-                    in_string = false
-                }
-            } else if b == '"' {
-                in_string = true
-            } else if b == '{' || b == '[' {
-                depth += 1
-            } else if b == '}' || b == ']' {
-                if depth > 0 {
-                    depth -= 1
-                }
-                if depth == 0 {
-                    running = false
-                }
-            }
-        }
-        c.need_comma = true
-        return true
-    }
-    let running = true
-    while running {
-        match c.rm.peek() {
-            .Some(b) => {
-                if bj.json.docscan.is_ws(b) || b == '"' || bj.json.docscan.is_struct(b) {
-                    running = false
-                } else {
-                    let _ = ps_take_byte(mut c, mut out) ?? return false
-                }
-            }
-            .None => running = false,
-        }
-    }
-    if out.len() == 0 {
-        return false
-    }
-    c.need_comma = true
-    true
-}
-
-priv fn ps_wait_seq_ge(
-    current_seq: std.sync.Atomic<u64>,
-    stop: std.sync.Atomic<bool>,
-    target: u64,
-) -> bool needs { std.tasks.Tasks } {
-    let spins: u64 = 0
-    let waiting = true
-    while waiting {
-        if current_seq.load(std.sync.Ordering.Acquire) >= target {
-            return true
-        }
-        if stop.load(std.sync.Ordering.Relaxed) {
-            return false
-        }
-        spins += 1u64
-        if spins >= 64u64 {
-            spins = 0u64
-            match (try std.tasks.sleep(std.time.nanos(50000))) {
-                .Ok(_) => {}
-                .Err(_) => return false,
-            }
-        }
-    }
-    true
-}
-
-/// Runs one checkpoint range with the worker's private fd, emitting bounded
-/// output chunks and a final result. Returns true when this range ended the
-/// worker's participation (runtime stop, anomaly, or cancellation).
 priv fn ps_worker_run_range(
     cp: bj.jq.vm.CompiledProgram,
     plan: PsWorkerPlan,
-    mut cur: PsElemCursor,
+    mut cur: bj.cli.stream_exec.SeElemCursor,
     start_byte: u64,
     count: u64,
     mut vmst: bj.jq.vm.VmState,
-    const_mark: bj.value.HeapMark,
     mut heap: bj.value.Heap,
     mut fast_state: bj.jq.fastplan.FastState,
     mut parser: bj.json.Parser,
@@ -191,9 +31,9 @@ priv fn ps_worker_run_range(
     raw: bool,
     pos: str,
     stop: std.sync.Atomic<bool>,
-    current_seq: std.sync.Atomic<u64>,
+    worker: u64,
     seq: u64,
-    move tok: std.bytes.Bytes,
+    move tok_in: std.bytes.Bytes,
     credit_rx: std.sync.Receiver<std.bytes.Bytes>,
     result_sink: std.sync.Sink<StreamMsg>,
 ) -> bool needs {
@@ -201,10 +41,19 @@ priv fn ps_worker_run_range(
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
     std.sys.Fs,
-    std.tasks.Tasks,
 } {
     ps_elem_cursor_start(mut cur, start_byte)
+    let tok = tok_in
     let err = std.bytes.Bytes.new()
+    let direct_buf = std.bytes.Bytes.with_capacity(256)
+    let emit_opts = bj.json.project.EmitOptions {
+        raw_output: out_cfg.raw_output,
+        ascii_only: out_cfg.print.ascii_only,
+        join_output: out_cfg.join_output,
+        raw_output0: out_cfg.raw_output0,
+        color: out_cfg.color,
+    }
+    let no_lf = out_cfg.join_output || out_cfg.raw_output0
     let range_emitted = false
     let range_ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
     let range_stop = false
@@ -214,112 +63,306 @@ priv fn ps_worker_run_range(
     while e < count && anomaly == 0u8 && !range_stop && !cancelled {
         if stop.load(std.sync.Ordering.Relaxed) {
             cancelled = true
-        } else if !ps_elem_next(mut cur, mut elem_bytes) {
+        } else if !cur.begin_next() {
             anomaly = 2u8
+            err.push_str("jq: error: ")
+            err.push_str(cur.error_reason())
+            err.push_byte('\n')
         } else {
-            bj.value.Heap.reset_to(mut heap, const_mark)
-            let elem_opt = ps_parse_element(mut parser, mut heap, elem_bytes.view_of())
-            let proj_used = false
-            if plan.use_proj {
-                match bj.json.project.materialize_with_parser(
-                    plan.tail_projection, elem_bytes.view_of(), 0, mut heap, mut parser,
-                ) {
-                    .Value { consumed, value } => if consumed == elem_bytes.len() {
-                        elem_opt = .Some(value)
-                        proj_used = true
-                    },
-                    _ => {}
-                }
-                if !proj_used {
-                    bj.value.Heap.reset_to(mut heap, const_mark)
-                    elem_opt = ps_parse_element(mut parser, mut heap, elem_bytes.view_of())
-                }
+            let direct_done = false
+            let falsy_direct = false
+            let used_copy = false
+            let need_copy = false
+            let consumed_win: u64 = 0
+            let parse_err: Option<bj.json.ParseError> = .None
+            let eval_parse_err: Option<bj.json.ParseError> = .None
+            let eval_invalid = false
+            let eval_done = false
+            let eval_out = PsEvalOut {
+                ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+                stop: false, emitted: false, fallback: false, cancelled: false,
             }
-            match elem_opt {
-                .None => {
-                    anomaly = 5u8
-                }
-                .Some(elem) => {
-                    let out = PsEvalOut {
-                        ret: bj.cli.app.JQ_OK_NO_OUTPUT,
-                        stop: false,
-                        emitted: false,
-                        fallback: false,
-                        cancelled: false,
+            {
+                let data = cur.element_slice()
+                match bj.cli.stream_exec.se_try_parse(
+                    plan.tail_projection,
+                    bj.cli.stream_exec.SeParseMode {
+                        use_field: plan.use_field, use_proj: plan.use_proj, eof: false,
+                    },
+                    data, mut heap, mut parser, mut direct_buf, emit_opts,
+                ) {
+                    .Direct { consumed, falsy } => {
+                        direct_done = true
+                        falsy_direct = falsy
+                        consumed_win = consumed
                     }
-                    if plan.use_fast {
-                        let f = ps_eval_fast(
-                            cp, plan.tail_fast, mut fast_state, mut heap, elem,
-                            mut tok, mut scratch, out_cfg, raw, pos, mut err, stop,
-                        )
-                        if f.cancelled || !f.fallback {
-                            out = f
-                        } else {
-                            let vo = PsEvalOut {
-                                ret: bj.cli.app.JQ_OK_NO_OUTPUT,
-                                stop: false,
-                                emitted: false,
-                                fallback: false,
-                                cancelled: false,
-                            }
-                            if proj_used {
-                                bj.value.Heap.reset_to(mut heap, const_mark)
-                                match ps_parse_element(
-                                    mut parser, mut heap, elem_bytes.view_of()
-                                ) {
-                                    .Some(e2) => vo = ps_eval_vm(
-                                        cp, mut vmst, mut heap, e2, plan, mut io,
-                                        mut tok, mut scratch, out_cfg, raw, pos,
-                                        mut err, stop,
-                                    ),
-                                    .None => vo = PsEvalOut {
-                                        ret: 5,
-                                        stop: true,
-                                        emitted: false,
-                                        fallback: false,
-                                        cancelled: false,
-                                    },
-                                }
+                    .Projected { value, consumed } => {
+                        consumed_win = consumed
+                        if plan.use_fast {
+                            let f = ps_eval_fast(
+                                cp, plan.tail_fast, mut fast_state, mut heap, value,
+                                mut tok, mut scratch, out_cfg, raw, pos, mut err, stop,
+                            )
+                            if f.cancelled || !f.fallback {
+                                eval_out = f
+                                eval_done = true
                             } else {
-                                vo = ps_eval_vm(
-                                    cp, mut vmst, mut heap, elem, plan, mut io,
+                                bj.value.Heap.reset_to_pin(mut heap)
+                                match bj.json.Parser.parse_slice_step(
+                                    mut parser, mut heap, data, false,
+                                    1u64, 0u64, 0u64,
+                                ) {
+                                    .Value { value: e2, consumed: _ } => {
+                                        if stop.load(std.sync.Ordering.Relaxed) {
+                                            eval_out = PsEvalOut {
+                                                ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+                                                stop: false, emitted: false,
+                                                fallback: false, cancelled: true,
+                                            }
+                                        } else {
+                                            eval_out = ps_eval_vm(
+                                                cp, mut vmst, mut heap, e2, plan, mut io,
+                                                mut tok, mut scratch, out_cfg, raw, pos,
+                                                mut err, stop,
+                                            )
+                                        }
+                                        eval_done = true
+                                    }
+                                    .Error(e) => eval_parse_err = .Some(e),
+                                    _ => {}
+                                }
+                            }
+                        } else {
+                            eval_out = ps_eval_vm(
+                                cp, mut vmst, mut heap, value, plan, mut io,
+                                mut tok, mut scratch, out_cfg, raw, pos,
+                                mut err, stop,
+                            )
+                            eval_done = true
+                        }
+                    }
+                    .Parsed { value, consumed } => {
+                        consumed_win = consumed
+                        if plan.use_fast {
+                            let f = ps_eval_fast(
+                                cp, plan.tail_fast, mut fast_state, mut heap, value,
+                                mut tok, mut scratch, out_cfg, raw, pos, mut err, stop,
+                            )
+                            if f.cancelled || !f.fallback {
+                                eval_out = f
+                                eval_done = true
+                            } else {
+                                eval_out = ps_eval_vm(
+                                    cp, mut vmst, mut heap, value, plan, mut io,
                                     mut tok, mut scratch, out_cfg, raw, pos,
                                     mut err, stop,
                                 )
+                                eval_done = true
                             }
-                            out = vo
+                        } else {
+                            eval_out = ps_eval_vm(
+                                cp, mut vmst, mut heap, value, plan, mut io,
+                                mut tok, mut scratch, out_cfg, raw, pos,
+                                mut err, stop,
+                            )
+                            eval_done = true
                         }
-                    } else {
-                        out = ps_eval_vm(
-                            cp, mut vmst, mut heap, elem, plan, mut io,
-                            mut tok, mut scratch, out_cfg, raw, pos, mut err, stop,
-                        )
                     }
-                    if out.cancelled {
+                    .ParseError(e) => if e.at_eof {
+                        need_copy = true
+                    } else {
+                        parse_err = .Some(e)
+                    }
+                    .Invalid | .NeedCopy => need_copy = true,
+                }
+            }
+            if need_copy && !direct_done {
+                bj.value.Heap.reset_to_pin(mut heap)
+                cur.rewind_for_copy()
+                if !cur.next(mut elem_bytes) {
+                    anomaly = 2u8
+                    err.push_str("jq: error: ")
+                    err.push_str(cur.error_reason())
+                    err.push_byte('\n')
+                } else {
+                    used_copy = true
+                    parse_err = .None
+                    match bj.cli.stream_exec.se_try_parse(
+                        plan.tail_projection,
+                        bj.cli.stream_exec.SeParseMode {
+                            use_field: plan.use_field, use_proj: plan.use_proj, eof: true,
+                        },
+                        elem_bytes.view_of(),
+                        mut heap, mut parser, mut direct_buf, emit_opts,
+                    ) {
+                        .Direct { consumed: _, falsy } => {
+                            direct_done = true
+                            falsy_direct = falsy
+                        }
+                        .Projected { value, consumed: _ } => {
+                            if plan.use_fast {
+                                let f = ps_eval_fast(
+                                    cp, plan.tail_fast, mut fast_state, mut heap, value,
+                                    mut tok, mut scratch, out_cfg, raw, pos, mut err, stop,
+                                )
+                                if f.cancelled || !f.fallback {
+                                    eval_out = f
+                                    eval_done = true
+                                } else {
+                                    bj.value.Heap.reset_to_pin(mut heap)
+                                    match bj.json.Parser.parse_slice_step(
+                                        mut parser, mut heap, elem_bytes.view_of(), true,
+                                        1u64, 0u64, 0u64,
+                                    ) {
+                                        .Value { value: e2, consumed } => {
+                                            if consumed != elem_bytes.len() {
+                                                eval_invalid = true
+                                            } else if stop.load(std.sync.Ordering.Relaxed) {
+                                                eval_out = PsEvalOut {
+                                                    ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+                                                    stop: false, emitted: false,
+                                                    fallback: false, cancelled: true,
+                                                }
+                                                eval_done = true
+                                            } else {
+                                                eval_out = ps_eval_vm(
+                                                    cp, mut vmst, mut heap, e2, plan,
+                                                    mut io, mut tok, mut scratch,
+                                                    out_cfg, raw, pos, mut err, stop,
+                                                )
+                                                eval_done = true
+                                            }
+                                        }
+                                        .Error(e) => eval_parse_err = .Some(e),
+                                        _ => eval_invalid = true,
+                                    }
+                                }
+                            } else {
+                                eval_out = ps_eval_vm(
+                                    cp, mut vmst, mut heap, value, plan, mut io,
+                                    mut tok, mut scratch, out_cfg, raw, pos,
+                                    mut err, stop,
+                                )
+                                eval_done = true
+                            }
+                        }
+                        .Parsed { value, consumed: _ } => {
+                            if plan.use_fast {
+                                let f = ps_eval_fast(
+                                    cp, plan.tail_fast, mut fast_state, mut heap, value,
+                                    mut tok, mut scratch, out_cfg, raw, pos, mut err, stop,
+                                )
+                                if f.cancelled || !f.fallback {
+                                    eval_out = f
+                                    eval_done = true
+                                } else {
+                                    eval_out = ps_eval_vm(
+                                        cp, mut vmst, mut heap, value, plan, mut io,
+                                        mut tok, mut scratch, out_cfg, raw, pos,
+                                        mut err, stop,
+                                    )
+                                    eval_done = true
+                                }
+                            } else {
+                                eval_out = ps_eval_vm(
+                                    cp, mut vmst, mut heap, value, plan, mut io,
+                                    mut tok, mut scratch, out_cfg, raw, pos,
+                                    mut err, stop,
+                                )
+                                eval_done = true
+                            }
+                        }
+                        .ParseError(e) => parse_err = .Some(e),
+                        .Invalid | .NeedCopy => {}
+                    }
+                }
+            }
+            if anomaly == 0u8 && !cancelled {
+                if direct_done {
+                    if !used_copy {
+                        cur.advance_consumed(consumed_win)
+                    }
+                    tok.push_bytes(direct_buf.view_of())
+                    if !no_lf {
+                        tok.push_byte('\n')
+                    }
+                    if out_cfg.raw_output0 {
+                        tok.push_byte(0)
+                    }
+                    range_ret = if falsy_direct {
+                        bj.cli.app.JQ_OK_NULL_KIND
+                    } else {
+                        bj.cli.app.JQ_OK
+                    }
+                    range_emitted = true
+                } else if eval_parse_err is .Some(_) || eval_invalid {
+                    if !used_copy {
+                        cur.advance_consumed(consumed_win)
+                    }
+                    match eval_parse_err {
+                        .Some(e) => {
+                            let fixed = bj.cli.stream_exec.fix_element_parse_error(mut cur, e)
+                            let (line, col) = cur.line_col_at(cur.last_start())
+                            err.push_bytes(
+                                std.bytes.of_str(bj.cli.stream_exec.format_element_parse_error(
+                                    fixed, line, col,
+                                )).view_of(),
+                            )
+                        }
+                        .None => err.push_str("jq: parse error: Invalid JSON\n"),
+                    }
+                    anomaly = 5u8
+                } else if !eval_done {
+                    if !used_copy {
+                        cur.advance_consumed(consumed_win)
+                    }
+                    match parse_err {
+                        .Some(e) => {
+                            let fixed = bj.cli.stream_exec.fix_element_parse_error(mut cur, e)
+                            let (line, col) = cur.line_col_at(cur.last_start())
+                            err.push_bytes(
+                                std.bytes.of_str(bj.cli.stream_exec.format_element_parse_error(
+                                    fixed, line, col,
+                                )).view_of(),
+                            )
+                        }
+                        .None => err.push_str("jq: parse error: Invalid JSON\n"),
+                    }
+                    anomaly = 5u8
+                } else {
+                    if !used_copy {
+                        cur.advance_consumed(consumed_win)
+                    }
+                    if eval_out.cancelled {
                         cancelled = true
                     } else {
-                        if out.stop || out.emitted {
-                            range_ret = out.ret
+                        if eval_out.stop || eval_out.emitted {
+                            range_ret = eval_out.ret
                         }
-                        if out.emitted {
+                        if eval_out.emitted {
                             range_emitted = true
                         }
-                        if out.stop {
+                        if eval_out.stop {
                             range_stop = true
                         }
                     }
                 }
             }
-            e += 1
+            e += 1u64
+            if elem_bytes.cap() > 1048576u64 {
+                let _ = std.mem.replace(
+                    mut elem_bytes, std.bytes.Bytes.with_capacity(65536),
+                )
+            }
             if e < count && anomaly == 0u8 && !range_stop && !cancelled
                 && tok.len() >= PS_CHUNK_BYTES {
                 let chunk_tok = std.mem.replace(mut tok, std.bytes.Bytes.new())
-                let msg = ps_msg_nonfinal(seq, move chunk_tok)
+                let msg = ps_msg_nonfinal_w(seq, worker, move chunk_tok)
                 let sent = match result_sink.send(msg) {
                     .Ok(_) => true,
                     .Err(_) => false,
                 }
-                if !sent || !ps_wait_seq_ge(current_seq, stop, seq) {
+                if !sent {
                     cancelled = true
                 } else {
                     match (try credit_rx.recv()) {
@@ -343,6 +386,7 @@ priv fn ps_worker_run_range(
     }
     let msg = StreamMsg {
         seq: seq,
+        worker: worker,
         final: true,
         out: tok,
         err: err,
@@ -355,10 +399,5 @@ priv fn ps_worker_run_range(
         .Ok(_) => true,
         .Err(_) => false,
     }
-    if !sent || anomaly != 0u8 || range_stop {
-        return true
-    }
-    // Keep at most one completed range result per worker so future ranges
-    // cannot consume credit tokens the current range needs for chunking.
-    !ps_wait_seq_ge(current_seq, stop, seq + 1u64)
+    !sent || anomaly != 0u8 || range_stop || stop.load(std.sync.Ordering.Relaxed)
 }

@@ -1,0 +1,108 @@
+/// Regression tests for parallel streaming anomalies.
+namespace bj.cli.parallel
+
+priv fn psf_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn psf_compile(src: str) -> bj.jq.vm.CompiledProgram needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    let res = bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+    assert res.is_ok()
+    bj.jq.vm.CompiledProgram.new(move res.program)
+}
+
+test "parallel pass2 parse anomaly emits exact reference diagnostic" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        psf_write("/psf_anom", b"{\"records\":[1, 2x]}")?
+        let cp = psf_compile(".records[] | .")
+        let plan = cp.stream_plan()
+        let opts = match bj.cli.options.parse_options(["-c", ".records[] | .", "/psf_anom"]) {
+            .Options(o) => o,
+            .Error(_) => return assert false,
+        }
+        let out_cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+        let io = bj.jq.native.IoState.none()
+        let cps = Vec.with_capacity<bj.json.docscan.ScanCheckpoint>(2u64)
+        cps.push(bj.json.docscan.ScanCheckpoint { index: 0u64, start: 12u64, end: 13u64 })
+        cps.push(bj.json.docscan.ScanCheckpoint { index: 1u64, start: 15u64, end: 17u64 })
+        let scan = bj.json.docscan.ScanResult {
+            status: .Ok,
+            target_found: true,
+            target_is_array: true,
+            array_start: 11u64,
+            array_end: 18u64,
+            element_count: 2u64,
+            checkpoints: cps,
+            runtime_line: 0u64,
+            root_end: 18u64,
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let res = run_stream_parallel(
+            cp, plan, "/psf_anom", move scan, out_cfg, opts.exit_status, io, 2u64,
+        )
+        let rc = match res {
+            .Done(r) => r,
+            .Fallback { cp: _ } => 99u8,
+        }
+        assert rc == 5u8
+        assert std.sys.Stdio.Capture.stdout_bytes() == std.bytes.of_str("1\n")
+        assert std.sys.Stdio.Capture.stderr_bytes() ==
+            std.bytes.of_str("jq: parse error: Invalid numeric literal at line 1, column 18\n")
+    }
+}
+
+test "parallel preflight open failure falls back without leaking fds" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let cp = psf_compile(".records[] | .")
+        let plan = cp.stream_plan()
+        let out_cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+        let io = bj.jq.native.IoState.none()
+        let cps = Vec.with_capacity<bj.json.docscan.ScanCheckpoint>(2u64)
+        cps.push(bj.json.docscan.ScanCheckpoint { index: 0u64, start: 0u64, end: 1u64 })
+        cps.push(bj.json.docscan.ScanCheckpoint { index: 1u64, start: 1u64, end: 2u64 })
+        let scan = bj.json.docscan.ScanResult {
+            status: .Ok,
+            target_found: true,
+            target_is_array: true,
+            array_start: 0u64,
+            array_end: 2u64,
+            element_count: 2u64,
+            checkpoints: cps,
+            runtime_line: 0u64,
+            root_end: 2u64,
+        }
+        let res = run_stream_parallel(
+            cp, plan, "/psf_missing_file", move scan, out_cfg, false, io, 2u64,
+        )
+        match res {
+            .Fallback { cp: _ } => {}
+            .Done(_) => assert false,
+        }
+    }
+}

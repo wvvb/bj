@@ -2,11 +2,10 @@
 ///
 /// Pass 1 (`bj.json.docscan.scan_file`) has already validated the whole
 /// document and recorded checkpoint element spans. Workers each own a
-/// private fd/reader, parser, heap, VM state, fast state and dump scratch;
-/// they process checkpoint ranges dynamically, emit bounded output chunks
-/// through a credit-token channel, and the caller thread's ordered writer
-/// emits results in array order with exact sequential error/halt/exit
-/// semantics.
+/// private fd/reader, parser, heap, VM state, fast state, dump scratch and a
+/// bounded private pool of output buffer credits; the caller thread's ordered
+/// writer emits results in array order with exact sequential error/halt/exit
+/// semantics and recycles each buffer to its owning worker.
 namespace bj.cli.parallel
 
 pub enum StreamParallelOutcome {
@@ -28,6 +27,17 @@ priv fn ps_make_pos(path: str, line: u64) -> str {
     s
 }
 
+priv fn ps_sink_index(workers: Vec<u64>, worker: u64) -> u64 {
+    let i: u64 = 0
+    while i < workers.len() {
+        if workers[i] == worker {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
 priv fn run_stream_core(
     path: str,
     pos: str,
@@ -35,18 +45,19 @@ priv fn run_stream_core(
     range_count: u64,
     active: u64,
     window: u64,
+    raws: Vec<i32>,
+    sizes: Vec<u64>,
     cp_sh: std.sync.Shared<bj.jq.vm.CompiledProgram>,
     bounds_sh: std.sync.Shared<Vec<bj.json.docscan.ScanCheckpoint>>,
     plan_sh: std.sync.Shared<bj.jq.streamplan.StreamPlan>,
     io_sh: std.sync.Shared<bj.jq.native.IoState>,
     stop: std.sync.Atomic<bool>,
     next_idx: std.sync.Atomic<u64>,
-    current_seq: std.sync.Atomic<u64>,
     out_cfg: bj.cli.output.OutputConfig,
     exit_status: bool,
     result_ch: std.sync.Channel<StreamMsg>,
-    credit_ch: std.sync.Channel<std.bytes.Bytes>,
-    credit_rx: std.sync.Receiver<std.bytes.Bytes>,
+    setup_sink: std.sync.Sink<(u64, std.sync.Sink<std.bytes.Bytes>)>,
+    setup_rx: std.sync.Receiver<(u64, std.sync.Sink<std.bytes.Bytes>)>,
 ) -> PsCoreOutcome needs {
     bj.ffi.decnumber.DecNumber,
     bj.ffi.onig.Onig,
@@ -55,24 +66,20 @@ priv fn run_stream_core(
     std.sys.Fs,
     std.tasks.Tasks,
 } {
-    let result_sink = result_ch.sink()
-    let credit_sink = credit_ch.sink()
-    let ci: u64 = 0
-    while ci < window {
-        let tok = std.bytes.Bytes.with_capacity(PS_CHUNK_BYTES)
-        match credit_sink.try_send(tok) {
-            .Ok(_) => {}
-            .Err(_) => {}
-        }
-        ci += 1u64
-    }
     let outcome = PsCoreOutcome.Fallback
     let scope_res: u8 = scope {
         let tasks = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let wi: u64 = 0
         while wi < active {
+            let raw = raws[wi]
+            let fsize = sizes[wi]
+            let wid = wi
             let wt = fork {
-                ps_worker_main(
+                let worker_result_sink = result_ch.sink()
+                ps_worker_main_prepared(
+                    raw,
+                    fsize,
+                    wid,
                     path.clone(),
                     bounds_sh.share(),
                     element_count,
@@ -80,17 +87,45 @@ priv fn run_stream_core(
                     cp_sh.share(),
                     plan_sh.share(),
                     io_sh.share(),
-                    credit_rx.share(),
-                    result_sink.share(),
+                    setup_sink.share(),
+                    worker_result_sink,
                     next_idx,
                     stop,
-                    current_seq,
                     out_cfg,
                     pos.clone(),
                 )
             }
             tasks.push_linear(wt)
             wi += 1u64
+        }
+        // Collect each worker's private credit sink and preload its bounded
+        // token pool; ordering beyond this point is writer-driven.
+        let workers = Vec.with_capacity<u64>(active)
+        let credit_sinks = Vec.with_capacity<std.sync.Sink<std.bytes.Bytes>>(active)
+        let si: u64 = 0
+        while si < active {
+            match (try setup_rx.recv()) {
+                .Ok(pair) => {
+                    let (wid, sink) = pair
+                    workers.push(wid)
+                    credit_sinks.push(sink)
+                }
+                .Err(_) => {}
+            }
+            si += 1u64
+        }
+        let pi: u64 = 0
+        while pi < credit_sinks.len() {
+            let k: u64 = 0
+            while k < PS_WORKER_CREDITS {
+                let tok = std.bytes.Bytes.with_capacity(PS_CHUNK_BYTES)
+                match credit_sinks[pi].try_send(tok) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+                k += 1u64
+            }
+            pi += 1u64
         }
         let ws = PsWriterState {
             out: bj.cli.app.OutputBuffer.new(),
@@ -125,11 +160,13 @@ priv fn run_stream_core(
                                     draining = false
                                 }
                                 .Some(m) => {
-                                    match ps_emit_msg(mut ws, move m, credit_sink) {
+                                    let sw = ps_sink_index(workers, m.worker)
+                                    match ps_emit_msg(
+                                        mut ws, move m, credit_sinks[sw],
+                                    ) {
                                         .Continue => {}
                                         .NextSeq => {
                                             next_seq += 1u64
-                                            current_seq.store(next_seq, std.sync.Ordering.Release)
                                         }
                                         .Fatal => {
                                             draining = false
@@ -147,9 +184,13 @@ priv fn run_stream_core(
         }
         stop.store(true, std.sync.Ordering.Release)
         std.sync.Channel.close(result_ch)
-        std.sync.Channel.close(credit_ch)
-        std.sync.Sink.close(credit_sink)
+        let ci: u64 = 0
+        while ci < credit_sinks.len() {
+            std.sync.Sink.close(credit_sinks[ci])
+            ci += 1u64
+        }
         tasks.drain_with { move t => t.join_ok() }
+        credit_sinks.drain_with { move s => std.sync.Sink.release(move s) }
         if ws.fallback {
             outcome = PsCoreOutcome.Fallback
         } else if ws.fatal || next_seq < range_count {
@@ -162,8 +203,6 @@ priv fn run_stream_core(
         0
     }
     let _ = scope_res
-    std.sync.Sink.release(move result_sink)
-    std.sync.Sink.release(move credit_sink)
     outcome
 }
 
@@ -200,20 +239,45 @@ pub fn run_stream_parallel(
     if range_count <= 1u64 || workers <= 1u64 {
         return StreamParallelOutcome.Fallback { cp: cp }
     }
+    let active = if workers < range_count { workers } else { range_count }
+    // Preflight all worker fds on the caller thread; any open failure falls
+    // back before output and closes any partial fds (no EMFILE leak/races).
+    let raws = Vec.with_capacity<i32>(active)
+    let sizes = Vec.with_capacity<u64>(active)
+    let opened = true
+    let oi: u64 = 0
+    while oi < active && opened {
+        match bj.cli.readmap.ReadMap.open(path) {
+            .Some(rm) => {
+                let (raw, size) = rm.into_raw()
+                raws.push(raw)
+                sizes.push(size)
+            }
+            .None => opened = false,
+        }
+        oi += 1u64
+    }
+    if !opened {
+        let ci: u64 = 0
+        while ci < raws.len() {
+            bj.cli.readmap.ReadMap.close_raw(raws[ci])
+            ci += 1u64
+        }
+        return StreamParallelOutcome.Fallback { cp: cp }
+    }
     let pos = ps_make_pos(path, runtime_line)
     let io_tpl = bj.cli.stream_exec.clone_io_for_stream(io, path, runtime_line)
-    let active = if workers < range_count { workers } else { range_count }
-    let window = active * 2u64 + 4u64
+    let window = active * PS_WORKER_CREDITS + active + 8u64
     let stop = std.sync.Atomic.new(false)
     let next_idx = std.sync.Atomic.new(0u64)
-    let current_seq = std.sync.Atomic.new(0u64)
     let result_ch = std.sync.Channel.new<StreamMsg>(window)
-    let credit_ch = std.sync.Channel.new<std.bytes.Bytes>(window)
+    let setup_ch = std.sync.Channel.new<(u64, std.sync.Sink<std.bytes.Bytes>)>(active)
+    let setup_sink = setup_ch.sink()
     let cp_sh = std.sync.Shared.new(move cp)
     let bounds_sh = std.sync.Shared.new(checkpoints)
     let plan_sh = std.sync.Shared.new(move plan)
     let io_sh = std.sync.Shared.new(io_tpl)
-    let core = credit_ch.with_receiver { credit_rx =>
+    let core = setup_ch.with_receiver { setup_rx =>
         run_stream_core(
             path,
             pos,
@@ -221,22 +285,27 @@ pub fn run_stream_parallel(
             range_count,
             active,
             window,
+            raws,
+            sizes,
             cp_sh,
             bounds_sh,
             plan_sh,
             io_sh,
             stop,
             next_idx,
-            current_seq,
             out_cfg,
             exit_status,
             result_ch,
-            credit_ch,
-            credit_rx,
+            setup_sink,
+            setup_rx,
         )
     }
+    std.sync.Sink.release(move setup_sink)
+    std.sync.Channel.close_drain(move setup_ch, { move pair =>
+        let (_, sink) = pair
+        std.sync.Sink.release(move sink)
+    })
     std.sync.Channel.release(move result_ch)
-    std.sync.Channel.release(move credit_ch)
     std.sync.Shared.release(move bounds_sh)
     std.sync.Shared.release(move plan_sh)
     std.sync.Shared.release(move io_sh)

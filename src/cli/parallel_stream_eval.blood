@@ -3,6 +3,7 @@ namespace bj.cli.parallel
 
 const PS_CHUNK_BYTES: u64 = 65536
 const PS_MAX_TOKEN_CAP: u64 = 1048576
+const PS_WORKER_CREDITS: u64 = 4u64
 
 struct PsWorkerPlan {
     tail_start: u64,
@@ -12,6 +13,7 @@ struct PsWorkerPlan {
     tail_projection: bj.json.project.ProjectionPlan,
     use_fast: bool,
     use_proj: bool,
+    use_field: bool,
 }
 
 priv fn ps_clone_fast_plan(
@@ -45,6 +47,8 @@ priv fn ps_clone_worker_plan(p: bj.jq.streamplan.StreamPlan) -> PsWorkerPlan {
     }
     let use_fast = p.has_fast_single()
     let use_proj = use_fast && p.has_object_projection()
+    let use_field = p.tail_projection.is_eligible()
+        && p.tail_projection.kind == .FieldChain
     PsWorkerPlan {
         tail_start: p.tail_start,
         tail_end: p.tail_end,
@@ -53,6 +57,7 @@ priv fn ps_clone_worker_plan(p: bj.jq.streamplan.StreamPlan) -> PsWorkerPlan {
         tail_projection: clone_projection_plan(p.tail_projection),
         use_fast: use_fast,
         use_proj: use_proj,
+        use_field: use_field,
     }
 }
 
@@ -67,6 +72,7 @@ struct PsEvalOut {
 
 struct StreamMsg {
     seq: u64,
+    worker: u64,
     final: bool,
     out: std.bytes.Bytes,
     err: std.bytes.Bytes,
@@ -77,8 +83,17 @@ struct StreamMsg {
 }
 
 priv fn ps_msg_nonfinal(seq: u64, move out: std.bytes.Bytes) -> StreamMsg {
+    ps_msg_nonfinal_w(seq, 0u64, move out)
+}
+
+priv fn ps_msg_nonfinal_w(
+    seq: u64,
+    worker: u64,
+    move out: std.bytes.Bytes,
+) -> StreamMsg {
     StreamMsg {
         seq: seq,
+        worker: worker,
         final: false,
         out: out,
         err: std.bytes.Bytes.new(),
@@ -90,11 +105,31 @@ priv fn ps_msg_nonfinal(seq: u64, move out: std.bytes.Bytes) -> StreamMsg {
 }
 
 priv fn ps_msg_anomaly(seq: u64, move out: std.bytes.Bytes, code: u8) -> StreamMsg {
+    ps_msg_anomaly_err(seq, move out, code, std.bytes.Bytes.new())
+}
+
+priv fn ps_msg_anomaly_err(
+    seq: u64,
+    move out: std.bytes.Bytes,
+    code: u8,
+    move err: std.bytes.Bytes,
+) -> StreamMsg {
+    ps_msg_anomaly_err_w(seq, 0u64, move out, code, move err)
+}
+
+priv fn ps_msg_anomaly_err_w(
+    seq: u64,
+    worker: u64,
+    move out: std.bytes.Bytes,
+    code: u8,
+    move err: std.bytes.Bytes,
+) -> StreamMsg {
     StreamMsg {
         seq: seq,
+        worker: worker,
         final: true,
         out: out,
-        err: std.bytes.Bytes.new(),
+        err: err,
         emitted: false,
         ret: bj.cli.app.JQ_OK_NO_OUTPUT,
         stop: false,
@@ -171,6 +206,7 @@ priv fn ps_eval_fast(
         }
     }
     bj.jq.fastplan.FastState.reset(mut state, elem)
+    let prev_pin = bj.value.Heap.push_pin(mut heap)
     let ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
     let stopped = false
     let emitted = false
@@ -198,6 +234,7 @@ priv fn ps_eval_fast(
             fallback = true
         }
     }
+    bj.value.Heap.restore_pin(mut heap, prev_pin)
     PsEvalOut {
         ret: ret, stop: stopped, emitted: emitted, fallback: fallback,
         cancelled: stop.load(std.sync.Ordering.Relaxed),
@@ -223,6 +260,7 @@ priv fn ps_eval_vm(
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
 } {
+    let prev_pin = bj.value.Heap.push_pin(mut heap)
     bj.jq.vm.VmState.start_at_with(
         mut vmst, cp, mut heap, elem, plan.tail_start, plan.pre_slots.view_of(),
     )
@@ -290,6 +328,7 @@ priv fn ps_eval_vm(
             }
         }
     }
+    bj.value.Heap.restore_pin(mut heap, prev_pin)
     PsEvalOut {
         ret: ret, stop: stopped, emitted: emitted, fallback: false,
         cancelled: cancelled,
