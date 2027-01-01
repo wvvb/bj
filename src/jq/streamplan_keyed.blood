@@ -1,0 +1,334 @@
+/// Recognition of scalar key expressions for streaming sort_by / group_by /
+/// unique_by. Key expressions are fixed scalar component lists evaluated
+/// directly from element bytes, so no per-element VM or DOM is required.
+namespace bj.jq.streamplan
+
+pub struct KeyedSpec {
+    /// 1 sort_by, 2 group_by, 3 unique_by.
+    pub kind: u8,
+    pub arity: u64,
+    /// Per component: 0 field chain, 1 scalar constant, 2 identity.
+    pub modes: Vec<u8>,
+    pub starts: Vec<u64>,
+    pub lens: Vec<u64>,
+    pub fields: Vec<str>,
+    pub const_slots: Vec<u64>,
+}
+
+pub fn KeyedSpec.none() -> KeyedSpec {
+    KeyedSpec {
+        kind: 0,
+        arity: 0,
+        modes: Vec.new<u8>(),
+        starts: Vec.new<u64>(),
+        lens: Vec.new<u64>(),
+        fields: Vec.new<str>(),
+        const_slots: Vec.new<u64>(),
+    }
+}
+
+pub fn KeyedSpec.has_const(k: KeyedSpec) -> bool {
+    let i: u64 = 0
+    while i < k.modes.len() {
+        if k.modes[i] == 1u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn sp_recognize_keyed(
+    program: bj.jq.bytecode.Program,
+    call: SpCall,
+    kind: u8,
+    nav_path: Vec<str>,
+    parallel_ok: bool,
+) -> Option<StreamPlan> {
+    if call.nargs != 1u64 || (call.arg0_raw & 0x1000) == 0 {
+        return .None
+    }
+    let lf = match call.arg0 {
+        .Some(SpTarget.Func(f)) => f,
+        _ => return .None,
+    }
+    if sp_func_params_len(program, lf) != 0u64
+        || sp_func_nclosures(program, lf) != 0u64 {
+        return .None
+    }
+    let spec = match sp_parse_key_lambda(program, lf) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let plan = sp_plan_base(.Keyed, nav_path, parallel_ok)
+    plan.keyed = spec
+    plan.keyed.kind = kind
+    if KeyedSpec.has_const(plan.keyed) {
+        plan.aux = .Some(program.clone())
+    }
+    .Some(plan)
+}
+
+priv struct KeyBranch {
+    mode: u8,
+    fields: Vec<str>,
+    start: u64,
+    len: u64,
+    const_slot: u64,
+    next: u64,
+}
+
+priv fn sp_key_field_name(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    pc: u64,
+) -> Option<str> {
+    if sp_code_at(program, fid, pc) != SP_OP_PUSHK_UNDER {
+        return .None
+    }
+    let imm = sp_code_at(program, fid, pc + 1u64).to_u64()
+    let slot = match sp_const_slot_at(program, fid, imm) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let bytes = match const_string_bytes(program, slot) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn sp_key_const_ok(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    imm: u64,
+) -> Option<u64> {
+    let slot = match sp_const_slot_at(program, fid, imm) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let v = match program.consts.const_val(slot) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    match bj.value.kind(v) {
+        .Null | .Boolean | .Number | .String => .Some(slot),
+        .Array | .Object => .None,
+    }
+}
+
+priv fn sp_key_parse_field_run(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    start_pc: u64,
+    clen: u64,
+) -> Option<(Vec<str>, u64)> {
+    let names = Vec.new<str>()
+    let p = start_pc
+    while p + 2u64 <= clen
+        && sp_code_at(program, fid, p) == SP_OP_PUSHK_UNDER {
+        let name = match sp_key_field_name(program, fid, p) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        names.push(name)
+        p += 2u64
+    }
+    let k = names.len()
+    if k == 0u64 || p + k > clen {
+        return .None
+    }
+    let idx: u64 = 0
+    while idx < k {
+        if sp_code_at(program, fid, p + idx) != SP_OP_INDEX {
+            return .None
+        }
+        idx += 1u64
+    }
+    let out = Vec.with_capacity<str>(k)
+    let ri = k
+    while ri > 0u64 {
+        ri -= 1u64
+        out.push(names[ri].clone())
+    }
+    .Some((out, p + k))
+}
+
+priv fn sp_key_parse_branch(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    pc: u64,
+    clen: u64,
+) -> Option<KeyBranch> {
+    if pc >= clen {
+        return .None
+    }
+    let raw = sp_code_at(program, fid, pc)
+    if raw == SP_OP_LOADK {
+        if pc + 2u64 > clen {
+            return .None
+        }
+        let imm = sp_code_at(program, fid, pc + 1u64).to_u64()
+        let slot = match sp_key_const_ok(program, fid, imm) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        return .Some(KeyBranch {
+            mode: 1u8,
+            fields: Vec.new<str>(),
+            start: 0,
+            len: 0,
+            const_slot: slot,
+            next: pc + 2u64,
+        })
+    }
+    let fields = Vec.new<str>()
+    let p = pc
+    while p < clen && sp_code_at(program, fid, p) == SP_OP_PUSHK_UNDER {
+        match sp_key_parse_field_run(program, fid, p, clen) {
+            .Some(r) => {
+                let (run, next) = r
+                let fi: u64 = 0
+                while fi < run.len() {
+                    fields.push(run[fi].clone())
+                    fi += 1u64
+                }
+                p = next
+            }
+            .None => return .None,
+        }
+    }
+    if fields.len() == 0u64 {
+        return .None
+    }
+    .Some(KeyBranch {
+        mode: 0u8,
+        fields: fields,
+        start: 0,
+        len: 0,
+        const_slot: 0,
+        next: p,
+    })
+}
+
+priv fn sp_key_follow_end(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    start: u64,
+    clen: u64,
+) -> bool {
+    let p = start
+    let steps: u64 = 0
+    while steps < 256u64 {
+        if p >= clen {
+            return false
+        }
+        let raw = sp_code_at(program, fid, p)
+        if raw == SP_OP_RET {
+            return p + 1u64 == clen
+        }
+        if raw != SP_OP_JUMP {
+            return false
+        }
+        let target = p + 2u64 + sp_code_at(program, fid, p + 1u64).to_u64()
+        if target <= p || target >= clen {
+            return false
+        }
+        p = target
+        steps += 1u64
+    }
+    false
+}
+
+priv fn sp_parse_key_lambda(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+) -> Option<KeyedSpec> {
+    let clen = sp_code_len(program, fid)
+    if clen == 0u64 {
+        return .None
+    }
+    let spec = KeyedSpec.none()
+    if clen == 1u64 && sp_code_at(program, fid, 0) == SP_OP_RET {
+        spec.arity = 1u64
+        spec.modes.push(2u8)
+        spec.starts.push(0u64)
+        spec.lens.push(0u64)
+        spec.const_slots.push(0u64)
+        return .Some(spec)
+    }
+    let todo = Vec.new<u64>()
+    todo.push(0u64)
+    let steps: u64 = 0
+    while todo.len() > 0u64 && steps < 2048u64 {
+        let pc0 = match todo.try_pop() {
+            .Some(x) => x,
+            .None => break,
+        }
+        let p = pc0
+        let path_ok = true
+        let parsed = false
+        while path_ok && !parsed && steps < 2048u64 {
+            steps += 1u64
+            if p >= clen {
+                return .None
+            }
+            let raw = sp_code_at(program, fid, p)
+            if raw == SP_OP_FORK {
+                let target = p + 2u64
+                    + sp_code_at(program, fid, p + 1u64).to_u64()
+                if target <= p + 2u64 || target >= clen {
+                    return .None
+                }
+                todo.push(target)
+                p += 2u64
+            } else if raw == SP_OP_JUMP {
+                let target = p + 2u64
+                    + sp_code_at(program, fid, p + 1u64).to_u64()
+                if target <= p || target >= clen {
+                    return .None
+                }
+                p = target
+            } else if raw == SP_OP_RET {
+                return .None
+            } else {
+                let br = match sp_key_parse_branch(program, fid, p, clen) {
+                    .Some(x) => x,
+                    .None => return .None,
+                }
+                if spec.arity >= 16u64 {
+                    return .None
+                }
+                if br.mode == 1u8 {
+                    spec.modes.push(1u8)
+                    spec.starts.push(spec.fields.len())
+                    spec.lens.push(0u64)
+                    spec.const_slots.push(br.const_slot)
+                } else {
+                    spec.modes.push(0u8)
+                    spec.starts.push(spec.fields.len())
+                    spec.lens.push(br.fields.len())
+                    let fi: u64 = 0
+                    while fi < br.fields.len() {
+                        spec.fields.push(br.fields[fi].clone())
+                        fi += 1u64
+                    }
+                    spec.const_slots.push(0u64)
+                }
+                spec.arity += 1u64
+                if !sp_key_follow_end(program, fid, br.next, clen) {
+                    return .None
+                }
+                path_ok = false
+                parsed = true
+            }
+        }
+        if path_ok && !parsed {
+            return .None
+        }
+    }
+    if todo.len() > 0u64 || spec.arity == 0u64 || steps >= 2048u64 {
+        return .None
+    }
+    .Some(spec)
+}

@@ -1,0 +1,110 @@
+/// Recognition tests for streaming keyed sort_by / group_by / unique_by.
+namespace bj.jq.streamplan
+
+priv fn spk_compile(src: str) -> bj.jq.compile.CompileResult needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+}
+
+priv fn spk_plan(src: str) -> StreamPlan needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let c = spk_compile(src)
+    assert c.is_ok()
+    recognize(c.program)
+}
+
+test "streamplan recognizes keyed scalar aggregate shapes" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let p = spk_plan(".items | sort_by(.score)")
+        assert p.kind == .Keyed && p.keyed.kind == 1u8
+        assert p.path.len() == 1u64 && p.path[0] == "items"
+        assert p.keyed.arity == 1u64 && p.keyed.modes[0] == 0u8
+        assert p.keyed.fields.len() == 1u64 && p.keyed.fields[0] == "score"
+        assert !p.aux.is_some()
+
+        let g = spk_plan(".items | group_by(.active)")
+        assert g.kind == .Keyed && g.keyed.kind == 2u8
+        assert g.keyed.fields[0] == "active"
+        let u = spk_plan(".items | unique_by(.id)")
+        assert u.kind == .Keyed && u.keyed.kind == 3u8
+        assert u.keyed.fields[0] == "id"
+
+        let root = spk_plan("sort_by(.score)")
+        assert root.kind == .Keyed && root.path.len() == 0u64
+        let nested = spk_plan(".a.b | group_by(.k.v)")
+        assert nested.kind == .Keyed && nested.path.len() == 2u64
+        assert nested.keyed.fields.len() == 2u64
+        assert nested.keyed.fields[0] == "k" && nested.keyed.fields[1] == "v"
+
+        let seq = spk_plan(".items | sort_by(.a | .b)")
+        assert seq.kind == .Keyed && seq.keyed.fields.len() == 2u64
+        assert seq.keyed.fields[0] == "a" && seq.keyed.fields[1] == "b"
+        let chained = spk_plan(".items | unique_by(.a.b | .c)")
+        assert chained.kind == .Keyed && chained.keyed.fields.len() == 3u64
+        assert chained.keyed.fields[2] == "c"
+    }
+}
+
+test "streamplan recognizes multi-component, const and identity keys" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let m = spk_plan(".items | sort_by(.score, .name)")
+        assert m.kind == .Keyed && m.keyed.arity == 2u64
+        assert m.keyed.modes[0] == 0u8 && m.keyed.modes[1] == 0u8
+        assert m.keyed.fields.len() == 2u64
+        assert m.keyed.fields[0] == "score" && m.keyed.fields[1] == "name"
+
+        let mc = spk_plan(".items | group_by(.score, 1)")
+        assert mc.kind == .Keyed && mc.keyed.arity == 2u64
+        assert mc.keyed.modes[0] == 0u8 && mc.keyed.modes[1] == 1u8
+        assert mc.aux.is_some()
+
+        let c = spk_plan(".items | unique_by(1)")
+        assert c.kind == .Keyed && c.keyed.arity == 1u64
+        assert c.keyed.modes[0] == 1u8 && c.aux.is_some()
+        assert spk_plan(".items | sort_by(\"x\")").kind == .Keyed
+        assert spk_plan(".items | sort_by(null)").kind == .Keyed
+        assert spk_plan(".items | sort_by(true)").kind == .Keyed
+
+        let id = spk_plan(".items | sort_by(.)")
+        assert id.kind == .Keyed && id.keyed.arity == 1u64
+        assert id.keyed.modes[0] == 2u8
+        assert id.keyed.fields.len() == 0u64
+    }
+}
+
+test "streamplan keyed fallback shapes stay unplanned" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let defs: [str; 18] = [
+            ".items | sort_by(.k + 1)",
+            ".items | group_by(.k?)",
+            ".items | unique_by([.k])",
+            ".items | sort_by(select(.k))",
+            ".items | sort_by(if .k then .a else .b end)",
+            ".items | sort_by(empty)",
+            ".items | sort_by(-1)",
+            ".items | sort_by(nan)",
+            ".items | sort_by(infinite)",
+            ".items | sort_by(.k) | length",
+            ".items | sort_by(.k) | .[0]",
+            ".items | map(.k) | sort_by(.)",
+            "[.items[] | .k] | sort_by(.)",
+            r#". as $y | .items | sort_by(.k + $y)"#,
+            "def sort_by(f): 1; .items | sort_by(.k)",
+            "def group_by(f): 1; .items | group_by(.k)",
+            "def unique_by(f): 1; .items | unique_by(.k)",
+            ".items | sort_by(.a.b?)",
+        ]
+        assert defs.len() == 18u64
+        let i: u64 = 0
+        while i < defs.len() {
+            assert spk_plan(defs[i].clone()).kind == .None
+            i += 1u64
+        }
+    }
+}
