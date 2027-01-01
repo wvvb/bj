@@ -45,11 +45,26 @@ priv fn write_stderr_text(s: str) needs { std.sys.Stdio } {
     write_stderr_bytes(b.view_of())
 }
 
-priv fn write_stdout_text(s: str) needs { std.sys.Stdio } {
+priv fn write_stdout_text(s: str) -> Result<(), std.sys.IoError> needs { std.sys.Stdio } {
     let b = std.bytes.of_str(s)
-    match (try std.sys.Stdio.write_out(b.view_of())) {
-        .Ok(_) => {}
-        .Err(_) => {}
+    try std.sys.Stdio.write_out(b.view_of())
+}
+
+priv fn report_stdout_write_failure(e: std.sys.IoError) needs { std.sys.Stdio } {
+    write_stderr_text("jq: error: writing output failed: ")
+    write_stderr_text(io_reason(e.kind))
+    write_stderr_text("\n")
+}
+
+/// Writes stdout text and maps any write failure to jq's exit status 2 after
+/// reporting `jq: error: writing output failed: <reason>` on stderr.
+priv fn write_stdout_checked(s: str) -> u8 needs { std.sys.Stdio } {
+    match write_stdout_text(s) {
+        .Ok(_) => 0,
+        .Err(e) => {
+            report_stdout_write_failure(e)
+            JQ_ERROR_SYSTEM.to_u8()
+        }
     }
 }
 
