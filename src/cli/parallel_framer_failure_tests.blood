@@ -1,0 +1,76 @@
+/// Parallel framer poll-failure fallback/fatal result tests.
+namespace bj.cli.parallel
+
+test "parallel framer poll failure sends fallback or fatal io result" {
+    let files0 = ParallelFiles {
+        names: Vec.new<str>(),
+        kinds: Vec.new<u8>(),
+        sizes: Vec.new<u64>(),
+        total_size: 0,
+        batch_target: 1024,
+    }
+    let st0 = framer_state_new(move files0, MODE_JSON, STDIN_POLL)
+    let stop0 = std.sync.Atomic.new(false)
+    let result_ch0 = std.sync.Channel.new<WorkResult>(4u64)
+    let credit_ch0 = std.sync.Channel.new<BufferToken>(4u64)
+    assert st0.sent_batches == 0
+
+    // Before any batch is sent, a poll failure must request sequential replay.
+    result_ch0.with_receiver { rx =>
+        credit_ch0.with_receiver { crx =>
+            let rs = result_ch0.sink()
+            framer_send_poll_failure(mut st0, rs, crx, stop0)
+            std.sync.Sink.release(move rs)
+            let res = match rx.try_recv() {
+                .Ok(r) => r,
+                .Err(_) => empty_result(0),
+            }
+            assert res.kind == RESULT_FALLBACK
+            assert !res.fatal
+            assert res.replay_eof == false
+        }
+    }
+    std.sync.Channel.release(move result_ch0)
+    std.sync.Channel.release(move credit_ch0)
+
+    // After batches are dispatched, it must emit the ordered fatal I/O
+    // result and consume one credit token so the writer ring stays aligned.
+    let files1 = ParallelFiles {
+        names: Vec.new<str>(),
+        kinds: Vec.new<u8>(),
+        sizes: Vec.new<u64>(),
+        total_size: 0,
+        batch_target: 1024,
+    }
+    let st1 = framer_state_new(move files1, MODE_JSON, STDIN_POLL)
+    st1.sent_batches = 3
+    st1.seq = 7
+    assert st1.sent_batches == 3
+    let stop1 = std.sync.Atomic.new(false)
+    let result_ch1 = std.sync.Channel.new<WorkResult>(4u64)
+    let credit_ch1 = std.sync.Channel.new<BufferToken>(4u64)
+    let cs = credit_ch1.sink()
+    match cs.send(make_token(1024u64)) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    std.sync.Sink.release(move cs)
+    result_ch1.with_receiver { rx =>
+        credit_ch1.with_receiver { crx =>
+            let rs = result_ch1.sink()
+            framer_send_poll_failure(mut st1, rs, crx, stop1)
+            std.sync.Sink.release(move rs)
+            let res = match rx.try_recv() {
+                .Ok(r) => r,
+                .Err(_) => empty_result(0),
+            }
+            assert res.kind == RESULT_IO
+            assert res.seq == 7
+            assert res.fatal
+            assert res.ret == bj.cli.app.JQ_ERROR_SYSTEM
+            assert res.token.err.view_of() == b"jq: error: Input/output error\n"
+        }
+    }
+    std.sync.Channel.release(move result_ch1)
+    std.sync.Channel.release(move credit_ch1)
+}
