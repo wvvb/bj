@@ -113,7 +113,7 @@ priv fn object_flat_to_chunked(
         }
         if chunks <= DIR_FANOUT {
             h.obj_dirs.set(root + c, cid)
-        } else {
+        } else if chunks <= DIR_FANOUT * DIR_FANOUT {
             let group = c / DIR_FANOUT
             let leaf_slot = c % DIR_FANOUT
             if leaf_slot == 0 {
@@ -123,6 +123,25 @@ priv fn object_flat_to_chunked(
             let leaf = h.obj_dirs.get_cloned(root + group) ?? DIR_EMPTY
             if leaf != DIR_EMPTY {
                 h.obj_dirs.set(leaf + leaf_slot, cid)
+            }
+        } else {
+            let mid_idx = c / (DIR_FANOUT * DIR_FANOUT)
+            let mid_slot = (c / DIR_FANOUT) % DIR_FANOUT
+            let leaf_slot = c % DIR_FANOUT
+            if mid_slot == 0 && leaf_slot == 0 {
+                let mid = obj_alloc_dir(mut h)
+                h.obj_dirs.set(root + mid_idx, mid)
+            }
+            let mid = h.obj_dirs.get_cloned(root + mid_idx) ?? DIR_EMPTY
+            if mid != DIR_EMPTY {
+                if leaf_slot == 0 {
+                    let leaf = obj_alloc_dir(mut h)
+                    h.obj_dirs.set(mid + mid_slot, leaf)
+                }
+                let leaf = h.obj_dirs.get_cloned(mid + mid_slot) ?? DIR_EMPTY
+                if leaf != DIR_EMPTY {
+                    h.obj_dirs.set(leaf + leaf_slot, cid)
+                }
             }
         }
         c += 1

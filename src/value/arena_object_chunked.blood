@@ -29,7 +29,7 @@ priv fn obj_dir_set_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64) -
         let new_root = obj_copy_dir(mut h, node.dir_off)
         h.obj_dirs.set(new_root + c, new_cid)
         new_root
-    } else {
+    } else if chunks <= DIR_FANOUT * DIR_FANOUT {
         let group = c / DIR_FANOUT
         let slotc = c % DIR_FANOUT
         let old_leaf = h.obj_dirs.get_cloned(node.dir_off + group) ?? DIR_EMPTY
@@ -37,6 +37,22 @@ priv fn obj_dir_set_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64) -
         h.obj_dirs.set(new_leaf + slotc, new_cid)
         let new_root = obj_copy_dir(mut h, node.dir_off)
         h.obj_dirs.set(new_root + group, new_leaf)
+        new_root
+    } else {
+        let mid_idx = c / (DIR_FANOUT * DIR_FANOUT)
+        let leaf_slot = (c / DIR_FANOUT) % DIR_FANOUT
+        let old_mid = h.obj_dirs.get_cloned(node.dir_off + mid_idx) ?? DIR_EMPTY
+        let old_leaf = if old_mid == DIR_EMPTY {
+            DIR_EMPTY
+        } else {
+            h.obj_dirs.get_cloned(old_mid + leaf_slot) ?? DIR_EMPTY
+        }
+        let new_leaf = obj_copy_dir(mut h, old_leaf)
+        h.obj_dirs.set(new_leaf + (c % DIR_FANOUT), new_cid)
+        let new_mid = obj_copy_dir(mut h, old_mid)
+        h.obj_dirs.set(new_mid + leaf_slot, new_leaf)
+        let new_root = obj_copy_dir(mut h, node.dir_off)
+        h.obj_dirs.set(new_root + mid_idx, new_mid)
         new_root
     }
 }
@@ -104,7 +120,7 @@ priv fn obj_dir_append_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64
         h.obj_dirs.set(leaf1, new_cid)
         h.obj_dirs.set(new_root + 1, leaf1)
         new_root
-    } else {
+    } else if new_chunks <= DIR_FANOUT * DIR_FANOUT {
         let group = c / DIR_FANOUT
         let slot = c % DIR_FANOUT
         if slot == 0 {
@@ -135,6 +151,76 @@ priv fn obj_dir_append_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64
                 let new_root = obj_copy_dir(mut h, node.dir_off)
                 h.obj_dirs.set(new_root + group, new_leaf)
                 new_root
+            }
+        }
+    } else if old_chunks == DIR_FANOUT * DIR_FANOUT {
+        // Level transition 4096 -> 4097 chunks: old level-2 root becomes mid 0
+        // (a mid directory holds the same 64 leaf offsets as that root).
+        let new_root = obj_alloc_dir(mut h)
+        h.obj_dirs.set(new_root, node.dir_off)
+        let mid1 = obj_alloc_dir(mut h)
+        let leaf = obj_alloc_dir(mut h)
+        h.obj_dirs.set(leaf, new_cid)
+        h.obj_dirs.set(mid1, leaf)
+        h.obj_dirs.set(new_root + 1, mid1)
+        new_root
+    } else {
+        let mid_idx = c / (DIR_FANOUT * DIR_FANOUT)
+        let leaf_slot = (c / DIR_FANOUT) % DIR_FANOUT
+        let slot = c % DIR_FANOUT
+        if slot == 0 && leaf_slot == 0 {
+            let new_leaf = obj_alloc_dir(mut h)
+            h.obj_dirs.set(new_leaf, new_cid)
+            let new_mid = obj_alloc_dir(mut h)
+            h.obj_dirs.set(new_mid, new_leaf)
+            let existing = h.obj_dirs.get_cloned(node.dir_off + mid_idx) ?? DIR_EMPTY
+            if existing == DIR_EMPTY && node.dir_off + mid_idx >= h.pin.obj_dirs {
+                h.obj_dirs.set(node.dir_off + mid_idx, new_mid)
+                node.dir_off
+            } else {
+                let new_root = obj_copy_dir(mut h, node.dir_off)
+                h.obj_dirs.set(new_root + mid_idx, new_mid)
+                new_root
+            }
+        } else {
+            let old_mid = h.obj_dirs.get_cloned(node.dir_off + mid_idx) ?? DIR_EMPTY
+            let old_leaf = if old_mid == DIR_EMPTY {
+                DIR_EMPTY
+            } else {
+                h.obj_dirs.get_cloned(old_mid + leaf_slot) ?? DIR_EMPTY
+            }
+            if slot == 0 {
+                let new_leaf = obj_alloc_dir(mut h)
+                h.obj_dirs.set(new_leaf, new_cid)
+                let leaf_empty = old_mid != DIR_EMPTY && old_leaf == DIR_EMPTY
+                if leaf_empty && old_mid + leaf_slot >= h.pin.obj_dirs {
+                    h.obj_dirs.set(old_mid + leaf_slot, new_leaf)
+                    node.dir_off
+                } else {
+                    let new_mid = obj_copy_dir(mut h, old_mid)
+                    h.obj_dirs.set(new_mid + leaf_slot, new_leaf)
+                    let new_root = obj_copy_dir(mut h, node.dir_off)
+                    h.obj_dirs.set(new_root + mid_idx, new_mid)
+                    new_root
+                }
+            } else {
+                let existing = if old_leaf == DIR_EMPTY {
+                    DIR_EMPTY
+                } else {
+                    h.obj_dirs.get_cloned(old_leaf + slot) ?? DIR_EMPTY
+                }
+                if existing == DIR_EMPTY && old_leaf != DIR_EMPTY && old_leaf + slot >= h.pin.obj_dirs {
+                    h.obj_dirs.set(old_leaf + slot, new_cid)
+                    node.dir_off
+                } else {
+                    let new_leaf = obj_copy_dir(mut h, old_leaf)
+                    h.obj_dirs.set(new_leaf + slot, new_cid)
+                    let new_mid = obj_copy_dir(mut h, old_mid)
+                    h.obj_dirs.set(new_mid + leaf_slot, new_leaf)
+                    let new_root = obj_copy_dir(mut h, node.dir_off)
+                    h.obj_dirs.set(new_root + mid_idx, new_mid)
+                    new_root
+                }
             }
         }
     }

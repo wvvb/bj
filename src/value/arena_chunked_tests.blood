@@ -1,0 +1,228 @@
+namespace bj.value
+
+priv fn act_obj_node(h: Heap, v: Val) -> ObjectNode {
+    match v.view() {
+        .Obj(idx) => object_node_at(h, idx) ?? ObjectNode {
+            entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false,
+            dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
+        },
+        _ => ObjectNode {
+            entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false,
+            dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
+        },
+    }
+}
+
+priv fn act_arr_node(h: Heap, v: Val) -> ArrayNode {
+    match v.view() {
+        .Arr(idx) => array_node_at(h, idx) ?? ArrayNode { backing: 0, start: 0, len: 0 },
+        _ => ArrayNode { backing: 0, start: 0, len: 0 },
+    }
+}
+
+priv fn act_num(h: Heap, v: Option<Val>) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    match v {
+        .Some(x) => match (try num_to_f64(h, x)) {
+            .Ok(n) => n,
+            .Err(_) => -1.0,
+        },
+        .None => -2.0,
+    }
+}
+
+priv fn act_get_str(h: Heap, obj: Val, key: str) -> Option<Val> {
+    let b = std.bytes.of_str(key)
+    object_get_bytes(h, obj, b.view_of())
+}
+
+priv fn act_arr_num(h: Heap, arr: Val, i: u64) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    act_num(h, array_get(h, arr, i))
+}
+
+priv fn act_arr_chunked(h: Heap, arr: Val) -> bool {
+    let n = act_arr_node(h, arr)
+    if (n.backing & ARR_INLINE_TAG) != 0 {
+        return false
+    }
+    let b = backing_at(h, n.backing)
+    match b.layout {
+        .Chunked => true,
+        _ => false,
+    }
+}
+
+test "chunked object level-3 promote append update compact delete and COW" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x1111222233334444, 0x5555666677778888)
+        let n: u64 = 131072
+        let ob = ObjectBuilder.new()
+        let i: u64 = 0
+        while i < n {
+            let ks = "k"
+            std.text.push_u64(mut ks, i)
+            object_builder_set(mut ob, h, string_from_str(mut h, ks), num(i.to_f64()))?
+            i += 1
+        }
+        let flat = object_finish(mut h, ob)
+        assert (object_len(h, flat) ?? 0u64) == n
+        assert !act_obj_node(h, flat).chunked
+
+        // Updating a flat 131072-entry object promotes it to a level-2
+        // chunked object (4096 chunks) without demotion.
+        let k0 = string_from_str(mut h, "k0")
+        let ch = object_set(mut h, flat, k0, num(9000.0))?
+        assert act_obj_node(h, ch).chunked
+        assert (object_len(h, flat) ?? 0u64) == n
+        assert act_num(h, act_get_str(h, flat, "k0")) == 0.0
+        assert act_num(h, act_get_str(h, ch, "k0")) == 9000.0
+        assert act_num(h, act_get_str(h, ch, "k131071")) == 131071.0
+
+        // First append after 4096 chunks transitions to a level-3 directory.
+        let new1 = string_from_str(mut h, "new1")
+        let ch1 = object_set(mut h, ch, new1, num(1.0))?
+        assert act_obj_node(h, ch1).chunked
+        assert (object_len(h, ch1) ?? 0u64) == 131073u64
+        assert object_get(h, ch, new1).is_none()
+        assert act_num(h, act_get_str(h, ch1, "new1")) == 1.0
+        assert act_num(h, act_get_str(h, ch1, "k0")) == 9000.0
+        assert act_num(h, act_get_str(h, ch1, "k131071")) == 131071.0
+
+        // Fill chunks 4096..4159, then append at chunk 4160 to add a leaf in
+        // level-3 mid directory 1.
+        let cur = ch1
+        let j: u64 = 0
+        while j < 2047 {
+            let ks = "m"
+            std.text.push_u64(mut ks, j)
+            cur = object_set(mut h, cur, string_from_str(mut h, ks), num(j.to_f64()))?
+            j += 1
+        }
+        assert (object_len(h, cur) ?? 0u64) == 133120u64
+
+        // Compact the 133120-entry chunked object; it canonicalizes to a flat
+        // object, and the next append promotes it fresh into a level-3 layout.
+        let roots = Vec.new<Val>()
+        roots.push(cur)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let compacted = out.get_cloned(0) ?? Val.null()
+        assert !Heap.gc_last_skipped(h)
+        assert (object_len(h, compacted) ?? 0u64) == 133120u64
+        assert act_num(h, act_get_str(h, compacted, "k0")) == 9000.0
+        assert act_num(h, act_get_str(h, compacted, "m2046")) == 2046.0
+        let leafk = string_from_str(mut h, "leaf")
+        let leaf = object_set(mut h, compacted, leafk, num(777.0))?
+        assert (object_len(h, leaf) ?? 0u64) == 133121u64
+        assert act_obj_node(h, leaf).chunked
+        assert act_num(h, act_get_str(h, leaf, "leaf")) == 777.0
+        assert act_num(h, act_get_str(h, leaf, "m0")) == 0.0
+        assert act_num(h, act_get_str(h, leaf, "m2046")) == 2046.0
+        assert act_num(h, act_get_str(h, leaf, "new1")) == 1.0
+        assert act_num(h, act_get_str(h, leaf, "k0")) == 9000.0
+
+        let pin = Heap.pin(mut h)
+        let base_len = Heap.byte_len(h)
+        let k0c = string_from_str(mut h, "k0")
+        let upd = object_set(mut h, leaf, k0c, num(12345.0))?
+        let mlast = string_from_str(mut h, "m2046")
+        let upd2 = object_set(mut h, upd, mlast, num(20460.0))?
+        let post = string_from_str(mut h, "post")
+        let app = object_set(mut h, leaf, post, num(55.0))?
+        assert act_num(h, act_get_str(h, leaf, "k0")) == 9000.0
+        assert act_num(h, act_get_str(h, upd, "k0")) == 12345.0
+        assert act_num(h, act_get_str(h, upd, "m2046")) == 2046.0
+        assert act_num(h, act_get_str(h, upd2, "m2046")) == 20460.0
+        assert object_get(h, leaf, post).is_none()
+        assert act_num(h, act_get_str(h, app, "post")) == 55.0
+        assert act_num(h, act_get_str(h, app, "leaf")) == 777.0
+        assert (object_len(h, leaf) ?? 0u64) == 133121u64
+        assert (object_len(h, app) ?? 0u64) == 133122u64
+
+        Heap.reset_to(mut h, pin)
+        assert Heap.mark(h) == pin
+        assert Heap.byte_len(h) == base_len
+        assert (object_len(h, leaf) ?? 0u64) == 133121u64
+        assert act_num(h, act_get_str(h, leaf, "k0")) == 9000.0
+        assert act_num(h, act_get_str(h, leaf, "m2046")) == 2046.0
+        assert act_num(h, act_get_str(h, leaf, "leaf")) == 777.0
+        assert object_get(h, leaf, post).is_none()
+
+        let delk = string_from_str(mut h, "k0")
+        let del = object_delete(mut h, leaf, delk)?
+        assert (object_len(h, leaf) ?? 0u64) == 133121u64
+        assert object_get(h, leaf, delk).is_some()
+        assert (object_len(h, del) ?? 0u64) == 133120u64
+        assert object_get(h, del, delk).is_none()
+        assert act_num(h, act_get_str(h, del, "m2046")) == 2046.0
+        assert act_num(h, act_get_str(h, del, "leaf")) == 777.0
+    }
+}
+
+test "chunked array level-3 build update slice compact and COW" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x9999AAAABBBBCCCC, 0xDDDDEEEEFFFF0000)
+        let n: u64 = 131073
+        let ab = ArrayBuilder.new()
+        let i: u64 = 0
+        while i < n {
+            ArrayBuilder.push(mut ab, num(i.to_f64()))
+            i += 1
+        }
+        let base = array_finish(mut h, ab)
+        assert (array_len(h, base) ?? 0u64) == n
+
+        let a1 = array_set(mut h, base, 5, num(555.0))?
+        assert act_arr_chunked(h, a1)
+        assert act_arr_num(h, base, 5) == 5.0
+        assert act_arr_num(h, a1, 5) == 555.0
+        assert act_arr_num(h, a1, 131072) == 131072.0
+
+        // Level-3 chunked update copies the chunk plus leaf/mid/root dirs.
+        let a2 = array_set(mut h, a1, 0, num(900.0))?
+        assert act_arr_chunked(h, a2)
+        assert act_arr_num(h, a1, 0) == 0.0
+        assert act_arr_num(h, a2, 0) == 900.0
+        assert act_arr_num(h, a2, 5) == 555.0
+        assert act_arr_num(h, a2, 131072) == 131072.0
+        let a3 = array_set(mut h, a2, 131072, num(777.0))?
+        assert act_arr_num(h, a2, 131072) == 131072.0
+        assert act_arr_num(h, a3, 131072) == 777.0
+
+        let sl = array_slice(mut h, a3, 131000, 131073)?
+        assert (array_len(h, sl) ?? 0u64) == 73u64
+        assert act_arr_num(h, sl, 0) == 131000.0
+        assert act_arr_num(h, sl, 72) == 777.0
+
+        let roots = Vec.new<Val>()
+        roots.push(a3)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let c = out.get_cloned(0) ?? Val.null()
+        assert !Heap.gc_last_skipped(h)
+        assert (array_len(h, c) ?? 0u64) == n
+        assert act_arr_num(h, c, 0) == 900.0
+        assert act_arr_num(h, c, 5) == 555.0
+        assert act_arr_num(h, c, 131072) == 777.0
+
+        // Mutating the compacted array rebuilds a level-3 chunked backing.
+        let c2 = array_set(mut h, c, 10, num(10010.0))?
+        assert act_arr_chunked(h, c2)
+        assert act_arr_num(h, c, 10) == 10.0
+        assert act_arr_num(h, c2, 10) == 10010.0
+        assert act_arr_num(h, c2, 0) == 900.0
+        assert act_arr_num(h, c2, 131072) == 777.0
+
+        let pin = Heap.pin(mut h)
+        let base_len = Heap.byte_len(h)
+        let u0 = array_set(mut h, c2, 0, num(1000.0))?
+        let u1 = array_set(mut h, c2, 131072, num(888.0))?
+        assert act_arr_num(h, c2, 0) == 900.0
+        assert act_arr_num(h, c2, 131072) == 777.0
+        assert act_arr_num(h, u0, 0) == 1000.0
+        assert act_arr_num(h, u1, 131072) == 888.0
+        assert act_arr_num(h, u1, 5) == 555.0
+        Heap.reset_to(mut h, pin)
+        assert Heap.mark(h) == pin
+        assert Heap.byte_len(h) == base_len
+        assert act_arr_num(h, c2, 0) == 900.0
+        assert act_arr_num(h, c2, 131072) == 777.0
+    }
+}

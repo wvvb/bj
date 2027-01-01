@@ -116,9 +116,20 @@ priv fn array_copy_dir(mut h: Heap, src_off: u64) -> u64 {
 priv fn array_chunk_id(h: Heap, root_off: u64, chunk_count: u64, c: u64) -> u64 {
     if chunk_count <= DIR_FANOUT {
         h.array_dirs.get_cloned(root_off + c) ?? DIR_EMPTY
+    } else if chunk_count <= DIR_FANOUT * DIR_FANOUT {
+        let leaf = h.array_dirs.get_cloned(root_off + c / DIR_FANOUT) ?? DIR_EMPTY
+        if leaf == DIR_EMPTY {
+            return DIR_EMPTY
+        }
+        h.array_dirs.get_cloned(leaf + (c % DIR_FANOUT)) ?? DIR_EMPTY
     } else {
-        let group = c / DIR_FANOUT
-        let leaf = h.array_dirs.get_cloned(root_off + group) ?? DIR_EMPTY
+        let mid = h.array_dirs.get_cloned(
+            root_off + c / (DIR_FANOUT * DIR_FANOUT),
+        ) ?? DIR_EMPTY
+        if mid == DIR_EMPTY {
+            return DIR_EMPTY
+        }
+        let leaf = h.array_dirs.get_cloned(mid + (c / DIR_FANOUT) % DIR_FANOUT) ?? DIR_EMPTY
         if leaf == DIR_EMPTY {
             return DIR_EMPTY
         }
@@ -173,7 +184,7 @@ priv fn array_chunked_update(mut h: Heap, backing: ArrayBacking, pos: u64, val: 
         let new_root = array_copy_dir(mut h, backing.off)
         h.array_dirs.set(new_root + c, new_cid)
         new_root
-    } else {
+    } else if chunks <= DIR_FANOUT * DIR_FANOUT {
         let group = c / DIR_FANOUT
         let slotc = c % DIR_FANOUT
         let old_leaf = h.array_dirs.get_cloned(backing.off + group) ?? DIR_EMPTY
@@ -181,6 +192,22 @@ priv fn array_chunked_update(mut h: Heap, backing: ArrayBacking, pos: u64, val: 
         h.array_dirs.set(new_leaf + slotc, new_cid)
         let new_root = array_copy_dir(mut h, backing.off)
         h.array_dirs.set(new_root + group, new_leaf)
+        new_root
+    } else {
+        let mid_idx = c / (DIR_FANOUT * DIR_FANOUT)
+        let leaf_slot = (c / DIR_FANOUT) % DIR_FANOUT
+        let old_mid = h.array_dirs.get_cloned(backing.off + mid_idx) ?? DIR_EMPTY
+        let old_leaf = if old_mid == DIR_EMPTY {
+            DIR_EMPTY
+        } else {
+            h.array_dirs.get_cloned(old_mid + leaf_slot) ?? DIR_EMPTY
+        }
+        let new_leaf = array_copy_dir(mut h, old_leaf)
+        h.array_dirs.set(new_leaf + (c % DIR_FANOUT), new_cid)
+        let new_mid = array_copy_dir(mut h, old_mid)
+        h.array_dirs.set(new_mid + leaf_slot, new_leaf)
+        let new_root = array_copy_dir(mut h, backing.off)
+        h.array_dirs.set(new_root + mid_idx, new_mid)
         new_root
     }
 }
@@ -208,7 +235,7 @@ priv fn array_build_with_update(mut h: Heap, arr: Val, node: ArrayNode, update_i
         }
         if chunks <= DIR_FANOUT {
             h.array_dirs.set(root + c, cid)
-        } else {
+        } else if chunks <= DIR_FANOUT * DIR_FANOUT {
             let group = c / DIR_FANOUT
             let leaf_slot = c % DIR_FANOUT
             if leaf_slot == 0 {
@@ -218,6 +245,25 @@ priv fn array_build_with_update(mut h: Heap, arr: Val, node: ArrayNode, update_i
             let leaf = h.array_dirs.get_cloned(root + group) ?? DIR_EMPTY
             if leaf != DIR_EMPTY {
                 h.array_dirs.set(leaf + leaf_slot, cid)
+            }
+        } else {
+            let mid_idx = c / (DIR_FANOUT * DIR_FANOUT)
+            let mid_slot = (c / DIR_FANOUT) % DIR_FANOUT
+            let leaf_slot = c % DIR_FANOUT
+            if mid_slot == 0 && leaf_slot == 0 {
+                let mid = array_alloc_dir(mut h)
+                h.array_dirs.set(root + mid_idx, mid)
+            }
+            let mid = h.array_dirs.get_cloned(root + mid_idx) ?? DIR_EMPTY
+            if mid != DIR_EMPTY {
+                if leaf_slot == 0 {
+                    let leaf = array_alloc_dir(mut h)
+                    h.array_dirs.set(mid + mid_slot, leaf)
+                }
+                let leaf = h.array_dirs.get_cloned(mid + mid_slot) ?? DIR_EMPTY
+                if leaf != DIR_EMPTY {
+                    h.array_dirs.set(leaf + leaf_slot, cid)
+                }
             }
         }
         c += 1
