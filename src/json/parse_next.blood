@@ -1,5 +1,67 @@
 namespace bj.json
 
+priv const TOKEN_SEGMENT_THRESHOLD: u64 = bj.value.LARGE_STRING_SEGMENT_THRESHOLD
+priv const TOKEN_SEGMENT_RESERVE: u64 = bj.value.LARGE_STRING_SEGMENT_BYTES
+
+// Canonical scan tokens for giant strings/keys switch to one contiguous
+// reserved segment at the same threshold as raw strings, then found_string can
+// adopt that buffer into heap side storage without a second full-size copy.
+priv fn token_reserve_segment(mut p: Parser, need: u64) {
+    if p.token.cap() >= TOKEN_SEGMENT_RESERVE || need <= TOKEN_SEGMENT_THRESHOLD {
+        return
+    }
+    let want = if need > TOKEN_SEGMENT_RESERVE { need } else { TOKEN_SEGMENT_RESERVE }
+    let old = std.mem.replace(mut p.token, std.bytes.Bytes.with_capacity(want))
+    if old.len() > 0 {
+        p.token.push_bytes(old.view_of())
+    }
+    let _ = old
+}
+
+priv fn token_push_large_byte(mut p: Parser, b: u8) {
+    if p.token.cap() < TOKEN_SEGMENT_RESERVE && p.token.len() + 1u64 > TOKEN_SEGMENT_THRESHOLD {
+        token_reserve_segment(mut p, p.token.len() + 1u64)
+    }
+    token_push_byte(mut p, b)
+}
+
+priv fn token_push_large_bytes(mut p: Parser, bytes: [u8]) {
+    if p.token.cap() < TOKEN_SEGMENT_RESERVE &&
+        p.token.len() + bytes.len() > TOKEN_SEGMENT_THRESHOLD {
+        token_reserve_segment(mut p, p.token.len() + bytes.len())
+    }
+    token_push_bytes(mut p, bytes)
+}
+
+// Stream/seq values return to the caller between events with stale oversized
+// scratch buffers idle. Drop them (including capacities sitting exactly on the
+// release limits), while preserving normal streaming capacities for reuse.
+priv fn release_value_scratch(mut p: Parser) {
+    release_idle_scratch(mut p)
+    if !p.retain_input && p.input.cap() == 16u64 * 1024u64 * 1024u64 && p.head >= p.input.len() {
+        let _ = std.mem.replace(mut p.input, std.bytes.Bytes.new())
+        p.head = 0
+    }
+    if p.token.cap() == 16u64 * 1024u64 * 1024u64 && p.token.len() == 0 {
+        let _ = std.mem.replace(mut p.token, std.bytes.Bytes.new())
+    }
+    if p.arr_stage.cap() == 1024u64 * 1024u64 && p.arr_stage.len() == 0 {
+        let _ = std.mem.replace(mut p.arr_stage, Vec.new<bj.value.Val>())
+    }
+    if p.arr_starts.cap() == 1024u64 * 1024u64 && p.arr_starts.len() == 0 {
+        let _ = std.mem.replace(mut p.arr_starts, Vec.new<u64>())
+    }
+    if p.obj_stage.cap() == 1024u64 * 1024u64 && p.obj_stage.len() == 0 {
+        let _ = std.mem.replace(mut p.obj_stage, Vec.new<bj.value.SmallPair>())
+    }
+    if p.obj_stage_lens.cap() == 1024u64 * 1024u64 && p.obj_stage_lens.len() == 0 {
+        let _ = std.mem.replace(mut p.obj_stage_lens, Vec.new<u64>())
+    }
+    if p.obj_starts.cap() == 1024u64 * 1024u64 && p.obj_starts.len() == 0 {
+        let _ = std.mem.replace(mut p.obj_starts, Vec.new<u64>())
+    }
+}
+
 priv fn finish_scan_error(
     mut p: Parser,
     mut h: bj.value.Heap,
@@ -25,6 +87,7 @@ priv fn finish_scan_error(
             p.input.clear()
             p.head = 0
         }
+        release_value_scratch(mut p)
         return .Value(ev)
     }
     if (p.flags & PARSE_SEQ) != 0 {
@@ -51,6 +114,7 @@ priv fn error_outcome_at_eof(
         let msg = err.jq_message()
         let ev = emit_error_event(mut h, msg, ps)
         reset_runtime(mut p)
+        release_value_scratch(mut p)
         return .Value(ev)
     }
     if (p.flags & PARSE_SEQ) != 0 {
@@ -92,6 +156,7 @@ priv fn eof_step(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { bj
             p.have_next = false
             p.next_val = bj.value.Val.null()
             let ev = emit_path_value(mut h, p.path, v)
+            release_value_scratch(mut p)
             return .Value(ev)
         }
         return .Eof
@@ -106,6 +171,7 @@ priv fn eof_step(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { bj
             let e = parse_error(p, "Potentially truncated top-level numeric value", true)
             return error_outcome_at_eof(mut p, mut h, move e)
         }
+        release_value_scratch(mut p)
         return .Value(v)
     }
     .Eof
@@ -143,7 +209,10 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
     }
     if (p.flags & PARSE_STREAMING) != 0 {
         match check_done(mut p, mut h) {
-            .Some(v) => return .Value(v),
+            .Some(v) => {
+                release_value_scratch(mut p)
+                return .Value(v)
+            }
             .None => {}
         }
     }
@@ -255,9 +324,14 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
         if p.head >= p.input.len() {
             if p.finished {
                 compact_buf(mut p)
-                return eof_step(mut p, mut h)
+                let out = eof_step(mut p, mut h)
+                if out is .Eof {
+                    release_value_scratch(mut p)
+                }
+                return out
             }
             compact_buf(mut p)
+            release_value_scratch(mut p)
             return .NeedMore
         }
         let ch = p.input.view_of()[p.head]
@@ -294,7 +368,10 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
             }
             if !p.in_string {
                 match check_done(mut p, mut h) {
-                    .Some(v) => return .Value(v),
+                    .Some(v) => {
+                        release_value_scratch(mut p)
+                        return .Value(v)
+                    }
                     .None => {}
                 }
             }
@@ -323,7 +400,7 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 }
             }
             if cls == CharClass.Literal {
-                token_push_byte(mut p, ch)
+                token_push_large_byte(mut p, ch)
             } else if cls == CharClass.Quote {
                 p.in_string = true
                 p.escaped = false
@@ -350,6 +427,7 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 .None => {}
             }
             if captured {
+                release_value_scratch(mut p)
                 return .Value(cap_val)
             }
         } else {
@@ -361,11 +439,14 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                 p.in_string = false
                 p.escaped = false
                 match check_done(mut p, mut h) {
-                    .Some(v) => return .Value(v),
+                    .Some(v) => {
+                        release_value_scratch(mut p)
+                        return .Value(v)
+                    }
                     .None => {}
                 }
             } else {
-                token_push_byte(mut p, ch)
+                token_push_large_byte(mut p, ch)
                 if ch == '\\' && !p.escaped {
                     p.escaped = true
                 } else {
@@ -378,7 +459,7 @@ pub fn Parser.next(mut p: Parser, mut h: bj.value.Heap) -> ParseOutcome needs { 
                     let data = p.input.view_of()
                     let stop = find_str_stop(data, p.head, data.len())
                     if stop > p.head {
-                        token_push_bytes(mut p, data[p.head..stop])
+                        token_push_large_bytes(mut p, data[p.head..stop])
                         let n = stop - p.head
                         p.head = stop
                         p.offset += n

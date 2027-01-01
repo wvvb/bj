@@ -1,0 +1,139 @@
+namespace bj.json
+
+test "giant clean raw and canonical tokens adopt and release idle scratch" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let n: u64 = 3u64 * 1024u64 * 1024u64
+        let chunk = std.bytes.Bytes.with_capacity(4091u64)
+        let i: u64 = 0
+        while i < 4091u64 {
+            chunk.push_byte('a')
+            i += 1
+        }
+        let feed_giant = {
+            let q = std.bytes.Bytes.with_capacity(n + 8u64)
+            q.push_byte('"')
+            let left = n
+            while left > 0u64 {
+                let take = if left < 4091u64 { left } else { 4091u64 }
+                q.push_bytes(chunk.view_of()[0..take])
+                left -= take
+            }
+            q.push_byte('"')
+            q
+        }
+        // Default parser raw accumulation switches to a reserved segment and
+        // adopts it into side storage without another full-size copy.
+        let h = bj.value.Heap.new()
+        let mark = bj.value.Heap.mark(h)
+        let p = Parser.new()
+        let q = feed_giant
+        let pos: u64 = 0
+        let got = false
+        while pos < q.len() {
+            let rem = q.len() - pos
+            let take = if rem < 4091u64 { rem } else { 4091u64 }
+            p.feed(q.view_of()[pos..pos + take])
+            pos += take
+            match p.next(mut h) {
+                .Value(v) => {
+                    assert (bj.value.string_len(h, v) ?? 0u64) == n
+                    match bj.value.string_bytes(h, v) {
+                        .Some(bs) => assert bs.len() == n,
+                        .None => assert false,
+                    }
+                    got = true
+                }
+                .NeedMore => {}
+                _ => assert false,
+            }
+        }
+        assert got
+        assert bj.value.Heap.byte_cap(h) < n + 1024u64 * 1024u64
+        bj.value.Heap.reset_to(mut h, mark)
+        assert bj.value.Heap.byte_len(h) == 0u64
+        assert bj.value.Heap.byte_cap(h) <= 64u64 * 1024u64
+
+        // Canonical seq parser token buffer similarly adopts into side storage.
+        let h2 = bj.value.Heap.new()
+        let mark2 = bj.value.Heap.mark(h2)
+        let p2 = Parser.new_with_flags(PARSE_SEQ | PARSE_RECOVER)
+        let qs = std.bytes.Bytes.with_capacity(q.len() + 2u64)
+        qs.push_byte(0x1e)
+        qs.push_bytes(q.view_of())
+        qs.push_byte('\n')
+        let pos2: u64 = 0
+        let got2 = false
+        while pos2 < qs.len() {
+            let rem = qs.len() - pos2
+            let take = if rem < 4091u64 { rem } else { 4091u64 }
+            p2.feed(qs.view_of()[pos2..pos2 + take])
+            pos2 += take
+            match p2.next(mut h2) {
+                .Value(v) => {
+                    assert (bj.value.string_len(h2, v) ?? 0u64) == n
+                    assert p2.token.cap() == 0u64
+                    got2 = true
+                }
+                .NeedMore => {}
+                _ => assert false,
+            }
+        }
+        assert got2
+        assert bj.value.Heap.byte_cap(h2) < n + 1024u64 * 1024u64
+        bj.value.Heap.reset_to(mut h2, mark2)
+        assert bj.value.Heap.byte_cap(h2) <= 64u64 * 1024u64
+
+        // Seq/stream .Value paths release oversized idle scratch (including a
+        // token/input sitting exactly at the 16 MiB threshold) and keep small
+        // streaming capacities reusable.
+        let big: u64 = 16u64 * 1024u64 * 1024u64
+        let h3 = bj.value.Heap.new()
+        let p3 = Parser.new_with_flags(PARSE_SEQ | PARSE_RECOVER)
+        p3.token = std.bytes.Bytes.with_capacity(big)
+        p3.input = std.bytes.Bytes.with_capacity(big)
+        p3.input.push_bytes(b"\x1e\"x\"\n")
+        match p3.next(mut h3) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert p3.token.cap() < big
+        p3.finish()
+        match p3.next(mut h3) {
+            .Eof => {}
+            _ => assert false,
+        }
+        assert p3.input.cap() < big
+
+        let h4 = bj.value.Heap.new()
+        let p4 = Parser.new_with_flags(PARSE_STREAMING)
+        p4.token = std.bytes.Bytes.with_capacity(big)
+        p4.input = std.bytes.Bytes.with_capacity(big)
+        p4.input.push_bytes(b"\"x\"")
+        p4.finish()
+        let got4 = false
+        let tries: u64 = 0
+        while !got4 && tries < 8u64 {
+            match p4.next(mut h4) {
+                .Value(_) => got4 = true,
+                .Eof => break,
+                _ => {}
+            }
+            tries += 1
+        }
+        assert got4
+        assert p4.token.cap() < big
+        assert p4.input.cap() < big
+
+        let h5 = bj.value.Heap.new()
+        let p5 = Parser.new_with_flags(PARSE_SEQ | PARSE_RECOVER)
+        p5.token = std.bytes.Bytes.with_capacity(1024u64)
+        p5.input = std.bytes.Bytes.with_capacity(1024u64)
+        p5.input.push_bytes(b"\x1e\"x\"\n")
+        match p5.next(mut h5) {
+            .Value(_) => {}
+            _ => assert false,
+        }
+        assert p5.token.cap() >= 1024u64
+        assert p5.input.cap() >= 1024u64
+    }
+}
