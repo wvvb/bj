@@ -182,6 +182,80 @@ fn build_path(program: bj.jq.bytecode.Program, nav_slots: Vec<u64>) -> Option<Ve
     .Some(out)
 }
 
+/// True when a fast expression tree reaches a Select node. Used to reject
+/// fast plans whose root constant can otherwise drop a leading select()
+/// filter (e.g. `select(...) | null`) and emit every element.
+priv fn fast_expr_reaches_select(plan: bj.jq.fastplan.FastPlan, idx: u32, depth: u64) -> bool {
+    if depth > 256u64 {
+        return true
+    }
+    let e = match plan.exprs.get_cloned(idx.to_u64()) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    match e {
+        .Select { .. } => true,
+        .Identity | .Const { .. } => false,
+        .FieldStr { base, .. } => fast_expr_reaches_select(plan, base, depth + 1u64),
+        .FieldIdx { base, idx: k, .. } => {
+            fast_expr_reaches_select(plan, base, depth + 1u64)
+                || fast_expr_reaches_select(plan, k, depth + 1u64)
+        }
+        .Unary { arg, .. } => fast_expr_reaches_select(plan, arg, depth + 1u64),
+        .Binary { lhs, rhs, .. } => {
+            fast_expr_reaches_select(plan, lhs, depth + 1u64)
+                || fast_expr_reaches_select(plan, rhs, depth + 1u64)
+        }
+        .Format { arg, .. } => fast_expr_reaches_select(plan, arg, depth + 1u64),
+        .RegexReplace { arg, .. } => fast_expr_reaches_select(plan, arg, depth + 1u64),
+        .IfElse { cond, then, alt } => {
+            fast_expr_reaches_select(plan, cond, depth + 1u64)
+                || fast_expr_reaches_select(plan, then, depth + 1u64)
+                || fast_expr_reaches_select(plan, alt, depth + 1u64)
+        }
+        .ArrayLit { start, len } => {
+            let i: u64 = 0
+            while i < len.to_u64() {
+                let gi = start.to_u64() + i
+                if gi < plan.arg_exprs.len() {
+                    let child = plan.arg_exprs[gi]
+                    if fast_expr_reaches_select(plan, child, depth + 1u64) {
+                        return true
+                    }
+                } else {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+    }
+}
+
+priv fn fast_plan_reaches_select(plan: bj.jq.fastplan.FastPlan) -> bool {
+    match plan.kind {
+        .Single { expr } => fast_expr_reaches_select(plan, expr, 0u64),
+        _ => true,
+    }
+}
+
+priv fn range_has_call_jq(code: [u16], start: u64, end: u64) -> bool {
+    let pc = start
+    while pc < end {
+        match bj.jq.bytecode.code_op(code[pc]) {
+            .Some(.CallJq) => return true,
+            _ => {}
+        }
+        let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+        if step == 0 {
+            pc += 1
+        } else {
+            pc += step
+        }
+    }
+    false
+}
+
 pub fn recognize(program: bj.jq.bytecode.Program) -> StreamPlan {
     if !program.is_valid() || !reject_unsafe_builtins(program) {
         return StreamPlan.none()
@@ -296,12 +370,68 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> StreamPlan {
                 let tail_projection = bj.json.project.ProjectionPlan.none()
                 if pre.len() == 0 && tail_start < ret_pc {
                     let fp = bj.jq.fastplan.recognize_range(program, root, tail_start, ret_pc)
+                    if !fp.is_none() && range_has_call_jq(code, tail_start, ret_pc)
+                        && !fast_plan_reaches_select(fp) {
+                        fp = bj.jq.fastplan.FastPlan.none()
+                    }
                     if !fp.is_none() {
                         let pr = fp.projection(program.consts)
-                        if pr.is_eligible() && pr.kind == .ObjectSparse {
+                        if pr.is_eligible()
+                            && (pr.kind == .ObjectSparse || pr.kind == .FieldChain) {
                             tail_projection = pr
                         }
                         tail_fast = fp
+                    }
+                } else if pre.len() > 0 && tail_start < ret_pc {
+                    // Mixed form like `.items[].id`: keys hoisted into
+                    // pre_slots and the tail is a run of INDEX ops. Build the
+                    // same FieldChain schema so Pass 2 can direct-emit.
+                    let pc2 = tail_start
+                    let nidx: u64 = 0
+                    let ok = true
+                    while pc2 < ret_pc && ok {
+                        match bj.jq.bytecode.code_op(code[pc2]) {
+                            .Some(.Index) => {
+                                nidx += 1u64
+                                pc2 += 1u64
+                            }
+                            _ => ok = false,
+                        }
+                    }
+                    if ok && nidx == pre.len() {
+                        let all_str = true
+                        let pi0: u64 = 0
+                        while pi0 < pre.len() {
+                            if const_string_bytes(program, pre[pi0]).is_none() {
+                                all_str = false
+                            }
+                            pi0 += 1u64
+                        }
+                        if all_str {
+                            let exprs = Vec.with_capacity<bj.jq.fastplan.FastExpr>(
+                                pre.len() + 1u64,
+                            )
+                            exprs.push(bj.jq.fastplan.FastExpr.Identity)
+                            let cur: u32 = 0
+                            let ki: u64 = 0
+                            while ki < pre.len() {
+                                let slot = pre[pre.len() - 1u64 - ki]
+                                exprs.push(bj.jq.fastplan.FastExpr.FieldStr {
+                                    base: cur, slot: slot, opt: false,
+                                })
+                                cur += 1u32
+                                ki += 1u64
+                            }
+                            let fp = bj.jq.fastplan.FastPlan {
+                                kind: bj.jq.fastplan.PlanKind.Single { expr: cur },
+                                exprs: exprs,
+                                arg_exprs: Vec.new<u32>(),
+                            }
+                            let pr = fp.projection(program.consts)
+                            if pr.is_eligible() && pr.kind == .FieldChain {
+                                tail_projection = pr
+                            }
+                        }
                     }
                 }
                 return StreamPlan {

@@ -1,0 +1,469 @@
+/// Sequential element span cursor with absolute element start offsets and
+/// element parse detail for exact anomaly diagnostics. Mirrors
+/// `bj.json.docscan.ElementCursor` byte-for-byte while tracking where each
+/// element begins.
+namespace bj.cli.stream_exec
+
+@derive(Copy)
+pub struct SeParseMode {
+    pub use_field: bool,
+    pub use_proj: bool,
+    pub eof: bool,
+}
+
+pub enum SeAttempt {
+    Direct { consumed: u64, falsy: bool },
+    Projected { value: bj.value.Val, consumed: u64 },
+    Parsed { value: bj.value.Val, consumed: u64 },
+    ParseError(bj.json.ParseError),
+    Invalid,
+    NeedCopy,
+}
+
+pub struct SeElemCursor {
+    rm: bj.cli.readmap.ReadMap,
+    array_end: u64,
+    need_comma: bool,
+    last_start: u64,
+}
+
+pub fn SeElemCursor.new(path: str, array_start: u64) -> Option<SeElemCursor> needs { std.sys.Fs } {
+    SeElemCursor.new_at(path, array_start + 1u64)
+}
+
+pub fn SeElemCursor.from_raw(raw: i32, size: u64, start_pos: u64) -> SeElemCursor {
+    let rm = bj.cli.readmap.ReadMap.adopt_fd(raw, size)
+    rm.seek(start_pos)
+    SeElemCursor {
+        rm: rm,
+        array_end: size,
+        need_comma: false,
+        last_start: start_pos,
+    }
+}
+
+pub fn SeElemCursor.new_at(path: str, start_pos: u64) -> Option<SeElemCursor> needs { std.sys.Fs } {
+    let rm = match bj.cli.readmap.ReadMap.open(path) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    rm.seek(start_pos)
+    .Some(SeElemCursor {
+        rm: rm,
+        array_end: rm.file_size(),
+        need_comma: false,
+        last_start: start_pos,
+    })
+}
+
+pub fn SeElemCursor.seek_start(mut c: SeElemCursor, pos: u64) {
+    c.rm.seek(pos)
+    c.need_comma = false
+    c.last_start = pos
+}
+
+/// Skips inter-element whitespace and the optional comma, leaving the cursor
+/// at the next element's first byte inside the current window. Returns false
+/// at `]`/EOF.
+pub fn SeElemCursor.begin_next(mut c: SeElemCursor) -> bool needs { std.sys.Fs } {
+    skip_ws_elem(mut c)
+    if c.need_comma {
+        if !c.rm.ensure_window() {
+            return false
+        }
+        let base = c.rm.window_start()
+        let off = c.rm.pos() - base
+        let buf = c.rm.window_bytes()
+        if off >= buf.len() || buf[off] != ',' {
+            return false
+        }
+        c.rm.move_to(base + off + 1u64)
+        skip_ws_elem(mut c)
+    }
+    if !c.rm.ensure_window() {
+        return false
+    }
+    let base = c.rm.window_start()
+    let off = c.rm.pos() - base
+    let buf = c.rm.window_bytes()
+    if off >= buf.len() || buf[off] == ']' {
+        return false
+    }
+    c.last_start = c.rm.pos()
+    c.need_comma = false
+    true
+}
+
+/// Slice from the current element start to the end of the buffered window.
+pub fn SeElemCursor.element_slice(c: SeElemCursor) -> [u8] {
+    let base = c.rm.window_start()
+    let off = c.rm.pos() - base
+    let buf = c.rm.window_bytes()
+    if off >= buf.len() {
+        return buf[0..0]
+    }
+    buf[off..]
+}
+
+pub fn SeElemCursor.advance_consumed(mut c: SeElemCursor, consumed: u64) {
+    c.rm.move_to(c.last_start + consumed)
+    c.need_comma = true
+}
+
+/// True when the next non-whitespace byte after the current element position
+/// is an array delimiter (`,` or `]`), i.e. the element is not at true EOF.
+pub fn SeElemCursor.has_delimiter_after(mut c: SeElemCursor) -> bool needs { std.sys.Fs } {
+    let save = c.rm.pos()
+    let found = false
+    let running = true
+    while running {
+        if !c.rm.ensure_window() {
+            running = false
+        } else {
+            let base = c.rm.window_start()
+            let off = c.rm.pos() - base
+            let buf = c.rm.window_bytes()
+            let mut_i = off
+            while mut_i < buf.len() && bj.json.docscan.is_ws(buf[mut_i]) {
+                mut_i += 1u64
+            }
+            if mut_i < buf.len() {
+                let b = buf[mut_i]
+                if b == ',' || b == ']' {
+                    found = true
+                }
+                running = false
+            } else if base + mut_i >= c.rm.file_size() {
+                running = false
+            } else {
+                c.rm.move_to(base + mut_i)
+            }
+        }
+    }
+    c.rm.seek(save)
+    found
+}
+
+pub fn fix_element_parse_error(
+    mut c: SeElemCursor,
+    e: bj.json.ParseError,
+) -> bj.json.ParseError needs { std.sys.Fs } {
+    if e.at_eof && c.has_delimiter_after() {
+        bj.json.ParseError {
+            message: e.message.clone(),
+            line: e.line,
+            column: e.column + 1u64,
+            offset: e.offset,
+            at_eof: false,
+            has_position: e.has_position,
+            resync: e.resync,
+        }
+    } else {
+        e
+    }
+}
+
+pub fn SeElemCursor.rewind_for_copy(mut c: SeElemCursor) {
+    c.rm.move_to(c.last_start)
+    c.need_comma = false
+}
+
+/// Tries projection direct-emit, sparse materialization, then canonical slice
+/// parsing on `data` (which may contain trailing elements when `eof` is false).
+pub fn se_try_parse(
+    projection: bj.json.project.ProjectionPlan,
+    mode: SeParseMode,
+    data: [u8],
+    mut heap: bj.value.Heap,
+    mut parser: bj.json.Parser,
+    mut direct_buf: std.bytes.Bytes,
+    emit_opts: bj.json.project.EmitOptions,
+) -> SeAttempt needs { bj.ffi.decnumber.DecNumber } {
+    if data.len() == 0 {
+        return .NeedCopy
+    }
+    if !mode.eof && data[0] != '{' && data[0] != '[' && data[0] != '"' {
+        return .NeedCopy
+    }
+    if mode.use_field {
+        direct_buf.clear()
+        match bj.json.project.scan_field_chain(
+            projection, data, 0, mut direct_buf, emit_opts,
+        ) {
+            .Emitted { consumed, written: _, falsy } => if consumed > 0u64
+                && (!mode.eof || consumed == data.len()) {
+                return .Direct { consumed: consumed, falsy: falsy }
+            },
+            _ => {}
+        }
+    }
+    if mode.use_proj {
+        bj.value.Heap.reset_to_pin(mut heap)
+        match bj.json.project.materialize_with_parser(
+            projection, data, 0, mut heap, mut parser,
+        ) {
+            .Value { consumed, value } => if consumed > 0u64
+                && (!mode.eof || consumed == data.len()) {
+                return .Projected { value: value, consumed: consumed }
+            },
+            _ => {}
+        }
+    }
+    bj.value.Heap.reset_to_pin(mut heap)
+    match bj.json.Parser.parse_slice_step(
+        mut parser, mut heap, data, mode.eof, 1u64, 0u64, 0u64,
+    ) {
+        .Value { value: v, consumed } => {
+            if consumed == 0u64 || (mode.eof && consumed != data.len()) {
+                .Invalid
+            } else {
+                .Parsed { value: v, consumed: consumed }
+            }
+        }
+        .Error(e) => .ParseError(e),
+        .NeedMore => if mode.eof { .Invalid } else { .NeedCopy },
+        .Eof => .Invalid,
+    }
+}
+
+pub fn SeElemCursor.close(mut c: SeElemCursor) needs { std.sys.Fs } {
+    c.rm.close()
+}
+
+pub fn SeElemCursor.io_error(c: SeElemCursor) -> bool {
+    c.rm.io_error()
+}
+
+pub fn SeElemCursor.error_reason(c: SeElemCursor) -> str {
+    c.rm.error_reason()
+}
+
+pub fn SeElemCursor.last_start(c: SeElemCursor) -> u64 {
+    c.last_start
+}
+
+/// Absolute 1-based line and 0-based column of a byte offset, computed
+/// lazily from the file prefix only when a diagnostic needs it.
+pub fn SeElemCursor.line_col_at(mut c: SeElemCursor, at: u64) -> (u64, u64) needs { std.sys.Fs } {
+    let prefix = std.bytes.Bytes.new()
+    let end = if at > c.array_end { c.array_end } else { at }
+    if !c.rm.read_span(0u64, end, mut prefix) {
+        return (1u64, 0u64)
+    }
+    let v = prefix.view_of()
+    let nls = std.bytes.count_byte(v, '\n')
+    let line = 1u64 + nls
+    let col: u64 = if nls > 0u64 {
+        match std.bytes.rfind_byte(v, '\n') {
+            .Some(idx) => end - idx - 1u64,
+            .None => end,
+        }
+    } else {
+        end
+    }
+    (line, col)
+}
+
+priv fn skip_ws_elem(mut c: SeElemCursor) needs { std.sys.Fs } {
+    let running = true
+    while running {
+        if !c.rm.ensure_window() {
+            running = false
+        } else {
+            let base = c.rm.window_start()
+            let start = c.rm.pos() - base
+            let buf = c.rm.window_bytes()
+            let n = buf.len()
+            let i = start
+            while i < n && bj.json.docscan.is_ws(buf[i]) {
+                i += 1u64
+            }
+            c.rm.move_to(base + i)
+            if i < n || base + i >= c.rm.file_size() {
+                running = false
+            }
+        }
+    }
+}
+
+pub fn SeElemCursor.next(mut c: SeElemCursor, mut out: std.bytes.Bytes) -> bool needs {
+    std.sys.Fs,
+} {
+    out.clear()
+    skip_ws_elem(mut c)
+    if c.need_comma {
+        if !c.rm.ensure_window() {
+            return false
+        }
+        let base = c.rm.window_start()
+        let off = c.rm.pos() - base
+        let buf = c.rm.window_bytes()
+        if off >= buf.len() || buf[off] != ',' {
+            return false
+        }
+        c.rm.move_to(base + off + 1u64)
+        skip_ws_elem(mut c)
+    }
+    c.last_start = c.rm.pos()
+    if !c.rm.ensure_window() {
+        return false
+    }
+    let base = c.rm.window_start()
+    let off = c.rm.pos() - base
+    let first = c.rm.window_bytes()[off]
+    if first == ']' {
+        return false
+    }
+    if first == '"' {
+        c.rm.move_to(base + off + 1u64)
+        out.push_byte('"')
+        let escaped = false
+        let running = true
+        while running {
+            if !c.rm.ensure_window() {
+                return false
+            }
+            let wbase = c.rm.window_start()
+            let woff = c.rm.pos() - wbase
+            let buf = c.rm.window_bytes()
+            let n = buf.len()
+            let i = woff
+            let seg = i
+            let found = false
+            let stop: u64 = n
+            while i < n {
+                let b = buf[i]
+                i += 1u64
+                if escaped {
+                    escaped = false
+                } else if b == '\\' {
+                    escaped = true
+                } else if b == '"' {
+                    found = true
+                    stop = i
+                    break
+                }
+            }
+            if found {
+                out.push_bytes(buf[seg..stop])
+                c.rm.move_to(wbase + stop)
+                c.need_comma = true
+                return true
+            }
+            out.push_bytes(buf[seg..n])
+            c.rm.move_to(wbase + n)
+        }
+        return false
+    }
+    if first == '{' || first == '[' {
+        let depth: u64 = 0
+        let in_string = false
+        let escaped = false
+        let running = true
+        while running {
+            if !c.rm.ensure_window() {
+                return false
+            }
+            let wbase = c.rm.window_start()
+            let woff = c.rm.pos() - wbase
+            let buf = c.rm.window_bytes()
+            let n = buf.len()
+            let i = woff
+            let seg = i
+            let found = false
+            let stop: u64 = n
+            while i < n {
+                let b = buf[i]
+                i += 1u64
+                if in_string {
+                    if escaped {
+                        escaped = false
+                    } else if b == '\\' {
+                        escaped = true
+                    } else if b == '"' {
+                        in_string = false
+                    }
+                } else if b == '"' {
+                    in_string = true
+                } else if b == '{' || b == '[' {
+                    depth += 1u64
+                } else if b == '}' || b == ']' {
+                    if depth > 0 {
+                        depth -= 1u64
+                    }
+                    if depth == 0 {
+                        found = true
+                        stop = i
+                        break
+                    }
+                }
+            }
+            if found {
+                out.push_bytes(buf[seg..stop])
+                c.rm.move_to(wbase + stop)
+                c.need_comma = true
+                return true
+            }
+            out.push_bytes(buf[seg..n])
+            c.rm.move_to(wbase + n)
+        }
+        return false
+    }
+    let running = true
+    while running {
+        if !c.rm.ensure_window() {
+            if out.len() == 0 {
+                return false
+            }
+            c.need_comma = true
+            return true
+        }
+        let wbase = c.rm.window_start()
+        let woff = c.rm.pos() - wbase
+        let buf = c.rm.window_bytes()
+        let n = buf.len()
+        let i = woff
+        let seg = i
+        while i < n {
+            let b = buf[i]
+            if bj.json.docscan.is_ws(b) || b == '"' || bj.json.docscan.is_struct(b) {
+                break
+            }
+            i += 1u64
+        }
+        out.push_bytes(buf[seg..i])
+        c.rm.move_to(wbase + i)
+        if i < n || wbase + i >= c.rm.file_size() {
+            running = false
+        }
+    }
+    if out.len() == 0 {
+        return false
+    }
+    c.need_comma = true
+    true
+}
+
+/// Formats an element-relative ParseError as jq's full-document parse error
+/// text using the element's global start position.
+pub fn format_element_parse_error(
+    e: bj.json.ParseError,
+    start_line: u64,
+    start_col: u64,
+) -> str {
+    let line = start_line + e.line - 1u64
+    let column = if e.line == 1u64 { start_col + e.column } else { e.column }
+    let adj = bj.json.ParseError {
+        message: e.message.clone(),
+        line: line,
+        column: column,
+        offset: e.offset,
+        at_eof: e.at_eof,
+        has_position: e.has_position,
+        resync: e.resync,
+    }
+    let out = "jq: parse error: "
+    out.push(adj.jq_message())
+    out.push("\n")
+    out
+}

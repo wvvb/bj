@@ -12,26 +12,31 @@ pub struct ReadMap {
     buf_start: u64,
     buf_len: u64,
     io_err: bool,
+    err_kind: Option<std.sys.IoKind>,
     nl_count: u64,
     last_nl: u64,
 }
 
-pub fn ReadMap.open(path: str) -> Option<ReadMap> needs { std.sys.Fs } {
-    let size = match (try std.sys.Fs.stat(path)) {
-        .Ok(st) => {
-            if st.kind != .File {
-                return .None
-            }
-            st.len
-        }
-        .Err(_) => return .None,
+priv fn readmap_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory",
+        .Denied => "Permission denied",
+        .NotDir => "Not a directory",
+        .IsDir => "Is a directory",
+        .NotPermitted => "Operation not permitted",
+        .Exists => "File exists",
+        .NotEmpty => "Directory not empty",
+        .BrokenPipe => "Broken pipe",
+        .TimedOut => "Operation timed out",
+        .WouldBlock => "Resource temporarily unavailable",
+        .Invalid => "Invalid argument",
+        .UnexpectedEof => "Unexpected end of file",
+        other => other.message(),
     }
-    let fd = match (try std.sys.Fs.open(path, .Read)) {
-        .Ok(f) => f,
-        .Err(_) => return .None,
-    }
-    let raw = std.os.into_raw(move fd)
-    .Some(ReadMap {
+}
+
+fn readmap_from_raw(raw: i32, size: u64) -> ReadMap {
+    ReadMap {
         fd: raw,
         size: size,
         pos: 0,
@@ -39,9 +44,57 @@ pub fn ReadMap.open(path: str) -> Option<ReadMap> needs { std.sys.Fs } {
         buf_start: 0,
         buf_len: 0,
         io_err: false,
+        err_kind: .None,
         nl_count: 0,
         last_nl: u64.MAX,
-    })
+    }
+}
+
+/// Opens a regular file and reports the OS reason on failure (jq's
+/// `Could not open file <path>: <reason>` text).
+pub fn ReadMap.open_detailed(path: str) -> Result<ReadMap, str> needs { std.sys.Fs } {
+    let size = match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => {
+            if st.kind != .File {
+                return .Err("Not a regular file")
+            }
+            st.len
+        }
+        .Err(e) => return .Err(readmap_reason(e.kind)),
+    }
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(readmap_reason(e.kind)),
+    }
+    let raw = std.os.into_raw(move fd)
+    .Ok(readmap_from_raw(raw, size))
+}
+
+pub fn ReadMap.open(path: str) -> Option<ReadMap> needs { std.sys.Fs } {
+    match ReadMap.open_detailed(path) {
+        .Ok(rm) => .Some(rm),
+        .Err(_) => .None,
+    }
+}
+
+/// Adopts a pre-opened raw fd and file size (parent preflight for workers).
+pub fn ReadMap.adopt_fd(raw: i32, size: u64) -> ReadMap {
+    readmap_from_raw(raw, size)
+}
+
+/// Transfers ownership of the reader's raw fd and file size; the caller must
+/// close it with `ReadMap.close_raw` or `ReadMap.close`.
+pub fn ReadMap.into_raw(mut rm: ReadMap) -> (i32, u64) {
+    let raw = rm.fd
+    rm.fd = -1
+    (raw, rm.size)
+}
+
+pub fn ReadMap.close_raw(raw: i32) needs { std.sys.Fs } {
+    if raw >= 0 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd)
+    }
 }
 
 pub fn ReadMap.close(mut rm: ReadMap) needs { std.sys.Fs } {
@@ -64,6 +117,13 @@ pub fn ReadMap.io_error(rm: ReadMap) -> bool {
     rm.io_err
 }
 
+pub fn ReadMap.error_reason(rm: ReadMap) -> str {
+    match rm.err_kind {
+        .Some(k) => readmap_reason(k),
+        .None => "Input/output error",
+    }
+}
+
 pub fn ReadMap.newlines(rm: ReadMap) -> u64 {
     rm.nl_count
 }
@@ -76,6 +136,38 @@ pub fn ReadMap.seek(mut rm: ReadMap, pos: u64) {
     rm.pos = if pos > rm.size { rm.size } else { pos }
     rm.buf_len = 0
     rm.buf_start = rm.pos
+}
+
+/// Ensures the current position is backed by the reusable window buffer.
+pub fn ReadMap.ensure_window(mut rm: ReadMap) -> bool needs { std.sys.Fs } {
+    if rm.pos >= rm.size {
+        return false
+    }
+    if in_buffer(rm) {
+        return true
+    }
+    fill(mut rm)
+}
+
+/// View of the currently buffered window bytes (length `buf_len`).
+pub fn ReadMap.window_bytes(rm: ReadMap) -> [u8] {
+    rm.buf.view_of()[0..rm.buf_len]
+}
+
+/// Absolute file offset of the start of the buffered window.
+pub fn ReadMap.window_start(rm: ReadMap) -> u64 {
+    rm.buf_start
+}
+
+/// Moves the cursor within the current window when possible; otherwise seeks
+/// and invalidates the buffer. Unlike `advance`, newline stats are not tracked
+/// (stream callers compute diagnostics lazily).
+pub fn ReadMap.move_to(mut rm: ReadMap, pos: u64) {
+    if pos >= rm.buf_start && pos <= rm.buf_start + rm.buf_len && pos <= rm.size {
+        rm.pos = pos
+    } else {
+        rm.seek(pos)
+    }
 }
 
 @inline(always)
@@ -101,6 +193,7 @@ priv fn fill(mut rm: ReadMap) -> bool needs { std.sys.Fs } {
         .Ok(n) => {
             if n == 0 {
                 rm.io_err = true
+                rm.err_kind = .None
                 rm.buf_len = 0
                 rm.buf_start = rm.pos
                 false
@@ -113,8 +206,9 @@ priv fn fill(mut rm: ReadMap) -> bool needs { std.sys.Fs } {
                 true
             }
         }
-        .Err(_) => {
+        .Err(e) => {
             rm.io_err = true
+            rm.err_kind = .Some(e.kind)
             rm.buf_len = 0
             rm.buf_start = rm.pos
             false
@@ -177,12 +271,14 @@ pub fn ReadMap.read_span(
             .Ok(n) => {
                 if n == 0 {
                     rm.io_err = true
+                    rm.err_kind = .None
                     return false
                 }
                 pos += n
             }
-            .Err(_) => {
+            .Err(e) => {
                 rm.io_err = true
+                rm.err_kind = .Some(e.kind)
                 return false
             }
         }
