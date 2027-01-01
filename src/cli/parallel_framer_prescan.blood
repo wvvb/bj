@@ -1,0 +1,57 @@
+namespace bj.cli.parallel
+
+/// Early single-document pre-scan for one regular JSON file. Returns true only
+/// when the existing framer would fall back before dispatching any batch
+/// (`single_doc_too_large`, no emitted target-sized span yet). Scanning into a
+/// reused chunk buffer avoids retaining the 16 MiB pending prefix on the
+/// framer thread for fallback; the sequential path then reads the file from 0.
+priv fn framer_early_single_doc_fallback(files: ParallelFiles, mode: u8) -> bool needs { std.sys.Fs } {
+    if mode != MODE_JSON || files.kinds.len() != 1u64
+        || files.kinds[0] != SRC_FILE || files.names.len() != 1u64 {
+        return false
+    }
+    let path = files.names[0].clone()
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Err(_) => return false,
+        .Ok(f) => f,
+    }
+    let target = files.batch_target
+    let read_chunk = read_chunk_for(target)
+    let cfg = bj.cli.framer.FramerConfig {
+        target_batch_bytes: target,
+        max_single_doc_bytes: bj.cli.framer.DEFAULT_MAX_SINGLE_DOC_BYTES,
+    }
+    let f = bj.cli.framer.Framer.new(cfg)
+    let spans = Vec.new<bj.cli.framer.FrameSpan>()
+    let buf = std.bytes.Bytes.with_capacity(read_chunk)
+    let base: u64 = 0
+    let early = false
+    let running = true
+    while running {
+        buf.clear()
+        match (try std.sys.Fs.read_some_max(fd, mut buf, read_chunk)) {
+            .Err(_) => running = false,
+            .Ok(n) => {
+                if n == 0u64 {
+                    running = false
+                } else {
+                    spans.clear()
+                    f.feed(buf.view_of(), base, mut spans)
+                    base += n
+                    let fl = bj.cli.framer.Framer.flags(f)
+                    if fl.single_doc_too_large {
+                        early = true
+                        running = false
+                    } else if fl.fallback || fl.malformed || fl.incomplete_tail {
+                        running = false
+                    } else if spans.len() > 0u64 {
+                        running = false
+                    }
+                }
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    early
+}
+
