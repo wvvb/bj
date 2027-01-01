@@ -19,6 +19,7 @@ pub struct Slab<T> {
     len: u64,
     head_cap: u64,
     tail_cap: u64,
+    cap_total: u64,
     slab_shift: u32,
     head_lim: u64,
 }
@@ -42,6 +43,7 @@ pub fn Slab.new<T: ?Discard>() -> Slab<T> {
         len: 0,
         head_cap: 0,
         tail_cap: 0,
+        cap_total: 0,
         slab_shift: shift,
         head_lim: lim,
     }
@@ -52,8 +54,9 @@ pub fn Slab.len<T>(s: Slab<T>) -> u64 {
     s.len
 }
 
+@inline(always)
 pub fn Slab.cap<T: Copy>(s: Slab<T>) -> u64 {
-    s.head.cap() + s.tail_cap
+    s.cap_total
 }
 
 @inline(always)
@@ -61,17 +64,20 @@ pub fn Slab.push<T: Copy>(mut s: Slab<T>, move x: T) {
     let per = 1u64 << s.slab_shift.to_u64()
     let head_lim = s.head_lim
     if s.tail.len() == 0 {
-        if s.head.cap() >= head_lim && s.head.len() >= s.head.cap() {
+        let hcap = s.head.cap()
+        if hcap >= head_lim && s.head.len() >= hcap {
             s.head_cap = s.head.len()
             let chunk = Vec.with_capacity<T>(per)
             chunk.push(move x)
             let ccap = chunk.cap()
             s.tail.push(move chunk)
             s.tail_cap += ccap
+            s.cap_total += ccap
             s.len += 1
             return
         }
         s.head.push(move x)
+        s.cap_total += s.head.cap() - hcap
         s.len += 1
         return
     }
@@ -85,6 +91,7 @@ pub fn Slab.push<T: Copy>(mut s: Slab<T>, move x: T) {
         let ccap = chunk.cap()
         s.tail.push(move chunk)
         s.tail_cap += ccap
+        s.cap_total += ccap
     }
     s.len += 1
 }
@@ -169,10 +176,16 @@ pub fn Slab.set<T: Copy>(mut s: Slab<T>, i: u64, x: T) {
     }
 }
 
+@inline(always)
 pub fn Slab.truncate<T: Copy>(mut s: Slab<T>, n: u64) {
     if n >= s.len {
         return
     }
+    slab_truncate_slow(mut s, n)
+}
+
+@inline(never)
+priv fn slab_truncate_slow<T: Copy>(mut s: Slab<T>, n: u64) {
     if s.tail.len() == 0 || n <= s.head_cap {
         if s.tail.len() > 0 {
             s.tail.clear()
@@ -181,6 +194,7 @@ pub fn Slab.truncate<T: Copy>(mut s: Slab<T>, n: u64) {
         s.head.truncate(n)
         s.head_cap = 0
         s.len = n
+        s.cap_total = s.head.cap()
         return
     }
     let per = 1u64 << s.slab_shift.to_u64()
@@ -189,8 +203,14 @@ pub fn Slab.truncate<T: Copy>(mut s: Slab<T>, n: u64) {
     if keep < s.tail.len() {
         let dropped = keep
         while dropped < s.tail.len() {
-            if s.tail[dropped].cap() <= s.tail_cap {
-                s.tail_cap -= s.tail[dropped].cap()
+            let ccap = s.tail[dropped].cap()
+            if ccap <= s.tail_cap {
+                s.tail_cap -= ccap
+            }
+            if ccap <= s.cap_total {
+                s.cap_total -= ccap
+            } else {
+                s.cap_total = 0
             }
             dropped += 1
         }
@@ -212,6 +232,7 @@ pub fn Slab.clear<T>(mut s: Slab<T>) {
     s.head.clear()
     s.head_cap = 0
     s.len = 0
+    s.cap_total = s.head.cap()
 }
 
 pub fn Slab.reserve<T>(mut s: Slab<T>, _more: u64) {
@@ -224,7 +245,9 @@ priv fn slab_append_slice<T: Copy>(mut s: Slab<T>, src: [T]) {
     let i: u64 = 0
     if s.tail.len() == 0 {
         while i < n {
+            let hcap = s.head.cap()
             s.head.push(src[i])
+            s.cap_total += s.head.cap() - hcap
             s.len += 1
             i += 1
         }
@@ -243,6 +266,7 @@ priv fn slab_append_slice<T: Copy>(mut s: Slab<T>, src: [T]) {
             let ccap = chunk.cap()
             s.tail.push(move chunk)
             s.tail_cap += ccap
+            s.cap_total += ccap
         }
         s.len += 1
         i += 1
@@ -264,11 +288,13 @@ pub fn Slab.append_move<T: Copy + std.Storable>(mut s: Slab<T>, mut other: Slab<
         s.len = other.len
         s.head_cap = other.head_cap
         s.tail_cap = other.tail_cap
+        s.cap_total = s.head.cap() + s.tail_cap
         s.slab_shift = other.slab_shift
         s.head_lim = other.head_lim
         other.len = 0
         other.head_cap = 0
         other.tail_cap = 0
+        other.cap_total = 0
         return
     }
     let src_head = other.head.view_of()
@@ -292,6 +318,7 @@ pub fn Slab.append_move<T: Copy + std.Storable>(mut s: Slab<T>, mut other: Slab<
             let clen = chunk.len()
             s.tail.push(move chunk)
             s.tail_cap += ccap
+            s.cap_total += ccap
             s.len += clen
         }
     } else {
@@ -304,6 +331,7 @@ pub fn Slab.append_move<T: Copy + std.Storable>(mut s: Slab<T>, mut other: Slab<
                 let clen = chunk.len()
                 s.tail.push(move chunk)
                 s.tail_cap += ccap
+                s.cap_total += ccap
                 s.len += clen
             }
         } else {
@@ -346,6 +374,7 @@ pub fn Slab.append_move<T: Copy + std.Storable>(mut s: Slab<T>, mut other: Slab<
                     let clen = chunk.len()
                     s.tail.push(move chunk)
                     s.tail_cap += ccap
+                    s.cap_total += ccap
                     added += clen
                     continue
                 }
@@ -363,6 +392,7 @@ pub fn Slab.append_move<T: Copy + std.Storable>(mut s: Slab<T>, mut other: Slab<
                     let clen = full.len()
                     s.tail.push(move full)
                     s.tail_cap += ccap
+                    s.cap_total += ccap
                     added += clen
                     std.Vec.drop_front(mut chunk, take)
                     let _ = std.mem.replace(mut carry, move chunk)
@@ -372,6 +402,7 @@ pub fn Slab.append_move<T: Copy + std.Storable>(mut s: Slab<T>, mut other: Slab<
                     let clen = full.len()
                     s.tail.push(move full)
                     s.tail_cap += ccap
+                    s.cap_total += ccap
                     added += clen
                     carry_has = false
                 }
@@ -382,6 +413,7 @@ pub fn Slab.append_move<T: Copy + std.Storable>(mut s: Slab<T>, mut other: Slab<
                 let tail_carry = std.mem.replace(mut carry, Vec.new<T>())
                 s.tail.push(move tail_carry)
                 s.tail_cap += ccap
+                s.cap_total += ccap
                 added += clen
             }
             s.len += added
@@ -391,6 +423,7 @@ pub fn Slab.append_move<T: Copy + std.Storable>(mut s: Slab<T>, mut other: Slab<
     other.len = 0
     other.head_cap = 0
     other.tail_cap = 0
+    other.cap_total = other.head.cap()
 }
 
 // Shrink only applies while all live elements are still in the reusable head;
@@ -411,5 +444,6 @@ pub fn Slab.shrink_head_if<T: Copy + std.Storable>(mut s: Slab<T>, new_cap: u64)
         i += 1
     }
     s.head = out
+    s.cap_total = s.head.cap()
     true
 }

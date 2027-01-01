@@ -1,0 +1,177 @@
+namespace bj.value
+
+// FIX 5: Slab caches total capacity so Heap capacity checks and reset guards
+// never call out of line; verify it matches head cap plus tail cap.
+
+priv fn sct_ok<T: Copy>(s: Slab<T>) -> bool {
+    Slab.cap(s) == s.head.cap() + s.tail_cap
+}
+
+priv fn sct_u64_at(s: Slab<u64>, i: u64) -> u64 {
+    Slab.get_cloned(s, i) ?? 0u64
+}
+
+test "slab cached cap tracks push truncate clear and shrink" {
+    let s = Slab.new<u64>()
+    assert Slab.cap(s) == 0u64
+    let i: u64 = 0
+    while i < 9000u64 {
+        Slab.push(mut s, i)
+        if (i & 511u64) == 0u64 {
+            assert sct_ok(s)
+        }
+        i += 1
+    }
+    assert Slab.len(s) == 9000u64
+    assert s.tail.len() == 1u64
+    assert sct_ok(s)
+    let cap_tail = Slab.cap(s)
+    // Truncate within the tail keeps the chunk and its capacity.
+    Slab.truncate(mut s, 8500u64)
+    assert Slab.len(s) == 8500u64
+    assert Slab.cap(s) == cap_tail
+    assert sct_ok(s)
+    // Truncate to the head drops the entire tail chunk and its capacity.
+    Slab.truncate(mut s, 4000u64)
+    assert Slab.len(s) == 4000u64
+    assert s.tail.len() == 0u64
+    assert Slab.cap(s) == s.head.cap()
+    assert sct_ok(s)
+    assert sct_u64_at(s, 3999u64) == 3999u64
+
+    // Grow multiple tail chunks then truncate to one to test decrements.
+    while Slab.len(s) < 140000u64 {
+        Slab.push(mut s, Slab.len(s))
+    }
+    assert s.tail.len() == 2u64
+    assert sct_ok(s)
+    let cap_two = Slab.cap(s)
+    Slab.truncate(mut s, 9000u64)
+    assert s.tail.len() == 1u64
+    assert Slab.cap(s) < cap_two
+    assert sct_ok(s)
+    assert sct_u64_at(s, 8999u64) == 8999u64
+
+    Slab.clear(mut s)
+    assert Slab.len(s) == 0u64
+    assert s.tail.len() == 0u64
+    assert s.head.len() == 0u64
+    assert Slab.cap(s) == s.head.cap()
+    assert sct_ok(s)
+    Slab.push(mut s, 77u64)
+    assert Slab.len(s) == 1u64 && sct_u64_at(s, 0u64) == 77u64
+    assert sct_ok(s)
+
+    // Shrink only touches the reusable head when no tail exists.
+    let q = Slab.new<u64>()
+    let j: u64 = 0
+    while j < 4000u64 {
+        Slab.push(mut q, j * 3u64)
+        j += 1
+    }
+    assert sct_ok(q)
+    let old_cap = Slab.cap(q)
+    let target = Slab.len(q) + 8u64
+    assert target < old_cap
+    assert Slab.shrink_head_if(mut q, target)
+    assert Slab.len(q) == 4000u64
+    assert Slab.cap(q) == q.head.cap()
+    assert Slab.cap(q) < old_cap
+    assert sct_ok(q)
+    assert sct_u64_at(q, 0u64) == 0u64
+    assert sct_u64_at(q, 3999u64) == 11997u64
+    assert !Slab.shrink_head_if(mut q, Slab.cap(q))
+}
+
+test "slab cached cap tracks append_move across head tail and alignment" {
+    // Empty destination moves whole head/tail ownership.
+    let src = Slab.new<u64>()
+    let i: u64 = 0
+    while i < 9000u64 {
+        Slab.push(mut src, i)
+        i += 1
+    }
+    assert sct_ok(src)
+    let src_cap = Slab.cap(src)
+    let dst = Slab.new<u64>()
+    Slab.append_move(mut dst, mut src)
+    assert Slab.len(dst) == 9000u64
+    assert Slab.cap(dst) == src_cap
+    assert sct_ok(dst)
+    assert Slab.len(src) == 0u64
+    assert Slab.cap(src) == 0u64
+    assert sct_ok(src)
+    assert sct_u64_at(dst, 0u64) == 0u64
+    assert sct_u64_at(dst, 8999u64) == 8999u64
+
+    // Head-only source appends into destination head (had_tail false).
+    let a = Slab.new<u64>()
+    let k: u64 = 0
+    while k < 9000u64 {
+        Slab.push(mut a, 100000u64 + k)
+        k += 1
+    }
+    let b = Slab.new<u64>()
+    let m: u64 = 0
+    while m < 5000u64 {
+        Slab.push(mut b, m)
+        m += 1
+    }
+    Slab.append_move(mut b, mut a)
+    assert Slab.len(b) == 14000u64
+    assert sct_ok(b)
+    assert sct_ok(a)
+    assert Slab.len(a) == 0u64
+    assert Slab.cap(a) == a.head.cap()
+    assert sct_u64_at(b, 4999u64) == 4999u64
+    assert sct_u64_at(b, 5000u64) == 100000u64
+    assert sct_u64_at(b, 13999u64) == 108999u64
+
+    // Misaligned tail chunks rotate in place.
+    let c = Slab.new<u64>()
+    let n: u64 = 0
+    while n < 9000u64 {
+        Slab.push(mut c, n)
+        n += 1
+    }
+    let d = Slab.new<u64>()
+    let p: u64 = 0
+    while p < 9000u64 {
+        Slab.push(mut d, 200000u64 + p)
+        p += 1
+    }
+    Slab.append_move(mut c, mut d)
+    assert Slab.len(c) == 18000u64
+    assert sct_ok(c)
+    assert sct_ok(d)
+    assert Slab.len(d) == 0u64
+    assert Slab.cap(d) == d.head.cap()
+    assert sct_u64_at(c, 8999u64) == 8999u64
+    assert sct_u64_at(c, 9000u64) == 200000u64
+    assert sct_u64_at(c, 17999u64) == 208999u64
+
+    // Aligned tail chunks move by ownership without copying. The source
+    // head (8192 elems) fills the destination partial chunk exactly so the
+    // source tail lands on the slab boundary.
+    let base = Slab.new<u64>()
+    let q: u64 = 0
+    while q < 131072u64 {
+        Slab.push(mut base, q)
+        q += 1
+    }
+    assert base.tail.len() == 1u64
+    let extra = Slab.new<u64>()
+    let r: u64 = 0
+    while r < 9000u64 {
+        Slab.push(mut extra, 300000u64 + r)
+        r += 1
+    }
+    Slab.append_move(mut base, mut extra)
+    assert Slab.len(base) == 140072u64
+    assert sct_ok(base)
+    assert sct_ok(extra)
+    assert Slab.cap(extra) == extra.head.cap()
+    assert sct_u64_at(base, 131071u64) == 131071u64
+    assert sct_u64_at(base, 131072u64) == 300000u64
+    assert sct_u64_at(base, 140071u64) == 308999u64
+}

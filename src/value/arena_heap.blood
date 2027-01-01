@@ -378,29 +378,42 @@ pub fn Heap.reset_to(mut h: Heap, m: HeapMark) {
 }
 
 @inline(always)
+priv fn side_owner_stale(owners: Vec<u64>, keep: u64) -> bool {
+    let n = owners.len()
+    n > 0 && owners[n - 1u64] >= keep
+}
+
+@inline(always)
 priv fn truncate_arena(mut h: Heap, target: HeapMark) {
-    h.str_bytes.truncate_prefix(target.str_meta, h.str_meta, target.str_bytes)
-    h.str_meta.truncate(target.str_meta)
-    h.dec_raw.truncate_prefix(target.dec_meta, h.dec_meta, target.dec_raw)
-    h.dec_meta.truncate(target.dec_meta)
-    h.dec_words.truncate(target.dec_words)
-    h.array_nodes.truncate(target.array_nodes)
-    h.array_backings.truncate(target.array_backings)
-    h.array_vals.truncate(target.array_vals)
-    h.array_grow.truncate(target.array_grow)
-    h.array_chunks.truncate(target.array_chunks)
-    h.array_dirs.truncate(target.array_dirs)
-    h.obj_nodes.truncate(target.obj_nodes)
-    h.obj_entries.truncate(target.obj_entries)
-    h.obj_chunks.truncate(target.obj_chunks)
-    h.obj_dirs.truncate(target.obj_dirs)
-    h.obj_index.truncate(target.obj_index)
-    h.obj_hashes.truncate(target.obj_hashes)
-    h.obj_vals.truncate(target.obj_vals)
-    h.shape_recs.truncate(target.shape_recs)
-    h.shape_keys.truncate(target.shape_keys)
-    h.key_slots.truncate(target.key_slots)
-    h.shape_slots.truncate(target.shape_slots)
+    if target.str_bytes < h.str_bytes.total + h.str_bytes.raw.len() ||
+        h.str_bytes.raw.len() > 0 || h.str_bytes.raw.cap() > 64 * 1024 ||
+        side_owner_stale(h.str_bytes.side_owner, target.str_meta) {
+        h.str_bytes.truncate_prefix(target.str_meta, h.str_meta, target.str_bytes)
+    }
+    if target.dec_raw < h.dec_raw.total ||
+        side_owner_stale(h.dec_raw.side_owner, target.dec_meta) {
+        h.dec_raw.truncate_prefix(target.dec_meta, h.dec_meta, target.dec_raw)
+    }
+    if target.dec_words < h.dec_words.len { WordArena.truncate(mut h.dec_words, target.dec_words) }
+    if target.str_meta < Slab.len(h.str_meta) { Slab.truncate(mut h.str_meta, target.str_meta) }
+    if target.dec_meta < Slab.len(h.dec_meta) { Slab.truncate(mut h.dec_meta, target.dec_meta) }
+    if target.array_nodes < Slab.len(h.array_nodes) { Slab.truncate(mut h.array_nodes, target.array_nodes) }
+    if target.array_backings < Slab.len(h.array_backings) { Slab.truncate(mut h.array_backings, target.array_backings) }
+    if target.array_vals < Slab.len(h.array_vals) { Slab.truncate(mut h.array_vals, target.array_vals) }
+    if target.array_grow < Slab.len(h.array_grow) { Slab.truncate(mut h.array_grow, target.array_grow) }
+    if target.array_chunks < Slab.len(h.array_chunks) { Slab.truncate(mut h.array_chunks, target.array_chunks) }
+    if target.array_dirs < Slab.len(h.array_dirs) { Slab.truncate(mut h.array_dirs, target.array_dirs) }
+    if target.obj_nodes < Slab.len(h.obj_nodes) { Slab.truncate(mut h.obj_nodes, target.obj_nodes) }
+    if target.obj_entries < Slab.len(h.obj_entries) { Slab.truncate(mut h.obj_entries, target.obj_entries) }
+    if target.obj_chunks < Slab.len(h.obj_chunks) { Slab.truncate(mut h.obj_chunks, target.obj_chunks) }
+    if target.obj_dirs < Slab.len(h.obj_dirs) { Slab.truncate(mut h.obj_dirs, target.obj_dirs) }
+    if target.obj_index < Slab.len(h.obj_index) { Slab.truncate(mut h.obj_index, target.obj_index) }
+    if target.obj_hashes < Slab.len(h.obj_hashes) { Slab.truncate(mut h.obj_hashes, target.obj_hashes) }
+    if target.obj_vals < Slab.len(h.obj_vals) { Slab.truncate(mut h.obj_vals, target.obj_vals) }
+    if target.shape_recs < Slab.len(h.shape_recs) { Slab.truncate(mut h.shape_recs, target.shape_recs) }
+    if target.shape_keys < Slab.len(h.shape_keys) { Slab.truncate(mut h.shape_keys, target.shape_keys) }
+    if target.key_slots < Slab.len(h.key_slots) { Slab.truncate(mut h.key_slots, target.key_slots) }
+    if target.shape_slots < Slab.len(h.shape_slots) { Slab.truncate(mut h.shape_slots, target.shape_slots) }
     // Tables are scratch caches; every reset/truncate invalidates the active
     // region so no table entry can reference a dropped/remapped value.
     h.key_table_off = 0
@@ -424,13 +437,12 @@ priv fn truncate_arena(mut h: Heap, target: HeapMark) {
     h.shape_seen = 0
 }
 
-// Fast capacity sum for reset_to_pin's shrink bypass. Wrapping is safe here:
-// real arena capacities cannot approach u64 overflow, and the result is only
-// compared against the 16 MiB gradual-shrink threshold.
+// Fast capacity sum for reset_to_pin's shrink bypass (wrapping safe).
 @inline(always)
 @overflow(wrap)
 priv fn heap_cap_bytes_fast(h: Heap) -> u64 {
-    let total: u64 = h.str_bytes.cap()
+    let total: u64 = h.str_bytes.packed.head.cap() + h.str_bytes.packed.tail_cap +
+        h.str_bytes.side_cap + h.str_bytes.raw.cap()
     total += h.str_meta.cap() * std.mem.size_of<StrMeta>()
     total += h.array_nodes.cap() * std.mem.size_of<ArrayNode>()
     total += h.array_backings.cap() * std.mem.size_of<ArrayBacking>()
@@ -450,8 +462,8 @@ priv fn heap_cap_bytes_fast(h: Heap) -> u64 {
     total += h.key_slots.cap() * std.mem.size_of<u64>()
     total += h.shape_slots.cap() * std.mem.size_of<u64>()
     total += h.dec_meta.cap() * std.mem.size_of<DecMeta>()
-    total += h.dec_words.cap() * std.mem.size_of<u32>()
-    total += h.dec_raw.cap()
+    total += (h.dec_words.head.cap() + h.dec_words.tail_cap) * std.mem.size_of<u32>()
+    total += h.dec_raw.packed.head.cap() + h.dec_raw.packed.tail_cap + h.dec_raw.side_cap
     total
 }
 

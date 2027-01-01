@@ -1,0 +1,114 @@
+namespace bj.value
+
+// FIX 5: reset_to_pin capacity accounting, mark equality and pin state.
+
+priv fn hrc_caps_ok(h: Heap) -> bool {
+    Slab.cap(h.str_meta) == h.str_meta.head.cap() + h.str_meta.tail_cap &&
+    Slab.cap(h.array_nodes) == h.array_nodes.head.cap() + h.array_nodes.tail_cap &&
+    Slab.cap(h.array_vals) == h.array_vals.head.cap() + h.array_vals.tail_cap &&
+    Slab.cap(h.dec_meta) == h.dec_meta.head.cap() + h.dec_meta.tail_cap &&
+    Slab.cap(h.obj_nodes) == h.obj_nodes.head.cap() + h.obj_nodes.tail_cap &&
+    Slab.cap(h.obj_entries) == h.obj_entries.head.cap() + h.obj_entries.tail_cap &&
+    Slab.cap(h.shape_recs) == h.shape_recs.head.cap() + h.shape_recs.tail_cap
+}
+
+priv fn hrc_big_bytes(n: u64) -> Vec<u8> {
+    let unit = std.bytes.Bytes.with_capacity(4096u64)
+    let i: u64 = 0
+    while i < 4096u64 {
+        unit.push_byte(97u8)
+        i += 1
+    }
+    let out = Vec.with_capacity<u8>(n)
+    let rem = n
+    while rem > 0u64 {
+        let take = if rem < 4096u64 { rem } else { 4096u64 }
+        out.push_bytes(unit.view_of()[0..take])
+        rem -= take
+    }
+    out
+}
+
+test "reset_to_pin fast path keeps mark capacity and pin state" {
+    let h = Heap.new()
+    let s = string_from_str(mut h, "pinned")
+    let arr = array_from_slice(mut h, [num(1.0), num(2.0)])
+    let pin = Heap.pin(mut h)
+    let pin_epoch = Heap.pin_epoch(h)
+    let base_len = Heap.byte_len(h)
+    assert hrc_caps_ok(h)
+    assert Heap.pin_depth(h) == 0u32
+    assert Heap.pin_covers(h, pin)
+
+    let ab = ArrayBuilder.new()
+    let i: u64 = 0
+    while i < 4000u64 {
+        ArrayBuilder.push(mut ab, num(i.to_f64()))
+        let _ep = string_from_str(mut h, "ephemeral-string-data")
+        i += 1
+    }
+    let _ea = array_finish(mut h, ab)
+    let doc_mark = Heap.mark(h)
+    assert doc_mark != pin
+    let cap_before = Heap.byte_cap(h)
+    assert cap_before <= 16u64 * 1024u64 * 1024u64
+    h.small_streak = 5
+    assert hrc_caps_ok(h)
+
+    Heap.reset_to_pin(mut h)
+    assert Heap.mark(h) == pin
+    assert Heap.pin_mark(h) == pin
+    assert Heap.pin_epoch(h) == pin_epoch
+    assert Heap.pin_depth(h) == 0u32
+    assert Heap.byte_len(h) == base_len
+    assert Heap.byte_cap(h) <= cap_before
+    assert Heap.byte_cap(h) <= 16u64 * 1024u64 * 1024u64
+    let cap_after = Heap.byte_cap(h)
+    assert h.small_streak == 0u32
+    assert hrc_caps_ok(h)
+    assert string_to_str(h, s)? == "pinned"
+    assert array_len(h, arr) == .Some(2u64)
+
+    // A second small doc still takes the fast path and keeps the same cap.
+    let _e2 = string_from_str(mut h, "small")
+    Heap.reset_to_pin(mut h)
+    assert Heap.mark(h) == pin
+    assert Heap.byte_cap(h) == cap_after
+    assert hrc_caps_ok(h)
+}
+
+test "reset_to_pin over 16MiB uses shrink path and releases side capacity" {
+    let h = Heap.new()
+    let base = string_from_str(mut h, "base")
+    let pin = Heap.pin(mut h)
+    let base_len = Heap.byte_len(h)
+    let big = hrc_big_bytes(9u64 * 1024u64 * 1024u64)
+    let b1 = string_from_valid_utf8(mut h, big.view_of())
+    let b2 = string_from_valid_utf8(mut h, big.view_of())
+    let cap_big = Heap.byte_cap(h)
+    assert cap_big > 16u64 * 1024u64 * 1024u64
+    assert Heap.mark(h) != pin
+    assert hrc_caps_ok(h)
+
+    Heap.reset_to_pin(mut h)
+    assert Heap.mark(h) == pin
+    assert Heap.pin_mark(h) == pin
+    assert Heap.byte_len(h) == base_len
+    assert Heap.byte_cap(h) < cap_big
+    assert Heap.byte_cap(h) <= 16u64 * 1024u64 * 1024u64
+    assert hrc_caps_ok(h)
+    assert string_to_str(h, base)? == "base"
+    assert string_len(h, b1).is_none()
+    assert string_len(h, b2).is_none()
+    // Once back under the fast threshold, later resets skip shrink accounting.
+    let after_cap = Heap.byte_cap(h)
+    let step: u64 = 0
+    while step < 4u64 {
+        Heap.reset_to_pin(mut h)
+        assert Heap.mark(h) == pin
+        assert Heap.byte_cap(h) == after_cap
+        assert h.small_streak == 0u32
+        step += 1
+    }
+    assert hrc_caps_ok(h)
+}
