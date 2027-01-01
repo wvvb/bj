@@ -233,28 +233,43 @@ pub struct SmallPair {
 /// them normally. Validates pair count and key kind before appending anything,
 /// and only appends beyond existing arena lengths (pinned prefixes are never
 /// written).
+/// Parser-only flat path: staged pairs are already validated string keys and
+/// shape mode is inactive, so skip validation/shape checks and append direct.
+@inline(always)
+pub fn object_from_small_pairs_flat_parsed(mut h: Heap, pairs: [SmallPair]) -> Val {
+    let n = pairs.len()
+    let entry_off = h.obj_entries.len()
+    let i: u64 = 0
+    while i < n {
+        Slab.push(mut h.obj_entries, FlatEntry { key: pairs[i].key, value: pairs[i].value })
+        i += 1
+    }
+    let node = h.obj_nodes.len()
+    Slab.push(mut h.obj_nodes, ObjectRec {
+        entry_off, len: n, cold_off: OBJ_NO_COLD,
+    })
+    Val.Obj(node)
+}
+
 @inline(always)
 pub fn object_from_small_pairs(mut h: Heap, pairs: [SmallPair]) -> Val fails { ValueError } {
     let n = pairs.len()
     if n > HASH_THRESHOLD {
         fail ValueError.ArrayIndexTooLarge
     }
-    if h.shape_active {
+    if !h.shape_active {
+        // Inactive small/one-record documents take one validate+append flat
+        // pass; roll back appended entries on an invalid key.
+        let entry_off = h.obj_entries.len()
         let i: u64 = 0
         while i < n {
             match pairs[i].key {
                 .Str(_) => {}
-                _ => fail ValueError.NotString,
+                _ => {
+                    h.obj_entries.truncate(entry_off)
+                    fail ValueError.NotString
+                }
             }
-            i += 1
-        }
-        match shape_intern_pairs(mut h, pairs) {
-            .Some(sk) => return shape_push_pairs(mut h, sk.0, sk.1, pairs),
-            .None => {}
-        }
-        let entry_off = h.obj_entries.len()
-        i = 0
-        while i < n {
             Slab.push(mut h.obj_entries, FlatEntry { key: pairs[i].key, value: pairs[i].value })
             i += 1
         }
@@ -264,18 +279,21 @@ pub fn object_from_small_pairs(mut h: Heap, pairs: [SmallPair]) -> Val fails { V
         })
         return Val.Obj(node)
     }
-    // Inactive small/one-record documents take one validate+append flat pass;
-    // roll back appended entries if an invalid key is encountered.
-    let entry_off = h.obj_entries.len()
     let i: u64 = 0
     while i < n {
         match pairs[i].key {
             .Str(_) => {}
-            _ => {
-                h.obj_entries.truncate(entry_off)
-                fail ValueError.NotString
-            }
+            _ => fail ValueError.NotString,
         }
+        i += 1
+    }
+    match shape_intern_pairs(mut h, pairs) {
+        .Some(sk) => return shape_push_pairs(mut h, sk.0, sk.1, pairs),
+        .None => {}
+    }
+    let entry_off = h.obj_entries.len()
+    i = 0
+    while i < n {
         Slab.push(mut h.obj_entries, FlatEntry { key: pairs[i].key, value: pairs[i].value })
         i += 1
     }
