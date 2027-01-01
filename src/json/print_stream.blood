@@ -1,11 +1,8 @@
 namespace bj.json
 
-/// Incremental, byte-identical JSON serializer built on the same iterative
-/// dump traversal as `dump`/`dump_colored`. `pump` appends at most about
-/// `budget` bytes before returning `More`, so callers can flush bounded output
-/// buffers mid-value while preserving compact/pretty/color/sort/ASCII bytes.
-/// Giant strings are suspended and resumed across pumps instead of copied
-/// whole into the caller's buffer.
+/// Incremental, byte-identical JSON serializer with the same iterative dump
+/// traversal; `pump` appends about `budget` bytes and suspends giant strings
+/// across calls so callers can flush bounded output buffers mid-value.
 @derive(Copy, Eq, Show)
 pub enum DumpStreamStatus {
     Done,
@@ -33,44 +30,23 @@ pub struct DumpStream {
     pending_val: bj.value.Val,
     pending_depth: u64,
     pending_kind: DumpKind,
+    // Short-string clean cache: entry is (epoch << 48) | handle; reset bumps epoch.
+    clean_cache: [u64; 64],
+    cache_epoch: u64,
 }
-
-pub fn DumpStream.new(
-    v: bj.value.Val,
-    opts: PrintOptions,
-    color: bool,
-    palette: ColorPalette,
-) -> DumpStream {
+pub fn DumpStream.new(v: bj.value.Val, opts: PrintOptions, color: bool, palette: ColorPalette) -> DumpStream {
     DumpStream {
-        opts: opts,
-        palette: palette.clone(),
-        color: color,
-        root: v,
-        started: false,
-        done: false,
-        scratch: DumpScratch.new(),
-        str_active: false,
-        str_val: bj.value.Val.null(),
-        str_pos: 0,
-        str_phase: 0,
-        str_cont: S_CONT_VALUE_PLAIN,
-        pending_val: bj.value.Val.null(),
-        pending_depth: 0,
-        pending_kind: .Array,
+        opts: opts, palette: palette.clone(), color: color, root: v,
+        started: false, done: false, scratch: DumpScratch.new(),
+        str_active: false, str_val: bj.value.Val.null(), str_pos: 0,
+        str_phase: 0, str_cont: S_CONT_VALUE_PLAIN,
+        pending_val: bj.value.Val.null(), pending_depth: 0, pending_kind: .Array,
+        clean_cache: [0u64; 64], cache_epoch: 1,
     }
 }
-
-pub fn DumpStream.reset(
-    mut s: DumpStream,
-    v: bj.value.Val,
-    opts: PrintOptions,
-    color: bool,
-    palette: ColorPalette,
-) {
+pub fn DumpStream.reset(mut s: DumpStream, v: bj.value.Val, opts: PrintOptions, color: bool, palette: ColorPalette) {
     s.opts = opts
-    if color {
-        s.palette = palette.clone()
-    }
+    if color { s.palette = palette.clone() }
     s.color = color
     s.root = v
     s.started = false
@@ -83,27 +59,26 @@ pub fn DumpStream.reset(
     s.str_cont = S_CONT_VALUE_PLAIN
     s.pending_val = bj.value.Val.null()
     s.pending_depth = 0
+    s.cache_epoch += 1
+    if s.cache_epoch > 0xFFFFu64 {
+        s.cache_epoch = 1
+        let ci: u64 = 0
+        while ci < 64u64 { s.clean_cache[ci] = 0; ci += 1 }
+    }
 }
-
-/// Maximum bytes this string token can expand to (control escapes are 6 bytes,
+/// Maximum bytes a string token can expand to (control escapes are 6 bytes,
 /// ASCII-only surrogate pairs up to 12 for 4 UTF-8 bytes, plus two quotes).
-priv fn stream_str_fits(
-    h: bj.value.Heap,
-    v: bj.value.Val,
-    out_len: u64,
-    end: u64,
-) -> bool {
-    if end == u64.MAX {
+@inline
+priv fn stream_str_len_fits(len: u64, out_len: u64, end: u64) -> bool {
+    if end == u64.MAX || out_len > end {
         return false
     }
-    let len = match bj.value.string_bytes(h, v) {
-        .Some(b) => b.len(),
-        .None => 0,
+    let avail = end - out_len
+    if avail < 2 {
+        return false
     }
-    let bound = std.u64.saturating_add(std.u64.saturating_mul(len, 6), 2)
-    std.u64.saturating_add(out_len, bound) <= end
+    len <= (avail - 2) / 6
 }
-
 priv fn start_stream_string(mut s: DumpStream, v: bj.value.Val, cont: u8) {
     s.str_active = true
     s.str_val = v
@@ -111,7 +86,33 @@ priv fn start_stream_string(mut s: DumpStream, v: bj.value.Val, cont: u8) {
     s.str_phase = 0
     s.str_cont = cont
 }
-
+/// Emits a string token, reusing clean-scan results for repeated short handles
+/// (keys/tags); longer unique strings bypass the cache so they cannot evict them.
+@inline(always)
+priv fn stream_dump_string(mut s: DumpStream, v: bj.value.Val, bytes: [u8], mut out: std.bytes.Bytes) {
+    let ascii = s.opts.ascii_only
+    let idx = match v.view() {
+        .Str(i) => i,
+        _ => u64.MAX,
+    }
+    if idx == u64.MAX || bytes.len() > 8 {
+        dump_string_bytes(bytes, ascii, mut out)
+        return
+    }
+    let slot = idx & 63u64
+    let want = (s.cache_epoch << 48) | idx
+    if s.clean_cache[slot] == want {
+        dump_string_clean_bytes(bytes, mut out)
+        return
+    }
+    let pos = scan_string_escape(bytes, ascii)
+    if pos >= bytes.len() {
+        s.clean_cache[slot] = want
+        dump_string_clean_bytes(bytes, mut out)
+    } else {
+        dump_string_escaped_from(bytes, pos, ascii, mut out)
+    }
+}
 /// Emits one string token incrementally up to `end`, leaving state active if
 /// the pump budget was hit. Escape sequences are atomic so output matches
 /// `dump_string_value` byte for byte.
@@ -196,76 +197,85 @@ priv fn pump_string(mut s: DumpStream, h: bj.value.Heap, mut out: std.bytes.Byte
         s.str_active = false
     }
 }
-
+@inline(always)
 priv fn stream_emit_plain(
-    mut s: DumpStream,
-    h: bj.value.Heap,
-    v: bj.value.Val,
-    depth: u64,
-    mut out: std.bytes.Bytes,
-    end: u64,
+    mut s: DumpStream, h: bj.value.Heap, v: bj.value.Val,
+    depth: u64, mut out: std.bytes.Bytes, end: u64,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
-    if depth > MAX_PRINT_DEPTH || bj.value.kind(v) != .String {
-        emit_value_plain(
-            h,
-            v,
-            s.opts.ascii_only,
-            s.opts.sort_keys,
-            depth,
-            mut out,
-            mut s.scratch,
-        )?
-        return
+    if depth <= MAX_PRINT_DEPTH {
+        match v.view() {
+            .Str(_) => {
+                let bytes = match bj.value.string_bytes(h, v) {
+                    .Some(b) => b,
+                    .None => b"",
+                }
+                if stream_str_len_fits(bytes.len(), out.len(), end) {
+                    stream_dump_string(mut s, v, bytes, mut out)
+                } else {
+                    start_stream_string(mut s, v, S_CONT_VALUE_PLAIN)
+                }
+                return
+            }
+            .Null => { out.push_bytes(b"null"); return }
+            .False => { out.push_bytes(b"false"); return }
+            .True => { out.push_bytes(b"true"); return }
+            .Num(x) => { emit_num_plain(x, mut out); return }
+            .Dec(_) => { bj.value.format_number(h, v, mut out)?; return }
+            .Arr(_) | .Obj(_) => {}
+        }
     }
-    if stream_str_fits(h, v, out.len(), end) {
-        dump_string_value(h, v, s.opts.ascii_only, mut out)
-    } else {
-        start_stream_string(mut s, v, S_CONT_VALUE_PLAIN)
-    }
+    emit_value_plain(
+        h,
+        v,
+        s.opts.ascii_only,
+        s.opts.sort_keys,
+        depth,
+        mut out,
+        mut s.scratch,
+    )?
 }
-
+@inline(always)
 priv fn stream_emit_colored(
-    mut s: DumpStream,
-    h: bj.value.Heap,
-    v: bj.value.Val,
-    depth: u64,
-    mut out: std.bytes.Bytes,
-    end: u64,
+    mut s: DumpStream, h: bj.value.Heap, v: bj.value.Val,
+    depth: u64, mut out: std.bytes.Bytes, end: u64,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
-    if depth > MAX_PRINT_DEPTH || bj.value.kind(v) != .String {
-        emit_value_colored(
-            h,
-            v,
-            s.opts.ascii_only,
-            s.opts.sort_keys,
-            s.palette,
-            depth,
-            mut out,
-            mut s.scratch,
-        )?
-        return
+    if depth <= MAX_PRINT_DEPTH {
+        match v.view() {
+            .Str(_) => {
+                push_sgr(s.palette.string_code, mut out)
+                let bytes = match bj.value.string_bytes(h, v) {
+                    .Some(b) => b,
+                    .None => b"",
+                }
+                if stream_str_len_fits(bytes.len(), out.len(), end) {
+                    stream_dump_string(mut s, v, bytes, mut out)
+                    push_reset(mut out)
+                } else {
+                    start_stream_string(mut s, v, S_CONT_VALUE_COLORED)
+                }
+                return
+            }
+            _ => {}
+        }
     }
-    push_value_color(v, s.palette, mut out)
-    if stream_str_fits(h, v, out.len(), end) {
-        dump_string_value(h, v, s.opts.ascii_only, mut out)
-        push_reset(mut out)
-    } else {
-        start_stream_string(mut s, v, S_CONT_VALUE_COLORED)
-    }
+    emit_value_colored(
+        h,
+        v,
+        s.opts.ascii_only,
+        s.opts.sort_keys,
+        s.palette,
+        depth,
+        mut out,
+        mut s.scratch,
+    )?
 }
-
 priv fn finish_stream_string_plain(
-    mut s: DumpStream,
-    h: bj.value.Heap,
-    mut out: std.bytes.Bytes,
-    end: u64,
+    mut s: DumpStream, h: bj.value.Heap, mut out: std.bytes.Bytes, end: u64,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
     match s.str_cont {
         S_CONT_KEY_PLAIN => {
             out.push_byte(':')
-            if s.opts.pretty {
-                out.push_byte(' ')
-            }
+            if s.opts.pretty { out.push_byte(' ') }
             let v = s.pending_val
             let d = s.pending_depth
             stream_emit_plain(mut s, h, v, d, mut out, end)?
@@ -275,10 +285,7 @@ priv fn finish_stream_string_plain(
 }
 
 priv fn finish_stream_string_colored(
-    mut s: DumpStream,
-    h: bj.value.Heap,
-    mut out: std.bytes.Bytes,
-    end: u64,
+    mut s: DumpStream, h: bj.value.Heap, mut out: std.bytes.Bytes, end: u64,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
     match s.str_cont {
         S_CONT_VALUE_COLORED => {
@@ -289,9 +296,7 @@ priv fn finish_stream_string_colored(
             push_container_color(s.pending_kind, s.palette, mut out)
             out.push_byte(':')
             push_reset(mut out)
-            if s.opts.pretty {
-                out.push_byte(' ')
-            }
+            if s.opts.pretty { out.push_byte(' ') }
             let v = s.pending_val
             let d = s.pending_depth
             stream_emit_colored(mut s, h, v, d, mut out, end)?
@@ -301,153 +306,145 @@ priv fn finish_stream_string_colored(
 }
 
 priv fn stream_step_plain(
-    mut s: DumpStream,
-    h: bj.value.Heap,
-    mut out: std.bytes.Bytes,
-    end: u64,
+    mut s: DumpStream, h: bj.value.Heap, mut out: std.bytes.Bytes, end: u64,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
     let top = s.scratch.frames.len() - 1
     let f = s.scratch.frames[top]
-    if f.idx >= f.len {
-        s.scratch.frames.truncate(top)
-        if s.opts.pretty {
-            out.push_byte('\n')
-            push_indent(s.opts, f.depth, mut out)
-        }
-        match f.kind {
-            .Array => out.push_byte(']'),
-            .Object => {
-                out.push_byte('}')
-                if f.sorted {
-                    s.scratch.pairs.truncate(f.key_base)
-                }
-            }
-        }
-        return
-    }
+    let pretty = s.opts.pretty
     let idx = f.idx
-    s.scratch.frames[top].idx = idx + 1
-    match f.kind {
-        .Array => {
-            if idx != 0 {
-                out.push_byte(',')
-            }
-            if s.opts.pretty {
-                out.push_byte('\n')
-                push_indent(s.opts, f.depth + 1, mut out)
-            }
-            let child = bj.value.array_get(h, f.val, idx) ?? bj.value.Val.null()
-            stream_emit_plain(mut s, h, child, f.depth + 1, mut out, end)?
+    while idx < f.len {
+        if idx != 0 {
+            out.push_byte(',')
         }
-        .Object => {
-            if idx != 0 {
-                out.push_byte(',')
+        if pretty { push_break(s.opts, f.depth + 1, mut out) }
+        let cur = idx
+        idx += 1
+        s.scratch.frames[top].idx = idx
+        match f.kind {
+            .Array => {
+                let child = bj.value.array_get(h, f.val, cur) ?? bj.value.Val.null()
+                stream_emit_plain(mut s, h, child, f.depth + 1, mut out, end)?
             }
-            if s.opts.pretty {
-                out.push_byte('\n')
-                push_indent(s.opts, f.depth + 1, mut out)
-            }
-            let pair: (bj.value.Val, bj.value.Val) = if f.sorted {
-                let sp = s.scratch.pairs[f.key_base + idx]
-                (sp.key, sp.value)
-            } else {
-                bj.value.object_entry_at(h, f.val, idx) ?? (bj.value.Val.null(), bj.value.Val.null())
-            }
-            if stream_str_fits(h, pair.0, out.len(), end) {
-                dump_string_value(h, pair.0, s.opts.ascii_only, mut out)
-                out.push_byte(':')
-                if s.opts.pretty {
-                    out.push_byte(' ')
+            .Object => {
+                let pair: (bj.value.Val, bj.value.Val) = if f.sorted {
+                    let sp = s.scratch.pairs[f.key_base + cur]
+                    (sp.key, sp.value)
+                } else {
+                    bj.value.object_entry_at(h, f.val, cur) ?? (bj.value.Val.null(), bj.value.Val.null())
                 }
-                stream_emit_plain(mut s, h, pair.1, f.depth + 1, mut out, end)?
-            } else {
-                s.pending_val = pair.1
-                s.pending_depth = f.depth + 1
-                start_stream_string(mut s, pair.0, S_CONT_KEY_PLAIN)
+                let kb = match bj.value.string_bytes(h, pair.0) {
+                    .Some(b) => b,
+                    .None => b"",
+                }
+                if stream_str_len_fits(kb.len(), out.len(), end) {
+                    stream_dump_string(mut s, pair.0, kb, mut out)
+                    out.push_byte(':')
+                    if pretty {
+                        out.push_byte(' ')
+                    }
+                    stream_emit_plain(mut s, h, pair.1, f.depth + 1, mut out, end)?
+                } else {
+                    s.pending_val = pair.1
+                    s.pending_depth = f.depth + 1
+                    start_stream_string(mut s, pair.0, S_CONT_KEY_PLAIN)
+                    return
+                }
+            }
+        }
+        if s.str_active || s.scratch.frames.len() > top + 1 || out.len() >= end {
+            return
+        }
+    }
+    s.scratch.frames.truncate(top)
+    if pretty { push_break(s.opts, f.depth, mut out) }
+    match f.kind {
+        .Array => out.push_byte(']'),
+        .Object => {
+            out.push_byte('}')
+            if f.sorted {
+                s.scratch.pairs.truncate(f.key_base)
             }
         }
     }
 }
 
 priv fn stream_step_colored(
-    mut s: DumpStream,
-    h: bj.value.Heap,
-    mut out: std.bytes.Bytes,
-    end: u64,
+    mut s: DumpStream, h: bj.value.Heap, mut out: std.bytes.Bytes, end: u64,
 ) needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
     let top = s.scratch.frames.len() - 1
     let f = s.scratch.frames[top]
-    if f.idx >= f.len {
-        s.scratch.frames.truncate(top)
-        if s.opts.pretty {
-            out.push_byte('\n')
-            push_indent(s.opts, f.depth, mut out)
-        }
-        push_container_color(f.kind, s.palette, mut out)
-        match f.kind {
-            .Array => out.push_byte(']'),
-            .Object => {
-                out.push_byte('}')
-                if f.sorted {
-                    s.scratch.pairs.truncate(f.key_base)
-                }
-            }
+    let pretty = s.opts.pretty
+    let idx = f.idx
+    while idx < f.len {
+        if idx != 0 {
+            push_container_color(f.kind, s.palette, mut out)
+            out.push_byte(',')
         }
         push_reset(mut out)
-        return
+        if pretty { push_break(s.opts, f.depth + 1, mut out) }
+        let cur = idx
+        idx += 1
+        s.scratch.frames[top].idx = idx
+        match f.kind {
+            .Array => {
+                let child = bj.value.array_get(h, f.val, cur) ?? bj.value.Val.null()
+                stream_emit_colored(mut s, h, child, f.depth + 1, mut out, end)?
+            }
+            .Object => {
+                let pair: (bj.value.Val, bj.value.Val) = if f.sorted {
+                    let sp = s.scratch.pairs[f.key_base + cur]
+                    (sp.key, sp.value)
+                } else {
+                    bj.value.object_entry_at(h, f.val, cur) ?? (bj.value.Val.null(), bj.value.Val.null())
+                }
+                push_sgr(s.palette.field_code, mut out)
+                let kb = match bj.value.string_bytes(h, pair.0) {
+                    .Some(b) => b,
+                    .None => b"",
+                }
+                if stream_str_len_fits(kb.len(), out.len(), end) {
+                    stream_dump_string(mut s, pair.0, kb, mut out)
+                    push_reset(mut out)
+                    push_container_color(f.kind, s.palette, mut out)
+                    out.push_byte(':')
+                    push_reset(mut out)
+                    if pretty {
+                        out.push_byte(' ')
+                    }
+                    stream_emit_colored(mut s, h, pair.1, f.depth + 1, mut out, end)?
+                } else {
+                    s.pending_val = pair.1
+                    s.pending_depth = f.depth + 1
+                    s.pending_kind = f.kind
+                    start_stream_string(mut s, pair.0, S_CONT_KEY_COLORED)
+                    return
+                }
+            }
+        }
+        if s.str_active || s.scratch.frames.len() > top + 1 || out.len() >= end {
+            return
+        }
     }
-    let idx = f.idx
-    s.scratch.frames[top].idx = idx + 1
-    if idx != 0 {
-        push_container_color(f.kind, s.palette, mut out)
-        out.push_byte(',')
+    s.scratch.frames.truncate(top)
+    if pretty { push_break(s.opts, f.depth, mut out) }
+    push_container_color(f.kind, s.palette, mut out)
+    match f.kind {
+        .Array => out.push_byte(']'),
+        .Object => {
+            out.push_byte('}')
+            if f.sorted {
+                s.scratch.pairs.truncate(f.key_base)
+            }
+        }
     }
     push_reset(mut out)
-    if s.opts.pretty {
-        out.push_byte('\n')
-        push_indent(s.opts, f.depth + 1, mut out)
-    }
-    match f.kind {
-        .Array => {
-            let child = bj.value.array_get(h, f.val, idx) ?? bj.value.Val.null()
-            stream_emit_colored(mut s, h, child, f.depth + 1, mut out, end)?
-        }
-        .Object => {
-            let pair: (bj.value.Val, bj.value.Val) = if f.sorted {
-                let sp = s.scratch.pairs[f.key_base + idx]
-                (sp.key, sp.value)
-            } else {
-                bj.value.object_entry_at(h, f.val, idx) ?? (bj.value.Val.null(), bj.value.Val.null())
-            }
-            push_sgr(s.palette.field_code, mut out)
-            if stream_str_fits(h, pair.0, out.len(), end) {
-                dump_string_value(h, pair.0, s.opts.ascii_only, mut out)
-                push_reset(mut out)
-                push_container_color(f.kind, s.palette, mut out)
-                out.push_byte(':')
-                push_reset(mut out)
-                if s.opts.pretty {
-                    out.push_byte(' ')
-                }
-                stream_emit_colored(mut s, h, pair.1, f.depth + 1, mut out, end)?
-            } else {
-                s.pending_val = pair.1
-                s.pending_depth = f.depth + 1
-                s.pending_kind = f.kind
-                start_stream_string(mut s, pair.0, S_CONT_KEY_COLORED)
-            }
-        }
-    }
 }
 
 /// Appends the next chunk of this document, stopping once about `budget`
 /// bytes were added (or the document finishes). Passing budget 0 emits the
 /// whole value in one pump. Call `reset` to reuse the traversal storage.
 pub fn DumpStream.pump(
-    mut s: DumpStream,
-    h: bj.value.Heap,
-    mut out: std.bytes.Bytes,
-    budget: u64,
+    mut s: DumpStream, h: bj.value.Heap, mut out: std.bytes.Bytes, budget: u64,
 ) -> DumpStreamStatus needs { bj.ffi.decnumber.DecNumber } fails { bj.value.ValueError } {
     if s.done {
         return .Done
@@ -467,12 +464,12 @@ pub fn DumpStream.pump(
             stream_emit_plain(mut s, h, root, 0, mut out, end)?
         }
     }
+    if !s.str_active && s.scratch.frames.len() == 0 {
+        s.done = true
+        return .Done
+    }
     let looping = true
     while looping {
-        if !s.str_active && s.scratch.frames.len() == 0 {
-            s.done = true
-            return .Done
-        }
         if s.str_active {
             pump_string(mut s, h, mut out, end)
             if s.str_active {

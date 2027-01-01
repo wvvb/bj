@@ -231,3 +231,65 @@ test "print stream pump splits giant strings and deep skip markers byte-exact" {
         assert actual.view_of() == expected.view_of()
     }
 }
+
+test "print stream cache fit boundaries and malformed handles" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let k1 = bj.value.string_from_bytes(mut h, b"id")
+        let k2 = bj.value.string_from_bytes(mut h, b"name")
+        let s1 = bj.value.string_from_bytes(mut h, b"abc")
+        let s2 = bj.value.string_from_bytes(mut h, b"\xC3\xA9")
+        let bad = bj.value.Val.str(999999u64)
+        let pairs: [bj.value.SmallPair; 2] = [
+            bj.value.SmallPair { key: k1, value: s1 },
+            bj.value.SmallPair { key: k2, value: s2 },
+        ]
+        let obj = bj.value.object_from_small_pairs(mut h, pairs)?
+        let bad_pairs: [bj.value.SmallPair; 1] = [
+            bj.value.SmallPair { key: bad, value: s1 },
+        ]
+        let bad_obj = bj.value.object_from_small_pairs(mut h, bad_pairs)?
+        let vals: [bj.value.Val; 4] = [obj, obj, bad, bad_obj]
+        let root = bj.value.array_from_slice(mut h, vals)
+        let opts: [PrintOptions; 2] = [
+            PrintOptions.compact(),
+            PrintOptions { pretty: true, indent: 2, tab: false, sort_keys: true, ascii_only: true },
+        ]
+        let stream = DumpStream.new(bj.value.Val.null(), PrintOptions.compact(), false, default_palette())
+        let expected = std.bytes.Bytes.new()
+        let actual = std.bytes.Bytes.new()
+        let budgets: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17, 31, 32, 37, 64]
+        let oi: u64 = 0
+        while oi < opts.len() {
+            let o = opts[oi]
+            let ck: u64 = 0
+            while ck < 2 {
+                expected.clear()
+                if ck == 0 {
+                    dump(h, root, o, mut expected)?
+                } else {
+                    dump_colored(h, root, o, true, default_palette(), mut expected)?
+                }
+                let bi: u64 = 0
+                while bi < budgets.len() {
+                    actual.clear()
+                    stream.reset(root, o, ck != 0, default_palette())
+                    let running = true
+                    while running {
+                        match (try stream.pump(h, mut actual, budgets[bi])) {
+                            .Ok(status) => match status {
+                                .Done => running = false,
+                                .More => {}
+                            },
+                            .Err(_) => running = false,
+                        }
+                    }
+                    assert actual.view_of() == expected.view_of()
+                    bi += 1
+                }
+                ck += 1
+            }
+            oi += 1
+        }
+    }
+}

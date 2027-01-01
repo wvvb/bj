@@ -12,7 +12,9 @@ priv const ASCII_ESCAPE_SET: std.bytes.ByteSet = std.bytes.ByteSet.union(
 )
 priv const HEX_LOWER: [u8; 16] = b"0123456789abcdef"
 priv const SPACES: [u8; 64] = b"                                                                "
+priv const BREAK_SPACES: [u8; 65] = b"\n                                                                "
 priv const TABS: [u8; 64] = b"\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t"
+priv const BREAK_TABS: [u8; 65] = b"\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t"
 
 /// Writes `\u` followed by four lowercase hex digits in one buffer append.
 @inline
@@ -80,140 +82,190 @@ priv fn decode_nonascii(bytes: [u8], pos: u64) -> (i32, u64) {
     (d.codepoint, d.next)
 }
 
-/// Finds the first byte requiring special handling in a raw UTF-8 string.
-/// Bytes >= 0x80 are copied verbatim (heap strings are valid UTF-8), so only
-/// controls, quote, backslash, and DEL stop a clean span.
+/// Vector mask of bytes requiring escaping in JSON strings. Raw mode only
+/// stops at controls, quote, backslash, and DEL; ASCII mode also stops at all
+/// non-ASCII bytes (>= 0x7F).
+@inline(always)
+priv fn escape_bits16(v: simd<u8, 16>, ascii_only: bool) -> u32 {
+    let q: simd<u8, 16> = std.simd.u8x16.splat('"')
+    let b: simd<u8, 16> = std.simd.u8x16.splat('\\')
+    if ascii_only {
+        let m: simd<bool, 16> = (v == q) | (v == b)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1Fu8)
+            | std.simd.u8x16.in_range(v, 0x7Fu8, 0xFFu8)
+        m.bitmask()
+    } else {
+        let d: simd<u8, 16> = std.simd.u8x16.splat(0x7Fu8)
+        let m: simd<bool, 16> = (v == q) | (v == b) | (v == d)
+            | std.simd.u8x16.in_range(v, 0u8, 0x1Fu8)
+        m.bitmask()
+    }
+}
+
+/// Finds the first byte requiring special handling at or after `start`.
+@inline
+priv fn scan_escape_from(bytes: [u8], start: u64, ascii_only: bool) -> u64 {
+    let len = bytes.len()
+    let i = start
+    while i + 32u64 <= len {
+        let b0 = escape_bits16(std.simd.u8x16.load(bytes, i), ascii_only)
+        if b0 != 0u32 {
+            return i + b0.trailing_zeros().to_u64()
+        }
+        let b1 = escape_bits16(std.simd.u8x16.load(bytes, i + 16u64), ascii_only)
+        if b1 != 0u32 {
+            return i + 16u64 + b1.trailing_zeros().to_u64()
+        }
+        i += 32u64
+    }
+    if i + 16u64 <= len {
+        let b0 = escape_bits16(std.simd.u8x16.load(bytes, i), ascii_only)
+        if b0 != 0u32 {
+            return i + b0.trailing_zeros().to_u64()
+        }
+        i += 16u64
+    }
+    if i < len {
+        let rem = len - i
+        let v: simd<u8, 16> = std.simd.u8x16.load_tail(bytes, i, 0x20u8)
+        let mask = (1u32 << rem.to_u32()) - 1u32
+        let hit = escape_bits16(v, ascii_only) & mask
+        if hit != 0u32 {
+            return i + hit.trailing_zeros().to_u64()
+        }
+    }
+    len
+}
+
+/// Scans `bytes` for the first byte needing JSON escaping; returns `len` when
+/// clean. Short strings use one padded 16-byte probe; longer strings use the
+/// SIMD block loop.
+@inline(always)
+priv fn scan_string_escape(bytes: [u8], ascii_only: bool) -> u64 {
+    let len = bytes.len()
+    if len <= 16 {
+        let v: simd<u8, 16> = std.simd.u8x16.load_tail(bytes, 0, 0x20u8)
+        let mask = (1u32 << len.to_u32()) - 1u32
+        let hit = escape_bits16(v, ascii_only) & mask
+        if hit == 0u32 { len } else { hit.trailing_zeros().to_u64() }
+    } else {
+        scan_escape_from(bytes, 0, ascii_only)
+    }
+}
+
 @inline
 priv fn find_escape_raw(bytes: [u8], pos: u64) -> u64 {
-    let len = bytes.len()
-    if len - pos <= 24 {
-        let i = pos
-        while i < len {
-            let c = bytes[i]
-            if c < 0x20 || c == 0x7F || c == '"' || c == '\\' {
-                return i
-            }
-            i += 1
-        }
-        return len
-    }
-    match std.bytes.ByteSet.find_first(ESCAPE_SET, bytes, pos) {
-        .Some(i) => i,
-        .None => len,
-    }
+    scan_escape_from(bytes, pos, false)
 }
 
-/// Finds the first byte requiring special handling in ASCII-only mode.
 @inline
 priv fn find_escape_ascii(bytes: [u8], pos: u64) -> u64 {
-    let len = bytes.len()
-    if len - pos <= 24 {
-        let i = pos
-        while i < len {
-            let c = bytes[i]
-            if c < 0x20 || c >= 0x7F || c == '"' || c == '\\' {
-                return i
-            }
-            i += 1
-        }
-        return len
-    }
-    match std.bytes.ByteSet.find_first(ASCII_ESCAPE_SET, bytes, pos) {
-        .Some(i) => i,
-        .None => len,
+    scan_escape_from(bytes, pos, true)
+}
+
+/// Appends a clean JSON string token (no escaping needed).
+@inline(always)
+priv fn dump_string_clean_bytes(bytes: [u8], mut out: std.bytes.Bytes) {
+    if bytes.len() <= 8 {
+        let _ = out.write_spare(bytes.len() + 2, |mut w| {
+            w.push('"')
+            w.push_bytes(bytes)
+            w.push('"')
+        })
+    } else {
+        out.push_byte('"')
+        out.push_bytes(bytes)
+        out.push_byte('"')
     }
 }
 
-/// Appends the JSON string token for a `ValView.Str` (or `""` defensively for a
-/// non-string). Mirrors `jvp_dump_string` in `jv_print.c`: clean spans are
-/// copied whole; escapes/non-ASCII are handled one sequence at a time.
+/// Appends a string token whose first special byte is at `pos`.
+@inline
+priv fn dump_string_escaped_from(bytes: [u8], pos: u64, ascii_only: bool, mut out: std.bytes.Bytes) {
+    let len = bytes.len()
+    out.push_byte('"')
+    if pos > 0 {
+        out.push_bytes(bytes[0..pos])
+    }
+    dump_string_bytes_tail(bytes, pos, len, ascii_only, mut out)
+    out.push_byte('"')
+}
+
+/// Appends the JSON string token for raw string bytes. Mirrors
+/// `jvp_dump_string` in `jv_print.c`: clean spans are copied whole;
+/// escapes/non-ASCII are handled one sequence at a time.
+@inline(always)
+priv fn dump_string_bytes(bytes: [u8], ascii_only: bool, mut out: std.bytes.Bytes) {
+    let pos = scan_string_escape(bytes, ascii_only)
+    if pos >= bytes.len() {
+        dump_string_clean_bytes(bytes, mut out)
+    } else {
+        dump_string_escaped_from(bytes, pos, ascii_only, mut out)
+    }
+}
+
+priv fn dump_string_bytes_tail(bytes: [u8], start: u64, len: u64, ascii_only: bool, mut out: std.bytes.Bytes) {
+    let pos = start
+    if ascii_only {
+        while pos < len {
+            let b = bytes[pos]
+            if b >= 0x80 {
+                let (cp_i, next) = decode_nonascii(bytes, pos)
+                if cp_i < 0 {
+                    push_hex4(0xFFFD, mut out)
+                } else {
+                    let cp = cp_i.to_u32()
+                    if cp <= 0xFFFF {
+                        push_hex4(cp, mut out)
+                    } else {
+                        let v2 = cp - 0x10000
+                        let hi: u32 = 0xD800 + ((v2 >> 10) & 0x3FF)
+                        let lo: u32 = 0xDC00 + (v2 & 0x3FF)
+                        push_hex4(hi, mut out)
+                        push_hex4(lo, mut out)
+                    }
+                }
+                pos = next
+            } else if b < 0x20 || b == 0x7F {
+                push_control_escape(b, mut out)
+                pos += 1
+            } else if b == '"' || b == '\\' {
+                out.push_byte('\\')
+                out.push_byte(b)
+                pos += 1
+            } else {
+                let hit = find_escape_ascii(bytes, pos + 1)
+                out.push_bytes(bytes[pos..hit])
+                pos = hit
+            }
+        }
+    } else {
+        while pos < len {
+            let b = bytes[pos]
+            if b == '"' || b == '\\' {
+                out.push_byte('\\')
+                out.push_byte(b)
+                pos += 1
+            } else if b < 0x20 || b == 0x7F {
+                push_control_escape(b, mut out)
+                pos += 1
+            } else {
+                let hit = find_escape_raw(bytes, pos + 1)
+                out.push_bytes(bytes[pos..hit])
+                pos = hit
+            }
+        }
+    }
+}
+
+/// Appends the JSON string token for a `ValView.Str` (or `""` defensively for
+/// a non-string or malformed handle).
 @inline
 priv fn dump_string_value(h: bj.value.Heap, v: bj.value.Val, ascii_only: bool, mut out: std.bytes.Bytes) {
     match bj.value.string_bytes(h, v) {
-        .Some(bytes) => {
-            if ascii_only {
-                if !std.bytes.ByteSet.contains_any(ASCII_ESCAPE_SET, bytes) {
-                    out.push_byte('"')
-                    out.push_bytes(bytes)
-                    out.push_byte('"')
-                    return
-                }
-            } else if !std.bytes.ByteSet.contains_any(ESCAPE_SET, bytes) {
-                out.push_byte('"')
-                out.push_bytes(bytes)
-                out.push_byte('"')
-                return
-            }
-            let len = bytes.len()
-            let pos = if ascii_only {
-                find_escape_ascii(bytes, 0)
-            } else {
-                find_escape_raw(bytes, 0)
-            }
-            out.push_byte('"')
-            if pos >= len {
-                out.push_bytes(bytes)
-            } else {
-                if pos > 0 {
-                    out.push_bytes(bytes[0..pos])
-                }
-                if ascii_only {
-                    while pos < len {
-                        let b = bytes[pos]
-                        if b >= 0x80 {
-                            let (cp_i, next) = decode_nonascii(bytes, pos)
-                            if cp_i < 0 {
-                                push_hex4(0xFFFD, mut out)
-                            } else {
-                                let cp = cp_i.to_u32()
-                                if cp <= 0xFFFF {
-                                    push_hex4(cp, mut out)
-                                } else {
-                                    let v2 = cp - 0x10000
-                                    let hi: u32 = 0xD800 + ((v2 >> 10) & 0x3FF)
-                                    let lo: u32 = 0xDC00 + (v2 & 0x3FF)
-                                    push_hex4(hi, mut out)
-                                    push_hex4(lo, mut out)
-                                }
-                            }
-                            pos = next
-                        } else if b < 0x20 || b == 0x7F {
-                            push_control_escape(b, mut out)
-                            pos += 1
-                        } else if b == '"' || b == '\\' {
-                            out.push_byte('\\')
-                            out.push_byte(b)
-                            pos += 1
-                        } else {
-                            let hit = find_escape_ascii(bytes, pos + 1)
-                            out.push_bytes(bytes[pos..hit])
-                            pos = hit
-                        }
-                    }
-                } else {
-                    while pos < len {
-                        let b = bytes[pos]
-                        if b == '"' || b == '\\' {
-                            out.push_byte('\\')
-                            out.push_byte(b)
-                            pos += 1
-                        } else if b < 0x20 || b == 0x7F {
-                            push_control_escape(b, mut out)
-                            pos += 1
-                        } else {
-                            let hit = find_escape_raw(bytes, pos + 1)
-                            out.push_bytes(bytes[pos..hit])
-                            pos = hit
-                        }
-                    }
-                }
-            }
-        }
-        .None => {
-            out.push_byte('"')
-        }
+        .Some(bytes) => dump_string_bytes(bytes, ascii_only, mut out),
+        .None => out.push_bytes(b"\"\""),
     }
-    out.push_byte('"')
 }
 
 priv fn push_repeated(chunk: [u8], count: u64, mut out: std.bytes.Bytes) {
@@ -226,6 +278,29 @@ priv fn push_repeated(chunk: [u8], count: u64, mut out: std.bytes.Bytes) {
     if rem > 0 {
         out.push_bytes(chunk[0..rem])
     }
+}
+
+/// Writes a pretty newline followed by `n` indent levels in one append when
+/// the indent fits the precomputed tables.
+@inline(always)
+priv fn push_break(opts: PrintOptions, n: u64, mut out: std.bytes.Bytes) {
+    if opts.tab {
+        if n <= 64 {
+            out.push_bytes(BREAK_TABS[0..n + 1])
+            return
+        }
+    } else if opts.indent > 0 {
+        let count = n * opts.indent.to_u64()
+        if count <= 64 {
+            out.push_bytes(BREAK_SPACES[0..count + 1])
+            return
+        }
+    } else {
+        out.push_byte('\n')
+        return
+    }
+    out.push_byte('\n')
+    push_indent(opts, n, mut out)
 }
 
 /// Writes `n` indent levels according to `opts` (jq's `put_indent`).
@@ -337,7 +412,7 @@ priv fn emit_num_plain(x: f64, mut out: std.bytes.Bytes) {
 
 /// Emits one uncolored value (scalar text or container opening delimiter).
 /// Non-empty containers push a frame for the iterative driver loop.
-@inline
+@inline(always)
 priv fn emit_value_plain(
     h: bj.value.Heap,
     v: bj.value.Val,
