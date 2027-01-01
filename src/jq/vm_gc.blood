@@ -241,13 +241,31 @@ priv fn gc_collect_state(mut st: VmState, mut heap: bj.value.Heap) {
     st.fast_state.reset(bj.value.Val.null())
     st.fast_const_cache_valid = false
 
-    let live = bj.value.Heap.ephemeral_bytes(heap)
-    let doubled = std.u64.saturating_mul(live, 2)
-    if doubled > st.gc_threshold_bytes {
-        st.gc_trigger_bytes = doubled
+    // Adaptive trigger: after a compacting collection size the next trigger
+    // from the compacted live tail. A dense-live heap that skipped relocation
+    // still holds its garbage bytes, so use the mark-pass live estimate and
+    // keep the trigger above the current ephemeral footprint to avoid
+    // collecting again at the very next safepoint.
+    let ep_now = bj.value.Heap.ephemeral_bytes(heap)
+    let skipped = bj.value.Heap.gc_last_skipped(heap)
+    let live = if skipped {
+        bj.value.Heap.gc_last_live_bytes(heap)
     } else {
-        st.gc_trigger_bytes = st.gc_threshold_bytes
+        ep_now
     }
+    let doubled = std.u64.saturating_mul(live, 2)
+    let trigger = if doubled > st.gc_threshold_bytes {
+        doubled
+    } else {
+        st.gc_threshold_bytes
+    }
+    if skipped && trigger <= ep_now {
+        trigger = std.u64.saturating_add(ep_now, ep_now / 2u64)
+        if trigger <= ep_now {
+            trigger = std.u64.saturating_add(ep_now, 1u64)
+        }
+    }
+    st.gc_trigger_bytes = trigger
     st.gc_collections = std.u64.saturating_add(st.gc_collections, 1)
 }
 
