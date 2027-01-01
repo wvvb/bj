@@ -41,6 +41,7 @@ pub fn session_new(program: u64, opts: bj_eval_options) -> SessionNewOutcome nee
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
     std.sys.Env,
+    std.sys.Clock,
 } {
     let resolved = match (resolve_options(opts)) {
         .Some(r) => r,
@@ -127,6 +128,7 @@ pub fn session_feed(session: u64, data: [u8], eof: bool) -> i32 needs {
     bj.ffi.decnumber.DecNumber,
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
+    std.sys.Clock,
 } {
     if session == 0 {
         return STATUS_INVALID_HANDLE
@@ -159,7 +161,7 @@ priv fn drain_bytes(mut src: std.bytes.Bytes, mut buf: [u8]) -> i64 {
     n.to_i64()
 }
 
-pub fn session_pull_err(session: u64, mut buf: [u8]) -> i64 {
+pub fn session_pull_err(session: u64, mut buf: [u8]) -> i64 needs { std.sys.Clock } {
     let program = match (session_program(session)) {
         .Ok(p) => p,
         .Invalid => return neg_status(STATUS_INVALID_HANDLE),
@@ -175,6 +177,7 @@ pub fn session_pull_err(session: u64, mut buf: [u8]) -> i64 {
         .Claimed { value } => {
             let s = value
             let n = drain_bytes(mut s.engine.err, mut buf)
+            trim_empty_output(mut s.engine.err)
             std.hot.box_put<Session>(session, move s)
             n
         }
@@ -208,6 +211,7 @@ priv fn drain_session_out(session: u64, mut buf: [u8], offset: u64) -> DrainOutc
                 if n > 0 {
                     s.engine.out.consume(n)
                 }
+                trim_empty_output(mut s.engine.out)
                 mut_total = offset + n
             }
             let done = s.engine.done
@@ -248,10 +252,19 @@ priv fn pump_session_box(session: u64, ps: ProgramState) -> PumpOutcome needs {
     }
 }
 
+priv fn pull_error_or_copied(copied: u64, status: i32) -> i64 {
+    if copied > 0 {
+        copied.to_i64()
+    } else {
+        neg_status(status)
+    }
+}
+
 pub fn session_pull_out(session: u64, mut buf: [u8]) -> i64 needs {
     bj.ffi.decnumber.DecNumber,
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
+    std.sys.Clock,
 } {
     let program = match (session_program(session)) {
         .Ok(p) => p,
@@ -268,8 +281,8 @@ pub fn session_pull_out(session: u64, mut buf: [u8]) -> i64 needs {
     while running {
         let program: u64 = 0
         match (drain_session_out(session, mut buf, copied)) {
-            .Invalid => return neg_status(STATUS_INVALID_HANDLE),
-            .Busy => return neg_status(STATUS_BUSY),
+            .Invalid => return pull_error_or_copied(copied, STATUS_INVALID_HANDLE),
+            .Busy => return pull_error_or_copied(copied, STATUS_BUSY),
             .Drained { copied: nc, done: d, program: p } => {
                 copied = nc
                 program = p
@@ -285,11 +298,11 @@ pub fn session_pull_out(session: u64, mut buf: [u8]) -> i64 needs {
             }
         }
         match (with_program_shared(program, { ps => pump_session_box(session, ps) })) {
-            .Invalid => return neg_status(STATUS_INVALID_HANDLE),
-            .Busy => return neg_status(STATUS_BUSY),
+            .Invalid => return pull_error_or_copied(copied, STATUS_INVALID_HANDLE),
+            .Busy => return pull_error_or_copied(copied, STATUS_BUSY),
             .Done(po) => match po {
-                .Invalid => return neg_status(STATUS_INVALID_HANDLE),
-                .Busy => return neg_status(STATUS_BUSY),
+                .Invalid => return pull_error_or_copied(copied, STATUS_INVALID_HANDLE),
+                .Busy => return pull_error_or_copied(copied, STATUS_BUSY),
                 .NeedMore => {
                     last_need_more = true
                 }
@@ -305,7 +318,7 @@ pub fn session_pull_out(session: u64, mut buf: [u8]) -> i64 needs {
     copied.to_i64()
 }
 
-pub fn session_info(session: u64, mut info: bj_eval_info) -> i32 {
+pub fn session_info(session: u64, mut info: bj_eval_info) -> i32 needs { std.sys.Clock } {
     let program = match (session_program(session)) {
         .Ok(p) => p,
         .Invalid => return STATUS_INVALID_HANDLE,
@@ -335,7 +348,7 @@ pub fn session_info(session: u64, mut info: bj_eval_info) -> i32 {
     }
 }
 
-pub fn session_status(session: u64) -> i32 {
+pub fn session_status(session: u64) -> i32 needs { std.sys.Clock } {
     let program = match (session_program(session)) {
         .Ok(p) => p,
         .Invalid => return STATUS_INVALID_HANDLE,
@@ -356,7 +369,7 @@ pub fn session_status(session: u64) -> i32 {
     }
 }
 
-pub fn session_exit_code(session: u64) -> i32 {
+pub fn session_exit_code(session: u64) -> i32 needs { std.sys.Clock } {
     let program = match (session_program(session)) {
         .Ok(p) => p,
         .Invalid => return -STATUS_INVALID_HANDLE,
@@ -378,7 +391,7 @@ pub fn session_exit_code(session: u64) -> i32 {
     }
 }
 
-pub fn session_done(session: u64) -> bool {
+pub fn session_done(session: u64) -> bool needs { std.sys.Clock } {
     let program = match (session_program(session)) {
         .Ok(p) => p,
         .Invalid => return false,
@@ -403,11 +416,15 @@ pub fn session_free(session: u64) -> i32 needs { bj.ffi.onig.Onig } {
     if session == 0 {
         return STATUS_INVALID_HANDLE
     }
-    match (std.hot.try_box_into_inner<Session>(session)) {
-        .Some(s) => {
+    let key = std.hot.box_key<Session>()
+    match (std.hot.try_box_ticket<Session>(session, key)) {
+        .Invalid => STATUS_INVALID_HANDLE,
+        .Busy => STATUS_BUSY,
+        .Claimed(ticket) => {
+            let (lease, s) = std.hot.box_open<Session>(move ticket)
             bj.jq.vm.VmState.clear_regex_cache(mut s.engine.vm)
+            std.hot.box_retire<Session>(move lease)
             STATUS_OK
         }
-        .None => STATUS_INVALID_HANDLE,
     }
 }

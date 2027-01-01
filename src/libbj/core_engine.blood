@@ -1,6 +1,11 @@
 /// libbj evaluation engine shared by one-shot evaluation and sessions.
 namespace bj.libbj
 
+/// Retained-capacity ceiling for drained session byte buffers: when an empty
+/// buffer still holds more than 4 MiB, drop it so one huge document cannot
+/// pin memory for the life of the session.
+priv const ENGINE_RETAIN_CAP_LIMIT: u64 = 4 * 1024 * 1024
+
 // ---------------------------------------------------------------------------
 // Engine (shared by one-shot evaluation and sessions)
 // ---------------------------------------------------------------------------
@@ -24,6 +29,9 @@ priv struct Engine {
     had_parse_error: bool
     had_output_error: bool
     done: bool
+    doc_active: bool
+    doc_ret: i32
+    doc_pin_prev: bj.value.HeapMark
 }
 
 priv fn engine_new(ps: ProgramState, opts: ResolvedOptions) -> Engine needs { std.sys.Env } {
@@ -33,6 +41,12 @@ priv fn engine_new(ps: ProgramState, opts: ResolvedOptions) -> Engine needs { st
         bj.value.Heap.enable_parse_dedup(mut heap)
     }
     let mark = bj.jq.vm.VmState.pin_constants(mut vm, ps.compiled, mut heap)
+    // Same opt-in as the CLI sequential loop: lazy ephemeral GC bounds long
+    // document loops; disabled for -n -s where a caught slurp parse error can
+    // leave builder values live across VM iterations.
+    if !(opts.null_input && opts.input_cfg.slurp) {
+        bj.jq.vm.VmState.set_gc_enabled(mut vm, true)
+    }
     let io = bj.jq.native.IoState.none()
     io.has_debug = true
     io.has_stderr = true
@@ -76,6 +90,9 @@ priv fn engine_new(ps: ProgramState, opts: ResolvedOptions) -> Engine needs { st
         had_parse_error: false,
         had_output_error: false,
         done: false,
+        doc_active: false,
+        doc_ret: JQ_OK_NO_OUTPUT,
+        doc_pin_prev: mark,
     }
     if opts.jq_colors_failed {
         e.err.push_str("Failed to set $$JQ_COLORS\n")
@@ -115,6 +132,12 @@ priv fn append_err_str(mut e: Engine, s: str) {
 priv fn append_err_byte(mut e: Engine, b: u8) {
     e.err.push_byte(b)
     e.total_err += 1
+}
+
+priv fn trim_empty_output(mut b: std.bytes.Bytes) {
+    if b.len() == 0 && b.cap() > ENGINE_RETAIN_CAP_LIMIT {
+        b = std.bytes.Bytes.new()
+    }
 }
 
 priv fn update_io_input(mut e: Engine) {
@@ -242,11 +265,40 @@ priv fn append_result_scratch(
     .Ok(falsy)
 }
 
-priv fn process_document(
+@derive(Copy)
+priv enum DocStep {
+    Yielded
+    Finished { ret: i32 }
+}
+
+/// Starts a document with a temporary heap pin so GC only compacts values
+/// allocated after the input document, matching the CLI process_value path.
+priv fn start_document(
     mut e: Engine,
     compiled: bj.jq.vm.CompiledProgram,
     value: bj.value.Val,
-) -> i32 needs {
+) {
+    e.doc_pin_prev = bj.value.Heap.push_pin(mut e.heap)
+    bj.jq.vm.VmState.start(mut e.vm, compiled, value)
+    e.doc_active = true
+    e.doc_ret = JQ_OK_NO_OUTPUT
+}
+
+priv fn finish_document(mut e: Engine) -> i32 {
+    let ret = e.doc_ret
+    bj.value.Heap.restore_pin(mut e.heap, e.doc_pin_prev)
+    e.doc_active = false
+    ret
+}
+
+/// Runs or resumes the active document. A positive output budget yields after
+/// a result pushes `out` to the budget; the VM, heap pin and pin state stay
+/// live so the next pump resumes at the exact next opcode.
+priv fn drive_document(
+    mut e: Engine,
+    compiled: bj.jq.vm.CompiledProgram,
+    budget: u64,
+) -> DocStep needs {
     bj.ffi.decnumber.DecNumber,
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
@@ -254,10 +306,7 @@ priv fn process_document(
     let raw = e.opts.out_cfg.raw_output
         || e.opts.out_cfg.join_output
         || e.opts.out_cfg.raw_output0
-    bj.jq.vm.VmState.start(mut e.vm, compiled, value)
-    let ret: i32 = JQ_OK_NO_OUTPUT
-    let running = true
-    while running {
+    while true {
         let next = bj.jq.vm.exec_next(compiled, mut e.vm, mut e.heap, mut e.io)
         if bj.jq.vm.VmState.side_effect_pending(e.vm) {
             drain_side_effects(mut e)
@@ -270,11 +319,14 @@ priv fn process_document(
                         let added = e.out.len() - before
                         e.total_out += added
                         if raw && bj.value.kind(v) == .String {
-                            ret = JQ_OK
+                            e.doc_ret = JQ_OK
                         } else if falsy {
-                            ret = JQ_OK_NULL_KIND
+                            e.doc_ret = JQ_OK_NULL_KIND
                         } else {
-                            ret = JQ_OK
+                            e.doc_ret = JQ_OK
+                        }
+                        if budget > 0 && e.out.len() >= budget {
+                            return .Yielded
                         }
                     }
                     .Err(_) => {
@@ -285,25 +337,26 @@ priv fn process_document(
                         )
                         let line = format_runtime_error(e.heap, pos, msg)
                         append_err_bytes(mut e, line.view_of())
-                        ret = JQ_ERROR_UNKNOWN
+                        e.doc_ret = JQ_ERROR_UNKNOWN
                         e.had_output_error = true
-                        running = false
+                        return .Finished { ret: finish_document(mut e) }
                     }
                 }
             }
             .Done => {
-                running = false
+                return .Finished { ret: finish_document(mut e) }
             }
             .Error(ve) => {
                 let pos = e.input.position()
                 let line = format_runtime_error(e.heap, pos, ve.payload)
                 append_err_bytes(mut e, line.view_of())
-                ret = JQ_ERROR_UNKNOWN
+                e.doc_ret = JQ_ERROR_UNKNOWN
                 e.had_runtime_error = true
-                running = false
+                return .Finished { ret: finish_document(mut e) }
             }
             .Halted => {
                 e.halted = true
+                let ret: i32 = JQ_OK
                 match bj.jq.vm.VmState.exit_code(e.vm) {
                     .None => ret = JQ_OK,
                     .Some(code) => {
@@ -314,6 +367,7 @@ priv fn process_document(
                         }
                     }
                 }
+                e.doc_ret = ret
                 match bj.jq.vm.VmState.error_message(e.vm) {
                     .Some(msg) => {
                         let ebuf = std.bytes.Bytes.new()
@@ -324,11 +378,34 @@ priv fn process_document(
                     }
                     .None => {}
                 }
-                running = false
+                return .Finished { ret: finish_document(mut e) }
             }
         }
     }
-    ret
+    .Finished { ret: finish_document(mut e) }
+}
+
+priv fn process_document(
+    mut e: Engine,
+    compiled: bj.jq.vm.CompiledProgram,
+    value: bj.value.Val,
+) -> i32 needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    start_document(mut e, compiled, value)
+    match (drive_document(mut e, compiled, 0)) {
+        .Finished { ret } => ret,
+        .Yielded => finish_document(mut e),
+    }
+}
+
+priv fn apply_doc_ret(mut e: Engine, pr: i32) {
+    e.ret = pr
+    if pr <= 0 && pr != JQ_OK_NO_OUTPUT {
+        e.last_result = if pr != JQ_OK_NULL_KIND { 1 } else { 0 }
+    }
 }
 
 @derive(Copy)
@@ -354,44 +431,52 @@ priv fn pump(
         if budget > 0 && e.out.len() >= budget {
             return .Budget
         }
-        let pull = bj.libbj.input.InputSource.next(mut e.input, mut e.heap)
-        match pull {
-            .Value(v) => {
-                update_io_input(mut e)
-                let pr = process_document(mut e, compiled, v)
-                e.ret = pr
-                if pr <= 0 && pr != JQ_OK_NO_OUTPUT {
-                    e.last_result = if pr != JQ_OK_NULL_KIND { 1 } else { 0 }
+        if !e.doc_active {
+            let pull = bj.libbj.input.InputSource.next(mut e.input, mut e.heap)
+            match pull {
+                .Value(v) => {
+                    update_io_input(mut e)
+                    start_document(mut e, compiled, v)
                 }
-                if e.halted {
+                .ParseError(msg) => {
+                    append_err_str(mut e, "jq: parse error: ")
+                    append_err_str(mut e, msg)
+                    append_err_byte(mut e, '\n')
+                    e.ret = JQ_ERROR_UNKNOWN
+                    e.had_parse_error = true
                     e.done = true
                     return .Done
                 }
-                bj.value.Heap.reset_to(mut e.heap, e.mark)
+                .IgnoredParseError(msg) => {
+                    append_err_str(mut e, "jq: ignoring parse error: ")
+                    append_err_str(mut e, msg)
+                    append_err_byte(mut e, '\n')
+                }
+                .Eof => {
+                    e.done = true
+                    return .Done
+                }
+                .NeedMore => {
+                    return .NeedMore
+                }
             }
-            .ParseError(msg) => {
-                append_err_str(mut e, "jq: parse error: ")
-                append_err_str(mut e, msg)
-                append_err_byte(mut e, '\n')
-                e.ret = JQ_ERROR_UNKNOWN
-                e.had_parse_error = true
-                e.done = true
-                return .Done
-            }
-            .IgnoredParseError(msg) => {
-                append_err_str(mut e, "jq: ignoring parse error: ")
-                append_err_str(mut e, msg)
-                append_err_byte(mut e, '\n')
-            }
-            .Eof => {
-                e.done = true
-                return .Done
-            }
-            .NeedMore => {
-                return .NeedMore
+        }
+        if e.doc_active {
+            match (drive_document(mut e, compiled, budget)) {
+                .Yielded => {
+                    apply_doc_ret(mut e, e.doc_ret)
+                    return .Budget
+                }
+                .Finished { ret } => {
+                    apply_doc_ret(mut e, ret)
+                    if e.halted {
+                        e.done = true
+                        return .Done
+                    }
+                    bj.value.Heap.reset_to(mut e.heap, e.mark)
+                }
             }
         }
     }
     .NeedMore
 }
-

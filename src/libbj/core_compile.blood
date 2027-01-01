@@ -391,15 +391,29 @@ pub fn compile_program(
     }
 }
 
-pub fn free_program(program: u64) -> i32 {
+pub fn free_program(program: u64) -> i32 needs { std.sys.Clock } {
     if program == 0 {
         return STATUS_INVALID_HANDLE
     }
-    match std.hot.try_box_into_inner<std.sync.Shared<ProgramState>>(program) {
-        .Some(sh) => {
-            std.sync.Shared.release(move sh)
-            STATUS_OK
+    let key = std.hot.box_key<std.sync.Shared<ProgramState>>()
+    let spins: u64 = 0
+    while true {
+        match (std.hot.try_box_ticket<std.sync.Shared<ProgramState>>(program, key)) {
+            .Invalid => return STATUS_INVALID_HANDLE,
+            .Busy => {
+                // A concurrent eval may be briefly claiming the box to clone
+                // its Shared; retry rather than falsely reporting invalid or
+                // leaking a live handle.
+                spins += 1
+                hot_spin_pause(spins)
+            }
+            .Claimed(ticket) => {
+                let (lease, sh) = std.hot.box_open<std.sync.Shared<ProgramState>>(move ticket)
+                std.hot.box_retire<std.sync.Shared<ProgramState>>(move lease)
+                std.sync.Shared.release(move sh)
+                return STATUS_OK
+            }
         }
-        .None => STATUS_INVALID_HANDLE,
     }
+    STATUS_INVALID_HANDLE
 }

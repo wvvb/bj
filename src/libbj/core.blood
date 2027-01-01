@@ -17,15 +17,18 @@
 /// * Program handles are `std.hot` shared boxes holding
 ///   `std.sync.Shared<ProgramState>`. Every operation claims the box, takes a
 ///   `Shared.share()` clone, puts the original back, and runs under
-///   `Shared.with(clone)`, so concurrent evaluations and a concurrent
-///   `free_program` are safe without copying compiled bytecode.
+///   `Shared.with(clone)`, so concurrent evaluations are safe without copying
+///   compiled bytecode. Busy claims retry with a short pause/backoff.
+///   `free_program` retries transient busy claims and retires the box with a
+///   ticket/lease, so a racing free never reports invalid or leaks the handle.
 /// * Session handles are `std.hot` shared boxes holding `Session`. Session
-///   calls are single-call serialized (mutating calls borrow the box with
-///   `try_with_box_mut`, so simultaneous calls or a simultaneous free see no
-///   slot and report `STATUS_INVALID_HANDLE`). Sessions keep the program
-///   handle, not a `Shared` clone: each processing call acquires a program
-///   clone, and a freed program makes later session calls return
-///   `STATUS_INVALID_HANDLE` without trapping.
+///   calls are single-call serialized (`try_box_claim`), so simultaneous calls
+///   report `STATUS_BUSY` (or `-STATUS_BUSY` from pulls/exit-code).
+///   `session_free` claims the box with a ticket: a locked session returns
+///   `STATUS_BUSY` without freeing, and an unlocked session is retired
+///   atomically. Sessions keep the program handle, not a `Shared` clone: each
+///   processing call acquires a program clone, and a freed program makes later
+///   session calls return `STATUS_INVALID_HANDLE` without trapping.
 ///
 /// Evaluation semantics:
 /// * One-shot and sessions share the worker-safe VM path
@@ -62,11 +65,14 @@
 ///   Feeding after done or after an EOF feed is rejected with
 ///   `STATUS_INVALID_ARGUMENT` and is a no-op.
 /// * `session_pull_out` drains pending stdout first, then drives processing
-///   (65536-byte output budget per pump) while stdout is empty and the session
-///   isn't done, copying until the caller buffer is full, more input is
-///   needed, or the session is done. Returning 0 means no bytes are currently
-///   available: check `session_done` to distinguish "need more input" from
-///   completion. A zero-length buffer returns 0 without driving.
+///   (65536-byte output budget, also checked mid-document) while stdout is
+///   empty and the session isn't done, copying until the caller buffer is
+///   full, more input is needed, or the session is done. If a later pump
+///   reports busy/invalid after some bytes were copied, the copied byte count
+///   is returned first and the next pull reports the error. Returning 0 means
+///   no bytes are currently available: check `session_done` to distinguish
+///   "need more input" from completion. A zero-length buffer returns 0 without
+///   driving.
 /// * `session_pull_err` only drains pending stderr (it never drives the VM;
 ///   `session_pull_out`/`session_feed` drive processing). It returns negative
 ///   `-STATUS_*` on API errors; 0 means no pending stderr.
@@ -336,12 +342,20 @@ priv enum ProgramCall<R> {
     Busy
 }
 
+/// Backoff for transient hot-box contention: spin briefly, then sleep in
+/// short slices so concurrent eval/free/pull calls yield the CPU.
+priv fn hot_spin_pause(spins: u64) needs { std.sys.Clock } {
+    if spins >= 64u64 && (spins & 63u64) == 0u64 {
+        std.time.sleep(std.time.nanos(50000u64))
+    }
+}
+
 /// Claims the program box briefly to clone its `Shared`, puts the original
 /// back, runs `f` under `Shared.with`, and releases the clone.
 priv fn with_program_shared<R: ?Discard>(
     handle: u64,
     f: |ProgramState| -> R from { f },
-) -> ProgramCall<R> {
+) -> ProgramCall<R> needs { std.sys.Clock } {
     if handle == 0 {
         return .Invalid
     }
@@ -351,6 +365,7 @@ priv fn with_program_shared<R: ?Discard>(
             .Invalid => return .Invalid,
             .Busy => {
                 spins += 1
+                hot_spin_pause(spins)
             }
             .Claimed { value } => {
                 let base = value
@@ -367,7 +382,7 @@ priv fn with_program_shared<R: ?Discard>(
 
 /// Acquires and immediately releases a Shared clone so a freed program handle
 /// is reported as invalid without needing any host services.
-priv fn program_live(program: u64) -> i32 {
+priv fn program_live(program: u64) -> i32 needs { std.sys.Clock } {
     match (with_program_shared(program, { _ps => STATUS_OK })) {
         .Done(status) => status,
         .Invalid => STATUS_INVALID_HANDLE,
@@ -424,6 +439,7 @@ pub fn eval_program(
     bj.ffi.onig.Onig,
     bj.ffi.time.Time,
     std.sys.Env,
+    std.sys.Clock,
 } {
     let resolved = match (resolve_options(opts)) {
         .Some(r) => r,
