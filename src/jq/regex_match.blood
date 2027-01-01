@@ -65,42 +65,6 @@ priv fn cached_name_vals(
     vals
 }
 
-priv fn put(
-    mut ob: bj.value.ObjectBuilder,
-    h: bj.value.Heap,
-    k: bj.value.Val,
-    v: bj.value.Val,
-) {
-    match (try bj.value.object_builder_set(mut ob, h, k, v)) {
-        .Ok(_) => {}
-        .Err(_) => {}
-    }
-}
-
-priv fn make_capture(
-    mut h: bj.value.Heap,
-    keys: Keys,
-    offset: bj.value.Val,
-    length: u64,
-    sval: bj.value.Val,
-    name: bj.value.Val,
-    empty_style: bool,
-) -> bj.value.Val {
-    let ob = bj.value.ObjectBuilder.new()
-    if empty_style {
-        put(mut ob, h, keys.offset, offset)
-        put(mut ob, h, keys.string, sval)
-        put(mut ob, h, keys.length, bj.value.num(length.to_f64()))
-        put(mut ob, h, keys.name, name)
-    } else {
-        put(mut ob, h, keys.offset, offset)
-        put(mut ob, h, keys.length, bj.value.num(length.to_f64()))
-        put(mut ob, h, keys.string, sval)
-        put(mut ob, h, keys.name, name)
-    }
-    bj.value.object_finish(mut h, ob)
-}
-
 /// Builds one jq match object from the current region (zero-width and normal
 /// layouts differ in jq's field insertion order and capture offsets).
 priv fn build_match(
@@ -112,118 +76,168 @@ priv fn build_match(
     beg_cp: u64,
     end_cp: u64,
     beg_cur: CpCursor,
+    empty_str: bj.value.Val,
+    empty_caps: bj.value.Val,
+    shapes: Shapes,
+    mut str_cache: StrCache,
 ) -> bj.value.Val needs { bj.ffi.onig.Onig } {
     let nr_i = bj.ffi.onig.Onig.bj_onig_region_num_regs(rg)
     let nr = if nr_i > 1 { nr_i.to_u64() } else { 1 }
     let beg0 = bj.ffi.onig.Onig.bj_onig_region_beg(rg, 0)
     let end0 = bj.ffi.onig.Onig.bj_onig_region_end(rg, 0)
-    let caps = bj.value.ArrayBuilder.new()
     if beg0 == end0 {
         let idx = beg_cp
+        let caps_val = if nr > 1 {
+            let caps = bj.value.ArrayBuilder.new()
+            let i: u64 = 1
+            while i < nr {
+                let bi = bj.ffi.onig.Onig.bj_onig_region_beg(rg, i.to_i32())
+                let nv = if i < name_vals.len() { name_vals[i] } else { bj.value.Val.null() }
+                if bi == -1 {
+                    let cap = make_capture(
+                        mut h,
+                        keys,
+                        shapes,
+                        bj.value.num(-1.0),
+                        0,
+                        bj.value.Val.null(),
+                        nv,
+                        true,
+                    )
+                    bj.value.ArrayBuilder.push(mut caps, cap)
+                } else {
+                    let cap = make_capture(
+                        mut h,
+                        keys,
+                        shapes,
+                        bj.value.num(idx.to_f64()),
+                        0,
+                        empty_str,
+                        nv,
+                        true,
+                    )
+                    bj.value.ArrayBuilder.push(mut caps, cap)
+                }
+                i += 1
+            }
+            bj.value.array_finish(mut h, caps)
+        } else {
+            empty_caps
+        }
+        let offv = bj.value.num(idx.to_f64())
+        let lenv = bj.value.num(0.0)
+        if shapes.match_ready {
+            return bj.value.regex_shape_push_object(mut h, shapes.match_id, [
+                offv,
+                lenv,
+                empty_str,
+                caps_val,
+            ])
+        }
+        return small_object(mut h, [
+            bj.value.SmallPair { key: keys.offset, value: offv },
+            bj.value.SmallPair { key: keys.length, value: lenv },
+            bj.value.SmallPair { key: keys.string, value: empty_str },
+            bj.value.SmallPair { key: keys.captures, value: caps_val },
+        ])
+    }
+    let idx = beg_cp
+    let end_idx = end_cp
+    let length = if end_idx >= idx { end_idx - idx } else { 0 }
+    let full = cached_substr(
+        mut h,
+        input_bytes,
+        beg0.to_u64(),
+        end0.to_u64(),
+        empty_str,
+        mut str_cache,
+    )
+    let anchor = beg_cur
+    let cap_cur = beg_cur
+    let caps_val = if nr > 1 {
+        let caps = bj.value.ArrayBuilder.new()
         let i: u64 = 1
         while i < nr {
             let bi = bj.ffi.onig.Onig.bj_onig_region_beg(rg, i.to_i32())
+            let ei = bj.ffi.onig.Onig.bj_onig_region_end(rg, i.to_i32())
             let nv = if i < name_vals.len() { name_vals[i] } else { bj.value.Val.null() }
-            if bi == -1 {
-                let cap = make_capture(
-                    mut h,
-                    keys,
-                    bj.value.num(-1.0),
-                    0,
-                    bj.value.Val.null(),
-                    nv,
-                    true,
-                )
-                bj.value.ArrayBuilder.push(mut caps, cap)
+            if bi == ei {
+                if bi == -1 {
+                    let cap = make_capture(
+                        mut h,
+                        keys,
+                        shapes,
+                        bj.value.num(-1.0),
+                        0,
+                        bj.value.Val.null(),
+                        nv,
+                        true,
+                    )
+                    bj.value.ArrayBuilder.push(mut caps, cap)
+                } else {
+                    let (ci, next_cur) = cp_lookup(input_bytes, cap_cur, anchor, bi.to_u64())
+                    cap_cur = next_cur
+                    let cap = make_capture(
+                        mut h,
+                        keys,
+                        shapes,
+                        bj.value.num(ci.to_f64()),
+                        0,
+                        empty_str,
+                        nv,
+                        true,
+                    )
+                    bj.value.ArrayBuilder.push(mut caps, cap)
+                }
             } else {
-                let empty = bj.value.string_from_str(mut h, "")
+                let b = bi.to_u64()
+                let e = ei.to_u64()
+                let (ci, after_b) = cp_lookup(input_bytes, cap_cur, anchor, b)
+                let (ce, after_e) = cp_lookup(input_bytes, after_b, anchor, e)
+                cap_cur = after_e
+                let clen = if ce >= ci { ce - ci } else { 0 }
+                let cs = cached_substr(
+                    mut h,
+                    input_bytes,
+                    b,
+                    e,
+                    empty_str,
+                    mut str_cache,
+                )
                 let cap = make_capture(
                     mut h,
                     keys,
-                    bj.value.num(idx.to_f64()),
-                    0,
-                    empty,
+                    shapes,
+                    bj.value.num(ci.to_f64()),
+                    clen,
+                    cs,
                     nv,
-                    true,
+                    false,
                 )
                 bj.value.ArrayBuilder.push(mut caps, cap)
             }
             i += 1
         }
-        let caps_val = bj.value.array_finish(mut h, caps)
-        let ob = bj.value.ObjectBuilder.new()
-        put(mut ob, h, keys.offset, bj.value.num(idx.to_f64()))
-        put(mut ob, h, keys.length, bj.value.num(0.0))
-        put(mut ob, h, keys.string, bj.value.string_from_str(mut h, ""))
-        put(mut ob, h, keys.captures, caps_val)
-        return bj.value.object_finish(mut h, ob)
+        bj.value.array_finish(mut h, caps)
+    } else {
+        empty_caps
     }
-    let idx = beg_cp
-    let end_idx = end_cp
-    let length = if end_idx >= idx { end_idx - idx } else { 0 }
-    let full = bj.value.string_from_bytes(mut h, input_bytes[beg0.to_u64()..end0.to_u64()])
-    let anchor = beg_cur
-    let cap_cur = beg_cur
-    let i: u64 = 1
-    while i < nr {
-        let bi = bj.ffi.onig.Onig.bj_onig_region_beg(rg, i.to_i32())
-        let ei = bj.ffi.onig.Onig.bj_onig_region_end(rg, i.to_i32())
-        let nv = if i < name_vals.len() { name_vals[i] } else { bj.value.Val.null() }
-        if bi == ei {
-            if bi == -1 {
-                let cap = make_capture(
-                    mut h,
-                    keys,
-                    bj.value.num(-1.0),
-                    0,
-                    bj.value.Val.null(),
-                    nv,
-                    true,
-                )
-                bj.value.ArrayBuilder.push(mut caps, cap)
-            } else {
-                let (ci, next_cur) = cp_lookup(input_bytes, cap_cur, anchor, bi.to_u64())
-                cap_cur = next_cur
-                let empty = bj.value.string_from_str(mut h, "")
-                let cap = make_capture(
-                    mut h,
-                    keys,
-                    bj.value.num(ci.to_f64()),
-                    0,
-                    empty,
-                    nv,
-                    true,
-                )
-                bj.value.ArrayBuilder.push(mut caps, cap)
-            }
-        } else {
-            let b = bi.to_u64()
-            let e = ei.to_u64()
-            let (ci, after_b) = cp_lookup(input_bytes, cap_cur, anchor, b)
-            let (ce, after_e) = cp_lookup(input_bytes, after_b, anchor, e)
-            cap_cur = after_e
-            let clen = if ce >= ci { ce - ci } else { 0 }
-            let cs = bj.value.string_from_bytes(mut h, input_bytes[b..e])
-            let cap = make_capture(
-                mut h,
-                keys,
-                bj.value.num(ci.to_f64()),
-                clen,
-                cs,
-                nv,
-                false,
-            )
-            bj.value.ArrayBuilder.push(mut caps, cap)
-        }
-        i += 1
+    let offv = bj.value.num(idx.to_f64())
+    let lenv = bj.value.num(length.to_f64())
+    if shapes.match_ready {
+        return bj.value.regex_shape_push_object(mut h, shapes.match_id, [
+            offv,
+            lenv,
+            full,
+            caps_val,
+        ])
     }
-    let caps_val = bj.value.array_finish(mut h, caps)
-    let ob = bj.value.ObjectBuilder.new()
-    put(mut ob, h, keys.offset, bj.value.num(idx.to_f64()))
-    put(mut ob, h, keys.length, bj.value.num(length.to_f64()))
-    put(mut ob, h, keys.string, full)
-    put(mut ob, h, keys.captures, caps_val)
-    bj.value.object_finish(mut h, ob)
+    small_object(mut h, [
+        bj.value.SmallPair { key: keys.offset, value: offv },
+        bj.value.SmallPair { key: keys.length, value: lenv },
+        bj.value.SmallPair { key: keys.string, value: full },
+        bj.value.SmallPair { key: keys.captures, value: caps_val },
+    ])
 }
 
 /// jq 1.8.2 `f_match` over a per-VM cache:
@@ -288,7 +302,34 @@ pub fn match_impl_cached(
         captures: bj.value.Val.null(),
         name: bj.value.Val.null(),
     }
+    let empty_str = bj.value.Val.null()
+    let empty_str_ready = false
+    let empty_caps = bj.value.Val.null()
     let keys_ready = false
+    let shapes = Shapes {
+        match_ready: false,
+        match_id: 0,
+        cap_ready: false,
+        cap_id: 0,
+        cap_empty_ready: false,
+        cap_empty_id: 0,
+    }
+    let str_cache = StrCache {
+        offs: [0u64; 8],
+        lens: [0u64; 8],
+        vals: [bj.value.Val.null(); 8],
+        used: 0,
+        clock: 0,
+    }
+    // Capture-free matches only append Vals (no nested arrays touch
+    // array_vals), so the result can be written straight into the flat arena.
+    let direct_array = group_slots == 1
+    let matches_off = if direct_array {
+        bj.value.regex_array_checkpoint(h)
+    } else {
+        0
+    }
+    let match_count: u64 = 0
     let matches = bj.value.ArrayBuilder.new()
     let search_failed = false
     let search_error = ""
@@ -313,12 +354,67 @@ pub fn match_impl_cached(
             let (end_cp, after_end) = cp_advance(input_bytes.view_of(), after_beg, end0_u)
             cp_cursor = after_end
             if !keys_ready {
-                keys.offset = bj.value.string_from_str(mut h, "offset")
-                keys.length = bj.value.string_from_str(mut h, "length")
-                keys.string = bj.value.string_from_str(mut h, "string")
-                keys.captures = bj.value.string_from_str(mut h, "captures")
-                keys.name = bj.value.string_from_str(mut h, "name")
+                keys.offset = bj.value.intern_key_valid_utf8(mut h, b"offset")
+                keys.length = bj.value.intern_key_valid_utf8(mut h, b"length")
+                keys.string = bj.value.intern_key_valid_utf8(mut h, b"string")
+                keys.captures = bj.value.intern_key_valid_utf8(mut h, b"captures")
+                keys.name = bj.value.intern_key_valid_utf8(mut h, b"name")
+                if group_slots > 1 {
+                    empty_str = bj.value.string_from_valid_utf8(mut h, b"")
+                    empty_str_ready = true
+                }
+                if group_slots == 1 {
+                    empty_caps = bj.value.array_new(mut h)
+                }
                 keys_ready = true
+            }
+            if beg0 == end0 && !empty_str_ready {
+                empty_str = bj.value.string_from_valid_utf8(mut h, b"")
+                empty_str_ready = true
+            }
+            if !shapes.match_ready && bj.value.regex_shape_active(h) {
+                match bj.value.regex_shape_intern_keys(mut h, [
+                    keys.offset,
+                    keys.length,
+                    keys.string,
+                    keys.captures,
+                ]) {
+                    .Some(sid) => {
+                        shapes.match_ready = true
+                        shapes.match_id = sid
+                    }
+                    .None => {}
+                }
+                if group_slots > 1 {
+                    if !shapes.cap_ready {
+                        match bj.value.regex_shape_intern_keys(mut h, [
+                            keys.offset,
+                            keys.length,
+                            keys.string,
+                            keys.name,
+                        ]) {
+                            .Some(sid) => {
+                                shapes.cap_ready = true
+                                shapes.cap_id = sid
+                            }
+                            .None => {}
+                        }
+                    }
+                    if !shapes.cap_empty_ready {
+                        match bj.value.regex_shape_intern_keys(mut h, [
+                            keys.offset,
+                            keys.string,
+                            keys.length,
+                            keys.name,
+                        ]) {
+                            .Some(sid) => {
+                                shapes.cap_empty_ready = true
+                                shapes.cap_empty_id = sid
+                            }
+                            .None => {}
+                        }
+                    }
+                }
             }
             let mv = build_match(
                 mut h,
@@ -329,8 +425,17 @@ pub fn match_impl_cached(
                 beg_cp,
                 end_cp,
                 after_beg,
+                empty_str,
+                empty_caps,
+                shapes,
+                mut str_cache,
             )
-            bj.value.ArrayBuilder.push(mut matches, mv)
+            if direct_array {
+                bj.value.regex_array_push_value(mut h, mv)
+            } else {
+                bj.value.ArrayBuilder.push(mut matches, mv)
+            }
+            match_count += 1
             if beg0 == end0 {
                 start = end0_u + 1
             } else {
@@ -350,6 +455,9 @@ pub fn match_impl_cached(
     }
     if search_failed {
         return .Err(search_error)
+    }
+    if direct_array {
+        return .Ok(bj.value.regex_array_finish_at(mut h, matches_off, match_count))
     }
     .Ok(bj.value.array_finish(mut h, matches))
 }

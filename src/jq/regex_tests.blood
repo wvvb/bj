@@ -267,3 +267,20 @@ test "regex cursor offsets across lookarounds and nested captures" {
             == "V:[{\"offset\":0,\"length\":4,\"string\":\"aébc\",\"captures\":[{\"offset\":1,\"length\":1,\"string\":\"é\",\"name\":\"x\"},{\"offset\":2,\"length\":1,\"string\":\"b\",\"name\":\"y\"}]}]|DONE"
     }
 }
+
+test "regex match shares cached substrings and empty capture arrays safely" {
+    provide { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time, std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        assert rxt_run("[match(\"a+\"; \"g\") | [.offset, .length, .string]]", "\"aa_aaa_a\"")
+            == "V:[[0,2,\"aa\"],[3,3,\"aaa\"],[7,1,\"a\"]]|DONE"
+        assert rxt_run("[match(\"(a|b|c|d|e|f|g|h|i|j)\"; \"g\") | .captures[0].string]", "\"abcdefghijaaaa\"")
+            == "V:[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\",\"j\",\"a\",\"a\",\"a\",\"a\"]|DONE"
+        assert rxt_run("([match(\"\"; \"g\")] as $$m | ($$m[0].captures + [\"x\"]), $$m[1].captures, $$m[2].captures)", "\"ab\"")
+            == "V:[\"x\"];[];[]|DONE"
+        assert rxt_run("[match(\"(a)(?<x>b?)\"; \"g\")] | (length == 5) and (map(.captures[0].string) == [\"a\",\"a\",\"a\",\"a\",\"a\"]) and (map(.captures[1].string) == [\"\",\"\",\"\",\"\",\"\"]) and (map(.captures[1].name) | unique == [\"x\"])", "\"aaaaa\"")
+            == "V:true|DONE"
+        assert rxt_run("[match(\"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)(p)(q)\")] | .[0].captures | length", "\"abcdefghijklmnopq\"")
+            == "V:17|DONE"
+        assert rxt_run("[match(\"(é)\"; \"g\") | .captures[0].string]", "\"ééxé\"")
+            == "V:[\"é\",\"é\",\"é\"]|DONE"
+    }
+}

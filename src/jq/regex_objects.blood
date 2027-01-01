@@ -1,0 +1,116 @@
+namespace bj.jq.regex
+
+@derive(Copy)
+priv struct Shapes {
+    match_ready: bool
+    match_id: u64
+    cap_ready: bool
+    cap_id: u64
+    cap_empty_ready: bool
+    cap_empty_id: u64
+}
+
+/// Builds a 4-field object through the public small-pairs shape path; keys
+/// are interned strings so the shape cache hits across calls.
+priv fn small_object(mut h: bj.value.Heap, pairs: [bj.value.SmallPair]) -> bj.value.Val {
+    bj.value.note_object_start(mut h)
+    match (try bj.value.object_from_small_pairs(mut h, pairs)) {
+        .Ok(v) => v,
+        .Err(_) => bj.value.object_from_small_pairs_flat_parsed(mut h, pairs),
+    }
+}
+
+priv fn make_capture(
+    mut h: bj.value.Heap,
+    keys: Keys,
+    shapes: Shapes,
+    offset: bj.value.Val,
+    length: u64,
+    sval: bj.value.Val,
+    name: bj.value.Val,
+    empty_style: bool,
+) -> bj.value.Val {
+    let lenv = bj.value.num(length.to_f64())
+    if empty_style {
+        if shapes.cap_empty_ready {
+            bj.value.regex_shape_push_object(mut h, shapes.cap_empty_id, [
+                offset,
+                sval,
+                lenv,
+                name,
+            ])
+        } else {
+            small_object(mut h, [
+                bj.value.SmallPair { key: keys.offset, value: offset },
+                bj.value.SmallPair { key: keys.string, value: sval },
+                bj.value.SmallPair { key: keys.length, value: lenv },
+                bj.value.SmallPair { key: keys.name, value: name },
+            ])
+        }
+    } else if shapes.cap_ready {
+        bj.value.regex_shape_push_object(mut h, shapes.cap_id, [
+            offset,
+            lenv,
+            sval,
+            name,
+        ])
+    } else {
+        small_object(mut h, [
+            bj.value.SmallPair { key: keys.offset, value: offset },
+            bj.value.SmallPair { key: keys.length, value: lenv },
+            bj.value.SmallPair { key: keys.string, value: sval },
+            bj.value.SmallPair { key: keys.name, value: name },
+        ])
+    }
+}
+
+priv struct StrCache {
+    offs: [u64; 8]
+    lens: [u64; 8]
+    vals: [bj.value.Val; 8]
+    used: u64
+    clock: u64
+}
+
+/// Returns the string value for `bytes[b..e]`, reusing a recently built
+/// identical substring within the same match call. Only short strings are
+/// cached so long unique captures skip the cache lookup.
+priv fn cached_substr(
+    mut h: bj.value.Heap,
+    bytes: [u8],
+    b: u64,
+    e: u64,
+    empty_str: bj.value.Val,
+    mut sc: StrCache,
+) -> bj.value.Val {
+    let blen = e - b
+    if blen == 0 {
+        return empty_str
+    }
+    if blen <= 32 {
+        let i: u64 = 0
+        while i < sc.used {
+            if sc.lens[i] == blen &&
+                bytes[sc.offs[i]..sc.offs[i] + blen] == bytes[b..e] {
+                return sc.vals[i]
+            }
+            i += 1
+        }
+    }
+    let out = bj.value.string_from_valid_utf8(mut h, bytes[b..e])
+    if blen <= 32 {
+        let slot = if sc.used < 8 {
+            let s = sc.used
+            sc.used = s + 1
+            s
+        } else {
+            let s = sc.clock & 7
+            sc.clock = sc.clock + 1
+            s
+        }
+        sc.offs[slot] = b
+        sc.lens[slot] = blen
+        sc.vals[slot] = out
+    }
+    out
+}
