@@ -120,3 +120,55 @@ test "packed literal metadata covers fast, raw, blob, and special forms" {
         assert dec_words(np_meta(dst, c3)) > 0u32
     }
 }
+
+test "word arena uses 1 MiB slabs and clone_prefix tracks tail capacity" {
+    let per = 1024u64 * 1024u64 / 4u64
+    let head_lim = 64u64 * 1024u64 / 4u64
+    let s = WordArena.new()
+    let base = WordArena.alloc_seq(mut s, head_lim + 1u64, 7u32)
+    assert base == 0u64
+    assert WordArena.len(s) == head_lim + 1u64
+    assert WordArena.cap(s) >= per
+    assert WordArena.cap(s) < 2u64 * per
+    match WordArena.contig_view(s, base, head_lim + 1u64) {
+        .Some(v) => {
+            assert v.len() == head_lim + 1u64
+            assert v[0] == 7u32
+            assert v[v.len() - 1u64] == 7u32
+        }
+        .None => assert false,
+    }
+
+    let p = WordArena.new()
+    let n = head_lim + per + 1000u64
+    let i: u64 = 0
+    while i < n {
+        WordArena.push(mut p, i.to_u32())
+        i += 1
+    }
+    assert WordArena.len(p) == n
+    assert WordArena.cap(p) >= 2u64 * per
+    assert WordArena.cap(p) < 3u64 * per + 2u64 * head_lim
+    let c = WordArena.clone_prefix(p, n)
+    assert WordArena.len(c) == n
+    assert WordArena.cap(c) >= 2u64 * per
+    let idxs: Vec<u64> = [0u64, head_lim - 1u64, head_lim, head_lim + per - 1u64, head_lim + per, n - 1u64]
+    let k: u64 = 0
+    while k < idxs.len() {
+        let idx = idxs[k]
+        assert (WordArena.get_cloned(c, idx) ?? 0u32) == idx.to_u32()
+        k += 1
+    }
+    let c2 = WordArena.clone_prefix(p, head_lim + 10u64)
+    assert WordArena.cap(c2) >= per
+    assert WordArena.cap(c2) < 2u64 * per
+    match WordArena.contig_view(c2, head_lim, 10u64) {
+        .Some(v) => assert v[0] == head_lim.to_u32(),
+        .None => assert false,
+    }
+    let t = WordArena.clone_prefix(p, n)
+    WordArena.truncate(mut t, head_lim + 5u64)
+    assert WordArena.len(t) == head_lim + 5u64
+    assert WordArena.cap(t) < 2u64 * per
+    assert (WordArena.get_cloned(t, head_lim + 4u64) ?? 0u32) == (head_lim + 4u64).to_u32()
+}
