@@ -1,0 +1,413 @@
+/// Window-local fast validation/location loop. Contiguous 256 KiB ReadMap
+/// windows are scanned directly; only tokens crossing a window boundary fall
+/// back to the exact window-spanning slow scanners.
+namespace bj.json.docscan
+
+@derive(Copy)
+priv struct ValStep {
+    kind: u8, // 0 done, 1 invalid, 2 slow rescan
+    next: u64,
+}
+
+@inline
+priv fn mark_parent_element(mut s: DocScanner, val_start: u64) {
+    if s.frames.len() > 0 {
+        let pi = s.frames.len() - 1
+        if s.frames[pi].kind == 1 && s.frames[pi].is_target {
+            s.frames[pi].elem_start = val_start
+            s.frames[pi].elem_active = true
+        }
+    }
+}
+
+@inline
+priv fn finish_atomic_value(
+    mut s: DocScanner,
+    nav_level: u64,
+    val_start: u64,
+    end: u64,
+) {
+    mark_parent_element(mut s, val_start)
+    let is_final = nav_level != NONE64 && nav_level == s.path.len()
+    if is_final {
+        s.target_found = true
+        s.target_is_array = false
+        s.target_start = val_start
+        s.target_end = end
+    }
+    complete_atomic(mut s, end)
+}
+
+@inline(always)
+priv fn fast_value(
+    mut s: DocScanner,
+    w: [u8],
+    start: u64,
+    base: u64,
+    n: u64,
+    w_eof: bool,
+    nav_level: u64,
+) -> ValStep {
+    let b = w[start]
+    if bad_value_start(b) {
+        return ValStep { kind: 1, next: 0 }
+    }
+    let val_start = base + start
+    let is_final = nav_level != NONE64 && nav_level == s.path.len()
+    if b == '{' {
+        if s.frames.len() + s.key_entries >= MAX_DEPTH {
+            return ValStep { kind: 1, next: 0 }
+        }
+        mark_parent_element(mut s, val_start)
+        let nl = if nav_level != NONE64 && nav_level < s.path.len() {
+            nav_level
+        } else {
+            NONE64
+        }
+        if is_final {
+            s.target_found = true
+            s.target_is_array = false
+            s.target_start = val_start
+            s.target_end = 0
+        }
+        s.frames.push(Frame {
+            kind: 2, phase: PH_OBJ_START, nav_level: nl, key_match: false,
+            is_target: is_final, elem_start: 0, elem_active: false,
+        })
+        return ValStep { kind: 0, next: start + 1u64 }
+    }
+    if b == '[' {
+        if s.frames.len() + s.key_entries >= MAX_DEPTH {
+            return ValStep { kind: 1, next: 0 }
+        }
+        mark_parent_element(mut s, val_start)
+        if is_final {
+            s.target_found = true
+            s.target_is_array = true
+            s.target_start = val_start
+            s.target_end = 0
+        }
+        s.frames.push(Frame {
+            kind: 1, phase: PH_ARR_START, nav_level: NONE64, key_match: false,
+            is_target: is_final, elem_start: 0, elem_active: false,
+        })
+        return ValStep { kind: 0, next: start + 1u64 }
+    }
+    if b == '"' {
+        let cs = start + 1u64
+        let stop = if cs <= n { find_string_stop(w, cs, n) } else { n }
+        if stop < n {
+            let sb = w[stop]
+            if sb == '"' {
+                let next = stop + 1u64
+                finish_atomic_value(mut s, nav_level, val_start, base + next)
+                return ValStep { kind: 0, next: next }
+            }
+            if sb < 0x20u8 {
+                return ValStep { kind: 1, next: 0 }
+            }
+            let st = scan_string_slice(w, cs, n, w_eof, mut s.key_cmp, false)
+            if st.kind == 0 {
+                finish_atomic_value(mut s, nav_level, val_start, base + st.next)
+                return ValStep { kind: 0, next: st.next }
+            }
+            if st.kind == 1 {
+                return ValStep { kind: 1, next: 0 }
+            }
+            return ValStep { kind: 2, next: 0 }
+        }
+        if w_eof {
+            return ValStep { kind: 1, next: 0 }
+        }
+        return ValStep { kind: 2, next: 0 }
+    }
+    let st = scan_scalar_slice(w, start, n, w_eof)
+    if st.kind == 0 {
+        let end = base + st.next
+        finish_atomic_value(mut s, nav_level, val_start, end)
+        return ValStep { kind: 0, next: st.next }
+    }
+    if st.kind == 1 {
+        return ValStep { kind: 1, next: 0 }
+    }
+    ValStep { kind: 2, next: 0 }
+}
+
+@inline(always)
+priv fn fast_key(
+    mut s: DocScanner,
+    w: [u8],
+    start: u64,
+    base: u64,
+    n: u64,
+    w_eof: bool,
+) -> ValStep {
+    let fi = s.frames.len() - 1
+    let nav = s.frames[fi].nav_level
+    if nav != NONE64 && nav < s.path.len() {
+        s.key_cmp.reset(.Some(s.path[nav].clone()))
+        let st = scan_string_slice(w, start + 1u64, n, w_eof, mut s.key_cmp, true)
+        if st.kind == 0 {
+            s.frames[fi].key_match = s.key_cmp.matched()
+            s.frames[fi].phase = PH_OBJ_AFTER_KEY
+            return ValStep { kind: 0, next: st.next }
+        }
+        if st.kind == 1 {
+            return ValStep { kind: 1, next: 0 }
+        }
+        return ValStep { kind: 2, next: 0 }
+    }
+    let cs = start + 1u64
+    let stop = if cs <= n { find_string_stop(w, cs, n) } else { n }
+    if stop < n {
+        let sb = w[stop]
+        if sb == '"' {
+            let next = stop + 1u64
+            s.frames[fi].key_match = false
+            s.frames[fi].phase = PH_OBJ_AFTER_KEY
+            return ValStep { kind: 0, next: next }
+        }
+        if sb < 0x20u8 {
+            return ValStep { kind: 1, next: 0 }
+        }
+        let st = scan_string_slice(w, cs, n, w_eof, mut s.key_cmp, false)
+        if st.kind == 0 {
+            s.frames[fi].key_match = false
+            s.frames[fi].phase = PH_OBJ_AFTER_KEY
+            return ValStep { kind: 0, next: st.next }
+        }
+        if st.kind == 1 {
+            return ValStep { kind: 1, next: 0 }
+        }
+        return ValStep { kind: 2, next: 0 }
+    }
+    if w_eof {
+        return ValStep { kind: 1, next: 0 }
+    }
+    ValStep { kind: 2, next: 0 }
+}
+
+/// Validates and locates the document from the current cursor (already past
+/// any BOM). Returns false on invalid input or read error; exact EOF/success
+/// is reported via `s.root_done`/`s.root_captured`.
+pub fn scan_fast(mut s: DocScanner, mut rm: bj.cli.readmap.ReadMap) -> bool needs { std.sys.Fs } {
+    while true {
+        if !rm.ensure_window() {
+            if !s.root_done {
+                s.bad = true
+                return false
+            }
+            if !s.root_captured {
+                capture_root_at(mut s, rm.pos())
+            }
+            return true
+        }
+        let base = rm.window_start()
+        let start_off = rm.window_off()
+        let n = rm.window().len()
+        let w_eof = base + n >= rm.file_size()
+        let i = start_off
+        let need_slow: u8 = 0 // 1 value token, 2 object key
+        let slow_nav: u64 = NONE64
+        let failed = false
+        {
+            let w = rm.window()
+            while i < n && !failed {
+                if s.root_done {
+                    if !s.root_captured {
+                        capture_root_at(mut s, base + i)
+                    }
+                    let rb = w[i]
+                    if !is_ws(rb) {
+                        s.bad = true
+                        failed = true
+                        break
+                    }
+                    if rb == '\n' {
+                        if s.first_nl_after == NONE64 {
+                            s.first_nl_after = base + i
+                        }
+                        s.nl_count += 1u64
+                        s.last_nl = base + i
+                    }
+                    i += 1u64
+                    continue
+                }
+                // Skip inter-token whitespace while tracking exact newlines.
+                if w[i] <= 0x20u8 {
+                    let skipping = true
+                    while skipping && i < n {
+                        let wb = w[i]
+                        if wb == ' ' || wb == '\t' || wb == '\r' || wb == '\n' {
+                            if wb == '\n' {
+                                s.nl_count += 1u64
+                                s.last_nl = base + i
+                            }
+                            i += 1u64
+                        } else {
+                            skipping = false
+                        }
+                    }
+                    if i >= n {
+                        break
+                    }
+                }
+                if s.frames.len() == 0 {
+                    let nav: u64 = 0u64
+                    let st = fast_value(mut s, w, i, base, n, w_eof, nav)
+                    if st.kind == 0 {
+                        i = st.next
+                    } else if st.kind == 1 {
+                        s.bad = true
+                        failed = true
+                        break
+                    } else {
+                        need_slow = 1u8
+                        slow_nav = nav
+                        break
+                    }
+                    continue
+                }
+                let fi = s.frames.len() - 1
+                let kind = s.frames[fi].kind
+                let phase = s.frames[fi].phase
+                let b = w[i]
+                if kind == 1 {
+                    if phase == PH_ARR_AFTER_VALUE {
+                        if b == ',' {
+                            s.frames[fi].phase = PH_ARR_AFTER_COMMA
+                            i += 1u64
+                        } else if b == ']' {
+                            i += 1u64
+                            close_container(mut s, base + i)
+                        } else {
+                            s.bad = true
+                            failed = true
+                            break
+                        }
+                    } else {
+                        if phase == PH_ARR_START && b == ']' {
+                            i += 1u64
+                            close_container(mut s, base + i)
+                        } else if phase == PH_ARR_AFTER_COMMA && b == ']' {
+                            s.bad = true
+                            failed = true
+                            break
+                        } else {
+                            let st = fast_value(mut s, w, i, base, n, w_eof, NONE64)
+                            if st.kind == 0 {
+                                i = st.next
+                            } else if st.kind == 1 {
+                                s.bad = true
+                                failed = true
+                                break
+                            } else {
+                                need_slow = 1u8
+                                slow_nav = NONE64
+                                break
+                            }
+                        }
+                    }
+                } else if phase == PH_OBJ_START || phase == PH_OBJ_AFTER_COMMA {
+                    if phase == PH_OBJ_START && b == '}' {
+                        i += 1u64
+                        close_container(mut s, base + i)
+                    } else if b == '"' {
+                        let st = fast_key(mut s, w, i, base, n, w_eof)
+                        if st.kind == 0 {
+                            i = st.next
+                        } else if st.kind == 1 {
+                            s.bad = true
+                            failed = true
+                            break
+                        } else {
+                            need_slow = 2u8
+                            break
+                        }
+                    } else {
+                        s.bad = true
+                        failed = true
+                        break
+                    }
+                } else if phase == PH_OBJ_AFTER_KEY {
+                    if b == ':' {
+                        i += 1u64
+                        s.key_entries += 1u64
+                        if s.frames[fi].key_match {
+                            reset_target(mut s)
+                        }
+                        s.frames[fi].phase = PH_OBJ_AFTER_COLON
+                    } else {
+                        s.bad = true
+                        failed = true
+                        break
+                    }
+                } else if phase == PH_OBJ_AFTER_COLON {
+                    let fkm = s.frames[fi].key_match
+                    let fnl = s.frames[fi].nav_level
+                    let child_nav = if fkm && fnl != NONE64
+                        && fnl < s.path.len() {
+                        fnl + 1u64
+                    } else {
+                        NONE64
+                    }
+                    let st = fast_value(mut s, w, i, base, n, w_eof, child_nav)
+                    if st.kind == 0 {
+                        i = st.next
+                    } else if st.kind == 1 {
+                        s.bad = true
+                        failed = true
+                        break
+                    } else {
+                        need_slow = 1u8
+                        slow_nav = child_nav
+                        break
+                    }
+                } else {
+                    if b == ',' {
+                        i += 1u64
+                        if s.key_entries > 0 {
+                            s.key_entries -= 1u64
+                        }
+                        s.frames[fi].phase = PH_OBJ_AFTER_COMMA
+                    } else if b == '}' {
+                        i += 1u64
+                        if s.key_entries > 0 {
+                            s.key_entries -= 1u64
+                        }
+                        close_container(mut s, base + i)
+                    } else {
+                        s.bad = true
+                        failed = true
+                        break
+                    }
+                }
+            }
+        }
+        if i > start_off {
+            rm.consume_no_nl(i - start_off)
+        }
+        if failed {
+            return false
+        }
+        if need_slow != 0 {
+            let ok = if need_slow == 2u8 {
+                begin_key_slow(mut s, mut rm)
+            } else {
+                begin_value_slow(mut s, mut rm, slow_nav)
+            }
+            if !ok {
+                s.bad = true
+                return false
+            }
+            continue
+        }
+        if i >= n {
+            continue
+        }
+        // Inner loop stopped on an unhandled condition; treat as invalid.
+        s.bad = true
+        return false
+    }
+    true
+}

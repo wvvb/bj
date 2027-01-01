@@ -9,212 +9,41 @@ pub fn scan_file(path: str, path_keys: [str], cfg: ScanConfig) -> ScanResult nee
         .None => return ScanResult.empty(.IoError),
     }
     let s = new_scanner(path_keys, cfg)
-    match rm.peek() {
-        .None => {
+    if !rm.ensure_window() {
+        rm.close()
+        return ScanResult.empty(.Invalid)
+    }
+    let off0 = rm.window_off()
+    if rm.window()[off0] == 0xEFu8 {
+        rm.consume_no_nl(1)
+        if !rm.ensure_window() {
             rm.close()
             return ScanResult.empty(.Invalid)
         }
-        .Some(first) => {
-            if first == 0xEFu8 {
-                rm.advance()
-                match rm.peek() {
-                    .Some(b) => if b == 0xBBu8 {
-                        rm.advance()
-                    } else {
-                        rm.close()
-                        return ScanResult.empty(.Invalid)
-                    },
-                    .None => {
-                        rm.close()
-                        return ScanResult.empty(.Invalid)
-                    },
-                }
-                match rm.peek() {
-                    .Some(b) => if b == 0xBFu8 {
-                        rm.advance()
-                    } else {
-                        rm.close()
-                        return ScanResult.empty(.Invalid)
-                    },
-                    .None => {
-                        rm.close()
-                        return ScanResult.empty(.Invalid)
-                    },
-                }
-            }
+        let off1 = rm.window_off()
+        if rm.window()[off1] != 0xBBu8 {
+            rm.close()
+            return ScanResult.empty(.Invalid)
         }
+        rm.consume_no_nl(1)
+        if !rm.ensure_window() {
+            rm.close()
+            return ScanResult.empty(.Invalid)
+        }
+        let off2 = rm.window_off()
+        if rm.window()[off2] != 0xBFu8 {
+            rm.close()
+            return ScanResult.empty(.Invalid)
+        }
+        rm.consume_no_nl(1)
     }
-    let running = true
-    while running {
-        if s.bad {
-            running = false
-        } else if s.root_done {
-            if !s.root_captured {
-                capture_root(mut s, rm)
-            }
-            match rm.peek() {
-                .None => running = false,
-                .Some(b) => {
-                    if !is_ws(b) {
-                        s.bad = true
-                        running = false
-                    } else {
-                        if b == '\n' && s.first_nl_after == NONE64 {
-                            s.first_nl_after = rm.pos()
-                        }
-                        rm.advance()
-                    }
-                }
-            }
-        } else if s.frames.len() == 0 {
-            skip_ws(mut rm)
-            match rm.peek() {
-                .None => {
-                    s.bad = true
-                    running = false
-                }
-                .Some(_) => {
-                    s.root_started = true
-                    if !begin_value(mut s, mut rm, 0) {
-                        s.bad = true
-                        running = false
-                    }
-                }
-            }
-        } else {
-            let fi = s.frames.len() - 1
-            let kind = s.frames[fi].kind
-            let phase = s.frames[fi].phase
-            if kind == 1 {
-                if phase == PH_ARR_AFTER_VALUE {
-                    skip_ws(mut rm)
-                    match rm.peek() {
-                        .None => {
-                            s.bad = true
-                            running = false
-                        }
-                        .Some(b) => if b == ',' {
-                            rm.advance()
-                            s.frames[fi].phase = PH_ARR_AFTER_COMMA
-                        } else if b == ']' {
-                            rm.advance()
-                            let end = rm.pos()
-                            close_container(mut s, end)
-                        } else {
-                            s.bad = true
-                            running = false
-                        },
-                    }
-                } else {
-                    skip_ws(mut rm)
-                    match rm.peek() {
-                        .None => {
-                            s.bad = true
-                            running = false
-                        }
-                        .Some(b) => if phase == PH_ARR_START && b == ']' {
-                            rm.advance()
-                            let end = rm.pos()
-                            close_container(mut s, end)
-                        } else if phase == PH_ARR_AFTER_COMMA && b == ']' {
-                            s.bad = true
-                            running = false
-                        } else if !begin_value(mut s, mut rm, NONE64) {
-                            s.bad = true
-                            running = false
-                        },
-                    }
-                }
-            } else {
-                if phase == PH_OBJ_START || phase == PH_OBJ_AFTER_COMMA {
-                    skip_ws(mut rm)
-                    match rm.peek() {
-                        .None => {
-                            s.bad = true
-                            running = false
-                        }
-                        .Some(b) => if phase == PH_OBJ_START && b == '}' {
-                            rm.advance()
-                            let end = rm.pos()
-                            close_container(mut s, end)
-                        } else if b == '"' {
-                            if !begin_key(mut s, mut rm) {
-                                s.bad = true
-                                running = false
-                            }
-                        } else {
-                            s.bad = true
-                            running = false
-                        },
-                    }
-                } else if phase == PH_OBJ_AFTER_KEY {
-                    skip_ws(mut rm)
-                    match rm.peek() {
-                        .None => {
-                            s.bad = true
-                            running = false
-                        }
-                        .Some(b) => if b == ':' {
-                            rm.advance()
-                            s.key_entries += 1
-                            if s.frames[fi].key_match {
-                                reset_target(mut s)
-                            }
-                            s.frames[fi].phase = PH_OBJ_AFTER_COLON
-                        } else {
-                            s.bad = true
-                            running = false
-                        },
-                    }
-                } else if phase == PH_OBJ_AFTER_COLON {
-                    skip_ws(mut rm)
-                    match rm.peek() {
-                        .None => {
-                            s.bad = true
-                            running = false
-                        }
-                        .Some(_) => {
-                            let frv = s.frames[fi]
-                            let child_nav = if frv.key_match && frv.nav_level != NONE64
-                                && frv.nav_level < s.path.len() {
-                                frv.nav_level + 1
-                            } else {
-                                NONE64
-                            }
-                            if !begin_value(mut s, mut rm, child_nav) {
-                                s.bad = true
-                                running = false
-                            }
-                        },
-                    }
-                } else {
-                    skip_ws(mut rm)
-                    match rm.peek() {
-                        .None => {
-                            s.bad = true
-                            running = false
-                        }
-                        .Some(b) => if b == ',' {
-                            rm.advance()
-                            if s.key_entries > 0 {
-                                s.key_entries -= 1
-                            }
-                            s.frames[fi].phase = PH_OBJ_AFTER_COMMA
-                        } else if b == '}' {
-                            rm.advance()
-                            if s.key_entries > 0 {
-                                s.key_entries -= 1
-                            }
-                            let end = rm.pos()
-                            close_container(mut s, end)
-                        } else {
-                            s.bad = true
-                            running = false
-                        },
-                    }
-                }
-            }
+    if !scan_fast(mut s, mut rm) {
+        let io_err = rm.io_error()
+        rm.close()
+        if io_err {
+            return ScanResult.empty(.IoError)
         }
+        return ScanResult.empty(.Invalid)
     }
     let io_err = rm.io_error()
     rm.close()

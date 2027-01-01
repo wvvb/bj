@@ -41,6 +41,7 @@ priv struct DocScanner {
     target_start: u64,
     target_end: u64,
     element_count: u64,
+    next_checkpoint: u64,
     checkpoints: Vec<ScanCheckpoint>,
     root_started: bool,
     root_done: bool,
@@ -49,6 +50,8 @@ priv struct DocScanner {
     root_nl_before: u64,
     root_last_nl: u64,
     first_nl_after: u64,
+    nl_count: u64,
+    last_nl: u64,
     bad: bool,
 }
 
@@ -70,6 +73,7 @@ priv fn new_scanner(path_keys: [str], cfg: ScanConfig) -> DocScanner {
         target_start: 0,
         target_end: 0,
         element_count: 0,
+        next_checkpoint: 0,
         checkpoints: Vec.new<ScanCheckpoint>(),
         root_started: false,
         root_done: false,
@@ -78,6 +82,8 @@ priv fn new_scanner(path_keys: [str], cfg: ScanConfig) -> DocScanner {
         root_nl_before: 0,
         root_last_nl: NONE64,
         first_nl_after: NONE64,
+        nl_count: 0,
+        last_nl: NONE64,
         bad: false,
     }
 }
@@ -88,30 +94,19 @@ priv fn reset_target(mut s: DocScanner) {
     s.target_start = 0
     s.target_end = 0
     s.element_count = 0
+    s.next_checkpoint = 0
     s.checkpoints.clear()
 }
 
+@inline
 priv fn record_element(mut s: DocScanner, start: u64, end: u64) {
     let idx = s.element_count
     let stride = s.cfg.checkpoint_stride
-    if stride > 0 && (idx % stride) == 0 {
+    if stride > 0 && idx == s.next_checkpoint {
         s.checkpoints.push(ScanCheckpoint { index: idx, start: start, end: end })
+        s.next_checkpoint += stride
     }
     s.element_count = idx + 1
-}
-
-priv fn skip_ws(mut rm: bj.cli.readmap.ReadMap) needs { std.sys.Fs } {
-    let running = true
-    while running {
-        match rm.peek() {
-            .Some(b) => if is_ws(b) {
-                rm.advance()
-            } else {
-                running = false
-            },
-            .None => running = false,
-        }
-    }
 }
 
 @inline
@@ -119,6 +114,7 @@ priv fn bad_value_start(b: u8) -> bool {
     b == ']' || b == '}' || b == ',' || b == ':'
 }
 
+@inline(always)
 priv fn complete_atomic(mut s: DocScanner, end: u64) {
     if s.frames.len() == 0 {
         s.root_done = true
@@ -137,6 +133,7 @@ priv fn complete_atomic(mut s: DocScanner, end: u64) {
     }
 }
 
+@inline(always)
 priv fn close_container(mut s: DocScanner, end: u64) {
     let fr = match s.frames.try_pop() {
         .Some(x) => x,
@@ -167,15 +164,27 @@ priv fn close_container(mut s: DocScanner, end: u64) {
     }
 }
 
-priv fn begin_value(
+priv fn capture_root_at(mut s: DocScanner, pos: u64) {
+    s.root_last = pos - 1u64
+    s.root_nl_before = s.nl_count
+    s.root_last_nl = s.last_nl
+    s.root_captured = true
+}
+
+/// Slow exact `begin_value` used when a token crosses a window boundary
+/// (and for direct callers of the non-slice path). Assumes the cursor sits at
+/// the value's first byte and the caller already consumed and validated any
+/// leading whitespace.
+priv fn begin_value_slow(
     mut s: DocScanner,
     mut rm: bj.cli.readmap.ReadMap,
     nav_level: u64,
 ) -> bool needs { std.sys.Fs } {
-    let b = match rm.peek() {
-        .Some(x) => x,
-        .None => return false,
+    if !rm.ensure_window() {
+        return false
     }
+    let off = rm.window_off()
+    let b = rm.window()[off]
     if bad_value_start(b) {
         return false
     }
@@ -192,7 +201,7 @@ priv fn begin_value(
         if s.frames.len() + s.key_entries >= MAX_DEPTH {
             return false
         }
-        rm.advance()
+        rm.consume_no_nl(1)
         let nl = if nav_level != NONE64 && nav_level < s.path.len() {
             nav_level
         } else {
@@ -214,7 +223,7 @@ priv fn begin_value(
         if s.frames.len() + s.key_entries >= MAX_DEPTH {
             return false
         }
-        rm.advance()
+        rm.consume_no_nl(1)
         if is_final {
             s.target_found = true
             s.target_is_array = true
@@ -248,7 +257,12 @@ priv fn begin_value(
     true
 }
 
-priv fn begin_key(mut s: DocScanner, mut rm: bj.cli.readmap.ReadMap) -> bool needs { std.sys.Fs } {
+/// Slow exact object-key scanner used when a key string crosses a window
+/// boundary.
+priv fn begin_key_slow(
+    mut s: DocScanner,
+    mut rm: bj.cli.readmap.ReadMap,
+) -> bool needs { std.sys.Fs } {
     let fi = s.frames.len() - 1
     let fr = s.frames[fi]
     let expected: Option<str> = .None
@@ -263,11 +277,3 @@ priv fn begin_key(mut s: DocScanner, mut rm: bj.cli.readmap.ReadMap) -> bool nee
     s.frames[fi].phase = PH_OBJ_AFTER_KEY
     true
 }
-
-priv fn capture_root(mut s: DocScanner, rm: bj.cli.readmap.ReadMap) {
-    s.root_last = rm.pos() - 1
-    s.root_nl_before = rm.newlines()
-    s.root_last_nl = rm.last_newline()
-    s.root_captured = true
-}
-

@@ -1,0 +1,235 @@
+namespace bj.json.docscan
+
+priv fn df_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn df_write_b(path: str, move b: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+test "doc scanner window boundary long tokens escapes and invalid utf8" {
+    provide { std.sys.MemFs } {
+        let ch: u64 = 262144
+        let b = std.bytes.Bytes.with_capacity(900000)
+        b.push_bytes(b"{\"items\":[")
+        let e0_start = b.len()
+        b.push_byte('"')
+        let xcount = (ch - 1u64) - b.len()
+        let xi: u64 = 0
+        while xi < xcount {
+            b.push_byte('x')
+            xi += 1
+        }
+        b.push_bytes(b"\\u0041")
+        b.push_byte('"')
+        let e0_end = b.len()
+        b.push_byte(',')
+        let e1_start = b.len()
+        let digits = ch + 17u64
+        let di: u64 = 0
+        while di < digits {
+            b.push_byte('3')
+            di += 1
+        }
+        let e1_end = b.len()
+        b.push_byte(',')
+        let e2_start = b.len()
+        b.push_byte('"')
+        b.push_byte(0xFFu8)
+        b.push_byte(0x80u8)
+        b.push_byte(0xC3u8)
+        b.push_byte(0x28u8)
+        b.push_byte('"')
+        let e2_end = b.len()
+        b.push_byte(',')
+        let e3_start = b.len()
+        b.push_bytes(b"{\"a\":\"x\",\"b\":[1,2,{\"c\":\"\\uD83D\\uDE00\"}]}")
+        let e3_end = b.len()
+        b.push_bytes(b"]}")
+        df_write_b("/df_win", move b)?
+
+        let r = scan_file("/df_win", ["items"], ScanConfig.new(1))
+        assert r.status == .Ok && r.target_found && r.target_is_array
+        assert r.array_start == 9u64
+        assert r.array_end == e3_end + 1u64
+        assert r.element_count == 4u64
+        assert r.checkpoints.len() == 4u64
+        assert r.checkpoints[0].start == e0_start && r.checkpoints[0].end == e0_end
+        assert r.checkpoints[1].start == e1_start && r.checkpoints[1].end == e1_end
+        assert r.checkpoints[2].start == e2_start && r.checkpoints[2].end == e2_end
+        assert r.checkpoints[3].start == e3_start && r.checkpoints[3].end == e3_end
+
+        let cur = ElementCursor.new("/df_win", r.array_start) ?? return assert false
+        let out = std.bytes.Bytes.with_capacity(300000)
+        assert cur.next(mut out)
+        assert out.len() == e0_end - e0_start
+        let ov = out.view_of()
+        assert ov[0] == '"' && ov[out.len() - 1u64] == '"'
+        assert ov[1u64 + xcount] == '\\'
+        assert ov[2u64 + xcount] == 'u'
+        assert cur.next(mut out)
+        assert out.len() == digits
+        let ov1 = out.view_of()
+        assert ov1[0] == '3' && ov1[digits - 1u64] == '3'
+        assert cur.next(mut out)
+        assert out.len() == 6u64
+        let ov2 = out.view_of()
+        assert ov2[0] == '"' && ov2[1] == 0xFFu8 && ov2[2] == 0x80u8
+        assert ov2[3] == 0xC3u8 && ov2[4] == 0x28u8 && ov2[5] == '"'
+        assert cur.next(mut out)
+        assert out.view_of() == b"{\"a\":\"x\",\"b\":[1,2,{\"c\":\"\\uD83D\\uDE00\"}]}"
+        assert !cur.next(mut out)
+        cur.close()
+
+        // Long invalid tokens placed across a window boundary must be rejected.
+        let bad = std.bytes.Bytes.with_capacity(300000)
+        bad.push_bytes(b"{\"items\":[\"")
+        while bad.len() < ch - 1u64 {
+            bad.push_byte('z')
+        }
+        bad.push_bytes(b"\\q\"]}")
+        df_write_b("/df_bad_escape", move bad)?
+        assert scan_file("/df_bad_escape", ["items"], ScanConfig.new(1)).status == .Invalid
+
+        let ctrl = std.bytes.Bytes.with_capacity(300000)
+        ctrl.push_bytes(b"{\"items\":[\"")
+        while ctrl.len() < ch - 1u64 {
+            ctrl.push_byte('z')
+        }
+        ctrl.push_byte(0x01u8)
+        ctrl.push_bytes(b"\"]}")
+        df_write_b("/df_bad_ctrl", move ctrl)?
+        assert scan_file("/df_bad_ctrl", ["items"], ScanConfig.new(1)).status == .Invalid
+    }
+}
+
+test "doc scanner key decode cap matches raw invalid utf8 replacement keys" {
+    provide { std.sys.MemFs } {
+        let b = std.bytes.Bytes.with_capacity(64)
+        b.push_bytes(b"{\"")
+        b.push_byte(0xF0u8)
+        b.push_byte(0x80u8)
+        b.push_byte(0x80u8)
+        b.push_byte(0x80u8)
+        b.push_bytes(b"\":[11,22],\"x\":1}")
+        df_write_b("/df_keycap", move b)?
+        let r = scan_file("/df_keycap", ["\u{fffd}"], ScanConfig.new(1))
+        assert r.status == .Ok && r.target_found && r.target_is_array
+        assert r.element_count == 2u64
+
+        // Two differently encoded keys that sanitize to the same replacement
+        // key are duplicates; the final duplicate scalar wins.
+        let d = std.bytes.Bytes.with_capacity(64)
+        d.push_bytes(b"{\"")
+        d.push_byte(0xF0u8)
+        d.push_byte(0x80u8)
+        d.push_byte(0x80u8)
+        d.push_byte(0x80u8)
+        d.push_bytes(b"\":[1],\"\xEF\xBF\xBD\":2}")
+        df_write_b("/df_keydup", move d)?
+        let rd = scan_file("/df_keydup", ["\u{fffd}"], ScanConfig.new(1))
+        assert rd.status == .Ok && rd.target_found && !rd.target_is_array
+        assert rd.element_count == 0u64 && rd.checkpoints.len() == 0u64
+
+        // Reverse order: the final duplicate array is the target.
+        let d2 = std.bytes.Bytes.with_capacity(64)
+        d2.push_bytes(b"{\"\xEF\xBF\xBD\":2,\"")
+        d2.push_byte(0xF0u8)
+        d2.push_byte(0x80u8)
+        d2.push_byte(0x80u8)
+        d2.push_byte(0x80u8)
+        d2.push_bytes(b"\":[5]}")
+        df_write_b("/df_keydup2", move d2)?
+        let rd2 = scan_file("/df_keydup2", ["\u{fffd}"], ScanConfig.new(1))
+        assert rd2.status == .Ok && rd2.target_found && rd2.target_is_array
+        assert rd2.element_count == 1u64
+        let cur = ElementCursor.new("/df_keydup2", rd2.array_start) ?? return assert false
+        let out = std.bytes.Bytes.with_capacity(8)
+        assert cur.next(mut out) && out.view_of() == b"5"
+        cur.close()
+    }
+}
+
+test "doc scanner depth limit object pending keys boundary and bad escapes" {
+    provide { std.sys.MemFs } {
+        // 5000 nested objects with keys sit exactly at the 10000 combined
+        // container+pending-key limit and are accepted; 5001 exceed it.
+        let ok = std.bytes.Bytes.with_capacity(40000)
+        let i: u64 = 0
+        while i < 5000 {
+            ok.push_bytes(b"{\"a\":")
+            i += 1
+        }
+        ok.push_byte('0')
+        i = 0
+        while i < 5000 {
+            ok.push_byte('}')
+            i += 1
+        }
+        df_write_b("/df_obj_ok", move ok)?
+        assert scan_file("/df_obj_ok", [], ScanConfig.new(1)).status == .Ok
+
+        let over = std.bytes.Bytes.with_capacity(40000)
+        i = 0
+        while i < 5001 {
+            over.push_bytes(b"{\"a\":")
+            i += 1
+        }
+        over.push_byte('0')
+        i = 0
+        while i < 5001 {
+            over.push_byte('}')
+            i += 1
+        }
+        df_write_b("/df_obj_over", move over)?
+        assert scan_file("/df_obj_over", [], ScanConfig.new(1)).status == .Invalid
+
+        // Lone high surrogate and truncated escapes are rejected; lone low
+        // surrogate and surrogate pairs are accepted.
+        df_write("/df_badesc2", b"{\"items\":[\"\\uD800\"]}")?
+        assert scan_file("/df_badesc2", ["items"], ScanConfig.new(1)).status == .Invalid
+        df_write("/df_badesc3", b"{\"items\":[\"\\u12\"]}")?
+        assert scan_file("/df_badesc3", ["items"], ScanConfig.new(1)).status == .Invalid
+        df_write("/df_escok", b"{\"items\":[\"\\uD83D\\uDE00\",\"\\uDC00\"]}")?
+        let eo = scan_file("/df_escok", ["items"], ScanConfig.new(1))
+        assert eo.status == .Ok && eo.element_count == 2u64
+    }
+}
+
+test "doc scanner newline stats and runtime line across windows" {
+    provide { std.sys.MemFs } {
+        let b = std.bytes.Bytes.with_capacity(400000)
+        b.push_bytes(b"{\n \"items\": [\n")
+        let nl_before: u64 = 2
+        let n: u64 = 70000
+        let i: u64 = 0
+        while i < n {
+            b.push_byte('1')
+            if i + 1u64 < n {
+                b.push_bytes(b",\n")
+                nl_before += 1u64
+            } else {
+                b.push_byte('\n')
+                nl_before += 1u64
+            }
+            i += 1u64
+        }
+        b.push_bytes(b"]\n")
+        nl_before += 1u64
+        b.push_byte('}')
+        let root_end = b.len()
+        b.push_byte('\n')
+        df_write_b("/df_lines_win", move b)?
+        let r = scan_file("/df_lines_win", ["items"], ScanConfig.new(1024))
+        assert r.status == .Ok && r.target_found && r.target_is_array
+        assert r.element_count == n
+        assert r.root_end == root_end
+        assert r.runtime_line == nl_before + 1u64
+        assert r.checkpoints.len() == 69u64
+        assert r.checkpoints[0].index == 0u64
+        assert r.checkpoints[1].index == 1024u64
+    }
+}

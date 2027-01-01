@@ -317,14 +317,133 @@ fn tok_feed(mut t: TokVal, b: u8) -> bool {
     num_feed(mut t, b)
 }
 
+@derive(Copy)
+pub struct ScalarStep {
+    pub kind: u8, // 0 accepted token ended at next, 1 invalid, 2 needs slow/boundary rescan
+    pub next: u64,
+}
+
+@inline(always)
+priv fn is_term_byte(b: u8) -> bool {
+    b == ',' || b == '}' || b == ']' || b == ' ' || b == '\n' || b == '\r'
+        || b == '\t' || b == '"' || b == ':' || b == '[' || b == '{'
+}
+
+/// Slice-local literal/number scanner for the fast document loop. Common
+/// integers and true/false/null resolve without the generic DFA; exotic or
+/// boundary-crossing tokens are handed to `scan_scalar_slice_slow`.
+@inline(always)
+pub fn scan_scalar_slice(w: [u8], start: u64, n: u64, at_eof: bool) -> ScalarStep {
+    let first = w[start]
+    if first >= '0' && first <= '9' {
+        let i = start + 1u64
+        while i < n {
+            let b = w[i]
+            if b >= '0' && b <= '9' {
+                i += 1u64
+            } else if is_term_byte(b) {
+                return ScalarStep { kind: 0, next: i }
+            } else {
+                return scan_scalar_slice_slow(w, start, n, at_eof)
+            }
+        }
+        if at_eof {
+            return ScalarStep { kind: 0, next: n }
+        }
+        return ScalarStep { kind: 2, next: 0 }
+    }
+    if first == 't' && start + 4u64 <= n {
+        if w[start + 1u64] == 'r' && w[start + 2u64] == 'u' && w[start + 3u64] == 'e' {
+            let e = start + 4u64
+            if e == n {
+                if at_eof {
+                    return ScalarStep { kind: 0, next: n }
+                }
+                return ScalarStep { kind: 2, next: 0 }
+            }
+            if is_term_byte(w[e]) {
+                return ScalarStep { kind: 0, next: e }
+            }
+        }
+    } else if first == 'f' && start + 5u64 <= n {
+        if w[start + 1u64] == 'a' && w[start + 2u64] == 'l'
+            && w[start + 3u64] == 's' && w[start + 4u64] == 'e' {
+            let e = start + 5u64
+            if e == n {
+                if at_eof {
+                    return ScalarStep { kind: 0, next: n }
+                }
+                return ScalarStep { kind: 2, next: 0 }
+            }
+            if is_term_byte(w[e]) {
+                return ScalarStep { kind: 0, next: e }
+            }
+        }
+    } else if first == 'n' && start + 4u64 <= n {
+        if w[start + 1u64] == 'u' && w[start + 2u64] == 'l'
+            && w[start + 3u64] == 'l' {
+            let e = start + 4u64
+            if e == n {
+                if at_eof {
+                    return ScalarStep { kind: 0, next: n }
+                }
+                return ScalarStep { kind: 2, next: 0 }
+            }
+            if is_term_byte(w[e]) {
+                return ScalarStep { kind: 0, next: e }
+            }
+        }
+    }
+    return scan_scalar_slice_slow(w, start, n, at_eof)
+}
+
+priv fn scan_scalar_slice_slow(w: [u8], start: u64, n: u64, at_eof: bool) -> ScalarStep {
+    let first = w[start]
+    let t = if first == 't' {
+        TokVal { lit_kind: 1, lit_pos: 1, num_state: NS_START, spec_len: 0, spec_buf: [0u8; 10] }
+    } else if first == 'f' {
+        TokVal { lit_kind: 2, lit_pos: 1, num_state: NS_START, spec_len: 0, spec_buf: [0u8; 10] }
+    } else if first == 'n' {
+        TokVal { lit_kind: 4, lit_pos: 1, num_state: NS_START, spec_len: 0, spec_buf: [0u8; 10] }
+    } else {
+        let tv = init_num(first)
+        if tv.num_state == 255u8 {
+            return ScalarStep { kind: 1, next: 0 }
+        }
+        tv
+    }
+    let i = start + 1u64
+    while i < n {
+        let b = w[i]
+        if is_token_term(b) {
+            if tok_accept(t) {
+                return ScalarStep { kind: 0, next: i }
+            }
+            return ScalarStep { kind: 1, next: 0 }
+        }
+        if !tok_feed(mut t, b) {
+            return ScalarStep { kind: 1, next: 0 }
+        }
+        i += 1u64
+    }
+    if !at_eof {
+        return ScalarStep { kind: 2, next: 0 }
+    }
+    if tok_accept(t) {
+        return ScalarStep { kind: 0, next: n }
+    }
+    ScalarStep { kind: 1, next: 0 }
+}
+
 /// Consumes one literal/number token up to (not including) its delimiter and
 /// validates it exactly as jq's parser does (including NUL truncation).
 pub fn scan_scalar(mut rm: bj.cli.readmap.ReadMap) -> bool needs { std.sys.Fs } {
-    let first = match rm.peek() {
-        .Some(b) => b,
-        .None => return false,
+    if !rm.ensure_window() {
+        return false
     }
-    rm.advance()
+    let off0 = rm.window_off()
+    let first = rm.window()[off0]
+    rm.consume_no_nl(1)
     let t = if first == 't' {
         TokVal { lit_kind: 1, lit_pos: 1, num_state: NS_START, spec_len: 0, spec_buf: [0u8; 10] }
     } else if first == 'f' {
@@ -338,19 +457,29 @@ pub fn scan_scalar(mut rm: bj.cli.readmap.ReadMap) -> bool needs { std.sys.Fs } 
         }
         tv
     }
-    let running = true
-    while running {
-        let b = match rm.peek() {
-            .Some(x) => x,
-            .None => break,
+    while true {
+        if !rm.ensure_window() {
+            return tok_accept(t)
         }
-        if is_token_term(b) {
-            break
+        let off = rm.window_off()
+        let w = rm.window()
+        let n = w.len()
+        let i = off
+        while i < n {
+            let b = w[i]
+            if is_token_term(b) {
+                if !tok_accept(t) {
+                    return false
+                }
+                rm.consume_no_nl(i - off)
+                return true
+            }
+            if !tok_feed(mut t, b) {
+                return false
+            }
+            i += 1u64
         }
-        rm.advance()
-        if !tok_feed(mut t, b) {
-            return false
-        }
+        rm.consume_no_nl(n - off)
     }
-    tok_accept(t)
+    false
 }
