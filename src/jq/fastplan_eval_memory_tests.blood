@@ -262,3 +262,227 @@ test "fastplan reduce each deferred map add preserves persistent roots" {
         assert bj.value.Heap.byte_len(heap) < baseline + 8192u64
     }
 }
+
+test "fastplan map collect heavy scalar temporaries rewind" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let (plan, consts) = fpm_plan(
+            "map((.name + .v + .name + .name + .v) | length)",
+        )
+        match plan.kind {
+            .MapCollect { .. } => {}
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let input = fpm_parse(
+            mut heap,
+            fpm_repeat_json(2000, "{\"name\":\"abcdefghij\",\"v\":\"klmnopqrst\"}"),
+        )
+        let baseline = bj.value.Heap.byte_len(heap)
+        let state = FastState.start(input)
+        match state.next(plan, mut heap, consts) {
+            .Value(v) => {
+                assert (bj.value.array_len(heap, v) ?? 0u64) == 2000u64
+                let first = bj.value.array_get(heap, v, 0) ?? bj.value.Val.null()
+                assert bj.jq.ops.dump_compact(heap, first) == "50"
+            }
+            _ => assert false,
+        }
+        // Result array is ~16 KiB; per-element concatenation temporaries
+        // would add hundreds of KiB if retained.
+        assert bj.value.Heap.byte_len(heap) < baseline + 65536u64
+    }
+}
+
+test "fastplan each stream ephemeral outputs rewind across calls" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let (plan, consts) = fpm_plan(".[] | (.name + .v + .name + .name + .v)")
+        match plan.kind {
+            .EachStream { .. } => {}
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let input = fpm_parse(
+            mut heap,
+            fpm_repeat_json(4000, "{\"name\":\"abcdefghij\",\"v\":\"klmnopqrst\"}"),
+        )
+        let baseline = bj.value.Heap.byte_len(heap)
+        let state = FastState.start(input)
+        let count: u64 = 0
+        let max_len = baseline
+        let running = true
+        while running {
+            match state.next(plan, mut heap, consts) {
+                .Value(v) => {
+                    assert (bj.value.string_len(heap, v) ?? 0) == 50u64
+                    count += 1
+                    let l = bj.value.Heap.byte_len(heap)
+                    if l > max_len {
+                        max_len = l
+                    }
+                }
+                .Done => running = false,
+                _ => {
+                    assert false
+                    running = false
+                }
+            }
+        }
+        assert count == 4000u64
+        // At most one 50-byte yield plus its temporaries stays live across
+        // calls; retaining every iteration's values would be ~hundreds of KiB.
+        assert max_len < baseline + 4096u64
+        assert bj.value.Heap.byte_len(heap) < baseline + 2048u64
+    }
+}
+
+test "fastplan deferred reduce string and array folds allocate once" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let (plan, consts) = fpm_plan("map(.name) | add")
+        match plan.kind {
+            .ReduceEach { defer_binop_err, .. } => assert defer_binop_err,
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let input = fpm_parse(
+            mut heap,
+            fpm_repeat_json(2000, "{\"name\":\"abcdefghij\"}"),
+        )
+        let baseline = bj.value.Heap.byte_len(heap)
+        let state = FastState.start(input)
+        match state.next(plan, mut heap, consts) {
+            .Value(v) => {
+                assert (bj.value.string_len(heap, v) ?? 0) == 20000u64
+            }
+            _ => assert false,
+        }
+        // One 20 KiB string; old left-concat fold allocated O(N^2) bytes.
+        assert bj.value.Heap.byte_len(heap) < baseline + 65536u64
+
+        let (plan2, consts2) = fpm_plan("map(.a) | add")
+        match plan2.kind {
+            .ReduceEach { defer_binop_err, .. } => assert defer_binop_err,
+            _ => assert false,
+        }
+        let heap2 = bj.value.Heap.new()
+        let input2 = fpm_parse(
+            mut heap2,
+            fpm_repeat_json(400, "{\"a\":[1,2,3,4,5,6,7,8]}"),
+        )
+        let baseline2 = bj.value.Heap.byte_len(heap2)
+        let state2 = FastState.start(input2)
+        match state2.next(plan2, mut heap2, consts2) {
+            .Value(v) => {
+                assert (bj.value.array_len(heap2, v) ?? 0u64) == 3200u64
+            }
+            _ => assert false,
+        }
+        // One 3200-element array (~25 KiB); old array_concat fold was O(N^2).
+        assert bj.value.Heap.byte_len(heap2) < baseline2 + 131072u64
+    }
+}
+
+test "fastplan map collect ephemeral results compact over threshold" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let (plan, consts) = fpm_plan("map(.name + .v + .name + .name + .v)")
+        match plan.kind {
+            .MapCollect { .. } => {}
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let input = fpm_parse(
+            mut heap,
+            fpm_repeat_json(40000, "{\"name\":\"abcdefghij\",\"v\":\"klmnopqrst\"}"),
+        )
+        let baseline = bj.value.Heap.byte_len(heap)
+        let state = FastState.start(input)
+        match state.next(plan, mut heap, consts) {
+            .Value(v) => {
+                assert (bj.value.array_len(heap, v) ?? 0u64) == 40000u64
+                let first = bj.value.array_get(heap, v, 0) ?? bj.value.Val.null()
+                assert bj.jq.ops.dump_compact(heap, first) == "\"abcdefghijklmnopqrstabcdefghijabcdefghijklmnopqrst\""
+            }
+            _ => assert false,
+        }
+        // Kept strings are ~2 MiB; the intermediate concatenation temporaries
+        // (~3.6 MiB) must have been compacted away.
+        assert bj.value.Heap.byte_len(heap) < baseline + 4200000u64
+    }
+}
+
+test "fastplan each stream preserves caller allocations between yields" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let c = fpt_compile(".[] | . + \"x\"")
+        assert c.is_ok()
+        let plan = recognize(c.program)
+        match plan.kind {
+            .EachStream { .. } => {}
+            _ => assert false,
+        }
+        let heap = bj.value.Heap.new()
+        let input = fpt_json(mut heap, "[\"a\",\"b\",\"c\"]")
+        let state = FastState.start(input)
+        let markers = Vec.new<bj.value.Val>()
+        let outs = Vec.new<bj.value.Val>()
+        let running = true
+        while running {
+            match state.next(plan, mut heap, c.program.consts) {
+                .Value(v) => {
+                    outs.push(v)
+                    // Simulate callers (e.g. --run-tests expected-value
+                    // parsing) allocating in the document heap between
+                    // yields; those handles must survive the stream rewind.
+                    markers.push(bj.value.string_from_str(mut heap, "keep-me"))
+                }
+                .Done => running = false,
+                _ => {
+                    assert false
+                    running = false
+                }
+            }
+        }
+        assert outs.len() == 3u64
+        assert markers.len() == 3u64
+        assert bj.jq.ops.dump_compact(heap, outs.get_cloned(0) ?? bj.value.Val.null()) == "\"ax\""
+        assert bj.jq.ops.dump_compact(heap, outs.get_cloned(2) ?? bj.value.Val.null()) == "\"cx\""
+        let mi: u64 = 0
+        while mi < markers.len() {
+            assert bj.jq.ops.dump_compact(heap, markers.get_cloned(mi) ?? bj.value.Val.null()) == "\"keep-me\""
+            mi += 1
+        }
+    }
+}

@@ -1,0 +1,380 @@
+namespace bj.jq.fastplan
+
+// ---------------------------------------------------------------------------
+// FastPlan fold helpers (deferred map|add folding and ephemeral compaction)
+// ---------------------------------------------------------------------------
+
+// Mirrors bj.jq.ops STRING_LIMIT / MAX_ARRAY_LEN so the one-shot string and
+// array folds reject with the exact same error messages.
+priv const FP_STRING_LIMIT: u64 = 2147483639
+priv const FP_MAX_ARRAY_LEN: u64 = 536870911
+priv const FP_COMPACT_THRESHOLD: u64 = 1024 * 1024
+
+/// True when every value is null or a string, so `+` folding is pure
+/// concatenation and can be allocated once at the end.
+priv fn fold_all_strings(vals: [bj.value.Val], initv: bj.value.Val) -> bool {
+    let ik = bj.value.kind(initv)
+    if ik != .Null && ik != .String {
+        return false
+    }
+    let i: u64 = 0
+    while i < vals.len() {
+        let k = bj.value.kind(vals[i])
+        if k != .Null && k != .String {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn append_heap_string(mut heap: bj.value.Heap, v: bj.value.Val) {
+    let b = bj.value.string_bytes(heap, v) ?? b""
+    let tmp = std.bytes.Bytes.with_capacity(b.len())
+    tmp.push_bytes(b)
+    bj.value.string_raw_append(mut heap, tmp.view_of())
+}
+
+/// Folds an all-null/string sequence with one allocation: sum byte lengths,
+/// then append all string pieces into the heap's raw buffer (which adopts
+/// large contiguous results as a side chunk without copying twice).
+priv fn fold_strings(
+    mut heap: bj.value.Heap,
+    vals: [bj.value.Val],
+    initv: bj.value.Val,
+) -> Result<bj.value.Val, str> {
+    let count: u64 = 0
+    let total: u64 = 0
+    let only = bj.value.Val.null()
+    if bj.value.kind(initv) == .String {
+        count += 1
+        only = initv
+        total = std.u64.saturating_add(total, bj.value.string_len(heap, initv) ?? 0)
+    }
+    let i: u64 = 0
+    while i < vals.len() {
+        let v = vals[i]
+        if bj.value.kind(v) == .String {
+            count += 1
+            only = v
+            total = std.u64.saturating_add(total, bj.value.string_len(heap, v) ?? 0)
+        }
+        i += 1
+    }
+    if count == 0 {
+        return .Ok(initv)
+    }
+    if count == 1 {
+        return .Ok(only)
+    }
+    if total > FP_STRING_LIMIT {
+        return .Err("String too long")
+    }
+    let off = bj.value.string_raw_start(heap)
+    if bj.value.kind(initv) == .String {
+        append_heap_string(mut heap, initv)
+    }
+    i = 0
+    while i < vals.len() {
+        let v = vals[i]
+        if bj.value.kind(v) == .String {
+            append_heap_string(mut heap, v)
+        }
+        i += 1
+    }
+    .Ok(bj.value.string_raw_finish(mut heap, off, false))
+}
+
+/// True when every value is null or an array, so `+` folding is pure
+/// concatenation and can be assembled once with an ArrayBuilder.
+priv fn fold_all_arrays(vals: [bj.value.Val], initv: bj.value.Val) -> bool {
+    let ik = bj.value.kind(initv)
+    if ik != .Null && ik != .Array {
+        return false
+    }
+    let i: u64 = 0
+    while i < vals.len() {
+        let k = bj.value.kind(vals[i])
+        if k != .Null && k != .Array {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn fold_push_array_elems(
+    heap: bj.value.Heap,
+    mut ab: bj.value.ArrayBuilder,
+    arr: bj.value.Val,
+) {
+    let alen = bj.value.array_len(heap, arr) ?? 0
+    let j: u64 = 0
+    while j < alen {
+        let x = bj.value.array_get(heap, arr, j) ?? bj.value.Val.null()
+        bj.value.ArrayBuilder.push(mut ab, x)
+        j += 1
+    }
+}
+
+priv fn fold_arrays(
+    mut heap: bj.value.Heap,
+    vals: [bj.value.Val],
+    initv: bj.value.Val,
+) -> Result<bj.value.Val, str> {
+    let count: u64 = 0
+    let total: u64 = 0
+    let only = bj.value.Val.null()
+    if bj.value.kind(initv) == .Array {
+        count += 1
+        only = initv
+        total = std.u64.saturating_add(total, bj.value.array_len(heap, initv) ?? 0)
+    }
+    let i: u64 = 0
+    while i < vals.len() {
+        let v = vals[i]
+        if bj.value.kind(v) == .Array {
+            count += 1
+            only = v
+            total = std.u64.saturating_add(total, bj.value.array_len(heap, v) ?? 0)
+            if total > FP_MAX_ARRAY_LEN {
+                return .Err("Array index too large")
+            }
+        }
+        i += 1
+    }
+    if count == 0 {
+        return .Ok(initv)
+    }
+    if count == 1 {
+        return .Ok(only)
+    }
+    if total > FP_MAX_ARRAY_LEN {
+        return .Err("Array index too large")
+    }
+    let ab = bj.value.ArrayBuilder.new()
+    if bj.value.kind(initv) == .Array {
+        fold_push_array_elems(heap, mut ab, initv)
+    }
+    i = 0
+    while i < vals.len() {
+        let v = vals[i]
+        if bj.value.kind(v) == .Array {
+            fold_push_array_elems(heap, mut ab, v)
+        }
+        i += 1
+    }
+    .Ok(bj.value.array_finish(mut heap, ab))
+}
+
+/// Compacts ephemeral heap values while keeping every value in `vals` alive,
+/// returning the remapped roots.
+priv fn compact_val_roots(
+    mut heap: bj.value.Heap,
+    vals: [bj.value.Val],
+) -> Vec<bj.value.Val> {
+    let n = vals.len()
+    let roots = Vec.with_capacity<bj.value.Val>(n)
+    let i: u64 = 0
+    while i < n {
+        roots.push(vals[i])
+        i += 1
+    }
+    bj.value.Heap.compact_ephemeral(mut heap, move roots)
+}
+
+/// Compacts ephemeral heap values while keeping `acc` and `vals[from..]`
+/// alive. Updates `vals` suffix to the remapped handles and returns the
+/// remapped accumulator.
+priv fn compact_fold_roots(
+    mut heap: bj.value.Heap,
+    acc: bj.value.Val,
+    mut vals: Vec<bj.value.Val>,
+    from: u64,
+) -> bj.value.Val {
+    let n = vals.len()
+    let start = if from <= n { from } else { n }
+    let roots = Vec.with_capacity<bj.value.Val>(1 + (n - start))
+    roots.push(acc)
+    let i = start
+    while i < n {
+        roots.push(vals[i])
+        i += 1
+    }
+    let remapped = bj.value.Heap.compact_ephemeral(mut heap, move roots)
+    let new_acc = remapped.get_cloned(0) ?? acc
+    let j: u64 = 1
+    i = start
+    while i < n {
+        let rv = remapped.get_cloned(j) ?? vals[i]
+        vals[i] = rv
+        i += 1
+        j += 1
+    }
+    new_acc
+}
+
+priv fn next_compact_at(threshold: u64, heap: bj.value.Heap) -> u64 {
+    let ep = bj.value.Heap.ephemeral_bytes(heap)
+    let doubled = std.u64.saturating_mul(ep, 2)
+    if doubled > threshold { doubled } else { threshold }
+}
+
+priv fn eval_reduce_each(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    opt: bool,
+    init_slot: u64,
+    op: FastBinOp,
+    elem_expr: u32,
+    defer_binop_err: bool,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let initv = match materialize_const(mut s, mut heap, consts, init_slot) {
+        .Some(v) => v,
+        .None => return .Fallback,
+    }
+    let container = s.input
+    let ck = bj.value.kind(container)
+    if ck != .Array && ck != .Object {
+        if opt {
+            return .One(initv)
+        }
+        return .Err(cannot_iterate_val(mut heap, container))
+    }
+    consts_prepare(plan, mut s, mut heap, consts)
+    let prev_pin = bj.value.Heap.push_pin(mut heap)
+    let base_mark = bj.value.Heap.pin_mark(heap)
+    let len = container_len(heap, container, ck)
+    let acc = initv
+    if defer_binop_err {
+        // Mirror map(f) followed by add: evaluate every element expression in
+        // order first (so a later map error beats an earlier binop error),
+        // then fold the mapped results left-to-right.
+        let vals = Vec.with_capacity<bj.value.Val>(len)
+        let any_ephemeral = false
+        let next_compact = FP_COMPACT_THRESHOLD
+        let i: u64 = 0
+        while i < len {
+            let elem = container_value(heap, container, ck, i)
+            let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
+            match eo {
+                .Fallback => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Fallback
+                }
+                .Err(x) => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Err(x)
+                }
+                .Zero => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Fallback
+                }
+                .One(v) => {
+                    if !val_below_mark(v, base_mark) {
+                        any_ephemeral = true
+                    }
+                    vals.push(v)
+                }
+            }
+            i += 1
+            if !any_ephemeral {
+                if (i & 63u64) == 0u64
+                    && bj.value.Heap.mark(heap) != base_mark {
+                    // All mapped values so far live in the pinned prefix; drop
+                    // element-expression temporaries without touching them.
+                    bj.value.Heap.reset_to_pin(mut heap)
+                }
+            } else if bj.value.Heap.ephemeral_bytes(heap) >= next_compact {
+                let remapped = compact_val_roots(mut heap, vals.view_of())
+                vals = remapped
+                next_compact = next_compact_at(FP_COMPACT_THRESHOLD, heap)
+            }
+        }
+        if op == .Plus && fold_all_strings(vals.view_of(), initv) {
+            let res = match fold_strings(mut heap, vals.view_of(), initv) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    let e = error_from_str(mut heap, msg)
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return e
+                }
+            }
+            let out_acc = rewind_reduce(mut heap, res)
+            bj.value.Heap.restore_pin(mut heap, prev_pin)
+            return .One(out_acc)
+        }
+        if op == .Plus && fold_all_arrays(vals.view_of(), initv) {
+            let res = match fold_arrays(mut heap, vals.view_of(), initv) {
+                .Ok(v) => v,
+                .Err(msg) => {
+                    let e = error_from_str(mut heap, msg)
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return e
+                }
+            }
+            let out_acc = rewind_reduce(mut heap, res)
+            bj.value.Heap.restore_pin(mut heap, prev_pin)
+            return .One(out_acc)
+        }
+        let fi: u64 = 0
+        let next_fold = FP_COMPACT_THRESHOLD
+        while fi < vals.len() {
+            let v = vals.get_cloned(fi) ?? bj.value.Val.null()
+            match fast_binary(mut heap, op, acc, v) {
+                .Ok(nv) => acc = nv,
+                .Err(msg) => {
+                    let e = error_from_str(mut heap, msg)
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return e
+                }
+            }
+            fi += 1
+            if bj.value.Heap.ephemeral_bytes(heap) >= next_fold {
+                acc = compact_fold_roots(mut heap, acc, mut vals, fi)
+                next_fold = next_compact_at(FP_COMPACT_THRESHOLD, heap)
+            }
+        }
+        let out_acc = rewind_reduce(mut heap, acc)
+        bj.value.Heap.restore_pin(mut heap, prev_pin)
+        .One(out_acc)
+    } else {
+        let i: u64 = 0
+        while i < len {
+            let elem = container_value(heap, container, ck, i)
+            let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
+            match eo {
+                .Fallback => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Fallback
+                }
+                .Err(x) => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Err(x)
+                }
+                .Zero => {
+                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                    return .Fallback
+                }
+                .One(v) => match fast_binary(mut heap, op, acc, v) {
+                    .Ok(nv) => acc = nv,
+                    .Err(msg) => {
+                        let e = error_from_str(mut heap, msg)
+                        bj.value.Heap.restore_pin(mut heap, prev_pin)
+                        return e
+                    }
+                },
+            }
+            i += 1
+            if (i & 15u64) == 0u64
+                && bj.value.Heap.mark(heap) != base_mark {
+                acc = rewind_reduce(mut heap, acc)
+            }
+        }
+        let out_acc = rewind_reduce(mut heap, acc)
+        bj.value.Heap.restore_pin(mut heap, prev_pin)
+        .One(out_acc)
+    }
+}

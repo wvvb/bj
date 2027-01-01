@@ -89,13 +89,20 @@ priv fn eval_map_collect(
 ) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
     let container = s.input
     let ck = bj.value.kind(container)
-    let ob = bj.value.ArrayBuilder.new()
     if ck != .Array && ck != .Object {
         if opt {
+            let ob = bj.value.ArrayBuilder.new()
             return .One(bj.value.array_finish(mut heap, ob))
         }
         return .Err(cannot_iterate_val(mut heap, container))
     }
+    // Materialize constants before pinning so rewinds never invalidate them.
+    consts_prepare(plan, mut s, mut heap, consts)
+    let prev_pin = bj.value.Heap.push_pin(mut heap)
+    let base_mark = bj.value.Heap.pin_mark(heap)
+    let vals = Vec.new<bj.value.Val>()
+    let has_ephemeral = false
+    let next_compact = FP_COMPACT_THRESHOLD
     let idx: u64 = 0
     let looping = true
     while looping {
@@ -110,8 +117,14 @@ priv fn eval_map_collect(
                 .Some(ps) => {
                     let pre = eval_expr(plan, mut s, mut heap, consts, ps, elem)
                     match pre {
-                        .Fallback => return .Fallback,
-                        .Err(x) => return .Err(x),
+                        .Fallback => {
+                            bj.value.Heap.restore_pin(mut heap, prev_pin)
+                            return .Fallback
+                        }
+                        .Err(x) => {
+                            bj.value.Heap.restore_pin(mut heap, prev_pin)
+                            return .Err(x)
+                        }
                         .Zero => keep_elem = false,
                         .One(pv) => if !bj.value.is_truthy(pv) {
                             keep_elem = false
@@ -123,31 +136,64 @@ priv fn eval_map_collect(
             if keep_elem {
                 let bout = eval_expr(plan, mut s, mut heap, consts, body, elem)
                 match bout {
-                    .Fallback => return .Fallback,
-                    .Err(x) => return .Err(x),
+                    .Fallback => {
+                        bj.value.Heap.restore_pin(mut heap, prev_pin)
+                        return .Fallback
+                    }
+                    .Err(x) => {
+                        bj.value.Heap.restore_pin(mut heap, prev_pin)
+                        return .Err(x)
+                    }
                     .Zero => {}
                     .One(bv) => {
                         if has_select {
                             let pout = eval_expr(plan, mut s, mut heap, consts, pred, bv)
                             match pout {
-                                .Fallback => return .Fallback,
-                                .Err(x) => return .Err(x),
+                                .Fallback => {
+                                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                                    return .Fallback
+                                }
+                                .Err(x) => {
+                                    bj.value.Heap.restore_pin(mut heap, prev_pin)
+                                    return .Err(x)
+                                }
                                 .Zero => {}
                                 .One(pv) => {
                                     if bj.value.is_truthy(pv) {
-                                        bj.value.ArrayBuilder.push(mut ob, bv)
+                                        if !val_below_mark(bv, base_mark) {
+                                            has_ephemeral = true
+                                        }
+                                        vals.push(bv)
                                     }
                                 }
                             }
                         } else {
-                            bj.value.ArrayBuilder.push(mut ob, bv)
+                            if !val_below_mark(bv, base_mark) {
+                                has_ephemeral = true
+                            }
+                            vals.push(bv)
                         }
                     }
                 }
             }
+            // When every kept value is a scalar or below the base mark, all
+            // allocations since base_mark are per-iteration temporaries and
+            // can be dropped immediately. Otherwise compact periodically with
+            // the kept results rooted.
+            if !has_ephemeral {
+                if bj.value.Heap.mark(heap) != base_mark {
+                    bj.value.Heap.reset_to_pin(mut heap)
+                }
+            } else if bj.value.Heap.ephemeral_bytes(heap) >= next_compact {
+                let remapped = compact_val_roots(mut heap, vals.view_of())
+                vals = remapped
+                next_compact = next_compact_at(FP_COMPACT_THRESHOLD, heap)
+            }
         }
     }
-    .One(bj.value.array_finish(mut heap, ob))
+    let out = bj.value.array_from_slice(mut heap, vals.view_of())
+    bj.value.Heap.restore_pin(mut heap, prev_pin)
+    .One(out)
 }
 
 priv fn eval_count_where(
@@ -208,129 +254,6 @@ priv fn eval_count_where(
     }
     bj.value.Heap.restore_pin(mut heap, prev_pin)
     .One(bj.value.num(count.to_f64()))
-}
-
-priv fn eval_reduce_each(
-    plan: FastPlan,
-    mut s: FastState,
-    mut heap: bj.value.Heap,
-    consts: bj.jq.ops.ConstPool,
-    opt: bool,
-    init_slot: u64,
-    op: FastBinOp,
-    elem_expr: u32,
-    defer_binop_err: bool,
-) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
-    let initv = match materialize_const(mut s, mut heap, consts, init_slot) {
-        .Some(v) => v,
-        .None => return .Fallback,
-    }
-    let container = s.input
-    let ck = bj.value.kind(container)
-    if ck != .Array && ck != .Object {
-        if opt {
-            return .One(initv)
-        }
-        return .Err(cannot_iterate_val(mut heap, container))
-    }
-    consts_prepare(plan, mut s, mut heap, consts)
-    let prev_pin = bj.value.Heap.push_pin(mut heap)
-    let base_mark = bj.value.Heap.pin_mark(heap)
-    let len = container_len(heap, container, ck)
-    let acc = initv
-    if defer_binop_err {
-        // Mirror map(f) followed by add: evaluate every element expression in
-        // order first (so a later map error beats an earlier binop error),
-        // then fold the mapped results left-to-right. Mapped results are
-        // persistent until folded, so rewind compacts them as roots while
-        // dropping per-element temporaries.
-        let vals = Vec.with_capacity<bj.value.Val>(len)
-        let any_ephemeral = false
-        let i: u64 = 0
-        while i < len {
-            let elem = container_value(heap, container, ck, i)
-            let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
-            match eo {
-                .Fallback => {
-                    bj.value.Heap.restore_pin(mut heap, prev_pin)
-                    return .Fallback
-                }
-                .Err(x) => {
-                    bj.value.Heap.restore_pin(mut heap, prev_pin)
-                    return .Err(x)
-                }
-                .Zero => {
-                    bj.value.Heap.restore_pin(mut heap, prev_pin)
-                    return .Fallback
-                }
-                .One(v) => {
-                    if !val_below_mark(v, base_mark) {
-                        any_ephemeral = true
-                    }
-                    vals.push(v)
-                }
-            }
-            i += 1
-            if !any_ephemeral && (i & 63u64) == 0u64
-                && bj.value.Heap.mark(heap) != base_mark {
-                // All mapped values so far live in the pinned prefix; drop
-                // element-expression temporaries without touching them.
-                bj.value.Heap.reset_to_pin(mut heap)
-            }
-        }
-        let fi: u64 = 0
-        while fi < vals.len() {
-            let v = vals.get_cloned(fi) ?? bj.value.Val.null()
-            match fast_binary(mut heap, op, acc, v) {
-                .Ok(nv) => acc = nv,
-                .Err(msg) => {
-                    let e = error_from_str(mut heap, msg)
-                    bj.value.Heap.restore_pin(mut heap, prev_pin)
-                    return e
-                }
-            }
-            fi += 1
-        }
-        let out_acc = rewind_reduce(mut heap, acc)
-        bj.value.Heap.restore_pin(mut heap, prev_pin)
-        .One(out_acc)
-    } else {
-        let i: u64 = 0
-        while i < len {
-            let elem = container_value(heap, container, ck, i)
-            let eo = eval_expr(plan, mut s, mut heap, consts, elem_expr, elem)
-            match eo {
-                .Fallback => {
-                    bj.value.Heap.restore_pin(mut heap, prev_pin)
-                    return .Fallback
-                }
-                .Err(x) => {
-                    bj.value.Heap.restore_pin(mut heap, prev_pin)
-                    return .Err(x)
-                }
-                .Zero => {
-                    bj.value.Heap.restore_pin(mut heap, prev_pin)
-                    return .Fallback
-                }
-                .One(v) => match fast_binary(mut heap, op, acc, v) {
-                    .Ok(nv) => acc = nv,
-                    .Err(msg) => {
-                        let e = error_from_str(mut heap, msg)
-                        bj.value.Heap.restore_pin(mut heap, prev_pin)
-                        return e
-                    }
-                },
-            }
-            i += 1
-            if (i & 15u64) == 0u64
-                && bj.value.Heap.mark(heap) != base_mark {
-                acc = rewind_reduce(mut heap, acc)
-            }
-        }
-        let out_acc = rewind_reduce(mut heap, acc)
-        bj.value.Heap.restore_pin(mut heap, prev_pin)
-        .One(out_acc)
-    }
 }
 
 priv fn eval_keyed(

@@ -83,22 +83,54 @@ pub fn FastState.next(
             let ck = bj.value.kind(container)
             if ck != .Array && ck != .Object {
                 s.done = true
+                s.stream_mark = .None
+                s.stream_return_mark = .None
                 if opt {
                     return .Done
                 }
                 return .Error(cannot_iterate_val(mut heap, container))
             }
-            // Constants must be materialized before the per-call rewind mark
-            // so dropping temporaries cannot invalidate cached handles.
+            // Constants must be materialized before the persistent stream
+            // mark so dropping ephemeral temporaries cannot invalidate them.
             consts_prepare(plan, mut s, mut heap, consts)
-            let call_mark = bj.value.Heap.mark(heap)
+            let cur_mark = bj.value.Heap.mark(heap)
+            let base_mark = match s.stream_mark {
+                .Some(m) => {
+                    match s.stream_return_mark {
+                        .Some(rm) => {
+                            if cur_mark == rm {
+                                // No caller allocations occurred between
+                                // yields: reclaim the previous yield and its
+                                // temporaries back to the persistent mark.
+                                if cur_mark != m {
+                                    bj.value.Heap.reset_to(mut heap, m)
+                                }
+                                m
+                            } else {
+                                // Caller allocated values between yields;
+                                // keep them by advancing the persistent mark.
+                                s.stream_mark = .Some(cur_mark)
+                                cur_mark
+                            }
+                        }
+                        .None => m,
+                    }
+                }
+                .None => {
+                    s.stream_mark = .Some(cur_mark)
+                    cur_mark
+                },
+            }
+            s.stream_return_mark = .None
             let looping = true
             while looping {
                 let len = container_len(heap, container, ck)
                 if s.cursor >= len {
                     s.done = true
-                    if bj.value.Heap.mark(heap) != call_mark {
-                        bj.value.Heap.reset_to(mut heap, call_mark)
+                    s.stream_mark = .None
+                    s.stream_return_mark = .None
+                    if bj.value.Heap.mark(heap) != base_mark {
+                        bj.value.Heap.reset_to(mut heap, base_mark)
                     }
                     looping = false
                 } else {
@@ -112,6 +144,8 @@ pub fn FastState.next(
                             match pre {
                                 .Fallback => {
                                     s.done = true
+                                    s.stream_mark = .None
+                                    s.stream_return_mark = .None
                                     if !s.emitted {
                                         return .Fallback
                                     }
@@ -119,17 +153,19 @@ pub fn FastState.next(
                                 }
                                 .Err(x) => {
                                     s.done = true
+                                    s.stream_mark = .None
+                                    s.stream_return_mark = .None
                                     return .Error(x)
                                 }
                                 .Zero => keep_elem = false,
                                 .One(pv) => {
                                     if !bj.value.is_truthy(pv) {
                                         keep_elem = false
-                                    } else if bj.value.Heap.mark(heap) != call_mark {
+                                    } else if bj.value.Heap.mark(heap) != base_mark {
                                         // Predicate result is only used for its
                                         // truthiness; drop its temporaries before
                                         // evaluating the body.
-                                        bj.value.Heap.reset_to(mut heap, call_mark)
+                                        bj.value.Heap.reset_to(mut heap, base_mark)
                                     }
                                 },
                             }
@@ -141,6 +177,8 @@ pub fn FastState.next(
                         match bout {
                             .Fallback => {
                                 s.done = true
+                                s.stream_mark = .None
+                                s.stream_return_mark = .None
                                 if !s.emitted {
                                     return .Fallback
                                 }
@@ -148,6 +186,8 @@ pub fn FastState.next(
                             }
                             .Err(x) => {
                                 s.done = true
+                                s.stream_mark = .None
+                                s.stream_return_mark = .None
                                 return .Error(x)
                             }
                             .Zero => {}
@@ -157,6 +197,8 @@ pub fn FastState.next(
                                     match pout {
                                         .Fallback => {
                                             s.done = true
+                                            s.stream_mark = .None
+                                            s.stream_return_mark = .None
                                             if !s.emitted {
                                                 return .Fallback
                                             }
@@ -164,37 +206,41 @@ pub fn FastState.next(
                                         }
                                         .Err(x) => {
                                             s.done = true
+                                            s.stream_mark = .None
+                                            s.stream_return_mark = .None
                                             return .Error(x)
                                         }
                                         .Zero => {}
                                         .One(pv) => {
                                             if bj.value.is_truthy(pv) {
-                                                if val_below_mark(bv, call_mark) {
-                                                    if bj.value.Heap.mark(heap) != call_mark {
-                                                        bj.value.Heap.reset_to(mut heap, call_mark)
+                                                if val_below_mark(bv, base_mark) {
+                                                    if bj.value.Heap.mark(heap) != base_mark {
+                                                        bj.value.Heap.reset_to(mut heap, base_mark)
                                                     }
                                                 }
                                                 s.emitted = true
+                                                s.stream_return_mark = .Some(bj.value.Heap.mark(heap))
                                                 return .Value(bv)
                                             }
                                         }
                                     }
                                 } else {
-                                    if val_below_mark(bv, call_mark) {
-                                        if bj.value.Heap.mark(heap) != call_mark {
-                                            bj.value.Heap.reset_to(mut heap, call_mark)
+                                    if val_below_mark(bv, base_mark) {
+                                        if bj.value.Heap.mark(heap) != base_mark {
+                                            bj.value.Heap.reset_to(mut heap, base_mark)
                                         }
                                     }
                                     s.emitted = true
+                                    s.stream_return_mark = .Some(bj.value.Heap.mark(heap))
                                     return .Value(bv)
                                 }
                             }
                         }
                     }
                     // No output left this call: all allocations made since
-                    // call_mark were filtered temporaries.
-                    if bj.value.Heap.mark(heap) != call_mark {
-                        bj.value.Heap.reset_to(mut heap, call_mark)
+                    // base_mark were filtered temporaries.
+                    if bj.value.Heap.mark(heap) != base_mark {
+                        bj.value.Heap.reset_to(mut heap, base_mark)
                     }
                 }
             }

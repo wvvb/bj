@@ -151,6 +151,14 @@ pub struct FastState {
     done: bool,
     emitted: bool,
     cursor: u64,
+    /// Persistent heap mark for EachStream: ephemeral per-element values
+    /// (including the previous decoded yield) are reclaimed at the start of
+    /// the next `next()` call.
+    stream_mark: Option<bj.value.HeapMark>,
+    /// Heap mark recorded when the previous EachStream yield returned;
+    /// a different mark at the next call means the caller allocated values
+    /// between yields, so that allocation must be preserved.
+    stream_return_mark: Option<bj.value.HeapMark>,
     const_vals: Vec<bj.value.Val>,
     const_ready: Vec<bool>,
     regex_cache: bj.jq.regex.RegexCache,
@@ -162,6 +170,8 @@ pub fn FastState.start(input: bj.value.Val) -> FastState {
         done: false,
         emitted: false,
         cursor: 0,
+        stream_mark: .None,
+        stream_return_mark: .None,
         const_vals: Vec.new<bj.value.Val>(),
         const_ready: Vec.new<bool>(),
         regex_cache: bj.jq.regex.RegexCache.new(),
@@ -179,6 +189,8 @@ pub fn FastState.reset(mut s: FastState, input: bj.value.Val) {
     s.done = false
     s.emitted = false
     s.cursor = 0
+    s.stream_mark = .None
+    s.stream_return_mark = .None
     s.const_vals.clear()
     s.const_ready.clear()
 }
@@ -191,6 +203,8 @@ pub fn FastState.reset_keep_consts(mut s: FastState, input: bj.value.Val) {
     s.done = false
     s.emitted = false
     s.cursor = 0
+    s.stream_mark = .None
+    s.stream_return_mark = .None
 }
 
 /// Seeds a document-heap constant handle in the lazy cache without cloning.
