@@ -1358,16 +1358,12 @@ struct OnigCalloutArgsStruct {
 } while(0);
 
 
+/* Keep a heap-allocated match stack for reuse across match_at calls in one
+   search; an alloca stack needs no save because its contents are only live
+   during match_at itself and no caller reads them afterwards. */
 #define STACK_SAVE(msa,is_alloca,alloc_base) do{\
   (msa)->stack_n = (int )(stk_end - stk_base);\
-  if ((is_alloca) != 0) {\
-    size_t size = sizeof(StkPtrType) * (msa)->ptr_num\
-                + sizeof(StackType) * (msa)->stack_n;\
-    (msa)->stack_p = xmalloc(size);\
-    CHECK_NULL_RETURN_MEMERR((msa)->stack_p);\
-    xmemcpy((msa)->stack_p, (alloc_base), size);\
-  }\
-  else {\
+  if ((is_alloca) == 0) {\
     (msa)->stack_p = (alloc_base);\
   };\
 } while(0)
