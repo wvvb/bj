@@ -257,6 +257,8 @@ static int run_round(int use_enter, int nthreads, int iterations) {
     return 1;
 }
 
+#include "libbj_thread_stress.inc"
+
 int main(void) {
     if (bj_abi_version() != BJ_ABI_VERSION) {
         fprintf(stderr, "abi version mismatch\n");
@@ -292,6 +294,8 @@ int main(void) {
     for (int round = 0; round < 2 && ok; round++)
         ok = run_round(1, nthreads, iterations);
 
+    run_extra_stress();
+
     bj_program_free(shared_regex);
     bj_program_free(shared_prog);
 
@@ -301,7 +305,8 @@ int main(void) {
         return 1;
     }
     printf("libbj_thread_test: OK (5 rounds, %d threads x %d evals, "
-           "unregistered + blood_thread_enter/leave)\n",
+           "unregistered + blood_thread_enter/leave; TZ/env race, free race, "
+           "huge pull status stress)\n",
            nthreads, iterations);
     return 0;
 }

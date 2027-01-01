@@ -1,0 +1,260 @@
+/// libbj lifecycle, GC, pinning, budget, and retention stress tests.
+namespace bj.libbj
+
+priv const CS_RETAIN_LIMIT: u64 = 4 * 1024 * 1024
+
+priv fn cs_claim(session: u64, f: (mut Session) -> () from { f }) -> bool {
+    match (std.hot.try_box_claim<Session>(session)) {
+        .Claimed { value } => {
+            let s = value
+            f(mut s)
+            std.hot.box_put<Session>(session, move s)
+            true
+        }
+        .Invalid => false,
+        .Busy => false,
+    }
+}
+
+priv fn cs_gc_enabled(session: u64) -> bool {
+    let got = false
+    let ok = cs_claim(session, { mut s =>
+        got = bj.jq.vm.VmState.gc_enabled(s.engine.vm)
+    })
+    ok && got
+}
+
+priv fn cs_set_gc_threshold(session: u64, threshold: u64) -> bool {
+    cs_claim(session, { mut s =>
+        bj.jq.vm.VmState.set_gc_threshold(mut s.engine.vm, threshold)
+    })
+}
+
+priv fn cs_gc_collections(session: u64) -> u64 {
+    let cols: u64 = 0
+    let ok = cs_claim(session, { mut s =>
+        cols = bj.jq.vm.VmState.gc_collection_count(s.engine.vm)
+    })
+    assert ok
+    cols
+}
+
+priv fn cs_buf_caps(session: u64) -> (u64, u64) {
+    let out_cap: u64 = 0
+    let err_cap: u64 = 0
+    let ok = cs_claim(session, { mut s =>
+        out_cap = s.engine.out.cap()
+        err_cap = s.engine.err.cap()
+    })
+    assert ok
+    (out_cap, err_cap)
+}
+
+priv fn cs_pull_out_all(session: u64) -> std.bytes.Bytes needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Clock,
+} {
+    let out = std.bytes.Bytes.new()
+    let buf = std.Vec.zeroed_u8(65536)
+    let bslice = buf.slice_mut(0, 65536)
+    let running = true
+    while running {
+        let n = session_pull_out(session, mut bslice)
+        assert n >= 0
+        if n == 0 {
+            running = false
+        } else {
+            let nn = n.to_u64()
+            out.push_bytes(bslice[0..nn])
+        }
+    }
+    out
+}
+
+priv fn cs_drain_err_all(session: u64) -> u64 needs { std.sys.Clock } {
+    let total: u64 = 0
+    let buf = std.Vec.zeroed_u8(65536)
+    let bslice = buf.slice_mut(0, 65536)
+    let running = true
+    while running {
+        let n = session_pull_err(session, mut bslice)
+        assert n >= 0
+        if n == 0 {
+            running = false
+        } else {
+            total += n.to_u64()
+        }
+    }
+    total
+}
+
+test "libbj engine enables GC except null slurp and bounds long loops" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let p = ct_compile_prog(r#"reduce range(120000) as $i (0; {v: .} | .v)"#)
+        let sn = session_new(p, ct_opts(FLAG_COMPACT))
+        assert sn.status == STATUS_OK
+        let s = sn.session
+        assert cs_gc_enabled(s)
+        assert cs_set_gc_threshold(s, 8192)
+        let inb = std.bytes.of_str("null\n")
+        assert session_feed(s, inb.view_of(), true) == STATUS_OK
+        assert session_done(s)
+        assert ct_text(cs_pull_out_all(s)) == "0\n"
+        assert cs_gc_collections(s) > 5
+        assert cs_pull_out_all(s).len() == 0
+        assert session_free(s) == STATUS_OK
+        assert free_program(p) == STATUS_OK
+
+        // Null+slurp keeps GC disabled (caught slurp parse builder values).
+        let pn = ct_compile_prog(".")
+        let nsn = session_new(pn, ct_opts(FLAG_NULL_INPUT | FLAG_SLURP | FLAG_COMPACT))
+        assert nsn.status == STATUS_OK
+        assert !cs_gc_enabled(nsn.session)
+        assert session_free(nsn.session) == STATUS_OK
+        let nsn2 = session_new(pn, ct_opts(FLAG_NULL_INPUT | FLAG_COMPACT))
+        assert nsn2.status == STATUS_OK
+        assert cs_gc_enabled(nsn2.session)
+        assert session_free(nsn2.session) == STATUS_OK
+        assert free_program(pn) == STATUS_OK
+    }
+}
+
+test "libbj session output budget yields mid-document and resumes" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let p = ct_compile_prog("range(20000)")
+        let inb = std.bytes.of_str("null\n")
+        let one = eval_program(p, inb.view_of(), ct_opts(FLAG_COMPACT))
+        assert one.status == STATUS_OK
+        assert one.out.len() > 65536
+
+        let sn = session_new(p, ct_opts(FLAG_COMPACT))
+        assert sn.status == STATUS_OK
+        let s = sn.session
+        assert session_feed(s, inb.view_of(), true) == STATUS_OK
+        // Budget was reached mid-document: not done yet and only partial out.
+        assert !session_done(s)
+        let mid = ct_zero_info()
+        assert session_info(s, mut mid) == STATUS_OK
+        assert mid.out_len >= 65536
+        assert mid.out_len < one.info.out_len
+        let all = cs_pull_out_all(s)
+        assert all.view_of() == one.out.view_of()
+        assert session_done(s)
+        let fin = ct_zero_info()
+        assert session_info(s, mut fin) == STATUS_OK
+        assert fin.out_len == one.info.out_len
+        assert session_free(s) == STATUS_OK
+        assert free_program(p) == STATUS_OK
+    }
+}
+
+test "libbj session drains and shrinks huge out and err buffers" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let p = ct_compile_prog("\"x\" * 4300000")
+        let inb = std.bytes.of_str("null\n")
+        let sn = session_new(p, ct_opts(FLAG_COMPACT))
+        assert sn.status == STATUS_OK
+        let s = sn.session
+        assert session_feed(s, inb.view_of(), true) == STATUS_OK
+        let got = cs_pull_out_all(s)
+        assert got.len() == 4300003u64
+        assert got.view_of()[0] == '"'
+        assert got.view_of()[4300002] == '\n'
+        assert session_done(s)
+        let (out_cap, _err_cap) = cs_buf_caps(s)
+        assert out_cap <= CS_RETAIN_LIMIT
+        assert session_free(s) == STATUS_OK
+
+        let pe = ct_compile_prog("(\"x\" * 4300000) | stderr | empty")
+        let sn2 = session_new(pe, ct_opts(FLAG_COMPACT))
+        assert sn2.status == STATUS_OK
+        let s2 = sn2.session
+        assert session_feed(s2, inb.view_of(), true) == STATUS_OK
+        assert session_done(s2)
+        assert cs_drain_err_all(s2) == 4300000u64
+        let (_out_cap2, err_cap) = cs_buf_caps(s2)
+        assert err_cap <= CS_RETAIN_LIMIT
+        assert session_free(s2) == STATUS_OK
+        assert free_program(p) == STATUS_OK
+        assert free_program(pe) == STATUS_OK
+    }
+}
+
+test "libbj session_free reports busy while locked and retires once idle" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let p = ct_compile_prog(".")
+        let s = ct_session_new(p, FLAG_COMPACT)
+        let buf: [u8; 4] = [0; 4]
+        match (std.hot.try_box_claim<Session>(s)) {
+            .Claimed { value } => {
+                let held = value
+                assert session_free(s) == STATUS_BUSY
+                assert session_status(s) == STATUS_BUSY
+                assert session_feed(s, b"1\n", false) == STATUS_BUSY
+                assert session_pull_out(s, mut buf) == ct_neg_status(STATUS_BUSY)
+                assert session_pull_err(s, mut buf) == ct_neg_status(STATUS_BUSY)
+                let zi = ct_zero_info()
+                assert session_info(s, mut zi) == STATUS_BUSY
+                assert session_exit_code(s) == -STATUS_BUSY
+                assert !session_done(s)
+                std.hot.box_put<Session>(s, move held)
+            }
+            .Invalid => assert false,
+            .Busy => assert false,
+        }
+        assert session_status(s) == STATUS_OK
+        assert session_free(s) == STATUS_OK
+        assert session_free(s) == STATUS_INVALID_HANDLE
+        assert free_program(p) == STATUS_OK
+    }
+}
+
+test "libbj session GC and budget resume preserve long output" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Host,
+    } {
+        let filter = r#"range(10000) | {v: "garbage-0123456789", n: .}"#
+        let p = ct_compile_prog(filter)
+        let inb = std.bytes.of_str("null\n")
+        let one = eval_program(p, inb.view_of(), ct_opts(FLAG_COMPACT))
+        assert one.status == STATUS_OK
+        assert one.out.len() > 65536
+        let sn = session_new(p, ct_opts(FLAG_COMPACT))
+        assert sn.status == STATUS_OK
+        let s = sn.session
+        assert cs_set_gc_threshold(s, 4096)
+        assert session_feed(s, inb.view_of(), true) == STATUS_OK
+        assert !session_done(s)
+        let got = cs_pull_out_all(s)
+        assert got.view_of() == one.out.view_of()
+        assert session_done(s)
+        assert cs_gc_collections(s) > 0
+        assert session_free(s) == STATUS_OK
+        assert free_program(p) == STATUS_OK
+    }
+}
