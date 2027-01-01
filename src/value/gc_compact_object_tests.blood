@@ -1,0 +1,144 @@
+namespace bj.value
+
+// FIX 3: mark-object accounting covers flat indexed and chunked object
+// auxiliary storage so dense live objects skip relocation.
+
+priv fn gco_payload(unit: str, reps: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < reps {
+        s.push(unit)
+        i += 1
+    }
+    s
+}
+
+priv fn gco_build_flat(mut h: Heap, n: u64) -> Val fails { ValueError } {
+    let ob = ObjectBuilder.new()
+    let i: u64 = 0
+    while i < n {
+        let s = "k"
+        std.text.push_u64(mut s, i)
+        object_builder_set(mut ob, h, string_from_str(mut h, s), num(i.to_f64()))?
+        i += 1
+    }
+    object_finish(mut h, ob)
+}
+
+priv fn gco_build_chunked(mut h: Heap, n: u64) -> Val {
+    let root = obj_alloc_dir(mut h)
+    let chunks = (n + CHUNK_SIZE - 1u64) / CHUNK_SIZE
+    let c: u64 = 0
+    while c < chunks {
+        let cid = obj_alloc_chunk(mut h)
+        let s: u64 = 0
+        while s < CHUNK_SIZE {
+            let pos = c * CHUNK_SIZE + s
+            if pos < n {
+                let ks = "ck"
+                std.text.push_u64(mut ks, pos)
+                let k = string_from_str(mut h, ks)
+                let hv = hash_bytes(h, str_bytes_or_empty(h, k))
+                h.obj_chunks.set(cid * CHUNK_SIZE + s, ChunkEntry {
+                    key: k,
+                    value: num(pos.to_f64()),
+                    hash: hv,
+                })
+            }
+            s += 1
+        }
+        if chunks <= DIR_FANOUT {
+            h.obj_dirs.set(root + c, cid)
+        } else {
+            let group = c / DIR_FANOUT
+            let slot = c % DIR_FANOUT
+            if slot == 0 {
+                let leaf = obj_alloc_dir(mut h)
+                h.obj_dirs.set(root + group, leaf)
+            }
+            let leaf = h.obj_dirs.get_cloned(root + group) ?? DIR_EMPTY
+            h.obj_dirs.set(leaf + slot, cid)
+        }
+        c += 1
+    }
+    let pre = ObjectNode {
+        entry_off: 0,
+        len: n,
+        index_off: 0,
+        index_len: 0,
+        chunked: true,
+        dir_off: root,
+        shape: OBJ_NO_SHAPE,
+        shape_key_off: 0,
+    }
+    let idx = build_chunked_object_index(mut h, pre)
+    let node_idx = object_node_push(mut h, ObjectNode {
+        entry_off: 0,
+        len: n,
+        index_off: idx.0,
+        index_len: idx.1,
+        chunked: true,
+        dir_off: root,
+        shape: OBJ_NO_SHAPE,
+        shape_key_off: 0,
+    })
+    Val.obj(node_idx)
+}
+
+test "compact mark skips relocation for 100%-live flat indexed objects" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x13572468ACE0BDF1, 0x0ECA8642FDB97531)
+        let obj = gco_build_flat(mut h, 33000u64)?
+        let ep = Heap.ephemeral_bytes(h)
+        assert ep > 2u64 * 1024u64 * 1024u64
+        let roots = Vec.new<Val>()
+        roots.push(obj)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert Heap.gc_last_skipped(h)
+        assert Heap.gc_last_copied_bytes(h) == 0u64
+        assert Heap.gc_last_live_bytes(h) * 100u64 >= ep * 65u64
+        assert Heap.ephemeral_bytes(h) == ep
+        assert (object_len(h, out[0]) ?? 0u64) == 33000u64
+        assert gc_num(object_get_bytes(h, out[0], b"k0") ?? Val.null()) == 0.0
+        assert gc_num(object_get_bytes(h, out[0], b"k32999") ?? Val.null()) == 32999.0
+
+        // Adding substantial unreachable garbage makes the heap sparse again;
+        // relocation must still run and keep the wide object usable.
+        let junk = gco_payload("garbage-object-slot-0123456789abcdef", 128u64)
+        let gi: u64 = 0
+        while gi < 1000u64 {
+            let _gs = string_from_str(mut h, junk)
+            gi += 1
+        }
+        let ep_sparse = Heap.ephemeral_bytes(h)
+        let roots2 = Vec.new<Val>()
+        roots2.push(obj)
+        let out2 = Heap.compact_ephemeral(mut h, move roots2)
+        assert !Heap.gc_last_skipped(h)
+        assert Heap.gc_last_copied_bytes(h) > 0u64
+        assert Heap.gc_last_live_bytes(h) * 100u64 < ep_sparse * 65u64
+        assert Heap.ephemeral_bytes(h) < ep_sparse
+        assert (object_len(h, out2[0]) ?? 0u64) == 33000u64
+        assert gc_num(object_get_bytes(h, out2[0], b"k12345") ?? Val.null()) == 12345.0
+    }
+}
+
+test "compact mark skips relocation for 100%-live chunked objects" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0xA5A5A5A55A5A5A5A, 0x3C3C3C3CC3C3C3C3)
+        let n = 20000u64
+        let obj = gco_build_chunked(mut h, n)
+        let ep = Heap.ephemeral_bytes(h)
+        assert ep > 1024u64 * 1024u64
+        let roots = Vec.new<Val>()
+        roots.push(obj)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert Heap.gc_last_skipped(h)
+        assert Heap.gc_last_copied_bytes(h) == 0u64
+        assert Heap.gc_last_live_bytes(h) * 100u64 >= ep * 65u64
+        assert Heap.ephemeral_bytes(h) == ep
+        assert (object_len(h, out[0]) ?? 0u64) == n
+        assert gc_num(object_get_bytes(h, out[0], b"ck0") ?? Val.null()) == 0.0
+        assert gc_num(object_get_bytes(h, out[0], b"ck19999") ?? Val.null()) == 19999.0
+    }
+}

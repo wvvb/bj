@@ -293,18 +293,71 @@ priv fn cover_add_range(
     }
 }
 
+// Directory slots for a chunked object at the current two-level layout and the
+// upcoming three-level layout (chunks > 4096): one root directory, group
+// directories, and leaf directories.
+priv fn compact_chunk_dir_slots(len: u64) -> u64 {
+    let chunks = (len + CHUNK_SIZE - 1u64) / CHUNK_SIZE
+    if chunks == 0 {
+        return 0u64
+    }
+    let fan = DIR_FANOUT
+    if chunks <= fan {
+        return fan
+    }
+    let leaves = (chunks + fan - 1u64) / fan
+    if chunks <= fan * fan {
+        return std.u64.saturating_mul(fan, std.u64.saturating_add(1u64, leaves))
+    }
+    let groups = (chunks + fan * fan - 1u64) / (fan * fan)
+    std.u64.saturating_mul(
+        fan,
+        std.u64.saturating_add(
+            1u64,
+            std.u64.saturating_add(groups, leaves),
+        ),
+    )
+}
+
 priv fn mark_object(mut md: CompactMark, h: Heap, old_idx: u64) {
     let old_node = match object_node_at(h, old_idx) {
         .Some(n) => n,
         .None => return,
     }
     if old_node.shape != OBJ_NO_SHAPE {
+        // Shape recs/keys are counted by mark_shape; values live in obj_vals.
         mark_shape(mut md, h, old_node.shape)
         mark_live_add(mut md,
             std.u64.saturating_mul(old_node.len, std.mem.size_of<Val>()))
+    } else if old_node.chunked {
+        // Chunked entries live in fixed 32-slot chunk records, with directory
+        // pointers plus the shared open-addressing index and cold metadata.
+        let chunks = (old_node.len + CHUNK_SIZE - 1u64) / CHUNK_SIZE
+        mark_live_add(mut md,
+            std.u64.saturating_mul(
+                std.u64.saturating_mul(chunks, CHUNK_SIZE),
+                std.mem.size_of<ChunkEntry>(),
+            ))
+        mark_live_add(mut md,
+            std.u64.saturating_mul(
+                compact_chunk_dir_slots(old_node.len),
+                std.mem.size_of<u64>(),
+            ))
+        mark_live_add(mut md,
+            std.u64.saturating_mul(old_node.index_len, std.mem.size_of<u64>()))
+        mark_live_add(mut md,
+            std.u64.saturating_mul(4u64, std.mem.size_of<u64>()))
     } else {
         mark_live_add(mut md,
             std.u64.saturating_mul(old_node.len, std.mem.size_of<FlatEntry>()))
+        if old_node.index_len > 0 {
+            mark_live_add(mut md,
+                std.u64.saturating_mul(old_node.len, std.mem.size_of<u64>()))
+            mark_live_add(mut md,
+                std.u64.saturating_mul(old_node.index_len, std.mem.size_of<u64>()))
+            mark_live_add(mut md,
+                std.u64.saturating_mul(4u64, std.mem.size_of<u64>()))
+        }
     }
     let j: u64 = 0
     while j < old_node.len {
