@@ -1,0 +1,398 @@
+/// Recognition helpers for fast reduce folds (array/string append) and simple
+/// min_by/max_by key lambdas, plus a conservative taint check proving a reduce
+/// update expression independent of the current accumulator value.
+namespace bj.jq.streamplan
+
+priv const SPF_OP_LOADV: u16 = 6
+priv const SPF_OP_LOADVN: u16 = 7
+priv const SPF_OP_STOREV: u16 = 8
+priv const SPF_OP_INDEX_OPT: u16 = 11
+priv const SPF_OP_DUP2: u16 = 3
+priv const SPF_OP_POP: u16 = 5
+
+@derive(Copy, Eq)
+pub enum SpReduceFastKind {
+    None,
+    ArrayAppend,
+    StringConcat,
+}
+
+pub struct SpReduceFast {
+    pub kind: SpReduceFastKind,
+    pub expr_simple: bool,
+    pub fields: Vec<str>,
+    pub rhs_const: bool,
+    pub rhs_slot: u64,
+    pub aux: Option<bj.jq.bytecode.Program>,
+}
+
+priv fn spf_slot_string(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    imm: u64,
+) -> Option<str> {
+    let slot = match sp_const_slot_at(program, fid, imm) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let bytes = match const_string_bytes(program, slot) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// True when a pure field-chain lambda `f` is `.a.b...` (at least one field).
+pub fn sp_key_lambda_fields(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+) -> Option<Vec<str>> {
+    if sp_func_params_len(program, fid) != 0u64
+        || sp_func_nclosures(program, fid) != 0u64 {
+        return .None
+    }
+    let clen = sp_code_len(program, fid)
+    if clen < 4u64 {
+        return .None
+    }
+    let tmp = Vec.new<str>()
+    let pc = 0u64
+    let running = true
+    while running && pc + 2u64 <= clen && sp_code_at(program, fid, pc) == SP_OP_PUSHK_UNDER {
+        let imm = sp_code_at(program, fid, pc + 1u64).to_u64()
+        let name = match spf_slot_string(program, fid, imm) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        tmp.push(name)
+        pc += 2u64
+    }
+    let n = tmp.len()
+    if n == 0u64 {
+        return .None
+    }
+    let ci = 0u64
+    while ci < n {
+        if pc >= clen || sp_code_at(program, fid, pc) != SP_OP_INDEX {
+            return .None
+        }
+        pc += 1u64
+        ci += 1u64
+    }
+    if pc + 1u64 != clen || sp_code_at(program, fid, pc) != SP_OP_RET {
+        return .None
+    }
+    let out = Vec.with_capacity<str>(n)
+    let ri = n
+    while ri > 0u64 {
+        ri -= 1u64
+        out.push(tmp[ri].clone())
+    }
+    .Some(out)
+}
+
+struct SpElemPath {
+    identity: bool,
+    fields: Vec<str>,
+}
+
+/// Decodes an update-expression slice that is exactly `$x` or `$x.a.b...`.
+priv fn spf_elem_expr_path(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    start: u64,
+    end: u64,
+    xvar: u64,
+) -> Option<SpElemPath> {
+    if start >= end {
+        return .None
+    }
+    if end - start == 3u64
+        && sp_code_at(program, fid, start) == SPF_OP_LOADV
+        && sp_code_at(program, fid, start + 1u64) == 0
+        && sp_code_at(program, fid, start + 2u64).to_u64() == xvar {
+        return .Some(SpElemPath { identity: true, fields: Vec.new<str>() })
+    }
+    let tmp = Vec.new<str>()
+    let pc = start
+    let running = true
+    while running && pc + 2u64 <= end && sp_code_at(program, fid, pc) == SP_OP_PUSHK_UNDER {
+        let imm = sp_code_at(program, fid, pc + 1u64).to_u64()
+        let name = match spf_slot_string(program, fid, imm) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        tmp.push(name)
+        pc += 2u64
+    }
+    let n = tmp.len()
+    if n == 0u64 || pc + 3u64 > end {
+        return .None
+    }
+    if sp_code_at(program, fid, pc) != SPF_OP_LOADV
+        || sp_code_at(program, fid, pc + 1u64) != 0
+        || sp_code_at(program, fid, pc + 2u64).to_u64() != xvar {
+        return .None
+    }
+    pc += 3u64
+    let ci = 0u64
+    while ci < n {
+        if pc >= end || sp_code_at(program, fid, pc) != SP_OP_INDEX {
+            return .None
+        }
+        pc += 1u64
+        ci += 1u64
+    }
+    if pc != end {
+        return .None
+    }
+    let out = Vec.with_capacity<str>(n)
+    let ri = n
+    while ri > 0u64 {
+        ri -= 1u64
+        out.push(tmp[ri].clone())
+    }
+    .Some(SpElemPath { identity: false, fields: out })
+}
+
+/// Validates instruction boundaries and branch targets inside an extracted
+/// expression slice. Targets equal to `end` are allowed (they land on RET in
+/// the wrapper).
+priv fn spf_slice_ok(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    if end <= start {
+        return false
+    }
+    let code = match program.funcs.get_view(fid) {
+        .Some(f) => f.code.view_of(),
+        .None => return false,
+    }
+    let pc = start
+    while pc < end {
+        let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+        if step == 0u64 || pc + step > end {
+            return false
+        }
+        let raw = sp_code_at(program, fid, pc)
+        let is_branch = raw == SP_OP_FORK || raw == SP_OP_TRY_BEGIN
+            || raw == SP_OP_JUMP || raw == SP_OP_JUMP_F
+            || raw == SP_OP_DESTRUCTURE_ALT
+        if is_branch {
+            let target = pc + 2u64 + sp_code_at(program, fid, pc + 1u64).to_u64()
+            if target < start || target > end {
+                return false
+            }
+        }
+        pc += step
+    }
+    pc == end
+}
+
+@derive(Copy, Eq)
+priv struct SpTaintState {
+    pc: u64,
+    depth: u64,
+    mask: u64,
+}
+
+priv fn spf_builtin_ignores_input(id: bj.jq.builtins.NativeBuiltin) -> bool {
+    match id {
+        .Plus | .Minus | .Multiply | .Divide | .Mod | .Equal | .Notequal
+        | .Less | .Lesseq | .Greater | .Greatereq => true,
+        _ => false,
+    }
+}
+
+priv fn spf_taint_seen(seen: Vec<SpTaintState>, st: SpTaintState) -> bool {
+    let i: u64 = 0
+    while i < seen.len() {
+        if seen[i] == st {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Conservative abstract interpreter proving that an update expression does
+/// not depend on the initial stack input (the current accumulator). Only
+/// stack-safe, side-effect-compatible opcodes are accepted; anything else
+/// returns false so the caller falls back to the exact generic wrapper.
+priv fn spf_expr_independent(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    xvar: u64,
+    rvar: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    if !spf_slice_ok(program, fid, start, end) {
+        return false
+    }
+    let code = match program.funcs.get_view(fid) {
+        .Some(f) => f.code.view_of(),
+        .None => return false,
+    }
+    let work = Vec.new<SpTaintState>()
+    let seen = Vec.new<SpTaintState>()
+    work.push(SpTaintState { pc: start, depth: 1u64, mask: 1u64 })
+    let accepted = false
+    let steps: u64 = 0
+    while work.len() > 0u64 && steps < 4096u64 {
+        let st = match work.try_pop() {
+            .Some(s) => s,
+            .None => break,
+        }
+        if st.pc == end {
+            if st.depth == 1u64 && (st.mask & 1u64) == 0u64 {
+                accepted = true
+            } else {
+                return false
+            }
+            continue
+        }
+        if st.pc < start || st.pc >= end {
+            return false
+        }
+        if spf_taint_seen(seen, st) {
+            continue
+        }
+        seen.push(st)
+        steps += 1u64
+        let pc = st.pc
+        let d = st.depth
+        let mask = st.mask
+        if d == 0u64 || d >= 63u64 {
+            return false
+        }
+        let raw = sp_code_at(program, fid, pc)
+        let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+        if step == 0u64 || pc + step > end {
+            return false
+        }
+        let next_pc = pc + step
+        if raw == SP_OP_LOADK {
+            let m = mask & ~(1u64 << (d - 1u64))
+            work.push(SpTaintState { pc: next_pc, depth: d, mask: m })
+        } else if raw == SPF_OP_LOADV {
+            let var = sp_code_at(program, fid, pc + 2u64).to_u64()
+            if var == rvar {
+                return false
+            }
+            let m = mask & ~(1u64 << (d - 1u64))
+            work.push(SpTaintState { pc: next_pc, depth: d, mask: m })
+        } else if raw == SP_OP_PUSHK_UNDER {
+            if d + 1u64 >= 63u64 {
+                return false
+            }
+            let t = (mask >> (d - 1u64)) & 1u64
+            let m = (mask & ~(1u64 << (d - 1u64))) | (t << d)
+            work.push(SpTaintState { pc: next_pc, depth: d + 1u64, mask: m })
+        } else if raw == SP_OP_DUP || raw == SP_OP_DUPN {
+            if d + 1u64 >= 63u64 {
+                return false
+            }
+            let t = (mask >> (d - 1u64)) & 1u64
+            let m = mask | (t << d)
+            work.push(SpTaintState { pc: next_pc, depth: d + 1u64, mask: m })
+        } else if raw == SPF_OP_DUP2 {
+            if d < 2u64 || d + 1u64 >= 63u64 {
+                return false
+            }
+            let a = (mask >> (d - 2u64)) & 1u64
+            let m = mask | (a << d)
+            work.push(SpTaintState { pc: next_pc, depth: d + 1u64, mask: m })
+        } else if raw == SPF_OP_POP {
+            let m = mask & ~(1u64 << (d - 1u64))
+            work.push(SpTaintState { pc: next_pc, depth: d - 1u64, mask: m })
+        } else if raw == SP_OP_SUBEXP_BEGIN {
+            if d + 1u64 >= 63u64 {
+                return false
+            }
+            let t = (mask >> (d - 1u64)) & 1u64
+            let m = mask | (t << d)
+            work.push(SpTaintState { pc: next_pc, depth: d + 1u64, mask: m })
+        } else if raw == SP_OP_SUBEXP_END {
+            if d < 2u64 {
+                return false
+            }
+            let t1 = (mask >> (d - 1u64)) & 1u64
+            let t2 = (mask >> (d - 2u64)) & 1u64
+            let clear = mask & ~((1u64 << (d - 1u64)) | (1u64 << (d - 2u64)))
+            let m = clear | (t2 << (d - 1u64)) | (t1 << (d - 2u64))
+            work.push(SpTaintState { pc: next_pc, depth: d, mask: m })
+        } else if raw == SP_OP_INDEX || raw == SPF_OP_INDEX_OPT {
+            if d < 2u64 {
+                return false
+            }
+            let t1 = (mask >> (d - 1u64)) & 1u64
+            let t2 = (mask >> (d - 2u64)) & 1u64
+            if t1 != 0u64 || t2 != 0u64 {
+                return false
+            }
+            let m = mask & ~(3u64 << (d - 2u64))
+            work.push(SpTaintState { pc: next_pc, depth: d - 1u64, mask: m })
+        } else if raw == SP_OP_STOREV {
+            let var = sp_code_at(program, fid, pc + 2u64).to_u64()
+            if var == rvar {
+                return false
+            }
+            let t = (mask >> (d - 1u64)) & 1u64
+            if t != 0u64 {
+                return false
+            }
+            let m = mask & ~(1u64 << (d - 1u64))
+            work.push(SpTaintState { pc: next_pc, depth: d - 1u64, mask: m })
+        } else if raw == SP_OP_CALL_BUILTIN {
+            let info = match sp_call_builtin_info(program, fid, pc) {
+                .Some(x) => x,
+                .None => return false,
+            }
+            let nargs = info.0
+            if nargs == 0u64 || nargs > 4u64 || nargs > d {
+                return false
+            }
+            let native = info.1
+            if nargs == 3u64 && spf_builtin_ignores_input(native) {
+                let a0 = (mask >> (d - 2u64)) & 1u64
+                let a1 = (mask >> (d - 3u64)) & 1u64
+                if a0 != 0u64 || a1 != 0u64 {
+                    return false
+                }
+            } else {
+                let base = d - nargs
+                let bits = (mask >> base) & ((1u64 << nargs) - 1u64)
+                if bits != 0u64 {
+                    return false
+                }
+            }
+            let base = d - nargs
+            let used = ((1u64 << nargs) - 1u64) << base
+            let m = mask & ~used
+            work.push(SpTaintState { pc: next_pc, depth: base + 1u64, mask: m })
+        } else if raw == SP_OP_FORK {
+            let target = pc + 2u64 + sp_code_at(program, fid, pc + 1u64).to_u64()
+            work.push(SpTaintState { pc: target, depth: d, mask: mask })
+            work.push(SpTaintState { pc: next_pc, depth: d, mask: mask })
+        } else if raw == SP_OP_JUMP {
+            let target = pc + 2u64 + sp_code_at(program, fid, pc + 1u64).to_u64()
+            work.push(SpTaintState { pc: target, depth: d, mask: mask })
+        } else if raw == SP_OP_JUMP_F {
+            let t = (mask >> (d - 1u64)) & 1u64
+            if t != 0u64 {
+                return false
+            }
+            let m = mask & ~(1u64 << (d - 1u64))
+            let target = pc + 2u64 + sp_code_at(program, fid, pc + 1u64).to_u64()
+            work.push(SpTaintState { pc: target, depth: d - 1u64, mask: m })
+            work.push(SpTaintState { pc: next_pc, depth: d - 1u64, mask: m })
+        } else {
+            return false
+        }
+    }
+    accepted
+}

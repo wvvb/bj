@@ -139,7 +139,7 @@ pub fn recognize_aggregate(
                 .Some(k) => if k == 4u64 || k == 5u64 {
                     let raw_ok = (call.arg0_raw & 0x1000) != 0
                     match call.arg0 {
-                        .Some(SpTarget.Func(_)) => if raw_ok {
+                        .Some(SpTarget.Func(lf)) => if raw_ok {
                             match sp_build_key_wrapper(program, call.arg0_raw) {
                                 .Some(ap) => {
                                     let plan = sp_plan_base(
@@ -147,6 +147,20 @@ pub fn recognize_aggregate(
                                     )
                                     plan.minmax_is_min = k == 4u64
                                     plan.minmax_has_key = true
+                                    match sp_key_lambda_fields(program, lf) {
+                                        .Some(fields) => {
+                                            let fi: u64 = 0
+                                            while fi < fields.len() {
+                                                plan.minmax_key_fields.push(
+                                                    fields[fi].clone(),
+                                                )
+                                                fi += 1u64
+                                            }
+                                            plan.minmax_key_simple =
+                                                plan.minmax_key_fields.len() > 0u64
+                                        }
+                                        .None => {}
+                                    }
                                     plan.aux = .Some(ap)
                                     return plan
                                 }
@@ -373,18 +387,41 @@ priv fn sp_try_reduce(
         path.push(nav_inner.path[ii].clone())
         ii += 1u64
     }
-    let ap = match sp_build_reduce_wrapper(
-        program, xvar, rvar, update_start, update_end,
-    ) {
-        .Some(x) => x,
-        .None => return StreamPlan.none(),
-    }
+    let fast = sp_detect_reduce_fast(
+        program, init_slot, xvar, rvar, update_start, update_end,
+    )
     let plan = sp_plan_base(.Reduce, path, parallel_ok)
     plan.init_slot = init_slot
     plan.reduce_xvar = xvar
     plan.reduce_rvar = rvar
     plan.reduce_add = false
-    plan.aux = .Some(ap)
     plan.each_opt = each_op == SP_OP_EACH_OPT
+    if fast.kind != .None {
+        let SpReduceFast {
+            kind, expr_simple, fields, rhs_const, rhs_slot, aux,
+        } = move fast
+        match kind {
+            .ArrayAppend => plan.reduce_array_append = true,
+            .StringConcat => plan.reduce_string_concat = true,
+            .None => {}
+        }
+        plan.reduce_expr_simple = expr_simple
+        let fi: u64 = 0
+        while fi < fields.len() {
+            plan.reduce_expr_fields.push(fields[fi].clone())
+            fi += 1u64
+        }
+        plan.reduce_rhs_const = rhs_const
+        plan.reduce_rhs_slot = rhs_slot
+        plan.aux = aux
+    } else {
+        let ap = match sp_build_reduce_wrapper(
+            program, xvar, rvar, update_start, update_end,
+        ) {
+            .Some(x) => x,
+            .None => return StreamPlan.none(),
+        }
+        plan.aux = .Some(ap)
+    }
     plan
 }

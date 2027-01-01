@@ -1,0 +1,326 @@
+/// Fast reduce update recognizer (array append / string concat shapes).
+namespace bj.jq.streamplan
+
+priv fn spf_build_expr_wrapper(
+    program: bj.jq.bytecode.Program,
+    xvar: u64,
+    rvar: u64,
+    start: u64,
+    end: u64,
+) -> Option<bj.jq.bytecode.Program> {
+    let rf = match program.funcs.get_view(program.root) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let subs = sp_copy_subs(rf)
+    let consts = sp_copy_consts(rf)
+    let m = if rvar > xvar { rvar } else { xvar }
+    let root_nlocals = if rf.nlocals <= rvar || rf.nlocals <= xvar {
+        m + 2u64
+    } else {
+        rf.nlocals
+    }
+    let ap = program.clone()
+    let code = Vec.with_capacity<u16>(end - start + 6u64)
+    code.push(SP_OP_TOP)
+    code.push(SP_OP_DUP)
+    code.push(SPF_OP_STOREV)
+    code.push(0u16)
+    code.push(xvar.to_u16())
+    let pc = start
+    while pc < end {
+        code.push(sp_code_at(program, program.root, pc))
+        pc += 1u64
+    }
+    code.push(SP_OP_RET)
+    .Some(sp_push_wrapper(move ap, code, consts, root_nlocals, subs))
+}
+
+@derive(Copy)
+priv struct SpfConstRhs {
+    ok: bool,
+    slot: u64,
+}
+
+priv fn spf_detect_const_rhs(
+    program: bj.jq.bytecode.Program,
+    start: u64,
+    end: u64,
+    rvar: u64,
+    want_array: bool,
+) -> SpfConstRhs {
+    let no = SpfConstRhs { ok: false, slot: 0 }
+    if end - start != 9u64 {
+        return no
+    }
+    let fid = program.root
+    if sp_code_at(program, fid, start) != SP_OP_PUSHK_UNDER {
+        return no
+    }
+    let imm = sp_code_at(program, fid, start + 1u64).to_u64()
+    let slot = match sp_const_slot_at(program, fid, imm) {
+        .Some(s) => s,
+        .None => return no,
+    }
+    let raw = match program.consts.const_val(slot) {
+        .Some(v) => v,
+        .None => return no,
+    }
+    let k = bj.value.kind(raw)
+    if want_array {
+        if k != .Array {
+            return no
+        }
+    } else {
+        if k != .String {
+            return no
+        }
+    }
+    if sp_code_at(program, fid, start + 2u64) != SP_OP_DUP
+        || sp_code_at(program, fid, start + 3u64) != SP_OP_CALL_BUILTIN {
+        return no
+    }
+    match sp_call_builtin_info(program, fid, start + 3u64) {
+        .Some(info) => if info.0 != 3u64 || info.1 != .Plus {
+            return no
+        },
+        .None => return no,
+    }
+    if sp_code_at(program, fid, start + 6u64) != SPF_OP_STOREV
+        || sp_code_at(program, fid, start + 7u64) != 0
+        || sp_code_at(program, fid, start + 8u64).to_u64() != rvar {
+        return no
+    }
+    SpfConstRhs { ok: true, slot: slot }
+}
+
+priv fn spf_detect_array_update(
+    program: bj.jq.bytecode.Program,
+    xvar: u64,
+    rvar: u64,
+    start: u64,
+    end: u64,
+) -> Option<SpReduceFast> {
+    let fid = program.root
+    let pc = start
+    if sp_code_at(program, fid, pc) != SP_OP_SUBEXP_BEGIN {
+        return .None
+    }
+    pc += 1u64
+    if sp_code_at(program, fid, pc) != SP_OP_DUP {
+        return .None
+    }
+    pc += 1u64
+    if sp_code_at(program, fid, pc) != SP_OP_LOADK {
+        return .None
+    }
+    let imm = sp_code_at(program, fid, pc + 1u64).to_u64()
+    if !sp_const_is_empty_array(program, fid, imm) {
+        return .None
+    }
+    pc += 2u64
+    if sp_code_at(program, fid, pc) != SPF_OP_STOREV
+        || sp_code_at(program, fid, pc + 1u64) != 0 {
+        return .None
+    }
+    let cvar = sp_code_at(program, fid, pc + 2u64).to_u64()
+    if cvar == xvar || cvar == rvar {
+        return .None
+    }
+    pc += 3u64
+    if sp_code_at(program, fid, pc) != SP_OP_FORK {
+        return .None
+    }
+    let exit = pc + 2u64 + sp_code_at(program, fid, pc + 1u64).to_u64()
+    let expr_start = pc + 2u64
+    if exit < expr_start + 4u64 {
+        return .None
+    }
+    let append_pc = exit - 4u64
+    if sp_code_at(program, fid, append_pc) != SP_OP_APPEND
+        || sp_code_at(program, fid, append_pc + 1u64) != 0
+        || sp_code_at(program, fid, append_pc + 2u64).to_u64() != cvar
+        || sp_code_at(program, fid, append_pc + 3u64) != SP_OP_BACKTRACK {
+        return .None
+    }
+    let q = exit
+    if sp_code_at(program, fid, q) != SPF_OP_LOADVN
+        || sp_code_at(program, fid, q + 1u64) != 0
+        || sp_code_at(program, fid, q + 2u64).to_u64() != cvar
+        || sp_code_at(program, fid, q + 3u64) != SP_OP_SUBEXP_END
+        || sp_code_at(program, fid, q + 4u64) != SP_OP_DUP {
+        return .None
+    }
+    match sp_call_builtin_info(program, fid, q + 5u64) {
+        .Some(info) => if info.0 != 3u64 || info.1 != .Plus {
+            return .None
+        },
+        .None => return .None,
+    }
+    if sp_code_at(program, fid, q + 8u64) != SPF_OP_STOREV
+        || sp_code_at(program, fid, q + 9u64) != 0
+        || sp_code_at(program, fid, q + 10u64).to_u64() != rvar
+        || q + 11u64 != end {
+        return .None
+    }
+    let ep = spf_elem_expr_path(program, fid, expr_start, append_pc, xvar)
+    if ep is .Some(p) {
+        let e = p
+        return .Some(SpReduceFast {
+            kind: .ArrayAppend,
+            expr_simple: true,
+            fields: e.fields,
+            rhs_const: false,
+            rhs_slot: 0,
+            aux: .None,
+        })
+    }
+    if !spf_expr_independent(program, fid, xvar, rvar, expr_start, append_pc) {
+        return .None
+    }
+    let wrapped = spf_build_expr_wrapper(
+        program, xvar, rvar, expr_start, append_pc,
+    )
+    match wrapped {
+        .Some(w) => .Some(SpReduceFast {
+            kind: .ArrayAppend,
+            expr_simple: false,
+            fields: Vec.new<str>(),
+            rhs_const: false,
+            rhs_slot: 0,
+            aux: .Some(w),
+        }),
+        .None => .None,
+    }
+}
+
+priv fn spf_detect_string_update(
+    program: bj.jq.bytecode.Program,
+    xvar: u64,
+    rvar: u64,
+    start: u64,
+    end: u64,
+) -> Option<SpReduceFast> {
+    let fid = program.root
+    if end < start + 9u64 || sp_code_at(program, fid, start) != SP_OP_SUBEXP_BEGIN {
+        return .None
+    }
+    let expr_start = start + 1u64
+    let expr_end = end - 8u64
+    if expr_end < expr_start || sp_code_at(program, fid, expr_end) != SP_OP_SUBEXP_END {
+        return .None
+    }
+    let q = expr_end + 1u64
+    if sp_code_at(program, fid, q) != SP_OP_DUP {
+        return .None
+    }
+    match sp_call_builtin_info(program, fid, q + 1u64) {
+        .Some(info) => if info.0 != 3u64 || info.1 != .Plus {
+            return .None
+        },
+        .None => return .None,
+    }
+    if sp_code_at(program, fid, q + 4u64) != SPF_OP_STOREV
+        || sp_code_at(program, fid, q + 5u64) != 0
+        || sp_code_at(program, fid, q + 6u64).to_u64() != rvar
+        || q + 7u64 != end {
+        return .None
+    }
+    let ep = spf_elem_expr_path(program, fid, expr_start, expr_end, xvar)
+    if ep is .Some(p) {
+        let e = p
+        return .Some(SpReduceFast {
+            kind: .StringConcat,
+            expr_simple: true,
+            fields: e.fields,
+            rhs_const: false,
+            rhs_slot: 0,
+            aux: .None,
+        })
+    }
+    if !spf_expr_independent(program, fid, xvar, rvar, expr_start, expr_end) {
+        return .None
+    }
+    let wrapped = spf_build_expr_wrapper(
+        program, xvar, rvar, expr_start, expr_end,
+    )
+    match wrapped {
+        .Some(w) => .Some(SpReduceFast {
+            kind: .StringConcat,
+            expr_simple: false,
+            fields: Vec.new<str>(),
+            rhs_const: false,
+            rhs_slot: 0,
+            aux: .Some(w),
+        }),
+        .None => .None,
+    }
+}
+
+/// Detects the safe fast update patterns for a reduce whose init is `[]` or
+/// `""`. Returns kind `.None` for anything else.
+pub fn sp_detect_reduce_fast(
+    program: bj.jq.bytecode.Program,
+    init_slot: u64,
+    xvar: u64,
+    rvar: u64,
+    start: u64,
+    end: u64,
+) -> SpReduceFast {
+    let none = SpReduceFast {
+        kind: .None,
+        expr_simple: false,
+        fields: Vec.new<str>(),
+        rhs_const: false,
+        rhs_slot: 0,
+        aux: .None,
+    }
+    let raw = match program.consts.const_val(init_slot) {
+        .Some(v) => v,
+        .None => return none,
+    }
+    match bj.value.kind(raw) {
+        .Array => {
+            if (bj.value.array_len(program.consts.heap, raw) ?? 1u64) != 0u64 {
+                return none
+            }
+            let cr = spf_detect_const_rhs(program, start, end, rvar, true)
+            if cr.ok {
+                return SpReduceFast {
+                    kind: .ArrayAppend,
+                    expr_simple: false,
+                    fields: Vec.new<str>(),
+                    rhs_const: true,
+                    rhs_slot: cr.slot,
+                    aux: .Some(program.clone()),
+                }
+            }
+            match spf_detect_array_update(program, xvar, rvar, start, end) {
+                .Some(x) => x,
+                .None => none,
+            }
+        }
+        .String => {
+            let bytes = bj.value.string_bytes(program.consts.heap, raw) ?? b""
+            if bytes.len() != 0u64 {
+                return none
+            }
+            let cr = spf_detect_const_rhs(program, start, end, rvar, false)
+            if cr.ok {
+                return SpReduceFast {
+                    kind: .StringConcat,
+                    expr_simple: false,
+                    fields: Vec.new<str>(),
+                    rhs_const: true,
+                    rhs_slot: cr.slot,
+                    aux: .Some(program.clone()),
+                }
+            }
+            match spf_detect_string_update(program, xvar, rvar, start, end) {
+                .Some(x) => x,
+                .None => none,
+            }
+        }
+        _ => none,
+    }
+}

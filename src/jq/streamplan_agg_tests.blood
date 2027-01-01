@@ -113,3 +113,53 @@ test "streamplan aggregate fallback shapes" {
         assert spa_plan("def add: 1; .items | add").kind == .None
     }
 }
+
+test "streamplan recognizes fast reduce and simple key shapes" {
+    provide { bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot } {
+        let a = spa_plan(r#".items | reduce .[] as $x ([]; . + [$x.id])"#)
+        assert a.kind == .Reduce && a.reduce_array_append
+        assert !a.reduce_string_concat && a.reduce_expr_simple
+        assert a.reduce_expr_fields.len() == 1u64 && a.reduce_expr_fields[0] == "id"
+        assert !a.reduce_rhs_const
+        let an = spa_plan(r#".items | reduce .[] as $x ([]; . + [$x.a.b])"#)
+        assert an.reduce_array_append && an.reduce_expr_simple
+        assert an.reduce_expr_fields.len() == 2u64
+        assert an.reduce_expr_fields[0] == "a" && an.reduce_expr_fields[1] == "b"
+        let ai = spa_plan(r#".items | reduce .[] as $x ([]; . + [$x])"#)
+        assert ai.reduce_array_append && ai.reduce_expr_simple
+        assert ai.reduce_expr_fields.len() == 0u64
+        let ac = spa_plan(r#".items | reduce .[] as $x ([]; . + [1, 2])"#)
+        assert ac.reduce_array_append && ac.reduce_rhs_const && ac.aux.is_some()
+        let ad = spa_plan(r#".items | reduce .[] as $x ([]; . + [$x.id + 1])"#)
+        assert ad.reduce_array_append && !ad.reduce_expr_simple && ad.aux.is_some()
+        let am = spa_plan(r#".items | reduce .[] as $x ([]; . + [$x.id, $x.k])"#)
+        assert am.reduce_array_append && !am.reduce_expr_simple && am.aux.is_some()
+        let sd = spa_plan(r#".items | reduce .[] as $x (""; . + $x.name)"#)
+        assert sd.reduce_string_concat && sd.reduce_expr_simple
+        assert sd.reduce_expr_fields.len() == 1u64 && sd.reduce_expr_fields[0] == "name"
+        let sc = spa_plan(r#".items | reduce .[] as $x (""; . + "ab")"#)
+        assert sc.reduce_string_concat && sc.reduce_rhs_const && sc.aux.is_some()
+        let sm = spa_plan(r#".items | reduce .[] as $x (""; . + ($x.name, "z"))"#)
+        assert sm.reduce_string_concat && !sm.reduce_expr_simple && sm.aux.is_some()
+        // Accumulator-dependent expressions must stay on the generic fold.
+        let dep = spa_plan(r#".items | reduce .[] as $x ([]; . + [.])"#)
+        assert dep.kind == .Reduce && !dep.reduce_array_append && dep.aux.is_some()
+        let dep2 = spa_plan(r#".items | reduce .[] as $x ([]; . + [([.] | length)])"#)
+        assert dep2.kind == .Reduce && !dep2.reduce_array_append
+        let num = spa_plan(r#".items | reduce .[] as $x (0; . + $x.k)"#)
+        assert num.kind == .Reduce && !num.reduce_array_append && !num.reduce_string_concat
+
+        let k1 = spa_plan(r#".items | min_by(.score)"#)
+        assert k1.minmax_key_simple && k1.minmax_key_fields.len() == 1u64
+        assert k1.minmax_key_fields[0] == "score"
+        let k2 = spa_plan(r#".items | max_by(.a.b)"#)
+        assert k2.minmax_key_simple && k2.minmax_key_fields.len() == 2u64
+        assert k2.minmax_key_fields[0] == "a" && k2.minmax_key_fields[1] == "b"
+        let k3 = spa_plan(r#".items | min_by(.k, .id)"#)
+        assert k3.kind == .MinMax && !k3.minmax_key_simple
+        let k4 = spa_plan(r#".items | max_by(.)"#)
+        assert k4.kind == .MinMax && !k4.minmax_key_simple
+        let k5 = spa_plan(r#".items | min_by(if .k > 0 then .k else .id end)"#)
+        assert k5.kind == .MinMax && !k5.minmax_key_simple
+    }
+}
