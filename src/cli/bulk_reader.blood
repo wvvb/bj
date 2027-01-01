@@ -185,6 +185,29 @@ priv fn compact_to(mut r: BulkReader, keep_from: u64) {
     }
 }
 
+const BULK_RETAIN_CAP: u64 = 1048576
+
+/// Releases an oversized input buffer after a document is consumed so a
+/// single long document cannot pin memory for the rest of the stream. Any
+/// unread suffix is copied into a right-sized buffer with offsets preserved.
+priv fn shrink_buf_if_large(mut r: BulkReader) {
+    if r.buf.cap() <= BULK_RETAIN_CAP {
+        return
+    }
+    if r.pos > 0u64 {
+        compact_to(mut r, r.pos)
+    }
+    let len = r.buf.len()
+    if len == 0u64 {
+        r.buf = std.bytes.Bytes.with_capacity(BULK_READ_SIZE)
+        return
+    }
+    let cap = if len < BULK_READ_SIZE { BULK_READ_SIZE } else { len }
+    let nb = std.bytes.Bytes.with_capacity(cap)
+    nb.push_bytes(r.buf.view_of())
+    r.buf = nb
+}
+
 priv fn ensure_bom(mut r: BulkReader) -> bool needs { std.sys.Fs } {
     if r.bom_skipped {
         return true
@@ -256,63 +279,6 @@ priv fn grow_doc_complete(mut r: BulkReader) -> u8 needs { std.sys.Fs } {
     if r.buf.len() > max_doc {
         return BULK_GROW_OVERFLOW
     }
-    // Small/medium remaining current-file suffix: read the whole file suffix
-    // directly so a single large document is parsed once instead of being
-    // rescanned after each refill (and without an extra lexical pass).
-    if r.cur_file_open && r.cur_file_size != u64.MAX
-        && r.cur_file_size >= r.cur_file_read_pos
-        && r.cur_file_size - r.cur_file_read_pos + r.buf.len() <= 67108864u64
-        && r.cur_file_size - r.cur_file_read_pos + r.buf.len() <= max_doc {
-        // Reserve the exact remaining suffix once so capacity lands at the
-        // file size (no quadratic spare-capacity growth and no next-power-of-2
-        // overshoot from Bytes.reserve on a nonempty buffer).
-        let rem = r.cur_file_size - r.cur_file_read_pos
-        if rem > 0u64 {
-            let need_total = r.buf.len() + rem
-            if r.buf.cap() < need_total {
-                let bigger = std.bytes.Bytes.with_capacity(need_total)
-                bigger.push_bytes(r.buf.view_of())
-                r.buf = bigger
-            }
-        }
-        let read_done = false
-        while !read_done && r.cur_file_open {
-            let before = r.buf.len()
-            let start_abs = r.cur_file_read_pos
-            let left = if r.cur_file_size >= start_abs { r.cur_file_size - start_abs } else { 0u64 }
-            let want = if left < BULK_READ_SIZE { left } else { BULK_READ_SIZE }
-            let fd = std.os.from_raw(r.cur_fd_raw)
-            let res = try std.sys.Fs.read_some_max(fd, mut r.buf, want)
-            r.cur_fd_raw = std.os.into_raw(move fd)
-            match res {
-                .Ok(n) => {
-                    if n == 0 {
-                        mark_seg_done(mut r)
-                        let fd2 = std.os.from_raw(r.cur_fd_raw)
-                        std.sys.Fs.close_quiet(move fd2)
-                        r.cur_fd_raw = -1
-                        r.cur_file_open = false
-                        r.cur_file_done = true
-                        read_done = true
-                    } else {
-                        append_seg(mut r, before, n, start_abs)
-                        r.cur_file_read_pos = start_abs + n
-                    }
-                }
-                .Err(e) => {
-                    let fd2 = std.os.from_raw(r.cur_fd_raw)
-                    std.sys.Fs.close_quiet(move fd2)
-                    r.cur_fd_raw = -1
-                    r.cur_file_open = false
-                    r.cur_file_done = true
-                    r.io_err = .Some("jq: error: ${bulk_reason_of(e.kind)}")
-                    r.eof_stream = true
-                    read_done = true
-                }
-            }
-        }
-        return BULK_GROW_OK
-    }
     let fr = bj.cli.framer.Framer.new(bj.cli.framer.FramerConfig {
         target_batch_bytes: 1u64,
         max_single_doc_bytes: max_doc,
@@ -332,6 +298,30 @@ priv fn grow_doc_complete(mut r: BulkReader) -> u8 needs { std.sys.Fs } {
         }
         if r.buf.len() >= max_doc {
             return BULK_GROW_OVERFLOW
+        }
+        let limit = if max_doc > 1152921504606846976u64 {
+            u64.MAX
+        } else {
+            max_doc + BULK_READ_SIZE
+        }
+        let hint = if r.cur_file_open && r.cur_file_size != u64.MAX
+            && r.cur_file_size >= r.cur_file_read_pos {
+            let rem = r.cur_file_size - r.cur_file_read_pos
+            if r.buf.len() > u64.MAX - rem - BULK_READ_SIZE {
+                u64.MAX
+            } else {
+                r.buf.len() + rem + BULK_READ_SIZE
+            }
+        } else if r.buf.cap() < BULK_READ_SIZE {
+            BULK_READ_SIZE
+        } else {
+            r.buf.cap()
+        }
+        let bounded = if hint > limit { limit } else { hint }
+        if bounded > r.buf.cap() {
+            let bigger = std.bytes.Bytes.with_capacity(bounded)
+            bigger.push_bytes(r.buf.view_of())
+            r.buf = bigger
         }
         let before = r.buf.len()
         let _ = bulk_read_more(mut r)

@@ -263,7 +263,6 @@ priv fn pull_general(
             || r.plan.kind == bj.json.project.ProjRootKind.ArrayElemSparse) {
         let running = true
         let item: BulkItem = BulkItem.Eof
-        let pre_grown = false
         while running {
             match r.io_err {
                 .Some(msg) => {
@@ -277,48 +276,6 @@ priv fn pull_general(
             if running {
                 let eof = r.eof_stream
                 let doc_pos = r.pos
-                if !pre_grown {
-                    pre_grown = true
-                    // For a single large projected document, fill the current
-                    // file suffix up to the single-document cap before the
-                    // first parse attempt; larger docs switch to streaming
-                    // InputState from this document's exact start offset.
-                    if doc_pos < r.buf.len() && r.cur_file_open
-                        && r.cur_file_size != u64.MAX
-                        && r.cur_file_size >= r.cur_file_read_pos {
-                        let first = r.buf.view_of()[doc_pos]
-                        let kind_match = (r.plan.kind == bj.json.project.ProjRootKind.ArrayElemSparse
-                            && first == '[')
-                            || (r.plan.kind == bj.json.project.ProjRootKind.ObjectSparse
-                            && first == '{')
-                        if kind_match && r.cur_file_read_pos < r.cur_file_size {
-                            let rem = r.cur_file_size - r.cur_file_read_pos
-                            let doc_len = r.buf.len() - doc_pos
-                            if doc_len + rem > r.max_doc_bytes
-                                || doc_len + rem > 67108864u64 {
-                                r.fb_request = true
-                                r.fb_doc_pos = doc_pos
-                                item = BulkItem.Eof
-                                running = false
-                            } else {
-                                if doc_pos > 0 {
-                                    compact_to(mut r, doc_pos)
-                                    r.pos = 0
-                                    doc_pos = 0
-                                }
-                                if grow_doc_complete(mut r) == BULK_GROW_OVERFLOW {
-                                    r.fb_request = true
-                                    r.fb_doc_pos = 0
-                                    item = BulkItem.Eof
-                                    running = false
-                                }
-                            }
-                        }
-                    }
-                }
-                if !running {
-                    continue
-                }
                 match bj.json.project.materialize_with_parser(
                     r.plan, r.buf.view_of(), doc_pos, mut heap, mut r.parser,
                 ) {

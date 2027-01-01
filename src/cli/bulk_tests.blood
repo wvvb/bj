@@ -378,3 +378,74 @@ test "bulk single-document cap falls back to streaming InputState" {
         std.sys.Env.Test.unset("BJ_BULK_MAX_DOC_BYTES")
     }
 }
+
+test "bulk multi-file BOM preflight and fallback resume offsets" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        // BOM preflight accumulates up to 3 bytes across non-empty files.
+        bt_write("/bom_empty", b"")?
+        bt_write("/bom_second", b"\xef\xbb\xbf{\"a\":1}\n")?
+        bt_write("/bom_p1", b"\xef")?
+        bt_write("/bom_p2", b"\xbb")?
+        bt_write("/bom_p3", b"\xbf{\"a\":2}\n")?
+        bt_write("/bom_bad", b"\xef\xbbx{\"a\":1}\n")?
+        match bj.cli.bulk.start_bom_len_files(["/bom_empty", "/bom_second"]) {
+            .Some(n) => assert n == 3u64,
+            .None => assert false,
+        }
+        match bj.cli.bulk.start_bom_len_files(["/bom_p1", "/bom_p2", "/bom_p3"]) {
+            .Some(n) => assert n == 3u64,
+            .None => assert false,
+        }
+        match bj.cli.bulk.start_bom_len_files(["/bom_p1", "/bom_p2"]) {
+            .None => {}
+            .Some(_) => assert false,
+        }
+        match bj.cli.bulk.start_bom_len_files(["/bom_empty", "/bom_bad"]) {
+            .None => {}
+            .Some(_) => assert false,
+        }
+        let rb = bt_compare(["/bom_empty", "/bom_second"], ["-c", ".a"])
+        assert rb.rc == 0u8
+        assert rb.out == std.bytes.of_str("1\n")
+        assert rb.err.len() == 0u64
+        let rs = bt_compare(["/bom_p1", "/bom_p2", "/bom_p3"], ["-c", ".a"])
+        assert rs.rc == 0u8
+        assert rs.out == std.bytes.of_str("2\n")
+        assert rs.err.len() == 0u64
+        let rp = bt_compare(["/bom_empty", "/bom_bad"], ["-c", ".a"])
+        assert rp.rc == 5u8
+        assert bt_text(rp.err) == "jq: parse error: Malformed BOM\n"
+
+        // Overflow fallback in a later file while a prior file has no
+        // trailing newline: per-file and global stream offsets must be split.
+        std.sys.Env.Test.set("BJ_BULK_MAX_DOC_BYTES", "65536")
+        let big = std.bytes.Bytes.with_capacity(120000)
+        big.push_str("{\"a\":[")
+        let bi: u64 = 0
+        while bi < 12000u64 {
+            if bi > 0 {
+                big.push_byte(',')
+            }
+            big.push_byte('1')
+            bi += 1
+        }
+        big.push_str("]}\n")
+        bt_write("/ov1", std.bytes.of_str("{\"a\":1}"))?
+        bt_write("/ov2", big.view_of())?
+        let ro = bt_compare(["/ov1", "/ov2"], ["-c", ".a"])
+        assert ro.rc == 0u8
+        assert ro.err.len() == 0u64
+        assert bt_text(ro.out).starts_with("1\n[")
+        assert bt_text(ro.out).ends_with("]\n")
+        std.sys.Env.Test.unset("BJ_BULK_MAX_DOC_BYTES")
+    }
+}

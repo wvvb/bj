@@ -126,6 +126,52 @@ pub fn start_bom_len(path: str) -> Option<u64> needs { std.sys.Fs } {
     .None
 }
 
+/// Returns the leading UTF-8 BOM length (0 or 3) of the concatenated file
+/// stream, or None when the stream starts with a partial/malformed BOM or a
+/// file cannot be opened. Reads at most the first 3 stream bytes, skipping
+/// empty files.
+pub fn start_bom_len_files(files: [str]) -> Option<u64> needs { std.sys.Fs } {
+    let got = std.bytes.Bytes.with_capacity(3)
+    let fi: u64 = 0
+    while fi < files.len() && got.len() < 3 {
+        let fd = match (try std.sys.Fs.open(files[fi], .Read)) {
+            .Ok(f) => f,
+            .Err(_) => return .None,
+        }
+        let reading = true
+        while reading && got.len() < 3 {
+            let need = 3u64 - got.len()
+            match (try std.sys.Fs.read_some_max(fd, mut got, need)) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        reading = false
+                    }
+                }
+                .Err(_) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .None
+                }
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if got.len() > 0u64 && got.view_of()[0] != 0xEFu8 {
+            return .Some(0)
+        }
+        fi += 1
+    }
+    let n = got.len()
+    if n == 0u64 {
+        return .Some(0)
+    }
+    if got.view_of()[0] != 0xEFu8 {
+        return .Some(0)
+    }
+    if n >= 3u64 && got.view_of()[1] == 0xBBu8 && got.view_of()[2] == 0xBFu8 {
+        return .Some(3)
+    }
+    .None
+}
+
 priv fn bulk_parse_limit(s: str) -> u64 {
     if s.len() == 0 {
         return 0
@@ -283,6 +329,7 @@ pub fn BulkReader.pull(
         enter_fallback(mut r, doc_pos)
         return pull_fallback(mut r, mut heap)
     }
+    shrink_buf_if_large(mut r)
     item
 }
 
