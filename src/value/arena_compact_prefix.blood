@@ -1,0 +1,54 @@
+namespace bj.value
+
+// Rebuilds the pinned prefixes for segmented storage in a fresh heap. String
+// and raw-decimal offsets are rewritten for the destination arena; dec_words
+// preserves its logical layout so copied DecMeta.off slots stay valid.
+priv fn compact_copy_pinned(mut dst: Heap, h: Heap, pin: HeapMark) {
+    let sk = if pin.str_meta <= Slab.len(h.str_meta) { pin.str_meta } else { Slab.len(h.str_meta) }
+    let i: u64 = 0
+    while i < sk {
+        let m = match Slab.get_view(h.str_meta, i) {
+            .Some(s) => StrMeta { off: s.off, len: s.len },
+            .None => StrMeta { off: 0, len: 0 },
+        }
+        let bytes = StrArena.bytes_or_empty(h.str_bytes, m.off, m.len)
+        let noff = StrArena.append_valid(mut dst.str_bytes, bytes, i)
+        Slab.push(mut dst.str_meta, StrMeta { off: noff, len: m.len })
+        i += 1
+    }
+    dst.dec_words = WordArena.clone_prefix(h.dec_words, pin.dec_words)
+    let dk = if pin.dec_meta <= Slab.len(h.dec_meta) { pin.dec_meta } else { Slab.len(h.dec_meta) }
+    i = 0
+    while i < dk {
+        let m = match Slab.get_view(h.dec_meta, i) {
+            .Some(d) => DecMeta {
+                off: d.off,
+                raw_off: d.raw_off,
+                val: d.val,
+                raw_len: d.raw_len,
+                words: d.words,
+                bits: d.bits,
+                flags: d.flags,
+            },
+            .None => DecMeta {
+                off: 0, raw_off: 0, val: 0, raw_len: 0, words: 0, bits: 0, flags: 0,
+            },
+        }
+        let new_raw_off: u64 = if (m.flags & DF_RAW) != 0 {
+            let bytes = ByteArena.slice_or_empty(h.dec_raw, m.raw_off, m.raw_len.to_u64())
+            ByteArena.append(mut dst.dec_raw, bytes, i)
+        } else {
+            m.raw_off
+        }
+        Slab.push(mut dst.dec_meta, DecMeta {
+            off: m.off,
+            raw_off: new_raw_off,
+            val: m.val,
+            raw_len: m.raw_len,
+            words: m.words,
+            bits: m.bits,
+            flags: m.flags,
+        })
+        i += 1
+    }
+}

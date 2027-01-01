@@ -1,0 +1,221 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Segmented storage for arena element vectors
+// ---------------------------------------------------------------------------
+//
+// Small documents stay in a single growable head buffer (reused across resets
+// just like Vec capacity). Once a vector grows past HEAD_LIMIT_BYTES, the head
+// is frozen and subsequent elements are stored in fixed-size slabs, avoiding
+// power-of-two over-allocation and full-buffer reallocation peaks. Trailing
+// slabs are released on truncate/clear.
+
+priv const ARENA_SLAB_BYTES: u64 = 1024 * 1024
+priv const ARENA_HEAD_BYTES: u64 = 64 * 1024
+
+pub struct Slab<T> {
+    head: Vec<T>,
+    tail: Vec<Vec<T>>,
+    len: u64,
+    head_cap: u64,
+    tail_cap: u64,
+    slab_shift: u32,
+    head_lim: u64,
+}
+
+pub fn Slab.new<T: ?Discard>() -> Slab<T> {
+    let elem = std.mem.size_of<T>()
+    let shift: u32 = if elem <= 8u64 {
+        17u32
+    } else if elem <= 16u64 {
+        16u32
+    } else if elem <= 48u64 {
+        15u32
+    } else {
+        14u32
+    }
+    let lim0 = ARENA_HEAD_BYTES / elem
+    let lim = if lim0 < 8u64 { 8u64 } else { lim0 }
+    Slab {
+        head: Vec.new<T>(),
+        tail: Vec.new<Vec<T>>(),
+        len: 0,
+        head_cap: 0,
+        tail_cap: 0,
+        slab_shift: shift,
+        head_lim: lim,
+    }
+}
+
+@inline(always)
+pub fn Slab.len<T>(s: Slab<T>) -> u64 {
+    s.len
+}
+
+pub fn Slab.cap<T: Copy>(s: Slab<T>) -> u64 {
+    s.head.cap() + s.tail_cap
+}
+
+@inline(always)
+pub fn Slab.push<T: Copy>(mut s: Slab<T>, move x: T) {
+    let per = 1u64 << s.slab_shift.to_u64()
+    let head_lim = s.head_lim
+    if s.tail.len() == 0 {
+        if s.head.cap() >= head_lim && s.head.len() >= s.head.cap() {
+            s.head_cap = s.head.len()
+            let chunk = Vec.with_capacity<T>(per)
+            chunk.push(move x)
+            let ccap = chunk.cap()
+            s.tail.push(move chunk)
+            s.tail_cap += ccap
+            s.len += 1
+            return
+        }
+        s.head.push(move x)
+        s.len += 1
+        return
+    }
+    let last = s.tail.len() - 1
+    let used = s.len - s.head_cap - (last << s.slab_shift.to_u64())
+    if used < per {
+        s.tail[last].push(move x)
+    } else {
+        let chunk = Vec.with_capacity<T>(per)
+        chunk.push(move x)
+        let ccap = chunk.cap()
+        s.tail.push(move chunk)
+        s.tail_cap += ccap
+    }
+    s.len += 1
+}
+
+@inline(always)
+pub fn Slab.get_cloned<T: Copy>(s: Slab<T>, i: u64) -> Option<T> {
+    let out: Option<T> = .None
+    if i < s.len {
+        if s.tail.len() == 0 || i < s.head_cap {
+            if i < s.head.len() {
+                let x: T = s.head[i].clone()
+                out = .Some(x)
+            }
+        } else {
+            let j = i - s.head_cap
+            let shift = s.slab_shift.to_u64()
+            let ci = j >> shift
+            let off = j & ((1u64 << shift) - 1u64)
+            if ci < s.tail.len() {
+                let chunk = s.tail[ci]
+                if off < chunk.len() {
+                    let x: T = chunk[off].clone()
+                    out = .Some(x)
+                }
+            }
+        }
+    }
+    out
+}
+
+@inline(always)
+pub fn Slab.get_view<T: Copy>(s: Slab<T>, i: u64) -> Option<T> {
+    Slab.get_cloned(s, i)
+}
+
+@inline(always)
+pub fn Slab.set<T: Copy>(mut s: Slab<T>, i: u64, x: T) {
+    if s.tail.len() == 0 || i < s.head_cap {
+        if i < s.head.len() {
+            s.head[i] = x
+        }
+        return
+    }
+    let j = i - s.head_cap
+    let shift = s.slab_shift.to_u64()
+    let ci = j >> shift
+    let off = j & ((1u64 << shift) - 1u64)
+    if ci < s.tail.len() && off < s.tail[ci].len() {
+        s.tail[ci][off] = x
+    }
+}
+
+pub fn Slab.truncate<T: Copy>(mut s: Slab<T>, n: u64) {
+    if n >= s.len {
+        return
+    }
+    if s.tail.len() == 0 || n <= s.head_cap {
+        if s.tail.len() > 0 {
+            s.tail.clear()
+        }
+        s.tail_cap = 0
+        s.head.truncate(n)
+        s.head_cap = 0
+        s.len = n
+        return
+    }
+    let per = 1u64 << s.slab_shift.to_u64()
+    let rem = n - s.head_cap
+    let keep = (rem + per - 1u64) >> s.slab_shift.to_u64()
+    if keep < s.tail.len() {
+        let dropped = keep
+        while dropped < s.tail.len() {
+            if s.tail[dropped].cap() <= s.tail_cap {
+                s.tail_cap -= s.tail[dropped].cap()
+            }
+            dropped += 1
+        }
+        s.tail.truncate(keep)
+    }
+    let last = keep - 1u64
+    let used = rem - (last << s.slab_shift.to_u64())
+    if s.tail[last].len() > used {
+        s.tail[last].truncate(used)
+    }
+    s.len = n
+}
+
+pub fn Slab.clear<T>(mut s: Slab<T>) {
+    if s.tail.len() > 0 {
+        s.tail.clear()
+    }
+    s.tail_cap = 0
+    s.head.clear()
+    s.head_cap = 0
+    s.len = 0
+}
+
+pub fn Slab.reserve<T>(mut s: Slab<T>, _more: u64) {
+    // Fixed slabs make reserve hints unnecessary; growth allocates at most one
+    // slab beyond the pointer that needs it.
+}
+
+pub fn Slab.append_move<T: Copy>(mut s: Slab<T>, other: Slab<T>) {
+    let n = other.len
+    let i: u64 = 0
+    while i < n {
+        match Slab.get_cloned(other, i) {
+            .Some(x) => Slab.push(mut s, x),
+            .None => {},
+        }
+        i += 1
+    }
+}
+
+// Shrink only applies while all live elements are still in the reusable head;
+// tail slabs are already fixed-size and released by truncate itself.
+pub fn Slab.shrink_head_if<T: Copy + std.Storable>(mut s: Slab<T>, new_cap: u64) -> bool {
+    if s.tail.len() != 0 || new_cap >= s.head.cap() {
+        return false
+    }
+    let old = std.mem.replace(mut s.head, Vec.new<T>())
+    let out = Vec.with_capacity<T>(new_cap)
+    let n = old.len()
+    let i: u64 = 0
+    while i < n {
+        match old.get_cloned(i) {
+            .Some(x) => out.push(x),
+            .None => {},
+        }
+        i += 1
+    }
+    s.head = out
+    true
+}

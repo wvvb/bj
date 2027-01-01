@@ -78,7 +78,7 @@ pub fn num_to_f64(h: Heap, v: Val) -> f64 needs { bj.ffi.decnumber.DecNumber } f
             if (m.flags & DF_BLOB) == 0 {
                 fail ValueError.NotNumber
             }
-            let blob = h.dec_words.view_of()[m.off..m.off + m.words.to_u64()]
+            let blob = WordArena.slice_or_empty(h.dec_words, m.off, m.words.to_u64())
             bj.ffi.decnumber.to_f64(blob)
         }
         _ => fail ValueError.NotNumber,
@@ -186,10 +186,11 @@ priv fn dec_blob_is_zero(h: Heap, m: DecMeta) -> bool {
 }
 
 priv fn raw_is_zero_at(h: Heap, m: DecMeta) -> bool {
-    let i: u64 = 0
     let n = m.raw_len.to_u64()
-    while i < n {
-        let b = h.dec_raw.get_cloned(m.raw_off + i) ?? 0
+    let bytes = ByteArena.slice_or_empty(h.dec_raw, m.raw_off, n)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
         if b >= '1' && b <= '9' {
             return false
         }
@@ -207,23 +208,21 @@ priv struct RawSignResult {
 // Copies a raw plain literal with its leading sign cleared (mode 0) or
 // toggled (mode 1), preserving digits/point/exponent-free layout exactly.
 priv fn copy_raw_adjusted(mut h: Heap, m: DecMeta, effective_mode: i32) -> RawSignResult {
-    let old_off = m.raw_off
     let old_len = m.raw_len.to_u64()
-    let had_neg = old_len > 0 && (h.dec_raw.get_cloned(old_off) ?? 0) == '-'
-    let new_off = h.dec_raw.len()
-    h.dec_raw.reserve(old_len + 1)
+    let old_bytes = ByteArena.slice_or_empty(h.dec_raw, m.raw_off, old_len)
+    let had_neg = old_len > 0 && old_bytes[0] == '-'
+    let buf = Vec.with_capacity<u8>(old_len + 1u64)
     if effective_mode == 1 && !had_neg {
-        h.dec_raw.push_byte('-')
+        buf.push(45u8)
     }
-    let start = if had_neg { old_off + 1 } else { old_off }
-    let end = old_off + old_len
+    let start = if had_neg { 1u64 } else { 0u64 }
     let i: u64 = 0
-    while start + i < end {
-        let b = h.dec_raw.get_cloned(start + i) ?? 0
-        h.dec_raw.push_byte(b)
+    while start + i < old_len {
+        buf.push(old_bytes[start + i])
         i += 1
     }
-    RawSignResult { off: new_off, len: h.dec_raw.len() - new_off }
+    let new_off = ByteArena.append(mut h.dec_raw, buf.view_of(), Slab.len(h.dec_meta))
+    RawSignResult { off: new_off, len: buf.len() }
 }
 
 priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
@@ -292,19 +291,30 @@ priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnum
                 return Val.Dec(h.dec_meta.len() - 1)
             }
             let n = m.words.to_u64()
-            let new_off = h.dec_words.len()
-            h.dec_words.reserve(n)
+            let tmp = Vec.with_capacity<u32>(n)
             let i: u64 = 0
             while i < n {
-                let w = h.dec_words.get_cloned(m.off + i) ?? 0
-                h.dec_words.push(w)
+                let w = WordArena.get_cloned(h.dec_words, m.off + i) ?? 0u32
+                tmp.push(w)
                 i += 1
             }
-            let out = h.dec_words.slice_mut(new_off, new_off + n)
-            bj.ffi.decnumber.adjust_sign(mut out, effective_mode)
-            let new_blob = h.dec_words.view_of()[new_off..new_off + n]
-            let new_bits = bj.ffi.decnumber.header_bits(new_blob).to_u8()
-            h.dec_meta.push(DecMeta {
+            let new_off = WordArena.alloc_seq(mut h.dec_words, n, 0u32)
+            match WordArena.contig_view_mut(mut h.dec_words, new_off, n) {
+                .Some(out) => {
+                    let j: u64 = 0
+                    while j < n {
+                        out[j] = tmp[j]
+                        j += 1
+                    }
+                    bj.ffi.decnumber.adjust_sign(mut out, effective_mode)
+                }
+                .None => {}
+            }
+            let new_bits: u8 = match WordArena.contig_view(h.dec_words, new_off, n) {
+                .Some(new_blob) => bj.ffi.decnumber.header_bits(new_blob).to_u8(),
+                .None => 0u8,
+            }
+            Slab.push(mut h.dec_meta, DecMeta {
                 off: new_off,
                 raw_off: 0,
                 val: 0,

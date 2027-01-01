@@ -1,0 +1,213 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// String byte arena (packed small strings + exact-sized large string chunks)
+// ---------------------------------------------------------------------------
+
+pub struct StrArena {
+    packed: ChunkBytes,
+    side: Vec<Vec<u8>>,
+    side_owner: Vec<u64>,
+    side_cap: u64,
+    total: u64,
+    raw: Vec<u8>,
+}
+
+pub fn StrArena.new() -> StrArena {
+    StrArena {
+        packed: ChunkBytes.new(),
+        side: Vec.new<Vec<u8>>(),
+        side_owner: Vec.new<u64>(),
+        side_cap: 0,
+        total: 0,
+        raw: Vec.new<u8>(),
+    }
+}
+
+// Committed string bytes plus any uncommitted raw-string tail, matching the
+// old single-arena length used by marks and byte accounting.
+pub fn StrArena.len(a: StrArena) -> u64 {
+    a.total + a.raw.len()
+}
+
+pub fn StrArena.committed_len(a: StrArena) -> u64 {
+    a.total
+}
+
+pub fn StrArena.cap(a: StrArena) -> u64 {
+    a.packed.cap() + a.side_cap + a.raw.cap()
+}
+
+pub fn StrArena.empty_slice(a: StrArena) -> [u8] {
+    a.packed.empty_slice()
+}
+
+pub fn StrArena.clear(mut a: StrArena) {
+    a.packed.clear()
+    if a.side.len() > 0 {
+        a.side.clear()
+        a.side_owner.clear()
+    }
+    a.side_cap = 0
+    a.total = 0
+    a.raw.clear()
+    if a.raw.cap() > BYTE_HEAD_BYTES {
+        a.raw = Vec.new<u8>()
+    }
+}
+
+pub fn StrArena.reserve(mut a: StrArena, _more: u64) {
+}
+
+// Stores valid UTF-8 bytes, returning an encoded offset (packed position or
+// side-flagged chunk id). `owner` is the StrMeta index for side pruning.
+pub fn StrArena.append_valid(mut a: StrArena, bytes: [u8], owner: u64) -> u64 {
+    let n = bytes.len()
+    if n < BYTE_SIDE_THRESHOLD {
+        match a.packed.append_item(bytes) {
+            .Some(pos) => {
+                a.total += n
+                return pos
+            }
+            .None => {}
+        }
+    }
+    let sid = a.side.len()
+    let chunk = Vec.with_capacity<u8>(n)
+    chunk.push_bytes(bytes)
+    let chunk_cap = chunk.cap()
+    a.side.push(move chunk)
+    a.side_owner.push(owner)
+    a.side_cap += chunk_cap
+    a.total += n
+    SIDE_FLAG | sid
+}
+
+// Adopts an owned contiguous raw buffer as a large-string side chunk without
+// copying it. Its capacity is counted verbatim in byte_cap.
+pub fn StrArena.adopt_side(mut a: StrArena, move chunk: Vec<u8>, owner: u64) -> u64 {
+    let n = chunk.len()
+    let ccap = chunk.cap()
+    let sid = a.side.len()
+    a.side.push(move chunk)
+    a.side_owner.push(owner)
+    a.side_cap += ccap
+    a.total += n
+    SIDE_FLAG | sid
+}
+
+pub fn StrArena.bytes(a: StrArena, off: u64, n: u64) -> Option<[u8]> {
+    if n == 0 {
+        return .Some(a.packed.empty_slice())
+    }
+    if (off & SIDE_FLAG) != 0 {
+        let sid = off & SIDE_MASK
+        if sid < a.side.len() && n <= a.side[sid].len() {
+            return .Some(a.side[sid].view_of()[0..n])
+        }
+        return .None
+    }
+    a.packed.item_at(off, n)
+}
+
+pub fn StrArena.bytes_or_empty(a: StrArena, off: u64, n: u64) -> [u8] {
+    match StrArena.bytes(a, off, n) {
+        .Some(b) => b,
+        .None => a.packed.empty_slice(),
+    }
+}
+
+pub fn StrArena.raw_start(a: StrArena) -> u64 {
+    a.total
+}
+
+pub fn StrArena.raw_append(mut a: StrArena, bytes: [u8]) {
+    a.raw.push_bytes(bytes)
+}
+
+pub fn StrArena.raw_view(a: StrArena, off: u64) -> [u8] {
+    if off < a.total {
+        return a.packed.empty_slice()
+    }
+    let k = off - a.total
+    if k <= a.raw.len() {
+        a.raw.view_of()[k..]
+    } else {
+        a.packed.empty_slice()
+    }
+}
+
+pub fn StrArena.raw_truncate(mut a: StrArena, off: u64) {
+    if off < a.total {
+        a.raw.clear()
+        return
+    }
+    let k = off - a.total
+    if k < a.raw.len() {
+        a.raw.truncate(k)
+    }
+}
+
+// Moves the uncommitted raw buffer out for validation or sanitization.
+pub fn StrArena.take_raw(mut a: StrArena) -> Vec<u8> {
+    std.mem.replace(mut a.raw, Vec.new<u8>())
+}
+
+pub fn StrArena.restore_raw(mut a: StrArena, move raw: Vec<u8>) {
+    if raw.cap() <= BYTE_HEAD_BYTES {
+        a.raw = raw
+    }
+}
+
+pub fn StrArena.truncate_prefix(
+    mut a: StrArena,
+    keep_meta: u64,
+    meta: Slab<StrMeta>,
+    new_total: u64,
+) {
+    let keep = if keep_meta < Slab.len(meta) { keep_meta } else { Slab.len(meta) }
+    let last_end: u64 = 0
+    let found = false
+    let i = keep
+    while i > 0 && !found {
+        i -= 1
+        let m = match Slab.get_cloned(meta, i) {
+            .Some(x) => x,
+            .None => continue,
+        }
+        if (m.off & SIDE_FLAG) != 0 {
+            continue
+        }
+        last_end = m.off + m.len
+        found = true
+    }
+    let keep_side = a.side_owner.len()
+    while keep_side > 0 && (a.side_owner.get_cloned(keep_side - 1) ?? 0) >= keep {
+        keep_side -= 1
+    }
+    if keep_side < a.side.len() {
+        let dropped: u64 = 0
+        let si = keep_side
+        while si < a.side.len() {
+            dropped += a.side[si].cap()
+            si += 1
+        }
+        a.side.truncate(keep_side)
+        a.side_owner.truncate(keep_side)
+        if dropped <= a.side_cap {
+            a.side_cap -= dropped
+        } else {
+            a.side_cap = 0
+        }
+    }
+    a.packed.truncate_physical(last_end)
+    a.raw.clear()
+    a.total = new_total
+}
+
+pub fn StrArena.shrink_head_if(mut a: StrArena, new_cap: u64) -> bool {
+    if a.raw.cap() > 0 || a.side.len() > 0 {
+        return false
+    }
+    a.packed.shrink_head_if(new_cap)
+}

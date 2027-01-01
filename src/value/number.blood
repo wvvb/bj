@@ -115,9 +115,8 @@ pub fn num_fast_int(mut h: Heap, mag: u64, neg: bool) -> Val {
 @inline
 pub fn num_fast_dec(mut h: Heap, raw: [u8], fval: f64) -> Val {
     let bits: u8 = if raw.len() > 0 && raw[0] == '-' { DECNEG } else { 0 }
-    let raw_off = h.dec_raw.len()
-    h.dec_raw.push_bytes(raw)
-    h.dec_meta.push(DecMeta {
+    let raw_off = ByteArena.append(mut h.dec_raw, raw, Slab.len(h.dec_meta))
+    Slab.push(mut h.dec_meta, DecMeta {
         off: 0,
         raw_off,
         val: std.f64.to_bits(fval),
@@ -126,7 +125,7 @@ pub fn num_fast_dec(mut h: Heap, raw: [u8], fval: f64) -> Val {
         bits,
         flags: DF_RAW | DF_HAS_F64,
     })
-    Val.Dec(h.dec_meta.len() - 1)
+    Val.Dec(Slab.len(h.dec_meta) - 1)
 }
 
 /// Checked `num_fast_dec`: validates canonical fast-decimal layout and finite
@@ -272,30 +271,28 @@ pub fn num_literal(mut h: Heap, bytes: [u8]) -> Val needs { bj.ffi.decnumber.Dec
     }
     let need_bytes = 10 + 2 * max_units
     let need_words = (need_bytes + 3) / 4
-    let base = h.dec_words.len()
-    let i: u64 = 0
-    while i < need_words {
-        h.dec_words.push(0)
-        i += 1
+    let base = WordArena.alloc_seq(mut h.dec_words, need_words, 0u32)
+    let rc = match WordArena.contig_view_mut(mut h.dec_words, base, need_words) {
+        .Some(out) => bj.ffi.decnumber.parse_literal(bytes, mut out),
+        .None => 0i64,
     }
-    let out = h.dec_words.slice_mut(base, base + need_words)
-    let rc = bj.ffi.decnumber.parse_literal(bytes, mut out)
     if rc > 0 {
         let words = rc.to_u64()
-        h.dec_words.truncate(base + words)
-        let blob = h.dec_words.view_of()[base..base + words]
-        let bits_i = bj.ffi.decnumber.header_bits(blob)
+        WordArena.truncate(mut h.dec_words, base + words)
+        let bits_i = match WordArena.contig_view(h.dec_words, base, words) {
+            .Some(blob) => bj.ffi.decnumber.header_bits(blob),
+            .None => 0,
+        }
         let bits = bits_i.to_u8()
         let raw_off: u64 = 0
         let raw_len: u32 = 0
         let flags: u8 = DF_BLOB
         if scan.kind >= 2 {
-            raw_off = h.dec_raw.len()
-            h.dec_raw.push_bytes(bytes)
+            raw_off = ByteArena.append(mut h.dec_raw, bytes, Slab.len(h.dec_meta))
             raw_len = len.to_u32()
             flags = DF_BLOB | DF_RAW
         }
-        h.dec_meta.push(DecMeta {
+        Slab.push(mut h.dec_meta, DecMeta {
             off: base,
             raw_off,
             val: 0,
@@ -304,9 +301,9 @@ pub fn num_literal(mut h: Heap, bytes: [u8]) -> Val needs { bj.ffi.decnumber.Dec
             bits,
             flags,
         })
-        return Val.Dec(h.dec_meta.len() - 1)
+        return Val.Dec(Slab.len(h.dec_meta) - 1)
     }
-    h.dec_words.truncate(base)
+    WordArena.truncate(mut h.dec_words, base)
     if rc == -1 {
         return Val.Num(std.f64.NAN)
     }

@@ -91,30 +91,7 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
     let dst = Heap.with_hash_keys(h.hash_k0, h.hash_k1)
     dst.pin = pin
     dst.small_streak = h.small_streak
-    // Pre-size destination buffers for the pinned prefix so copying it does
-    // not repeatedly grow/copy, then copy bit-exact prefixes (same
-    // offsets/indices, so pinned handles stay valid and unchanged).
-    dst.str_bytes.reserve(pin.str_bytes)
-    dst.str_meta.reserve(pin.str_meta)
-    dst.array_nodes.reserve(pin.array_nodes)
-    dst.array_backings.reserve(pin.array_backings)
-    dst.array_vals.reserve(pin.array_vals)
-    dst.array_grow.reserve(pin.array_grow)
-    dst.array_chunks.reserve(pin.array_chunks)
-    dst.array_dirs.reserve(pin.array_dirs)
-    dst.obj_nodes.reserve(pin.obj_nodes)
-    dst.obj_entries.reserve(pin.obj_entries)
-    dst.obj_chunks.reserve(pin.obj_chunks)
-    dst.obj_dirs.reserve(pin.obj_dirs)
-    dst.obj_index.reserve(pin.obj_index)
-    dst.dec_meta.reserve(pin.dec_meta)
-    dst.dec_words.reserve(pin.dec_words)
-    dst.dec_raw.reserve(pin.dec_raw)
-    let str_bytes_n = if pin.str_bytes <= h.str_bytes.len() { pin.str_bytes } else { h.str_bytes.len() }
-    dst.str_bytes.push_bytes(h.str_bytes.view_of()[0..str_bytes_n])
-    let dec_raw_n = if pin.dec_raw <= h.dec_raw.len() { pin.dec_raw } else { h.dec_raw.len() }
-    dst.dec_raw.push_bytes(h.dec_raw.view_of()[0..dec_raw_n])
-    compact_copy_prefix(h.str_meta, mut dst.str_meta, pin.str_meta)
+    compact_copy_pinned(mut dst, h, pin)
     compact_copy_prefix(h.array_nodes, mut dst.array_nodes, pin.array_nodes)
     compact_copy_prefix(h.array_backings, mut dst.array_backings, pin.array_backings)
     compact_copy_prefix(h.array_vals, mut dst.array_vals, pin.array_vals)
@@ -126,8 +103,6 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
     compact_copy_prefix(h.obj_chunks, mut dst.obj_chunks, pin.obj_chunks)
     compact_copy_prefix(h.obj_dirs, mut dst.obj_dirs, pin.obj_dirs)
     compact_copy_prefix(h.obj_index, mut dst.obj_index, pin.obj_index)
-    compact_copy_prefix(h.dec_meta, mut dst.dec_meta, pin.dec_meta)
-    compact_copy_prefix(h.dec_words, mut dst.dec_words, pin.dec_words)
 
     let maps = CompactMaps {
         str_map: Vec.filled<u64>(compact_delta(old_str_len, pin.str_meta), COMPACT_NONE),
@@ -165,17 +140,16 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                 if maps.str_map[rel] != COMPACT_NONE {
                     continue
                 }
-                let m = match h.str_meta.get_view(old_idx) {
+                let m = match Slab.get_view(h.str_meta, old_idx) {
                     .Some(s) => StrMeta { off: s.off, len: s.len },
                     .None => StrMeta { off: 0, len: 0 },
                 }
-                let src_off = if m.off <= h.str_bytes.len() { m.off } else { 0 }
-                let avail = h.str_bytes.len() - src_off
-                let copy_len = if m.len <= avail { m.len } else { avail }
-                let off = dst.str_bytes.len()
-                dst.str_bytes.push_bytes(h.str_bytes.view_of()[src_off..src_off + copy_len])
-                dst.str_meta.push(StrMeta { off, len: copy_len })
-                maps.str_map[rel] = dst.str_meta.len() - 1
+                let bytes = StrArena.bytes_or_empty(h.str_bytes, m.off, m.len)
+                let copy_len = bytes.len()
+                let owner = Slab.len(dst.str_meta)
+                let off = StrArena.append_valid(mut dst.str_bytes, bytes, owner)
+                Slab.push(mut dst.str_meta, StrMeta { off, len: copy_len })
+                maps.str_map[rel] = Slab.len(dst.str_meta) - 1
             }
             .Dec(old_idx) => {
                 if old_idx < pin.dec_meta || old_idx >= old_dec_len {
@@ -205,8 +179,7 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                         chunked: false, dir_off: 0,
                     },
                 }
-                let new_idx = dst.obj_nodes.len()
-                dst.obj_nodes.push(ObjectNode {
+                let new_idx = object_node_push(mut dst, ObjectNode {
                     entry_off: 0, len: old_node.len, index_off: 0, index_len: 0,
                     chunked: false, dir_off: 0,
                 })
@@ -302,14 +275,14 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
             j += 1
         }
         let (index_off, index_len) = build_object_index(mut dst, entry_off, old_node.len)
-        dst.obj_nodes[new_idx] = ObjectNode {
+        object_node_set(mut dst, new_idx, ObjectNode {
             entry_off,
             len: old_node.len,
             index_off,
             index_len,
             chunked: false,
             dir_off: 0,
-        }
+        })
         oi += 1
     }
 
@@ -336,7 +309,7 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                     while pos < c.end {
                         let old_v = array_backing_get(h, old_b, pos) ?? Val.Null
                         let new_v = compact_remap(pin, maps, old_v)
-                        dst.array_vals[off + pos] = new_v
+                        dst.array_vals.set(off + pos, new_v)
                         pos += 1
                     }
                     cur = c.next
@@ -344,9 +317,9 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                 .None => cur = COMPACT_NONE,
             }
         }
-        dst.array_backings[new_b_idx] = ArrayBacking {
+        dst.array_backings.set(new_b_idx, ArrayBacking {
             off, len: new_len, cap: new_len, layout: ArrayLayout.Flat,
-        }
+        })
         bi += 1
     }
 

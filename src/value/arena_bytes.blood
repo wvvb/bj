@@ -1,0 +1,337 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Packed byte storage for strings and raw decimal text
+// ---------------------------------------------------------------------------
+//
+// Small values are packed contiguously inside a growable head buffer and,
+// once the head reaches its byte threshold, fixed 1 MiB chunks. An item never
+// crosses a chunk boundary so every stored value still has a contiguous byte
+// slice. Large values (>= 1 MiB) live in exact-sized side chunks instead of
+// growing the shared arena.
+
+priv const BYTE_CHUNK_BYTES: u64 = 1024 * 1024
+priv const BYTE_HEAD_BYTES: u64 = 64 * 1024
+priv const BYTE_SIDE_THRESHOLD: u64 = 1024 * 1024
+priv const SIDE_FLAG: u64 = 0x8000000000000000
+priv const SIDE_MASK: u64 = 0x7FFFFFFFFFFFFFFF
+
+pub struct ChunkBytes {
+    head: Vec<u8>,
+    tail: Vec<Vec<u8>>,
+    head_cap: u64,
+    tail_cap: u64,
+}
+
+pub fn ChunkBytes.new() -> ChunkBytes {
+    ChunkBytes { head: Vec.new<u8>(), tail: Vec.new<Vec<u8>>(), head_cap: 0, tail_cap: 0 }
+}
+
+pub fn ChunkBytes.clear(mut b: ChunkBytes) {
+    if b.tail.len() > 0 {
+        b.tail.clear()
+    }
+    b.tail_cap = 0
+    b.head.clear()
+    b.head_cap = 0
+}
+
+pub fn ChunkBytes.cap(b: ChunkBytes) -> u64 {
+    b.head.cap() + b.tail_cap
+}
+
+pub fn ChunkBytes.empty_slice(b: ChunkBytes) -> [u8] {
+    b.head.view_of()[0..0]
+}
+
+priv fn ChunkBytes.end_pos(b: ChunkBytes) -> u64 {
+    if b.tail.len() == 0 {
+        return b.head.len()
+    }
+    let last = b.tail.len() - 1
+    b.head_cap + last * BYTE_CHUNK_BYTES + b.tail[last].len()
+}
+
+// Stores one value; returns its physical start position. Values longer than a
+// slab must use the side-chunk path instead (returns None).
+pub fn ChunkBytes.append_item(mut b: ChunkBytes, bytes: [u8]) -> Option<u64> {
+    let n = bytes.len()
+    if n == 0 {
+        return .Some(ChunkBytes.end_pos(b))
+    }
+    if b.tail.len() == 0 {
+        if b.head.len() + n <= BYTE_HEAD_BYTES {
+            let pos = b.head.len()
+            b.head.push_bytes(bytes)
+            return .Some(pos)
+        }
+        if n > BYTE_CHUNK_BYTES {
+            return .None
+        }
+        b.head_cap = b.head.len()
+        let chunk = Vec.with_capacity<u8>(BYTE_CHUNK_BYTES)
+        chunk.push_bytes(bytes)
+        let ccap = chunk.cap()
+        b.tail.push(move chunk)
+        b.tail_cap += ccap
+        return .Some(b.head_cap)
+    }
+    if n > BYTE_CHUNK_BYTES {
+        return .None
+    }
+    let idx = b.tail.len() - 1
+    let used = b.tail[idx].len()
+    if used + n <= BYTE_CHUNK_BYTES {
+        b.tail[idx].push_bytes(bytes)
+        return .Some(b.head_cap + idx * BYTE_CHUNK_BYTES + used)
+    }
+    let chunk = Vec.with_capacity<u8>(BYTE_CHUNK_BYTES)
+    chunk.push_bytes(bytes)
+    let ccap = chunk.cap()
+    let new_idx = b.tail.len()
+    b.tail.push(move chunk)
+    b.tail_cap += ccap
+    .Some(b.head_cap + new_idx * BYTE_CHUNK_BYTES)
+}
+
+pub fn ChunkBytes.item_at(b: ChunkBytes, pos: u64, n: u64) -> Option<[u8]> {
+    if n == 0 {
+        return .Some(b.head.view_of()[0..0])
+    }
+    if b.tail.len() == 0 || pos < b.head_cap {
+        if pos <= b.head.len() && n <= b.head.len() - pos {
+            return .Some(b.head.view_of()[pos..pos + n])
+        }
+        return .None
+    }
+    let j = pos - b.head_cap
+    let ci = j / BYTE_CHUNK_BYTES
+    let off = j - ci * BYTE_CHUNK_BYTES
+    if ci < b.tail.len() && off <= b.tail[ci].len() && n <= b.tail[ci].len() - off {
+        .Some(b.tail[ci].view_of()[off..off + n])
+    } else {
+        .None
+    }
+}
+
+pub fn ChunkBytes.byte_at(b: ChunkBytes, pos: u64) -> Option<u8> {
+    if b.tail.len() == 0 || pos < b.head_cap {
+        if pos < b.head.len() {
+            return .Some(b.head[pos])
+        }
+        return .None
+    }
+    let j = pos - b.head_cap
+    let ci = j / BYTE_CHUNK_BYTES
+    let off = j - ci * BYTE_CHUNK_BYTES
+    if ci < b.tail.len() && off < b.tail[ci].len() {
+        .Some(b.tail[ci][off])
+    } else {
+        .None
+    }
+}
+
+// Truncates packed storage to the physical end position of the last retained
+// item, dropping trailing chunks immediately.
+pub fn ChunkBytes.truncate_physical(mut b: ChunkBytes, end: u64) {
+    if b.tail.len() == 0 {
+        if end < b.head.len() {
+            b.head.truncate(end)
+        }
+        b.head_cap = 0
+        return
+    }
+    if end <= b.head_cap {
+        b.tail.clear()
+        b.tail_cap = 0
+        b.head_cap = 0
+        if end < b.head.len() {
+            b.head.truncate(end)
+        }
+        return
+    }
+    let j = end - b.head_cap
+    let last = (j - 1) / BYTE_CHUNK_BYTES
+    let end_off = j - last * BYTE_CHUNK_BYTES
+    let keep = last + 1
+    if keep < b.tail.len() {
+        let dropped = keep
+        while dropped < b.tail.len() {
+            if b.tail[dropped].cap() <= b.tail_cap {
+                b.tail_cap -= b.tail[dropped].cap()
+            }
+            dropped += 1
+        }
+        b.tail.truncate(keep)
+    }
+    if last < b.tail.len() && b.tail[last].len() > end_off {
+        b.tail[last].truncate(end_off)
+    }
+}
+
+pub fn ChunkBytes.shrink_head_if(mut b: ChunkBytes, new_cap: u64) -> bool {
+    if b.tail.len() != 0 || new_cap >= b.head.cap() {
+        return false
+    }
+    let old = std.mem.replace(mut b.head, Vec.new<u8>())
+    let out = Vec.with_capacity<u8>(new_cap)
+    out.push_bytes(old.view_of())
+    b.head = out
+    true
+}
+
+pub fn ChunkBytes.reserve(mut b: ChunkBytes, _more: u64) {
+}
+
+// ---------------------------------------------------------------------------
+// Raw decimal text arena (dec_raw)
+// ---------------------------------------------------------------------------
+
+pub struct ByteArena {
+    packed: ChunkBytes,
+    side: Vec<Vec<u8>>,
+    side_owner: Vec<u64>,
+    side_cap: u64,
+    total: u64,
+}
+
+pub fn ByteArena.new() -> ByteArena {
+    ByteArena {
+        packed: ChunkBytes.new(),
+        side: Vec.new<Vec<u8>>(),
+        side_owner: Vec.new<u64>(),
+        side_cap: 0,
+        total: 0,
+    }
+}
+
+pub fn ByteArena.len(a: ByteArena) -> u64 {
+    a.total
+}
+
+pub fn ByteArena.cap(a: ByteArena) -> u64 {
+    a.packed.cap() + a.side_cap
+}
+
+pub fn ByteArena.empty_slice(a: ByteArena) -> [u8] {
+    a.packed.empty_slice()
+}
+
+pub fn ByteArena.clear(mut a: ByteArena) {
+    a.packed.clear()
+    if a.side.len() > 0 {
+        a.side.clear()
+        a.side_owner.clear()
+    }
+    a.side_cap = 0
+    a.total = 0
+}
+
+pub fn ByteArena.reserve(mut a: ByteArena, _more: u64) {
+}
+
+// Appends raw text and returns its encoded offset (packed physical position or
+// side-flagged chunk id). `owner` is the DecMeta index for side-chunk pruning.
+pub fn ByteArena.append(mut a: ByteArena, bytes: [u8], owner: u64) -> u64 {
+    let n = bytes.len()
+    if n < BYTE_SIDE_THRESHOLD {
+        match a.packed.append_item(bytes) {
+            .Some(pos) => {
+                a.total += n
+                return pos
+            }
+            .None => {}
+        }
+    }
+    let sid = a.side.len()
+    let chunk = Vec.with_capacity<u8>(n)
+    chunk.push_bytes(bytes)
+    let chunk_cap = chunk.cap()
+    a.side.push(move chunk)
+    a.side_owner.push(owner)
+    a.side_cap += chunk_cap
+    a.total += n
+    SIDE_FLAG | sid
+}
+
+pub fn ByteArena.slice(a: ByteArena, off: u64, n: u64) -> Option<[u8]> {
+    if n == 0 {
+        return .Some(a.packed.empty_slice())
+    }
+    if (off & SIDE_FLAG) != 0 {
+        let sid = off & SIDE_MASK
+        if sid < a.side.len() && n <= a.side[sid].len() {
+            return .Some(a.side[sid].view_of()[0..n])
+        }
+        return .None
+    }
+    a.packed.item_at(off, n)
+}
+
+pub fn ByteArena.slice_or_empty(a: ByteArena, off: u64, n: u64) -> [u8] {
+    match ByteArena.slice(a, off, n) {
+        .Some(b) => b,
+        .None => a.packed.empty_slice(),
+    }
+}
+
+pub fn ByteArena.get_cloned(a: ByteArena, pos: u64) -> Option<u8> {
+    if (pos & SIDE_FLAG) != 0 {
+        return .None
+    }
+    a.packed.byte_at(pos)
+}
+
+// Drops raw storage beyond the retained DecMeta prefix. `meta` is read before
+// the caller truncates it; `new_total` mirrors the HeapMark byte length.
+pub fn ByteArena.truncate_prefix(
+    mut a: ByteArena,
+    keep_meta: u64,
+    meta: Slab<DecMeta>,
+    new_total: u64,
+) {
+    let keep = if keep_meta < Slab.len(meta) { keep_meta } else { Slab.len(meta) }
+    let last_end: u64 = 0
+    let found = false
+    let i = keep
+    while i > 0 && !found {
+        i -= 1
+        let m = match Slab.get_cloned(meta, i) {
+            .Some(x) => x,
+            .None => continue,
+        }
+        if (m.flags & DF_RAW) == 0 {
+            continue
+        }
+        if (m.raw_off & SIDE_FLAG) != 0 {
+            continue
+        }
+        last_end = m.raw_off + m.raw_len.to_u64()
+        found = true
+    }
+    let keep_side = a.side_owner.len()
+    while keep_side > 0 && (a.side_owner.get_cloned(keep_side - 1) ?? 0) >= keep {
+        keep_side -= 1
+    }
+    if keep_side < a.side.len() {
+        let dropped: u64 = 0
+        let si = keep_side
+        while si < a.side.len() {
+            dropped += a.side[si].cap()
+            si += 1
+        }
+        a.side.truncate(keep_side)
+        a.side_owner.truncate(keep_side)
+        if dropped <= a.side_cap {
+            a.side_cap -= dropped
+        } else {
+            a.side_cap = 0
+        }
+    }
+    a.packed.truncate_physical(last_end)
+    a.total = new_total
+}
+
+pub fn ByteArena.shrink_head_if(mut a: ByteArena, new_cap: u64) -> bool {
+    a.packed.shrink_head_if(new_cap)
+}

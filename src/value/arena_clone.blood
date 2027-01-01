@@ -27,7 +27,7 @@ priv enum CloneTask {
 // decNumber blob) it actually has; raw-only fast literals never materialize a
 // blob and fallback blobs are copied byte-for-byte without touching dec_raw.
 priv fn clone_dec_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
-    let m = match src.dec_meta.get_view(idx) {
+    let m = match Slab.get_view(src.dec_meta, idx) {
         .Some(d) => DecMeta {
             off: d.off,
             raw_off: d.raw_off,
@@ -49,31 +49,30 @@ priv fn clone_dec_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
     }
     let new_off: u64 = 0
     if (m.flags & DF_BLOB) != 0 {
-        new_off = dst.dec_words.len()
         let n = m.words.to_u64()
-        dst.dec_words.reserve(n)
-        let j: u64 = 0
-        while j < n {
-            let w = src.dec_words.get_cloned(m.off + j) ?? 0
-            dst.dec_words.push(w)
-            j += 1
+        new_off = WordArena.alloc_seq(mut dst.dec_words, n, 0u32)
+        if n > 0 {
+            match WordArena.contig_view_mut(mut dst.dec_words, new_off, n) {
+                .Some(out) => {
+                    let j: u64 = 0
+                    while j < n {
+                        out[j] = WordArena.get_cloned(src.dec_words, m.off + j) ?? 0u32
+                        j += 1
+                    }
+                }
+                .None => {}
+            }
         }
     }
     let new_raw_off: u64 = 0
     if (m.flags & DF_RAW) != 0 {
-        new_raw_off = dst.dec_raw.len()
         let n = m.raw_len.to_u64()
-        dst.dec_raw.reserve(n)
-        let j: u64 = 0
-        while j < n {
-            let b = src.dec_raw.get_cloned(m.raw_off + j) ?? 0
-            dst.dec_raw.push(b)
-            j += 1
-        }
+        let bytes = ByteArena.slice_or_empty(src.dec_raw, m.raw_off, n)
+        new_raw_off = ByteArena.append(mut dst.dec_raw, bytes, Slab.len(dst.dec_meta))
     }
     let words_out = if (m.flags & DF_BLOB) != 0 { m.words } else { 0 }
     let raw_len_out = if (m.flags & DF_RAW) != 0 { m.raw_len } else { 0 }
-    dst.dec_meta.push(DecMeta {
+    Slab.push(mut dst.dec_meta, DecMeta {
         off: new_off,
         raw_off: new_raw_off,
         val: m.val,
@@ -82,7 +81,19 @@ priv fn clone_dec_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
         bits: m.bits,
         flags: m.flags,
     })
-    Val.Dec(dst.dec_meta.len() - 1)
+    Val.Dec(Slab.len(dst.dec_meta) - 1)
+}
+
+priv fn clone_str_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
+    let m = match Slab.get_view(src.str_meta, idx) {
+        .Some(s) => StrMeta { off: s.off, len: s.len },
+        .None => StrMeta { off: 0, len: 0 },
+    }
+    let bytes = StrArena.bytes_or_empty(src.str_bytes, m.off, m.len)
+    let owner = Slab.len(dst.str_meta)
+    let new_off = StrArena.append_valid(mut dst.str_bytes, bytes, owner)
+    Slab.push(mut dst.str_meta, StrMeta { off: new_off, len: m.len })
+    Val.Str(Slab.len(dst.str_meta) - 1)
 }
 
 /// Deep-copies `v` from `src` into `dst`, preserving exact kinds: native
@@ -98,16 +109,7 @@ pub fn clone_into(src: Heap, v: Val, mut dst: Heap) -> Val {
         .True => return Val.True,
         .Num(f) => return Val.Num(f),
         .Dec(idx) => return clone_dec_meta(src, idx, mut dst),
-        .Str(idx) => {
-            let m = match src.str_meta.get_view(idx) {
-                .Some(s) => StrMeta { off: s.off, len: s.len },
-                .None => StrMeta { off: 0, len: 0 },
-            }
-            let off = dst.str_bytes.len()
-            dst.str_bytes.push_bytes(src.str_bytes.view_of()[m.off..m.off + m.len])
-            dst.str_meta.push(StrMeta { off, len: m.len })
-            return Val.Str(dst.str_meta.len() - 1)
-        }
+        .Str(idx) => return clone_str_meta(src, idx, mut dst),
         _ => {}
     }
     let stack = Vec.new<CloneTask>()
@@ -124,16 +126,7 @@ pub fn clone_into(src: Heap, v: Val, mut dst: Heap) -> Val {
                 .True => results.push(Val.True),
                 .Num(f) => results.push(Val.Num(f)),
                 .Dec(idx) => results.push(clone_dec_meta(src, idx, mut dst)),
-                .Str(idx) => {
-                    let m = match src.str_meta.get_view(idx) {
-                        .Some(s) => StrMeta { off: s.off, len: s.len },
-                        .None => StrMeta { off: 0, len: 0 },
-                    }
-                    let off = dst.str_bytes.len()
-                    dst.str_bytes.push_bytes(src.str_bytes.view_of()[m.off..m.off + m.len])
-                    dst.str_meta.push(StrMeta { off, len: m.len })
-                    results.push(Val.Str(dst.str_meta.len() - 1))
-                }
+                .Str(idx) => results.push(clone_str_meta(src, idx, mut dst)),
                 .Arr(_) => {
                     let node = array_node_of(src, x)
                     stack.push(.FinishArray(node.len))

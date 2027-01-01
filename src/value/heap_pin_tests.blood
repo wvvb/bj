@@ -390,9 +390,9 @@ test "heap reset_to_pin fast path and large-cap shrink hysteresis" {
     }
     assert Heap.byte_cap(hu) == capu
 
-    // Capacity above 16 MiB uses the exact default hysteresis path: the first
-    // reset still has a large live doc (no shrink), subsequent small resets
-    // increment the streak and the 8th triggers shrink while preserving pin.
+    // Capacity above 16 MiB built from trailing large-string side chunks is
+    // released promptly when reset truncates past them, while the pin stays
+    // intact and later small resets stay on the fast path.
     let big = std.bytes.Bytes.with_capacity(9 * 1024 * 1024)
     big.resize(9 * 1024 * 1024, 'a')
     let hb = Heap.new()
@@ -404,19 +404,16 @@ test "heap reset_to_pin fast path and large-cap shrink hysteresis" {
     assert bcap > 16 * 1024 * 1024
     Heap.reset_to_pin(mut hb)
     assert Heap.mark(hb) == bpin
-    assert Heap.byte_cap(hb) == bcap
+    assert Heap.byte_cap(hb) < bcap
+    let after_cap = Heap.byte_cap(hb)
     assert hb.small_streak == 0
     let step: u64 = 1
     while step <= 8 {
         Heap.reset_to_pin(mut hb)
         assert Heap.mark(hb) == bpin
-        if step < 8 {
-            assert Heap.byte_cap(hb) == bcap
-            assert hb.small_streak == step.to_u32()
-        }
+        assert Heap.byte_cap(hb) == after_cap
+        assert hb.small_streak == 0
         step += 1
     }
-    assert Heap.byte_cap(hb) < bcap
-    assert hb.small_streak == 0
     assert hp_str(hb, bp) == "base"
 }

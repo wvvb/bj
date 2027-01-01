@@ -18,13 +18,17 @@
 ///   the pinned prefix and applying shrink hysteresis), and
 ///   `Heap.reset_to_pin(mut h)` (fast pin reset; skips shrink accounting while
 ///   capacity stays <= 16 MiB). `Heap.byte_len` and `Heap.byte_cap` report
-///   logical/capacity bytes across all arena vectors.
+///   logical/capacity bytes across all arenas. Large vectors use reusable
+///   small head buffers plus fixed 1 MiB slabs; truncate/reset drops trailing
+///   slabs and large-string side chunks promptly.
 ///   `Heap.compact_ephemeral(mut h, move roots) -> Vec<Val>` copies only the
 ///   ephemeral values reachable from `roots` into a compact tail after the
 ///   pinned prefix, preserving handle sharing and array `(backing, start,
 ///   len)` identity; `Heap.ephemeral_bytes(h)` reports logical bytes allocated
 ///   beyond the pinned prefix.
-/// * Strings (byte arena, always valid UTF-8 after jq sanitization):
+/// * Strings (byte arena, always valid UTF-8 after jq sanitization; small
+///   strings pack into slabs, strings >= 1 MiB live in exact-sized side
+///   chunks):
 ///   `string_from_bytes(mut h, bytes) -> Val` (validates/sanitizes),
 ///   `string_from_valid_utf8(mut h, bytes) -> Val` (skips the validation
 ///   pass; caller must guarantee valid UTF-8),
@@ -73,7 +77,8 @@
 ///
 /// Copying a `Val` is a register copy; strings/arrays/objects/literals live in
 /// `Heap` and are handed out as stable handles. `Heap.reset` clears every
-/// arena in O(1)-ish time while retaining buffer capacity.
+/// arena, retaining small head buffers for reuse while releasing trailing
+/// slabs and large-string side chunks.
 namespace bj.value
 
 @derive(Copy)
@@ -159,6 +164,18 @@ priv struct ObjectNode {
     index_len: u64,
     chunked: bool,
     dir_off: u64,
+}
+
+// Compact stored object node. Cold index/chunk metadata lives in 4-u64
+// records in obj_dirs only for objects that actually have an index or chunks;
+// flat small parsed objects keep just entry_off/len (24 bytes instead of 48).
+pub const OBJ_NO_COLD: u64 = 0xFFFFFFFFFFFFFFFF
+
+@derive(Copy)
+pub struct ObjectRec {
+    pub entry_off: u64,
+    pub len: u64,
+    pub cold_off: u64,
 }
 
 // DecMeta flags. A literal is one of:
@@ -261,22 +278,22 @@ priv struct BuilderEntry {
 /// Per-document value arena. Handles are only valid for the same `Heap`
 /// instance and until `reset`.
 pub struct Heap {
-    str_bytes: Vec<u8>,
-    str_meta: Vec<StrMeta>,
-    array_nodes: Vec<ArrayNode>,
-    array_backings: Vec<ArrayBacking>,
-    array_vals: Vec<Val>,
-    array_grow: Vec<Val>,
-    array_chunks: Vec<Val>,
-    array_dirs: Vec<u64>,
-    obj_nodes: Vec<ObjectNode>,
-    obj_entries: Vec<Entry>,
-    obj_chunks: Vec<Entry>,
-    obj_dirs: Vec<u64>,
-    obj_index: Vec<u64>,
-    dec_meta: Vec<DecMeta>,
-    dec_words: Vec<u32>,
-    dec_raw: Vec<u8>,
+    str_bytes: StrArena,
+    str_meta: Slab<StrMeta>,
+    array_nodes: Slab<ArrayNode>,
+    array_backings: Slab<ArrayBacking>,
+    array_vals: Slab<Val>,
+    array_grow: Slab<Val>,
+    array_chunks: Slab<Val>,
+    array_dirs: Slab<u64>,
+    obj_nodes: Slab<ObjectRec>,
+    obj_entries: Slab<Entry>,
+    obj_chunks: Slab<Entry>,
+    obj_dirs: Slab<u64>,
+    obj_index: Slab<u64>,
+    dec_meta: Slab<DecMeta>,
+    dec_words: WordArena,
+    dec_raw: ByteArena,
     hash_k0: u64,
     hash_k1: u64,
     pin: HeapMark,

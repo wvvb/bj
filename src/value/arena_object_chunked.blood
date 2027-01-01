@@ -17,7 +17,7 @@ priv fn object_chunked_update(mut h: Heap, node: ObjectNode, rel: u64, new_value
         } else {
             e
         }
-        h.obj_chunks[new_cid * CHUNK_SIZE + s] = ne
+        h.obj_chunks.set(new_cid * CHUNK_SIZE + s, ne)
         s += 1
     }
     obj_dir_set_chunk(mut h, node, c, new_cid)
@@ -27,16 +27,16 @@ priv fn obj_dir_set_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64) -
     let chunks = (node.len + CHUNK_SIZE - 1) / CHUNK_SIZE
     if chunks <= DIR_FANOUT {
         let new_root = obj_copy_dir(mut h, node.dir_off)
-        h.obj_dirs[new_root + c] = new_cid
+        h.obj_dirs.set(new_root + c, new_cid)
         new_root
     } else {
         let group = c / DIR_FANOUT
         let slotc = c % DIR_FANOUT
         let old_leaf = h.obj_dirs.get_cloned(node.dir_off + group) ?? DIR_EMPTY
         let new_leaf = obj_copy_dir(mut h, old_leaf)
-        h.obj_dirs[new_leaf + slotc] = new_cid
+        h.obj_dirs.set(new_leaf + slotc, new_cid)
         let new_root = obj_copy_dir(mut h, node.dir_off)
-        h.obj_dirs[new_root + group] = new_leaf
+        h.obj_dirs.set(new_root + group, new_leaf)
         new_root
     }
 }
@@ -63,22 +63,22 @@ priv fn object_chunked_append(
             _ => false,
         }
         if can_reuse {
-            h.obj_chunks[old_cid * CHUNK_SIZE + slot] = new_entry
+            h.obj_chunks.set(old_cid * CHUNK_SIZE + slot, new_entry)
             return (node.dir_off, new_len)
         }
         let new_cid = obj_alloc_chunk(mut h)
         let s: u64 = 0
         while s < slot {
             let e = obj_chunk_entry(h, old_cid, s)
-            h.obj_chunks[new_cid * CHUNK_SIZE + s] = e
+            h.obj_chunks.set(new_cid * CHUNK_SIZE + s, e)
             s += 1
         }
-        h.obj_chunks[new_cid * CHUNK_SIZE + slot] = new_entry
+        h.obj_chunks.set(new_cid * CHUNK_SIZE + slot, new_entry)
         let new_dir = obj_dir_set_chunk(mut h, node, c, new_cid)
         return (new_dir, new_len)
     }
     let new_cid = obj_alloc_chunk(mut h)
-    h.obj_chunks[new_cid * CHUNK_SIZE] = new_entry
+    h.obj_chunks.set(new_cid * CHUNK_SIZE, new_entry)
     let new_dir = obj_dir_append_chunk(mut h, node, c, new_cid)
     (new_dir, new_len)
 }
@@ -89,34 +89,34 @@ priv fn obj_dir_append_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64
     if new_chunks <= DIR_FANOUT {
         let existing = h.obj_dirs.get_cloned(node.dir_off + c) ?? DIR_EMPTY
         if existing == DIR_EMPTY && node.dir_off + c >= h.pin.obj_dirs {
-            h.obj_dirs[node.dir_off + c] = new_cid
+            h.obj_dirs.set(node.dir_off + c, new_cid)
             node.dir_off
         } else {
             let new_root = obj_copy_dir(mut h, node.dir_off)
-            h.obj_dirs[new_root + c] = new_cid
+            h.obj_dirs.set(new_root + c, new_cid)
             new_root
         }
     } else if old_chunks == DIR_FANOUT {
         // Level transition 64 -> 65 chunks: old root becomes leaf 0.
         let new_root = obj_alloc_dir(mut h)
-        h.obj_dirs[new_root] = node.dir_off
+        h.obj_dirs.set(new_root, node.dir_off)
         let leaf1 = obj_alloc_dir(mut h)
-        h.obj_dirs[leaf1] = new_cid
-        h.obj_dirs[new_root + 1] = leaf1
+        h.obj_dirs.set(leaf1, new_cid)
+        h.obj_dirs.set(new_root + 1, leaf1)
         new_root
     } else {
         let group = c / DIR_FANOUT
         let slot = c % DIR_FANOUT
         if slot == 0 {
             let new_leaf = obj_alloc_dir(mut h)
-            h.obj_dirs[new_leaf] = new_cid
+            h.obj_dirs.set(new_leaf, new_cid)
             let existing = h.obj_dirs.get_cloned(node.dir_off + group) ?? DIR_EMPTY
             if existing == DIR_EMPTY && node.dir_off + group >= h.pin.obj_dirs {
-                h.obj_dirs[node.dir_off + group] = new_leaf
+                h.obj_dirs.set(node.dir_off + group, new_leaf)
                 node.dir_off
             } else {
                 let new_root = obj_copy_dir(mut h, node.dir_off)
-                h.obj_dirs[new_root + group] = new_leaf
+                h.obj_dirs.set(new_root + group, new_leaf)
                 new_root
             }
         } else {
@@ -127,13 +127,13 @@ priv fn obj_dir_append_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64
                 h.obj_dirs.get_cloned(old_leaf + slot) ?? DIR_EMPTY
             }
             if existing == DIR_EMPTY && old_leaf != DIR_EMPTY && old_leaf + slot >= h.pin.obj_dirs {
-                h.obj_dirs[old_leaf + slot] = new_cid
+                h.obj_dirs.set(old_leaf + slot, new_cid)
                 node.dir_off
             } else {
                 let new_leaf = obj_copy_dir(mut h, old_leaf)
-                h.obj_dirs[new_leaf + slot] = new_cid
+                h.obj_dirs.set(new_leaf + slot, new_cid)
                 let new_root = obj_copy_dir(mut h, node.dir_off)
-                h.obj_dirs[new_root + group] = new_leaf
+                h.obj_dirs.set(new_root + group, new_leaf)
                 new_root
             }
         }
@@ -143,6 +143,7 @@ priv fn obj_dir_append_chunk(mut h: Heap, node: ObjectNode, c: u64, new_cid: u64
 // `hash` is only consulted when `node.index_len > 0`; indexless flat objects
 // may have arbitrary entry hashes, so callers pass 0 and lookup compares key
 // bytes directly.
+@inline(always)
 priv fn object_lookup_rel(h: Heap, node: ObjectNode, key_bytes: [u8], hash: u64) -> Option<u64> {
     if node.len == 0 {
         return .None
@@ -180,8 +181,7 @@ priv fn object_lookup_rel(h: Heap, node: ObjectNode, key_bytes: [u8], hash: u64)
 
 pub fn object_new(mut h: Heap) -> Val {
     let entry_off = h.obj_entries.len()
-    let node = h.obj_nodes.len()
-    h.obj_nodes.push(ObjectNode {
+    let node = object_node_push(mut h, ObjectNode {
         entry_off, len: 0, index_off: 0, index_len: 0, chunked: false, dir_off: 0,
     })
     Val.Obj(node)
@@ -221,8 +221,7 @@ pub fn object_from_small_pairs(mut h: Heap, pairs: [SmallPair]) -> Val fails { V
         h.obj_entries.push(Entry { key: pairs[i].key, value: pairs[i].value, hash: 0 })
         i += 1
     }
-    let node = h.obj_nodes.len()
-    h.obj_nodes.push(ObjectNode {
+    let node = object_node_push(mut h, ObjectNode {
         entry_off, len: n, index_off: 0, index_len: 0, chunked: false, dir_off: 0,
     })
     Val.Obj(node)
@@ -238,6 +237,7 @@ pub fn object_len(h: Heap, v: Val) -> Option<u64> {
     }
 }
 
+@inline
 pub fn object_get_bytes(h: Heap, obj: Val, key: [u8]) -> Option<Val> {
     let node = match obj {
         .Obj(idx) => object_node_at(h, idx) ?? return .None,

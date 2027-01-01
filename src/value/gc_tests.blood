@@ -65,6 +65,39 @@ priv fn gc_arr_get_num(h: Heap, a: Val, i: u64) -> f64 {
     gc_num(array_get(h, a, i) ?? Val.Null)
 }
 
+priv fn gc_str_prefix_hash(h: Heap, meta_len: u64) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < meta_len && i < Slab.len(h.str_meta) {
+        let m = match Slab.get_view(h.str_meta, i) {
+            .Some(s) => StrMeta { off: s.off, len: s.len },
+            .None => StrMeta { off: 0, len: 0 },
+        }
+        buf.push_bytes(StrArena.bytes_or_empty(h.str_bytes, m.off, m.len))
+        i += 1
+    }
+    hash_bytes(h, buf.view_of())
+}
+
+priv fn gc_raw_prefix_hash(h: Heap, meta_len: u64) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < meta_len && i < Slab.len(h.dec_meta) {
+        let m = match Slab.get_view(h.dec_meta, i) {
+            .Some(d) => DecMeta {
+                off: d.off, raw_off: d.raw_off, val: d.val, raw_len: d.raw_len,
+                words: d.words, bits: d.bits, flags: d.flags,
+            },
+            .None => DecMeta { off: 0, raw_off: 0, val: 0, raw_len: 0, words: 0, bits: 0, flags: 0 },
+        }
+        if (m.flags & DF_RAW) != 0 {
+            buf.push_bytes(ByteArena.slice_or_empty(h.dec_raw, m.raw_off, m.raw_len.to_u64()))
+        }
+        i += 1
+    }
+    hash_bytes(h, buf.view_of())
+}
+
 test "compact_ephemeral keeps pinned prefix bit-exact and drops empty garbage" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.with_hash_keys(0x1111222233334444, 0x5555666677778888)
@@ -79,18 +112,9 @@ test "compact_ephemeral keeps pinned prefix bit-exact and drops empty garbage" {
         let base_mark = Heap.mark(h)
         assert Heap.ephemeral_bytes(h) == 0u64
         assert Heap.pin_mark(h) == pin
-        let sb0 = Vec.new<u8>()
+        let sb0_hash = gc_str_prefix_hash(h, pin.str_meta)
+        let dr0_hash = gc_raw_prefix_hash(h, pin.dec_meta)
         let si0: u64 = 0
-        while si0 < pin.str_bytes {
-            sb0.push(h.str_bytes.get_cloned(si0) ?? 0)
-            si0 += 1
-        }
-        let dr0 = Vec.new<u8>()
-        si0 = 0
-        while si0 < pin.dec_raw {
-            dr0.push(h.dec_raw.get_cloned(si0) ?? 0)
-            si0 += 1
-        }
         let dw0 = Vec.new<u32>()
         si0 = 0
         while si0 < pin.dec_words {
@@ -128,17 +152,10 @@ test "compact_ephemeral keeps pinned prefix bit-exact and drops empty garbage" {
         assert Heap.byte_cap(h) >= Heap.byte_len(h)
         // Pinned prefix raw vectors/entries are bit-exact.
         assert h.str_bytes.len() == pin.str_bytes
-        let ci0: u64 = 0
-        while ci0 < pin.str_bytes {
-            assert (h.str_bytes.get_cloned(ci0) ?? 0) == (sb0.get_cloned(ci0) ?? 1)
-            ci0 += 1
-        }
+        assert gc_str_prefix_hash(h, pin.str_meta) == sb0_hash
         assert h.dec_raw.len() == pin.dec_raw
-        ci0 = 0
-        while ci0 < pin.dec_raw {
-            assert (h.dec_raw.get_cloned(ci0) ?? 0) == (dr0.get_cloned(ci0) ?? 1)
-            ci0 += 1
-        }
+        assert gc_raw_prefix_hash(h, pin.dec_meta) == dr0_hash
+        let ci0: u64 = 0
         assert h.dec_words.len() == pin.dec_words
         ci0 = 0
         while ci0 < pin.dec_words {

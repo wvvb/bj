@@ -4,17 +4,98 @@ namespace bj.value
 // Objects
 // ---------------------------------------------------------------------------
 
+@inline(always)
 priv fn object_node_at(h: Heap, idx: u64) -> Option<ObjectNode> {
-    match h.obj_nodes.get_view(idx) {
-        .Some(n) => .Some(ObjectNode {
-            entry_off: n.entry_off,
-            len: n.len,
-            index_off: n.index_off,
-            index_len: n.index_len,
-            chunked: n.chunked,
-            dir_off: n.dir_off,
-        }),
+    match Slab.get_view(h.obj_nodes, idx) {
+        .Some(n) => {
+            if n.cold_off == OBJ_NO_COLD {
+                return .Some(ObjectNode {
+                    entry_off: n.entry_off,
+                    len: n.len,
+                    index_off: 0,
+                    index_len: 0,
+                    chunked: false,
+                    dir_off: 0,
+                })
+            }
+            let io = h.obj_dirs.get_cloned(n.cold_off) ?? 0
+            let il = h.obj_dirs.get_cloned(n.cold_off + 1u64) ?? 0
+            let doff = h.obj_dirs.get_cloned(n.cold_off + 2u64) ?? 0
+            let fl = h.obj_dirs.get_cloned(n.cold_off + 3u64) ?? 0
+            .Some(ObjectNode {
+                entry_off: n.entry_off,
+                len: n.len,
+                index_off: io,
+                index_len: il,
+                chunked: (fl & 1u64) != 0,
+                dir_off: doff,
+            })
+        },
         .None => .None,
+    }
+}
+
+priv fn object_node_encode_cold(mut h: Heap, node: ObjectNode) -> u64 {
+    if node.index_len == 0 && !node.chunked && node.dir_off == 0 {
+        return OBJ_NO_COLD
+    }
+    let off = Slab.len(h.obj_dirs)
+    Slab.push(mut h.obj_dirs, node.index_off)
+    Slab.push(mut h.obj_dirs, node.index_len)
+    Slab.push(mut h.obj_dirs, node.dir_off)
+    let fl: u64 = if node.chunked { 1u64 } else { 0u64 }
+    Slab.push(mut h.obj_dirs, fl)
+    off
+}
+
+@inline(always)
+priv fn object_node_push(mut h: Heap, node: ObjectNode) -> u64 {
+    let idx = Slab.len(h.obj_nodes)
+    if node.index_len == 0 && !node.chunked && node.dir_off == 0 {
+        Slab.push(mut h.obj_nodes, ObjectRec {
+            entry_off: node.entry_off,
+            len: node.len,
+            cold_off: OBJ_NO_COLD,
+        })
+        return idx
+    }
+    let cold = object_node_encode_cold(mut h, node)
+    Slab.push(mut h.obj_nodes, ObjectRec {
+        entry_off: node.entry_off,
+        len: node.len,
+        cold_off: cold,
+    })
+    idx
+}
+
+priv fn object_node_set(mut h: Heap, idx: u64, node: ObjectNode) {
+    let cold = object_node_encode_cold(mut h, node)
+    Slab.set(mut h.obj_nodes, idx, ObjectRec {
+        entry_off: node.entry_off,
+        len: node.len,
+        cold_off: cold,
+    })
+}
+
+priv fn object_nodes_append_shifted(mut h: Heap, mut dst: Heap, dir_base: u64) {
+    let n = Slab.len(dst.obj_nodes)
+    let i: u64 = 0
+    while i < n {
+        let r = match Slab.get_view(dst.obj_nodes, i) {
+            .Some(x) => x,
+            .None => ObjectRec { entry_off: 0, len: 0, cold_off: OBJ_NO_COLD },
+        }
+        let shifted = if r.cold_off == OBJ_NO_COLD {
+            OBJ_NO_COLD
+        } else {
+            r.cold_off + dir_base
+        }
+        Slab.push(mut h.obj_nodes, ObjectRec {
+            entry_off: r.entry_off,
+            len: r.len,
+            cold_off: shifted,
+        })
+        i += 1
     }
 }
 
@@ -27,6 +108,7 @@ priv fn object_node_of(h: Heap, v: Val) -> ObjectNode {
     }
 }
 
+@inline(always)
 priv fn entry_at(h: Heap, idx: u64) -> Entry {
     match h.obj_entries.get_view(idx) {
         .Some(e) => Entry { key: e.key, value: e.value, hash: e.hash },
@@ -64,13 +146,14 @@ priv fn obj_copy_dir(mut h: Heap, src_off: u64) -> u64 {
         let i: u64 = 0
         while i < DIR_FANOUT {
             let v = h.obj_dirs.get_cloned(src_off + i) ?? DIR_EMPTY
-            h.obj_dirs[dst + i] = v
+            h.obj_dirs.set(dst + i, v)
             i += 1
         }
     }
     dst
 }
 
+@inline(always)
 priv fn obj_chunk_entry(h: Heap, cid: u64, slot: u64) -> Entry {
     if cid == DIR_EMPTY {
         return Entry { key: Val.Null, value: Val.Null, hash: 0 }
@@ -81,6 +164,7 @@ priv fn obj_chunk_entry(h: Heap, cid: u64, slot: u64) -> Entry {
     }
 }
 
+@inline(always)
 priv fn obj_chunk_id(h: Heap, node: ObjectNode, c: u64) -> u64 {
     let chunks = (node.len + CHUNK_SIZE - 1) / CHUNK_SIZE
     if chunks <= DIR_FANOUT {
@@ -95,6 +179,7 @@ priv fn obj_chunk_id(h: Heap, node: ObjectNode, c: u64) -> u64 {
     }
 }
 
+@inline(always)
 priv fn object_entry_rel(h: Heap, node: ObjectNode, rel: u64) -> Entry {
     if !node.chunked {
         return entry_at(h, node.entry_off + rel)
@@ -112,7 +197,7 @@ priv fn hash_flat_entries(mut h: Heap, entry_off: u64, len: u64) {
     let j: u64 = 0
     while j < len {
         let e = entry_at(h, entry_off + j)
-        h.obj_entries[entry_off + j].hash = hash_bytes(h, str_bytes_or_empty(h, e.key))
+        h.obj_entries.set(entry_off + j, Entry { key: e.key, value: e.value, hash: hash_bytes(h, str_bytes_or_empty(h, e.key)) })
         j += 1
     }
 }
@@ -142,7 +227,7 @@ priv fn build_object_index(mut h: Heap, entry_off: u64, len: u64) -> (u64, u64) 
         loop {
             let slot = index_at(h, index_off + bucket)
             if slot == INDEX_EMPTY {
-                h.obj_index[index_off + bucket] = j
+                h.obj_index.set(index_off + bucket, j)
                 break
             }
             bucket = (bucket + 1) & mask
@@ -173,7 +258,7 @@ priv fn build_chunked_object_index(mut h: Heap, node: ObjectNode) -> (u64, u64) 
         loop {
             let slot = index_at(h, index_off + bucket)
             if slot == INDEX_EMPTY {
-                h.obj_index[index_off + bucket] = j
+                h.obj_index.set(index_off + bucket, j)
                 break
             }
             bucket = (bucket + 1) & mask
@@ -209,7 +294,7 @@ priv fn object_index_insert(
     while steps < candidate_len {
         let slot = index_at(h, candidate_off + bucket)
         if slot == INDEX_EMPTY {
-            h.obj_index[candidate_off + bucket] = new_pos
+            h.obj_index.set(candidate_off + bucket, new_pos)
             return (candidate_off, candidate_len)
         }
         bucket = (bucket + 1) & mask
@@ -262,22 +347,22 @@ priv fn object_flat_to_chunked(
                 } else {
                     Entry { key: Val.Null, value: Val.Null, hash: 0 }
                 }
-                h.obj_chunks[cid * CHUNK_SIZE + s] = e
+                h.obj_chunks.set(cid * CHUNK_SIZE + s, e)
             }
             s += 1
         }
         if chunks <= DIR_FANOUT {
-            h.obj_dirs[root + c] = cid
+            h.obj_dirs.set(root + c, cid)
         } else {
             let group = c / DIR_FANOUT
             let leaf_slot = c % DIR_FANOUT
             if leaf_slot == 0 {
                 let leaf = obj_alloc_dir(mut h)
-                h.obj_dirs[root + group] = leaf
+                h.obj_dirs.set(root + group, leaf)
             }
             let leaf = h.obj_dirs.get_cloned(root + group) ?? DIR_EMPTY
             if leaf != DIR_EMPTY {
-                h.obj_dirs[leaf + leaf_slot] = cid
+                h.obj_dirs.set(leaf + leaf_slot, cid)
             }
         }
         c += 1

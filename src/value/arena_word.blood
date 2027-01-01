@@ -1,0 +1,346 @@
+namespace bj.value
+
+// ---------------------------------------------------------------------------
+// Segmented word arena for decNumber blobs
+// ---------------------------------------------------------------------------
+//
+// Blobs must stay contiguous for the decNumber FFI. Small allocations live in
+// a growable head buffer; larger arenas use fixed slabs and pad the unused tail
+// of a slab with zeros when a blob would cross a slab boundary. Logical indices
+// include those padding slots, so DecMeta.off remains a direct slot index and
+// slabs are still cheap to drop on truncate.
+
+priv const WORD_SLAB_BYTES: u64 = 1024 * 1024
+priv const WORD_HEAD_BYTES: u64 = 64 * 1024
+
+@inline(always)
+priv fn word_slab_elems() -> u64 {
+    4u64 * WORD_SLAB_BYTES
+}
+
+@inline(always)
+priv fn word_head_elems() -> u64 {
+    4u64 * WORD_HEAD_BYTES
+}
+
+pub struct WordArena {
+    head: Vec<u32>,
+    tail: Vec<Vec<u32>>,
+    len: u64,
+    head_cap: u64,
+    tail_cap: u64,
+}
+
+pub fn WordArena.new() -> WordArena {
+    WordArena {
+        head: Vec.new<u32>(),
+        tail: Vec.new<Vec<u32>>(),
+        len: 0,
+        head_cap: 0,
+        tail_cap: 0,
+    }
+}
+
+pub fn WordArena.len(s: WordArena) -> u64 {
+    s.len
+}
+
+pub fn WordArena.cap(s: WordArena) -> u64 {
+    s.head.cap() + s.tail_cap
+}
+
+pub fn WordArena.empty_slice(s: WordArena) -> [u32] {
+    s.head.view_of()[0..0]
+}
+
+pub fn WordArena.clear(mut s: WordArena) {
+    if s.tail.len() > 0 {
+        s.tail.clear()
+    }
+    s.tail_cap = 0
+    s.head.clear()
+    s.len = 0
+    s.head_cap = 0
+}
+
+pub fn WordArena.push(mut s: WordArena, x: u32) {
+    let per = word_slab_elems()
+    let head_lim = word_head_elems()
+    if s.tail.len() == 0 {
+        if s.head.len() >= head_lim {
+            s.head_cap = s.head.len()
+            let chunk = Vec.with_capacity<u32>(per)
+            chunk.push(x)
+            let ccap = chunk.cap()
+            s.tail.push(move chunk)
+            s.tail_cap += ccap
+            s.len += 1
+            return
+        }
+        s.head.push(x)
+        s.len += 1
+        return
+    }
+    let j = s.len - s.head_cap
+    let ci = j / per
+    if ci < s.tail.len() {
+        s.tail[ci].push(x)
+    } else {
+        let chunk = Vec.with_capacity<u32>(per)
+        chunk.push(x)
+        let ccap = chunk.cap()
+        s.tail.push(move chunk)
+        s.tail_cap += ccap
+    }
+    s.len += 1
+}
+
+pub fn WordArena.get_cloned(s: WordArena, i: u64) -> Option<u32> {
+    if i >= s.len {
+        return .None
+    }
+    if s.tail.len() == 0 || i < s.head_cap {
+        if i < s.head.len() {
+            return .Some(s.head[i])
+        }
+        return .Some(0u32)
+    }
+    let j = i - s.head_cap
+    let per = word_slab_elems()
+    let ci = j / per
+    let off = j - ci * per
+    if ci < s.tail.len() && off < s.tail[ci].len() {
+        .Some(s.tail[ci][off])
+    } else {
+        .Some(0u32)
+    }
+}
+
+pub fn WordArena.get_view(s: WordArena, i: u64) -> Option<u32> {
+    WordArena.get_cloned(s, i)
+}
+
+pub fn WordArena.truncate(mut s: WordArena, n: u64) {
+    if n >= s.len {
+        return
+    }
+    if s.tail.len() == 0 || n <= s.head_cap {
+        if s.tail.len() > 0 {
+            s.tail.clear()
+        }
+        s.tail_cap = 0
+        s.head.truncate(n)
+        s.head_cap = 0
+        s.len = n
+        return
+    }
+    let per = word_slab_elems()
+    let rem = n - s.head_cap
+    let ci_full = (rem - 1) / per
+    let off_end = rem - ci_full * per
+    if ci_full + 1 < s.tail.len() {
+        let dropped = ci_full + 1
+        while dropped < s.tail.len() {
+            if s.tail[dropped].cap() <= s.tail_cap {
+                s.tail_cap -= s.tail[dropped].cap()
+            }
+            dropped += 1
+        }
+        s.tail.truncate(ci_full + 1)
+    }
+    if s.tail[ci_full].len() > off_end {
+        s.tail[ci_full].truncate(off_end)
+    }
+    s.len = n
+}
+
+// Allocates n contiguous zeroed words and returns the base slot index. The
+// caller must keep n <= WORD_SLAB_BYTES/4 (large literal tokens are far below
+// this boundary; decNumber literals are validated against input limits).
+pub fn WordArena.alloc_seq(mut s: WordArena, n: u64, fill: u32) -> u64 {
+    if n == 0 {
+        return s.len
+    }
+    let per = word_slab_elems()
+    let head_lim = word_head_elems()
+    if s.tail.len() == 0 {
+        if s.len + n <= head_lim {
+            let base = s.len
+            let i: u64 = 0
+            while i < n {
+                s.head.push(fill)
+                i += 1
+            }
+            s.len += n
+            return base
+        }
+        s.head_cap = s.head.len()
+    }
+    let j = s.len - s.head_cap
+    let ci = j / per
+    let off = j - ci * per
+    if s.tail.len() == 0 {
+        let chunk = Vec.with_capacity<u32>(per)
+        let ccap = chunk.cap()
+        s.tail.push(move chunk)
+        s.tail_cap += ccap
+        let base = s.len
+        let k: u64 = 0
+        while k < n {
+            s.tail[0].push(fill)
+            k += 1
+        }
+        s.len += n
+        return base
+    }
+    if ci < s.tail.len() {
+        if off + n <= per {
+            let base = s.len
+            let k: u64 = 0
+            while k < n {
+                s.tail[ci].push(fill)
+                k += 1
+            }
+            s.len += n
+            return base
+        }
+        let gap = per - off
+        let k: u64 = 0
+        while k < gap {
+            s.tail[ci].push(fill)
+            k += 1
+        }
+        s.len += gap
+    }
+    let new_idx = s.tail.len()
+    let chunk = Vec.with_capacity<u32>(per)
+    let ccap = chunk.cap()
+    s.tail.push(move chunk)
+    s.tail_cap += ccap
+    let base = s.head_cap + new_idx * per
+    let k: u64 = 0
+    while k < n {
+        s.tail[new_idx].push(fill)
+        k += 1
+    }
+    s.len = base + n
+    base
+}
+
+pub fn WordArena.contig_view(s: WordArena, start: u64, n: u64) -> Option<[u32]> {
+    if n == 0 {
+        return .Some(s.head.view_of()[0..0])
+    }
+    if s.tail.len() == 0 {
+        if start + n <= s.head.len() {
+            return .Some(s.head.view_of()[start..start + n])
+        }
+        return .None
+    }
+    if start < s.head_cap {
+        if start + n <= s.head_cap {
+            return .Some(s.head.view_of()[start..start + n])
+        }
+        return .None
+    }
+    let j = start - s.head_cap
+    let per = word_slab_elems()
+    let ci = j / per
+    let off = j - ci * per
+    if ci < s.tail.len() && off + n <= s.tail[ci].len() {
+        .Some(s.tail[ci].view_of()[off..off + n])
+    } else {
+        .None
+    }
+}
+
+pub fn WordArena.contig_view_mut(mut s: WordArena, start: u64, n: u64) -> Option<[u32]> {
+    if n == 0 {
+        return .Some(s.head.slice_mut(0, 0))
+    }
+    if s.tail.len() == 0 {
+        if start + n <= s.head.len() {
+            return .Some(s.head.slice_mut(start, start + n))
+        }
+        return .None
+    }
+    if start < s.head_cap {
+        if start + n <= s.head_cap {
+            return .Some(s.head.slice_mut(start, start + n))
+        }
+        return .None
+    }
+    let j = start - s.head_cap
+    let per = word_slab_elems()
+    let ci = j / per
+    let off = j - ci * per
+    if ci < s.tail.len() && off + n <= s.tail[ci].len() {
+        .Some(s.tail[ci].slice_mut(off, off + n))
+    } else {
+        .None
+    }
+}
+
+pub fn WordArena.shrink_head_if(mut s: WordArena, new_cap: u64) -> bool {
+    if s.tail.len() != 0 || new_cap >= s.head.cap() {
+        return false
+    }
+    let old = std.mem.replace(mut s.head, Vec.new<u32>())
+    let out = Vec.with_capacity<u32>(new_cap)
+    let n = old.len()
+    let i: u64 = 0
+    while i < n {
+        let v = old.get_cloned(i) ?? 0u32
+        out.push(v)
+        i += 1
+    }
+    s.head = out
+    true
+}
+
+pub fn WordArena.reserve(mut s: WordArena, _more: u64) {
+}
+
+// Copies the first n logical slots (including padding zeros) while preserving
+// head_cap and slab boundaries so DecMeta.off values stay valid.
+pub fn WordArena.clone_prefix(src: WordArena, n: u64) -> WordArena {
+    let dst = WordArena.new()
+    let take = if n <= src.len { n } else { src.len }
+    let head_take = if take <= src.head.len() { take } else { src.head.len() }
+    let i: u64 = 0
+    while i < head_take {
+        let v = WordArena.get_cloned(src, i) ?? 0u32
+        dst.head.push(v)
+        i += 1
+    }
+    dst.len = head_take
+    if take <= head_take {
+        return dst
+    }
+    dst.head_cap = src.head_cap
+    let per = word_slab_elems()
+    let rem = take - dst.head_cap
+    let chunks = (rem + per - 1) / per
+    let c: u64 = 0
+    while c < chunks {
+        let chunk_len = if c + 1 == chunks { rem - c * per } else { per }
+        let chunk = Vec.with_capacity<u32>(per)
+        let j: u64 = 0
+        while j < chunk_len {
+            let v = WordArena.get_cloned(src, dst.head_cap + c * per + j) ?? 0u32
+            chunk.push(v)
+            j += 1
+        }
+        dst.tail.push(move chunk)
+        c += 1
+    }
+    dst.len = take
+    dst
+}
+
+pub fn WordArena.slice_or_empty(s: WordArena, off: u64, n: u64) -> [u32] {
+    match WordArena.contig_view(s, off, n) {
+        .Some(v) => v,
+        .None => WordArena.empty_slice(s),
+    }
+}

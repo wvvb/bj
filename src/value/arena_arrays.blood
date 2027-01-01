@@ -11,6 +11,7 @@ priv fn array_node_at(h: Heap, idx: u64) -> Option<ArrayNode> {
     }
 }
 
+@inline(always)
 priv fn array_node_of(h: Heap, v: Val) -> ArrayNode {
     match v {
         .Arr(idx) => array_node_at(h, idx) ?? ArrayNode { backing: 0, start: 0, len: 0 },
@@ -67,7 +68,7 @@ priv fn array_copy_dir(mut h: Heap, src_off: u64) -> u64 {
         let i: u64 = 0
         while i < DIR_FANOUT {
             let v = h.array_dirs.get_cloned(src_off + i) ?? DIR_EMPTY
-            h.array_dirs[dst + i] = v
+            h.array_dirs.set(dst + i, v)
             i += 1
         }
     }
@@ -127,21 +128,21 @@ priv fn array_chunked_update(mut h: Heap, backing: ArrayBacking, pos: u64, val: 
         } else {
             Val.Null
         }
-        h.array_chunks[new_cid * CHUNK_SIZE + s] = x
+        h.array_chunks.set(new_cid * CHUNK_SIZE + s, x)
         s += 1
     }
     if chunks <= DIR_FANOUT {
         let new_root = array_copy_dir(mut h, backing.off)
-        h.array_dirs[new_root + c] = new_cid
+        h.array_dirs.set(new_root + c, new_cid)
         new_root
     } else {
         let group = c / DIR_FANOUT
         let slotc = c % DIR_FANOUT
         let old_leaf = h.array_dirs.get_cloned(backing.off + group) ?? DIR_EMPTY
         let new_leaf = array_copy_dir(mut h, old_leaf)
-        h.array_dirs[new_leaf + slotc] = new_cid
+        h.array_dirs.set(new_leaf + slotc, new_cid)
         let new_root = array_copy_dir(mut h, backing.off)
-        h.array_dirs[new_root + group] = new_leaf
+        h.array_dirs.set(new_root + group, new_leaf)
         new_root
     }
 }
@@ -164,21 +165,21 @@ priv fn array_build_with_update(mut h: Heap, arr: Val, node: ArrayNode, update_i
             } else {
                 array_get(h, arr, pos) ?? Val.Null
             }
-            h.array_chunks[cid * CHUNK_SIZE + s] = x
+            h.array_chunks.set(cid * CHUNK_SIZE + s, x)
             s += 1
         }
         if chunks <= DIR_FANOUT {
-            h.array_dirs[root + c] = cid
+            h.array_dirs.set(root + c, cid)
         } else {
             let group = c / DIR_FANOUT
             let leaf_slot = c % DIR_FANOUT
             if leaf_slot == 0 {
                 let leaf = array_alloc_dir(mut h)
-                h.array_dirs[root + group] = leaf
+                h.array_dirs.set(root + group, leaf)
             }
             let leaf = h.array_dirs.get_cloned(root + group) ?? DIR_EMPTY
             if leaf != DIR_EMPTY {
-                h.array_dirs[leaf + leaf_slot] = cid
+                h.array_dirs.set(leaf + leaf_slot, cid)
             }
         }
         c += 1
@@ -212,6 +213,7 @@ pub fn array_from_slice(mut h: Heap, vals: [Val]) -> Val {
     Val.Arr(node)
 }
 
+@inline
 pub fn array_len(h: Heap, v: Val) -> Option<u64> {
     match v {
         .Arr(idx) => match array_node_at(h, idx) {
@@ -222,6 +224,7 @@ pub fn array_len(h: Heap, v: Val) -> Option<u64> {
     }
 }
 
+@inline
 pub fn array_get(h: Heap, v: Val, index: u64) -> Option<Val> {
     match v {
         .Arr(idx) => {

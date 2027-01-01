@@ -28,6 +28,39 @@ priv fn gkp_str_hash(h: Heap, v: Val) -> u64 {
     }
 }
 
+priv fn gkp_str_prefix_hash(h: Heap, meta_len: u64) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < meta_len && i < Slab.len(h.str_meta) {
+        let m = match Slab.get_view(h.str_meta, i) {
+            .Some(s) => StrMeta { off: s.off, len: s.len },
+            .None => StrMeta { off: 0, len: 0 },
+        }
+        buf.push_bytes(StrArena.bytes_or_empty(h.str_bytes, m.off, m.len))
+        i += 1
+    }
+    hash_bytes(h, buf.view_of())
+}
+
+priv fn gkp_raw_prefix_hash(h: Heap, meta_len: u64) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < meta_len && i < Slab.len(h.dec_meta) {
+        let m = match Slab.get_view(h.dec_meta, i) {
+            .Some(d) => DecMeta {
+                off: d.off, raw_off: d.raw_off, val: d.val, raw_len: d.raw_len,
+                words: d.words, bits: d.bits, flags: d.flags,
+            },
+            .None => DecMeta { off: 0, raw_off: 0, val: 0, raw_len: 0, words: 0, bits: 0, flags: 0 },
+        }
+        if (m.flags & DF_RAW) != 0 {
+            buf.push_bytes(ByteArena.slice_or_empty(h.dec_raw, m.raw_off, m.raw_len.to_u64()))
+        }
+        i += 1
+    }
+    hash_bytes(h, buf.view_of())
+}
+
 priv fn gkp_arr_get_num(h: Heap, v: Val, i: u64) -> f64 {
     match (array_get(h, v, i) ?? Val.Null) {
         .Num(x) => x,
@@ -154,8 +187,8 @@ test "compact_ephemeral large pinned prefix uses keep-prefix path and stays stab
         let doc_prefix_bytes = Heap.byte_len(h) - Heap.ephemeral_bytes(h)
         assert doc_prefix_bytes > 1024u64 * 1024u64
         assert Heap.ephemeral_bytes(h) == 0u64
-        let prefix_str_hash = hash_bytes(h, h.str_bytes.view_of()[0..doc_mark.str_bytes])
-        let prefix_raw_hash = hash_bytes(h, h.dec_raw.view_of()[0..doc_mark.dec_raw])
+        let prefix_str_hash = gkp_str_prefix_hash(h, doc_mark.str_meta)
+        let prefix_raw_hash = gkp_raw_prefix_hash(h, doc_mark.dec_meta)
 
         // Ephemeral values beyond the document pin, sharing and referencing
         // pinned values, plus unreachable garbage.
@@ -235,8 +268,8 @@ test "compact_ephemeral large pinned prefix uses keep-prefix path and stays stab
         // Pinned prefix stays in place, bit-exact, and out of ephemeral_bytes.
         assert Heap.pin_mark(h) == doc_mark
         assert Heap.byte_len(h) - Heap.ephemeral_bytes(h) == doc_prefix_bytes
-        assert hash_bytes(h, h.str_bytes.view_of()[0..doc_mark.str_bytes]) == prefix_str_hash
-        assert hash_bytes(h, h.dec_raw.view_of()[0..doc_mark.dec_raw]) == prefix_raw_hash
+        assert gkp_str_prefix_hash(h, doc_mark.str_meta) == prefix_str_hash
+        assert gkp_raw_prefix_hash(h, doc_mark.dec_meta) == prefix_raw_hash
         assert gkp_str_hash(h, big) == pinned_big_hash
         assert gkp_str(h, big) == big_text
         assert gkp_fmt(h, pd_fast)? == p_fast_dump
@@ -327,7 +360,7 @@ test "compact_ephemeral large pinned prefix uses keep-prefix path and stays stab
             assert gkp_arr_get_num(h, root_arr, 2) == 2.0
             assert Heap.pin_mark(h) == doc_mark
             assert Heap.byte_len(h) - Heap.ephemeral_bytes(h) == doc_prefix_bytes
-            assert hash_bytes(h, h.str_bytes.view_of()[0..doc_mark.str_bytes]) == prefix_str_hash
+            assert gkp_str_prefix_hash(h, doc_mark.str_meta) == prefix_str_hash
             assert Heap.ephemeral_bytes(h) <= before_cyc
             cycle += 1
         }

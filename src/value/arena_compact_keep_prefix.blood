@@ -61,17 +61,15 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                 if maps.str_map[rel] != COMPACT_NONE {
                     continue
                 }
-                let m = match h.str_meta.get_view(old_idx) {
+                let m = match Slab.get_view(h.str_meta, old_idx) {
                     .Some(s) => StrMeta { off: s.off, len: s.len },
                     .None => StrMeta { off: 0, len: 0 },
                 }
-                let src_off = if m.off <= h.str_bytes.len() { m.off } else { 0 }
-                let avail = h.str_bytes.len() - src_off
-                let copy_len = if m.len <= avail { m.len } else { avail }
-                let local_off = dst.str_bytes.len()
-                dst.str_bytes.push_bytes(h.str_bytes.view_of()[src_off..src_off + copy_len])
-                dst.str_meta.push(StrMeta { off: pin.str_bytes + local_off, len: copy_len })
-                let local_idx = dst.str_meta.len() - 1
+                let bytes = StrArena.bytes_or_empty(h.str_bytes, m.off, m.len)
+                let copy_len = bytes.len()
+                let local_idx = Slab.len(dst.str_meta)
+                let local_off = StrArena.append_valid(mut dst.str_bytes, bytes, local_idx)
+                Slab.push(mut dst.str_meta, StrMeta { off: local_off, len: copy_len })
                 maps.str_map[rel] = pin.str_meta + local_idx
             }
             .Dec(old_idx) => {
@@ -83,48 +81,7 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                     continue
                 }
                 match clone_dec_meta(h, old_idx, mut dst) {
-                    .Dec(local_idx) => {
-                        let m = match dst.dec_meta.get_view(local_idx) {
-                            .Some(d) => DecMeta {
-                                off: d.off,
-                                raw_off: d.raw_off,
-                                val: d.val,
-                                raw_len: d.raw_len,
-                                words: d.words,
-                                bits: d.bits,
-                                flags: d.flags,
-                            },
-                            .None => DecMeta {
-                                off: 0,
-                                raw_off: 0,
-                                val: 0,
-                                raw_len: 0,
-                                words: 0,
-                                bits: 0,
-                                flags: 0,
-                            },
-                        }
-                        let final_off = if (m.flags & DF_BLOB) != 0 {
-                            pin.dec_words + m.off
-                        } else {
-                            m.off
-                        }
-                        let final_raw_off = if (m.flags & DF_RAW) != 0 {
-                            pin.dec_raw + m.raw_off
-                        } else {
-                            m.raw_off
-                        }
-                        dst.dec_meta[local_idx] = DecMeta {
-                            off: final_off,
-                            raw_off: final_raw_off,
-                            val: m.val,
-                            raw_len: m.raw_len,
-                            words: m.words,
-                            bits: m.bits,
-                            flags: m.flags,
-                        }
-                        maps.dec_map[rel] = pin.dec_meta + local_idx
-                    }
+                    .Dec(local_idx) => maps.dec_map[rel] = pin.dec_meta + local_idx,
                     _ => {}
                 }
             }
@@ -143,8 +100,7 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                         chunked: false, dir_off: 0,
                     },
                 }
-                let new_local = dst.obj_nodes.len()
-                dst.obj_nodes.push(ObjectNode {
+                let new_local = object_node_push(mut dst, ObjectNode {
                     entry_off: 0, len: old_node.len, index_off: 0, index_len: 0,
                     chunked: false, dir_off: 0,
                 })
@@ -245,14 +201,14 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
         } else {
             0
         }
-        dst.obj_nodes[local_new] = ObjectNode {
+        object_node_set(mut dst, local_new, ObjectNode {
             entry_off: pin.obj_entries + local_entry_off,
             len: old_node.len,
             index_off: final_index_off,
             index_len,
             chunked: false,
             dir_off: 0,
-        }
+        })
         oi += 1
     }
 
@@ -279,7 +235,7 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                     while pos < c.end {
                         let old_v = array_backing_get(h, old_b, pos) ?? Val.Null
                         let new_v = compact_remap(pin, maps, old_v)
-                        dst.array_vals[local_off + pos] = new_v
+                        dst.array_vals.set(local_off + pos, new_v)
                         pos += 1
                     }
                     cur = c.next
@@ -287,12 +243,12 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                 .None => cur = COMPACT_NONE,
             }
         }
-        dst.array_backings[local_b_idx] = ArrayBacking {
+        dst.array_backings.set(local_b_idx, ArrayBacking {
             off: pin.array_vals + local_off,
             len: new_len,
             cap: new_len,
             layout: ArrayLayout.Flat,
-        }
+        })
         bi += 1
     }
 
@@ -305,22 +261,19 @@ priv fn compact_keep_prefix(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
     // Keep the pinned prefix in place; drop old ephemeral suffixes and append
     // the freshly compacted ephemeral tail.
     truncate_arena(mut h, pin)
-    h.str_bytes.append_move(move dst.str_bytes)
-    h.str_meta.append_move(move dst.str_meta)
-    h.array_nodes.append_move(move dst.array_nodes)
-    h.array_backings.append_move(move dst.array_backings)
-    h.array_vals.append_move(move dst.array_vals)
-    h.array_grow.append_move(move dst.array_grow)
-    h.array_chunks.append_move(move dst.array_chunks)
-    h.array_dirs.append_move(move dst.array_dirs)
-    h.obj_nodes.append_move(move dst.obj_nodes)
-    h.obj_entries.append_move(move dst.obj_entries)
-    h.obj_chunks.append_move(move dst.obj_chunks)
-    h.obj_dirs.append_move(move dst.obj_dirs)
-    h.obj_index.append_move(move dst.obj_index)
-    h.dec_meta.append_move(move dst.dec_meta)
-    h.dec_words.append_move(move dst.dec_words)
-    h.dec_raw.append_move(move dst.dec_raw)
+    compact_merge_keep_prefix(mut h, mut dst, pin)
+    let dir_base = Slab.len(h.obj_dirs)
+    object_nodes_append_shifted(mut h, mut dst, dir_base)
+    h.array_nodes.append_move(dst.array_nodes)
+    h.array_backings.append_move(dst.array_backings)
+    h.array_vals.append_move(dst.array_vals)
+    h.array_grow.append_move(dst.array_grow)
+    h.array_chunks.append_move(dst.array_chunks)
+    h.array_dirs.append_move(dst.array_dirs)
+    h.obj_dirs.append_move(dst.obj_dirs)
+    h.obj_entries.append_move(dst.obj_entries)
+    h.obj_chunks.append_move(dst.obj_chunks)
+    h.obj_index.append_move(dst.obj_index)
     h.pin = pin
     roots
 }

@@ -8,22 +8,22 @@ pub fn Heap.new() -> Heap {
 /// seed these from `std.sys.Random` / `std.crypto.SipKey.random()`.
 pub fn Heap.with_hash_keys(k0: u64, k1: u64) -> Heap {
     Heap {
-        str_bytes: Vec.new<u8>(),
-        str_meta: Vec.new<StrMeta>(),
-        array_nodes: Vec.new<ArrayNode>(),
-        array_backings: Vec.new<ArrayBacking>(),
-        array_vals: Vec.new<Val>(),
-        array_grow: Vec.new<Val>(),
-        array_chunks: Vec.new<Val>(),
-        array_dirs: Vec.new<u64>(),
-        obj_nodes: Vec.new<ObjectNode>(),
-        obj_entries: Vec.new<Entry>(),
-        obj_chunks: Vec.new<Entry>(),
-        obj_dirs: Vec.new<u64>(),
-        obj_index: Vec.new<u64>(),
-        dec_meta: Vec.new<DecMeta>(),
-        dec_words: Vec.new<u32>(),
-        dec_raw: Vec.new<u8>(),
+        str_bytes: StrArena.new(),
+        str_meta: Slab.new<StrMeta>(),
+        array_nodes: Slab.new<ArrayNode>(),
+        array_backings: Slab.new<ArrayBacking>(),
+        array_vals: Slab.new<Val>(),
+        array_grow: Slab.new<Val>(),
+        array_chunks: Slab.new<Val>(),
+        array_dirs: Slab.new<u64>(),
+        obj_nodes: Slab.new<ObjectRec>(),
+        obj_entries: Slab.new<Entry>(),
+        obj_chunks: Slab.new<Entry>(),
+        obj_dirs: Slab.new<u64>(),
+        obj_index: Slab.new<u64>(),
+        dec_meta: Slab.new<DecMeta>(),
+        dec_words: WordArena.new(),
+        dec_raw: ByteArena.new(),
         hash_k0: k0,
         hash_k1: k1,
         pin: zero_mark(),
@@ -31,7 +31,8 @@ pub fn Heap.with_hash_keys(k0: u64, k1: u64) -> Heap {
     }
 }
 
-/// Clears all values while retaining arena buffer capacities.
+/// Clears all values, retaining the small reusable head buffers and releasing
+/// trailing slabs/side chunks.
 pub fn Heap.reset(mut h: Heap) {
     h.str_bytes.clear()
     h.str_meta.clear()
@@ -121,7 +122,7 @@ pub fn Heap.byte_len(h: Heap) -> u64 {
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.array_grow.len(), std.mem.size_of<Val>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.array_chunks.len(), std.mem.size_of<Val>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.array_dirs.len(), std.mem.size_of<u64>()))
-    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_nodes.len(), std.mem.size_of<ObjectNode>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_nodes.len(), std.mem.size_of<ObjectRec>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_entries.len(), std.mem.size_of<Entry>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_chunks.len(), std.mem.size_of<Entry>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_dirs.len(), std.mem.size_of<u64>()))
@@ -142,7 +143,7 @@ pub fn Heap.byte_cap(h: Heap) -> u64 {
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.array_grow.cap(), std.mem.size_of<Val>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.array_chunks.cap(), std.mem.size_of<Val>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.array_dirs.cap(), std.mem.size_of<u64>()))
-    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_nodes.cap(), std.mem.size_of<ObjectNode>()))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_nodes.cap(), std.mem.size_of<ObjectRec>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_entries.cap(), std.mem.size_of<Entry>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_chunks.cap(), std.mem.size_of<Entry>()))
     total = std.u64.saturating_add(total, std.u64.saturating_mul(h.obj_dirs.cap(), std.mem.size_of<u64>()))
@@ -198,87 +199,44 @@ priv fn shrink_target_cap(mark: u64, pol: ShrinkPolicy) -> u64 {
     if doubled > pol.min_capacity { doubled } else { pol.min_capacity }
 }
 
-priv fn shrink_vec_if<T: Clone>(v: Vec<T>, mark: u64, pol: ShrinkPolicy) -> Option<Vec<T>> {
-    let cap = v.cap()
-    let elem = std.mem.size_of<T>()
-    let cap_bytes = std.u64.saturating_mul(cap, elem)
+priv fn shrink_slab_if<T: Copy + std.Storable>(mut s: Slab<T>, mark: u64, pol: ShrinkPolicy) {
+    let cap = Slab.cap(s)
+    let cap_bytes = std.u64.saturating_mul(cap, std.mem.size_of<T>())
     let new_cap = shrink_target_cap(mark, pol)
     if cap_bytes > pol.min_container_bytes && cap > new_cap {
-        let out = Vec.with_capacity<T>(new_cap)
-        let i: u64 = 0
-        while i < mark {
-            match v.get_cloned(i) {
-                .Some(x) => out.push(x),
-                .None => {},
-            }
-            i += 1
-        }
-        .Some(out)
-    } else {
-        .None
-    }
-}
-
-priv fn shrink_bytes_if(v: Vec<u8>, mark: u64, pol: ShrinkPolicy) -> Option<Vec<u8>> {
-    let cap = v.cap()
-    let new_cap = shrink_target_cap(mark, pol)
-    if cap > pol.min_container_bytes && cap > new_cap {
-        let out = Vec.with_capacity<u8>(new_cap)
-        out.push_bytes(v.view_of()[0..mark])
-        .Some(out)
-    } else {
-        .None
+        let _ = Slab.shrink_head_if(mut s, new_cap)
     }
 }
 
 priv fn shrink_arena(mut h: Heap, m: HeapMark, pol: ShrinkPolicy) {
-    if shrink_bytes_if(h.str_bytes, m.str_bytes, pol) is .Some(v) {
-        h.str_bytes = v
+    let str_cap = StrArena.cap(h.str_bytes)
+    let new_str_cap = shrink_target_cap(m.str_bytes, pol)
+    if str_cap > pol.min_container_bytes && str_cap > new_str_cap {
+        let _ = StrArena.shrink_head_if(mut h.str_bytes, new_str_cap)
     }
-    if shrink_vec_if(h.str_meta, m.str_meta, pol) is .Some(v) {
-        h.str_meta = v
+    shrink_slab_if(mut h.str_meta, m.str_meta, pol)
+    shrink_slab_if(mut h.array_nodes, m.array_nodes, pol)
+    shrink_slab_if(mut h.array_backings, m.array_backings, pol)
+    shrink_slab_if(mut h.array_vals, m.array_vals, pol)
+    shrink_slab_if(mut h.array_grow, m.array_grow, pol)
+    shrink_slab_if(mut h.array_chunks, m.array_chunks, pol)
+    shrink_slab_if(mut h.array_dirs, m.array_dirs, pol)
+    shrink_slab_if(mut h.obj_nodes, m.obj_nodes, pol)
+    shrink_slab_if(mut h.obj_entries, m.obj_entries, pol)
+    shrink_slab_if(mut h.obj_chunks, m.obj_chunks, pol)
+    shrink_slab_if(mut h.obj_dirs, m.obj_dirs, pol)
+    shrink_slab_if(mut h.obj_index, m.obj_index, pol)
+    shrink_slab_if(mut h.dec_meta, m.dec_meta, pol)
+    let words_cap = WordArena.cap(h.dec_words)
+    let words_cap_bytes = std.u64.saturating_mul(words_cap, std.mem.size_of<u32>())
+    let new_words_cap = shrink_target_cap(m.dec_words, pol)
+    if words_cap_bytes > pol.min_container_bytes && words_cap > new_words_cap {
+        let _ = WordArena.shrink_head_if(mut h.dec_words, new_words_cap)
     }
-    if shrink_vec_if(h.array_nodes, m.array_nodes, pol) is .Some(v) {
-        h.array_nodes = v
-    }
-    if shrink_vec_if(h.array_backings, m.array_backings, pol) is .Some(v) {
-        h.array_backings = v
-    }
-    if shrink_vec_if(h.array_vals, m.array_vals, pol) is .Some(v) {
-        h.array_vals = v
-    }
-    if shrink_vec_if(h.array_grow, m.array_grow, pol) is .Some(v) {
-        h.array_grow = v
-    }
-    if shrink_vec_if(h.array_chunks, m.array_chunks, pol) is .Some(v) {
-        h.array_chunks = v
-    }
-    if shrink_vec_if(h.array_dirs, m.array_dirs, pol) is .Some(v) {
-        h.array_dirs = v
-    }
-    if shrink_vec_if(h.obj_nodes, m.obj_nodes, pol) is .Some(v) {
-        h.obj_nodes = v
-    }
-    if shrink_vec_if(h.obj_entries, m.obj_entries, pol) is .Some(v) {
-        h.obj_entries = v
-    }
-    if shrink_vec_if(h.obj_chunks, m.obj_chunks, pol) is .Some(v) {
-        h.obj_chunks = v
-    }
-    if shrink_vec_if(h.obj_dirs, m.obj_dirs, pol) is .Some(v) {
-        h.obj_dirs = v
-    }
-    if shrink_vec_if(h.obj_index, m.obj_index, pol) is .Some(v) {
-        h.obj_index = v
-    }
-    if shrink_vec_if(h.dec_meta, m.dec_meta, pol) is .Some(v) {
-        h.dec_meta = v
-    }
-    if shrink_vec_if(h.dec_words, m.dec_words, pol) is .Some(v) {
-        h.dec_words = v
-    }
-    if shrink_bytes_if(h.dec_raw, m.dec_raw, pol) is .Some(v) {
-        h.dec_raw = v
+    let raw_cap = ByteArena.cap(h.dec_raw)
+    let new_raw_cap = shrink_target_cap(m.dec_raw, pol)
+    if raw_cap > pol.min_container_bytes && raw_cap > new_raw_cap {
+        let _ = ByteArena.shrink_head_if(mut h.dec_raw, new_raw_cap)
     }
 }
 
@@ -304,8 +262,11 @@ pub fn Heap.reset_to(mut h: Heap, m: HeapMark) {
 
 @inline(always)
 priv fn truncate_arena(mut h: Heap, target: HeapMark) {
-    h.str_bytes.truncate(target.str_bytes)
+    h.str_bytes.truncate_prefix(target.str_meta, h.str_meta, target.str_bytes)
     h.str_meta.truncate(target.str_meta)
+    h.dec_raw.truncate_prefix(target.dec_meta, h.dec_meta, target.dec_raw)
+    h.dec_meta.truncate(target.dec_meta)
+    h.dec_words.truncate(target.dec_words)
     h.array_nodes.truncate(target.array_nodes)
     h.array_backings.truncate(target.array_backings)
     h.array_vals.truncate(target.array_vals)
@@ -317,9 +278,6 @@ priv fn truncate_arena(mut h: Heap, target: HeapMark) {
     h.obj_chunks.truncate(target.obj_chunks)
     h.obj_dirs.truncate(target.obj_dirs)
     h.obj_index.truncate(target.obj_index)
-    h.dec_meta.truncate(target.dec_meta)
-    h.dec_words.truncate(target.dec_words)
-    h.dec_raw.truncate(target.dec_raw)
 }
 
 // Fast capacity sum for reset_to_pin's shrink bypass. Wrapping is safe here:
@@ -336,7 +294,7 @@ priv fn heap_cap_bytes_fast(h: Heap) -> u64 {
     total += h.array_grow.cap() * std.mem.size_of<Val>()
     total += h.array_chunks.cap() * std.mem.size_of<Val>()
     total += h.array_dirs.cap() * std.mem.size_of<u64>()
-    total += h.obj_nodes.cap() * std.mem.size_of<ObjectNode>()
+    total += h.obj_nodes.cap() * std.mem.size_of<ObjectRec>()
     total += h.obj_entries.cap() * std.mem.size_of<Entry>()
     total += h.obj_chunks.cap() * std.mem.size_of<Entry>()
     total += h.obj_dirs.cap() * std.mem.size_of<u64>()
