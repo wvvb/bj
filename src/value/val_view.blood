@@ -1,8 +1,52 @@
 namespace bj.value
 
+// ---------------------------------------------------------------------------
+// 8-byte NaN-boxed Val representation
+// ---------------------------------------------------------------------------
+//
+// A Val is one u64 `bits` word. Finite f64s, +/-0, +/-Inf, and quiet NaNs are
+// stored verbatim, so their raw IEEE bit pattern (including NaN payloads and
+// the sign bit) survives construct/view unchanged.
+//
+// Tags and their collision boxes live in the signaling-NaN space
+// (exponent 0x7FF, mantissa bit 51 == 0), split into 16 planes by
+// (sign, mantissa bits 50..48), each with a 48-bit payload:
+//
+//   plane 0x0 / 0x8  raw (Inf and unboxed signaling NaNs)
+//   plane 0x1..0x4   boxed raw signaling-NaN collisions (positive)
+//   plane 0x5        boxed raw unit-tag collisions (payload 0..2), other payloads raw
+//   plane 0x6..0x7   raw
+//   plane 0x9..0xC   Dec / Str / Arr / Obj tag + 48-bit handle (negative)
+//   plane 0xD..0xF   Null / False / True tag at payload 0, other payloads raw
+//
+// A raw f64 whose bit pattern collides with a tag (`plane 0x9..0xF`) is
+// encoded in the matching positive box plane (`0x1..0x5`); view() decodes the
+// box back to a Num with the exact original bits. The positive box planes
+// themselves are the only f64 patterns that cannot be represented verbatim
+// (a pigeonhole necessity for any in-line NaN box); `Val.num` maps those to
+// the canonical quiet NaN rather than aliasing a tag or trapping.
+//
+// Arena indexes are guaranteed well below 2^48 by the slab layout; handle
+// constructors guard the 48-bit payload rather than silently truncating.
+const HANDLE_MAX: u64 = 0x0000FFFFFFFFFFFF
+const PAYLOAD_MASK: u64 = 0x0000FFFFFFFFFFFF
+const SIGN_BIT: u64 = 0x8000000000000000
+const SIGNALING_NAN_MASK: u64 = 0x7FF8000000000000
+const SIGNALING_NAN_BITS: u64 = 0x7FF0000000000000
+
+const TAG_DEC: u64 = 0xFFF1000000000000
+const TAG_STR: u64 = 0xFFF2000000000000
+const TAG_ARR: u64 = 0xFFF3000000000000
+const TAG_OBJ: u64 = 0xFFF4000000000000
+const TAG_NULL: u64 = 0xFFF5000000000000
+const TAG_FALSE: u64 = 0xFFF6000000000000
+const TAG_TRUE: u64 = 0xFFF7000000000000
+const BOX_UNIT_BASE: u64 = 0x7FF5000000000000
+const CANONICAL_NAN: u64 = 0x7FF8000000000000
+
 /// Representation-neutral decoded view of a `Val`. Callers match on this
-/// instead of the internal `Val` enum so the storage representation can
-/// change without touching value consumers.
+/// instead of the internal `Val` representation so storage can change
+/// without touching value consumers.
 @derive(Copy)
 pub enum ValView {
     Null,
@@ -19,54 +63,115 @@ pub enum ValView {
 /// the variant of a `Val` outside the value layer internals.
 @inline(always)
 pub fn Val.view(v: Val) -> ValView {
-    match v {
-        .Null => .Null,
-        .False => .False,
-        .True => .True,
-        .Num(x) => .Num(x),
-        .Dec(i) => .Dec(i),
-        .Str(i) => .Str(i),
-        .Arr(i) => .Arr(i),
-        .Obj(i) => .Obj(i),
+    let b = v.bits
+    // Fast path: every non-tag value except signaling NaNs and Inf.
+    if (b & SIGNALING_NAN_MASK) != SIGNALING_NAN_BITS {
+        return .Num(std.f64.from_bits(b))
     }
+    let code = (b >> 48) & 7
+    if (b & SIGN_BIT) != 0 {
+        if code >= 1 && code <= 4 {
+            let idx = b & PAYLOAD_MASK
+            if code == 1 {
+                return .Dec(idx)
+            }
+            if code == 2 {
+                return .Str(idx)
+            }
+            if code == 3 {
+                return .Arr(idx)
+            }
+            return .Obj(idx)
+        }
+        if code >= 5 && (b & PAYLOAD_MASK) == 0 {
+            if code == 5 {
+                return .Null
+            }
+            if code == 6 {
+                return .False
+            }
+            return .True
+        }
+        return .Num(std.f64.from_bits(b))
+    }
+    // Positive signaling-NaN box planes decode to the raw f64 whose bits
+    // collided with a tag. Other positive signaling NaNs stay raw.
+    if code >= 1 && code <= 4 {
+        return .Num(std.f64.from_bits(b | SIGN_BIT))
+    }
+    if code == 5 {
+        let p = b & PAYLOAD_MASK
+        if p == 0 {
+            return .Num(std.f64.from_bits(TAG_NULL))
+        }
+        if p == 1 {
+            return .Num(std.f64.from_bits(TAG_FALSE))
+        }
+        if p == 2 {
+            return .Num(std.f64.from_bits(TAG_TRUE))
+        }
+    }
+    .Num(std.f64.from_bits(b))
 }
 
 @inline(always)
 pub fn Val.null() -> Val {
-    Val.Null
+    Val { bits: TAG_NULL }
 }
 
 @inline(always)
 pub fn Val.false_val() -> Val {
-    Val.False
+    Val { bits: TAG_FALSE }
 }
 
 @inline(always)
 pub fn Val.true_val() -> Val {
-    Val.True
+    Val { bits: TAG_TRUE }
 }
 
 @inline(always)
 pub fn Val.num(x: f64) -> Val {
-    Val.Num(x)
+    let b = std.f64.to_bits(x)
+    if (b & SIGNALING_NAN_MASK) == SIGNALING_NAN_BITS {
+        let code = (b >> 48) & 7
+        if (b & SIGN_BIT) != 0 {
+            // Raw negative signaling-NaN collisions with tags relocate into
+            // the matching positive box plane (clearing the sign bit).
+            if code >= 1 && code <= 4 {
+                return Val { bits: b & ~SIGN_BIT }
+            }
+            if code >= 5 && (b & PAYLOAD_MASK) == 0 {
+                return Val { bits: BOX_UNIT_BASE | (code - 5) }
+            }
+        } else if (code >= 1 && code <= 4) || (code == 5 && (b & PAYLOAD_MASK) <= 2) {
+            // Raw patterns inside the positive box planes cannot also be
+            // verbatim encodings; canonicalize to a quiet NaN.
+            return Val { bits: CANONICAL_NAN }
+        }
+    }
+    Val { bits: b }
 }
 
 @inline(always)
 pub fn Val.dec(i: u64) -> Val {
-    Val.Dec(i)
+    assert i <= HANDLE_MAX
+    Val { bits: TAG_DEC | i }
 }
 
 @inline(always)
 pub fn Val.str(i: u64) -> Val {
-    Val.Str(i)
+    assert i <= HANDLE_MAX
+    Val { bits: TAG_STR | i }
 }
 
 @inline(always)
 pub fn Val.arr(i: u64) -> Val {
-    Val.Arr(i)
+    assert i <= HANDLE_MAX
+    Val { bits: TAG_ARR | i }
 }
 
 @inline(always)
 pub fn Val.obj(i: u64) -> Val {
-    Val.Obj(i)
+    assert i <= HANDLE_MAX
+    Val { bits: TAG_OBJ | i }
 }
