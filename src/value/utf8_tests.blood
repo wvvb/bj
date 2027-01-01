@@ -168,3 +168,66 @@ test "valid_utf8_codepoint_len matches reference on SIMD boundaries" {
     assert valid_utf8_codepoint_len(uni_b) == 17
     assert valid_utf8_codepoint_len(uni_b) == codepoint_len(uni_b)
 }
+
+test "valid_utf8_codepoint_len covers every SIMD lane and block boundary" {
+    // All ASCII values (including controls and NUL) are non-continuation.
+    let ascii = std.bytes.Bytes.with_capacity(256)
+    let v: u64 = 0
+    while v < 256 {
+        ascii.push_byte((v % 128).to_u8())
+        v += 1
+    }
+    assert valid_utf8_codepoint_len(ascii.view_of()) == 256
+    assert valid_utf8_codepoint_len(ascii.view_of()) == codepoint_len(ascii.view_of())
+
+    // Every continuation byte value 0x80..0xBF starts at every byte position
+    // across the 16- and 32-byte block boundaries.
+    let off: u64 = 0
+    while off <= 40 {
+        let b = std.bytes.Bytes.with_capacity(off + 130)
+        let j: u64 = 0
+        while j < off {
+            b.push_byte('a')
+            j += 1
+        }
+        let c: u64 = 0x80
+        while c <= 0xBF {
+            b.push_byte(0xC2)
+            b.push_byte(c.to_u8())
+            c += 1
+        }
+        let bs = b.view_of()
+        assert valid_utf8_codepoint_len(bs) == off + 64
+        assert valid_utf8_codepoint_len(bs) == codepoint_len(bs)
+        off += 1
+    }
+
+    // A 3-byte sequence at every lane of two 32-byte blocks, plus a 4-byte
+    // sequence at every lane of the tail.
+    let pos: u64 = 0
+    while pos < 64 {
+        let b = std.bytes.Bytes.with_capacity(pos + 120)
+        let j: u64 = 0
+        while j < pos {
+            b.push_byte('x')
+            j += 1
+        }
+        b.push_bytes(b"\xE2\x82\xAC")
+        let pad = (32u64 - ((pos + 3) % 32)) % 32
+        j = 0
+        while j < pad {
+            b.push_byte('y')
+            j += 1
+        }
+        b.push_bytes(b"\xF0\x9F\x98\x80")
+        j = 0
+        while j < 48 {
+            b.push_byte('z')
+            j += 1
+        }
+        let bs = b.view_of()
+        assert valid_utf8_codepoint_len(bs) == pos + pad + 50
+        assert valid_utf8_codepoint_len(bs) == codepoint_len(bs)
+        pos += 1
+    }
+}
