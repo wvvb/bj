@@ -300,11 +300,26 @@ priv struct CanonScan {
     has_high: bool,
 }
 
+// 16-byte stop-detection mask for locating a lane inside a matched 32-byte
+// block without extracting 32 bool lanes.
+@inline(always)
+@overflow(wrap)
+priv fn canon_str_stop_bits16(v: simd<u8, 16>) -> u32 {
+    let q16: simd<u8, 16> = std.simd.u8x16.splat('"')
+    let b16: simd<u8, 16> = std.simd.u8x16.splat('\\')
+    let d16: simd<u8, 16> = std.simd.u8x16.splat(0x7fu8)
+    let m: simd<bool, 16> = (v == q16) | (v == b16) | (v == d16)
+        | std.simd.u8x16.in_range(v, 0u8, 0x1fu8)
+    m.bitmask()
+}
+
 /// Finds the first JSON string stop byte (quote, backslash, control, DEL) and
 /// notes whether a non-ASCII byte occurred before it. A 16-byte probe handles
 /// short strings in one load; longer runs use 32-byte blocks plus a 16-byte
-/// tail. High bytes are reported, not stopped on, so UTF-8 spans are validated
-/// in bulk by the caller.
+/// tail. The 32-byte loop gates stop detection with `any()`, locates the hit
+/// lane with 16-byte masks, and folds high bytes into a vector accumulator
+/// across no-stop blocks. High bytes are reported, not stopped on, so UTF-8
+/// spans are validated in bulk by the caller.
 @inline(always)
 @overflow(wrap)
 priv fn canon_scan_str(data: [u8], from: u64, end: u64) -> CanonScan {
@@ -338,27 +353,44 @@ priv fn canon_scan_str(data: [u8], from: u64, end: u64) -> CanonScan {
     let q32: simd<u8, 32> = std.simd.u8x32.splat('"')
     let b32: simd<u8, 32> = std.simd.u8x32.splat('\\')
     let d32: simd<u8, 32> = std.simd.u8x32.splat(0x7fu8)
+    let hi_or: simd<u8, 32> = std.simd.u8x32.splat(0)
     while end - i >= 32 {
         let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
         let m: simd<bool, 32> = (v == q32) | (v == b32) | (v == d32)
             | std.simd.u8x32.in_range(v, 0u8, 0x1fu8)
-        let stop_bits = m.bitmask()
-        let high: simd<bool, 32> = std.simd.u8x32.in_range(v, 0x80u8, 0xffu8)
-        if stop_bits != 0u32 {
-            let lane = stop_bits.trailing_zeros()
-            if high.any() {
-                let high_bits = high.bitmask()
-                let below: u32 = (1u32 << lane) - 1u32
-                if (high_bits & below) != 0u32 {
+        if m.any() {
+            let lo_bits = canon_str_stop_bits16(std.simd.u8x16.load(data, i))
+            let lane: u32 = if lo_bits != 0u32 {
+                lo_bits.trailing_zeros()
+            } else {
+                let hi_bits = canon_str_stop_bits16(std.simd.u8x16.load(data, i + 16u64))
+                hi_bits.trailing_zeros() + 16u32
+            }
+            if !has_high {
+                let prev_high: simd<bool, 32> = std.simd.u8x32.in_range(hi_or, 0x80u8, 0xffu8)
+                if prev_high.any() {
                     has_high = true
+                } else {
+                    let high: simd<bool, 32> = std.simd.u8x32.in_range(v, 0x80u8, 0xffu8)
+                    if high.any() {
+                        let high_bits = high.bitmask()
+                        let below: u32 = (1u32 << lane) - 1u32
+                        if (high_bits & below) != 0u32 {
+                            has_high = true
+                        }
+                    }
                 }
             }
             return CanonScan { stop: i + lane.to_u64(), has_high }
         }
-        if high.any() {
+        hi_or = hi_or | v
+        i += 32
+    }
+    if !has_high {
+        let prev_high: simd<bool, 32> = std.simd.u8x32.in_range(hi_or, 0x80u8, 0xffu8)
+        if prev_high.any() {
             has_high = true
         }
-        i += 32
     }
     if end - i >= 16 {
         let q16: simd<u8, 16> = std.simd.u8x16.splat('"')

@@ -1,0 +1,180 @@
+namespace bj.cli.input
+
+priv fn ics_scan_buf(
+    n: u64,
+    stop_at: u64,
+    stop_byte: u8,
+    high_at: u64,
+    high_byte: u8,
+) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let byte: u8 = if i == stop_at {
+            stop_byte
+        } else if i == high_at {
+            high_byte
+        } else {
+            'a'
+        }
+        b.push_byte(byte)
+        i += 1
+    }
+    b
+}
+
+priv fn ics_canon_feed_chunks(data: [u8], chunk: u64) -> CanonicalCheck {
+    let v = CanonValidator.new()
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        let rem = n - pos
+        let take = if rem < chunk { rem } else { chunk }
+        if !v.feed(data[pos..pos + take]) {
+            return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
+        }
+        pos += take
+    }
+    v.finish(true)
+}
+
+priv fn ics_assert_chunks_match(data: [u8]) {
+    let whole = validate_canonical_bytes(data, true)
+    let sizes: Vec<u64> = [1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 47]
+    for size in sizes {
+        let got = ics_canon_feed_chunks(data, size)
+        assert got.status == whole.status
+        assert got.needs_final_newline == whole.needs_final_newline
+    }
+}
+
+test "canonical scan stops at every byte lane and reports high before stop" {
+    let n = 100u64
+    let stops: Vec<u8> = ['"', '\\', 0u8, 0x1fu8, 0x7fu8]
+    for sb in stops {
+        let pos: u64 = 0
+        while pos < n {
+            let ascii = ics_scan_buf(n, pos, sb, u64.MAX, 0)
+            let r = canon_scan_str(ascii.view_of(), 0, n)
+            assert r.stop == pos
+            assert !r.has_high
+            if pos > 0 {
+                let before = ics_scan_buf(n, pos, sb, pos - 1, 0xC3u8)
+                let rb = canon_scan_str(before.view_of(), 0, n)
+                assert rb.stop == pos && rb.has_high
+            }
+            if pos + 1 < n {
+                let after = ics_scan_buf(n, pos, sb, pos + 1, 0x80u8)
+                let ra = canon_scan_str(after.view_of(), 0, n)
+                assert ra.stop == pos && !ra.has_high
+            }
+            pos += 1
+        }
+    }
+
+    // High bytes are reported rather than stopped on; quotes/controls/DEL do
+    // not appear in no-stop buffers.
+    let nonstops: Vec<u8> = [' ', 0x20u8, 0x7eu8, 0x80u8, 0xffu8]
+    for nb in nonstops {
+        let pos: u64 = 0
+        while pos < n {
+            let buf = ics_scan_buf(n, n, 'a', pos, nb)
+            let r = canon_scan_str(buf.view_of(), 0, n)
+            assert r.stop == n
+            assert r.has_high == (nb >= 0x80u8)
+            pos += 1
+        }
+    }
+    let all_ascii = ics_scan_buf(n, n, 'a', u64.MAX, 0)
+    let r0 = canon_scan_str(all_ascii.view_of(), 0, n)
+    assert r0.stop == n && !r0.has_high
+}
+
+test "canonical feeds validate SIMD string boundaries and reject bad bytes" {
+    provide { std.sys.MemFs } {
+        // Valid raw UTF-8 at every byte offset across 16/32-byte blocks and
+        // tails, checked whole and through every chunk size.
+        let pos: u64 = 0
+        while pos <= 70 {
+            let b = std.bytes.Bytes.with_capacity(pos + 80)
+            b.push_byte('"')
+            let j: u64 = 0
+            while j < pos {
+                b.push_byte('a')
+                j += 1
+            }
+            b.push_bytes(b"\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80")
+            j = 0
+            while j < 8 {
+                b.push_byte('b')
+                j += 1
+            }
+            b.push_byte('"')
+            b.push_byte('\n')
+            let whole = validate_canonical_bytes(b.view_of(), true)
+            assert whole.status == CANON_OK
+            ics_assert_chunks_match(b.view_of())
+            pos += 1
+        }
+
+        // Invalid UTF-8 payloads stay rejected at every chunk split.
+        let bad_payloads: Vec<[u8]> = [
+            b"\x80",
+            b"\xC0\x80",
+            b"\xE0\x9F\xBF",
+            b"\xED\xA0\x80",
+            b"\xF0\x8F\xBF\xBF",
+            b"\xF4\x90\x80\x80",
+            b"\xE2\x82",
+        ]
+        for payload in bad_payloads {
+            let off: u64 = 0
+            while off <= 36 {
+                let b = std.bytes.Bytes.with_capacity(off + payload.len() + 60)
+                b.push_byte('"')
+                let j: u64 = 0
+                while j < off {
+                    b.push_byte('a')
+                    j += 1
+                }
+                b.push_bytes(payload)
+                j = 0
+                while j < 40 {
+                    b.push_byte('b')
+                    j += 1
+                }
+                b.push_byte('"')
+                b.push_byte('\n')
+                assert validate_canonical_bytes(b.view_of(), true).status == CANON_REJECT
+                ics_assert_chunks_match(b.view_of())
+                off += 1
+            }
+        }
+
+        // Controls, DEL, escapes, and nested quotes at every block offset.
+        let bad_bytes: Vec<u8> = [0u8, 0x08u8, 0x1fu8, 0x7fu8, '\\', '"']
+        for bb in bad_bytes {
+            let off: u64 = 0
+            while off <= 40 {
+                let b = std.bytes.Bytes.with_capacity(off + 60)
+                b.push_byte('"')
+                let j: u64 = 0
+                while j < off {
+                    b.push_byte('a')
+                    j += 1
+                }
+                b.push_byte(bb)
+                j = 0
+                while j < 35 {
+                    b.push_byte('b')
+                    j += 1
+                }
+                b.push_byte('"')
+                b.push_byte('\n')
+                assert validate_canonical_bytes(b.view_of(), true).status == CANON_REJECT
+                ics_assert_chunks_match(b.view_of())
+                off += 1
+            }
+        }
+    }
+}
