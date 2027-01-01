@@ -3,6 +3,74 @@
 /// (namespace `bj.jq.native`).
 namespace bj.jq.native
 
+// Hidden native backing for prelude `from_entries`: iterate the input
+// array/object values, select the first truthy of .key/.Key/.name/.Name (or
+// .Name when all are falsy), pick .value when the "value" field exists else
+// .Value, and build the result in insertion order with duplicate updates.
+priv fn from_entries_impl(
+    mut h: bj.value.Heap,
+    input: bj.value.Val,
+) -> NativeOutcome needs { bj.ffi.decnumber.DecNumber } {
+    let is_array = bj.value.kind(input) == .Array
+    let is_object = bj.value.kind(input) == .Object
+    if !is_array && !is_object {
+        let kname = bj.value.type_name(input)
+        let d = bj.jq.ops.dump_trunc(h, input, 30)
+        return out_error_str(mut h, "Cannot iterate over ${kname} (${d})")
+    }
+    let count = if is_array {
+        bj.value.array_len(h, input) ?? 0
+    } else {
+        bj.value.object_len(h, input) ?? 0
+    }
+    let key_name = bj.value.string_from_str(mut h, "key")
+    let ob = bj.value.ObjectBuilder.new()
+    let i: u64 = 0
+    while i < count {
+        let elem = if is_array {
+            bj.value.array_get(h, input, i) ?? bj.value.Val.null()
+        } else {
+            let kv = bj.value.object_entry_at(h, input, i) ?? (bj.value.Val.null(), bj.value.Val.null())
+            kv.1
+        }
+        let ek = bj.value.kind(elem)
+        let key = bj.value.Val.null()
+        if ek == .Object {
+            key = bj.value.object_get_bytes(h, elem, b"key") ?? bj.value.Val.null()
+            if !bj.value.is_truthy(key) {
+                key = bj.value.object_get_bytes(h, elem, b"Key") ?? bj.value.Val.null()
+            }
+            if !bj.value.is_truthy(key) {
+                key = bj.value.object_get_bytes(h, elem, b"name") ?? bj.value.Val.null()
+            }
+            if !bj.value.is_truthy(key) {
+                key = bj.value.object_get_bytes(h, elem, b"Name") ?? bj.value.Val.null()
+            }
+        } else if ek != .Null {
+            // .key on arrays/strings/numbers/booleans raises jq's indexing error.
+            match bj.jq.vops.jv_get(mut h, elem, key_name) {
+                .Ok(v) => key = v,
+                .Err(e) => return out_error_str(mut h, e),
+            }
+        }
+        if bj.value.kind(key) != .String {
+            let kn = bj.value.type_name(key)
+            let kd = bj.jq.ops.dump_trunc(h, key, 30)
+            return out_error_str(mut h, "Cannot use ${kn} (${kd}) as object key")
+        }
+        let value = match bj.value.object_get_bytes(h, elem, b"value") {
+            .Some(v) => v,
+            .None => bj.value.object_get_bytes(h, elem, b"Value") ?? bj.value.Val.null(),
+        }
+        match (try bj.value.object_builder_set(mut ob, h, key, value)) {
+            .Ok(_) => {}
+            .Err(_) => return out_error_str(mut h, "Object too big"),
+        }
+        i += 1
+    }
+    out_value(bj.value.object_finish(mut h, ob))
+}
+
 /// Dispatches predicates, halt/input, format, string, sorting,
 /// runtime/IO attribute, regex and date/time builtins for `call_core`.
 priv fn dispatch_builtins(
@@ -66,6 +134,7 @@ priv fn dispatch_builtins(
             }
         }
         .HaveDecnum | .HaveLiteralNumbers => out_value(bj.value.Val.true_val()),
+        .FromEntries => from_entries_impl(mut h, input),
         .Halt => NativeOutcome {
             result: .Halt {
                 code: bj.value.Val.null(),

@@ -1,0 +1,220 @@
+namespace bj.jq
+
+priv fn fet_parse(mut h: bj.value.Heap, s: str) -> bj.value.Val needs { bj.ffi.decnumber.DecNumber } {
+    let bytes = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(bytes.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.null(),
+    }
+}
+
+priv fn fet_err_text(h: bj.value.Heap, e: bj.jq.vm.VmError) -> str needs { bj.ffi.decnumber.DecNumber } {
+    if bj.value.kind(e.payload) == .String {
+        match (try bj.value.string_to_str(h, e.payload)) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    } else {
+        bj.jq.ops.dump_compact(h, e.payload)
+    }
+}
+
+priv fn fet_run(src: str, input_json: str) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    let c = bj.jq.compile.jq_compile(move bj.jq.parse.parse_str(src, "<top-level>"), args)
+    if !c.is_ok() {
+        return "COMPILE_ERR"
+    }
+    let h = bj.value.Heap.new()
+    let input = fet_parse(mut h, input_json)
+    let vm = bj.jq.vm.Vm.new(move c.program)
+    vm.start(input)
+    let io = bj.jq.native.IoState.none()
+    let out = ""
+    let running = true
+    while running {
+        match vm.next(mut h, mut io) {
+            .Value(v) => {
+                if out.len() > 0 {
+                    out.push(";")
+                }
+                out.push(bj.jq.ops.dump_compact(h, v))
+            }
+            .Done => {
+                running = false
+            }
+            .Error(e) => {
+                return "ERR:${fet_err_text(h, e)}"
+            }
+            .Halted => {
+                return "HALT"
+            }
+        }
+    }
+    out
+}
+
+priv fn fet_num(h: bj.value.Heap, v: bj.value.Val) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.value.num_to_f64(h, v)) {
+        .Ok(n) => n,
+        .Err(_) => -1.0,
+    }
+}
+
+priv fn fet_obj_num(h: bj.value.Heap, obj: bj.value.Val, key: str) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    let b = std.bytes.of_str(key)
+    let v = bj.value.object_get_bytes(h, obj, b.view_of()) ?? bj.value.Val.null()
+    fet_num(h, v)
+}
+
+test "from_entries upstream cases, order, duplicates and key/value fallbacks" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        assert fet_run(
+            "from_entries",
+            r#"[{"key":"a","value":1},{"Key":"b","Value":2},{"name":"c","value":3},{"Name":"d","Value":4}]"#,
+        ) == r#"{"a":1,"b":2,"c":3,"d":4}"#
+        assert fet_run("from_entries", "[]") == "{}"
+        assert fet_run("from_entries", "{}") == "{}"
+        assert fet_run("from_entries", r#"{"x":{"key":"a","value":1},"y":{"key":"b","value":2}}"#) ==
+            r#"{"a":1,"b":2}"#
+        assert fet_run("from_entries", r#"[{"key":"a","value":1,"Value":9}]"#) == r#"{"a":1}"#
+        assert fet_run("from_entries", r#"[{"key":"a","Value":9}]"#) == r#"{"a":9}"#
+        assert fet_run("from_entries", r#"[{"key":"a","value":null}]"#) == r#"{"a":null}"#
+        assert fet_run("from_entries", r#"[{"key":"a"}]"#) == r#"{"a":null}"#
+        assert fet_run("from_entries", r#"[{"key":false,"Key":"b","value":2}]"#) == r#"{"b":2}"#
+        assert fet_run("from_entries", r#"[{"name":false,"Name":"z","value":3}]"#) == r#"{"z":3}"#
+        assert fet_run("from_entries", r#"[{"key":null,"Key":null,"name":null,"Name":"N"}]"#) ==
+            r#"{"N":null}"#
+
+        // Duplicate keys update in place and keep their first position.
+        assert fet_run(
+            "from_entries",
+            r#"[{"key":"b","value":1},{"key":"a","value":2},{"key":"b","value":3}]"#,
+        ) == r#"{"b":3,"a":2}"#
+        assert fet_run(
+            "from_entries | keys_unsorted",
+            r#"[{"key":"b","value":1},{"key":"a","value":2},{"key":"b","value":3}]"#,
+        ) == r#"["b","a"]"#
+        assert fet_run("from_entries", r#"[{"key":"a","value":1},{"Key":"a","value":2}]"#) ==
+            r#"{"a":2}"#
+
+        // Upstream with_entries definition still composes through from_entries.
+        assert fet_run(
+            r#"with_entries(.key |= "KEY_" + .)"#,
+            r#"{"a":1,"b":2}"#,
+        ) == r#"{"KEY_a":1,"KEY_b":2}"#
+    }
+}
+
+test "from_entries error cases match jq prelude semantics" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        assert fet_run("from_entries", "null") == "ERR:Cannot iterate over null (null)"
+        assert fet_run("from_entries", "1") == "ERR:Cannot iterate over number (1)"
+        assert fet_run("from_entries", "true") == "ERR:Cannot iterate over boolean (true)"
+        assert fet_run("from_entries", r#""x""#) == r#"ERR:Cannot iterate over string ("x")"#
+        assert fet_run("from_entries", "[1]") == r#"ERR:Cannot index number with string ("key")"#
+        assert fet_run("from_entries", "[null]") == "ERR:Cannot use null (null) as object key"
+        assert fet_run("from_entries", r#"[{"key":1}]"#) == "ERR:Cannot use number (1) as object key"
+        assert fet_run("from_entries", r#"[{"key":null}]"#) == "ERR:Cannot use null (null) as object key"
+        assert fet_run("from_entries", r#"[{"key":[]}]"#) == "ERR:Cannot use array ([]) as object key"
+        assert fet_run("from_entries", r#"[{"key":{}}]"#) == "ERR:Cannot use object ({}) as object key"
+        assert fet_run("from_entries", r#"[{"key":true}]"#) == "ERR:Cannot use boolean (true) as object key"
+        assert fet_run("from_entries", r#"[{"key":false,"Key":false,"name":false,"Name":false}]"#) ==
+            "ERR:Cannot use boolean (false) as object key"
+    }
+}
+
+test "hidden from_entries native metadata and 140k keys" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+    } {
+        let id = match bj.jq.builtins.native_by_name("_from_entries_impl") {
+            .Some(x) => x,
+            .None => bj.jq.builtins.NativeBuiltin.HaveLiteralNumbers,
+        }
+        assert bj.jq.builtins.native_name(id) == "_from_entries_impl"
+        assert bj.jq.builtins.native_nargs(id) == 1
+        assert bj.jq.builtins.native_info(id).name == "_from_entries_impl"
+        assert bj.jq.builtins.native_count() == 136
+        assert bj.jq.builtins.native_table().len() == 136
+        assert match bj.jq.builtins.native_from_index(136) {
+            .Some(_) => false,
+            .None => true,
+        }
+
+        let h = bj.value.Heap.new()
+        let n: u64 = 140000
+        let i: u64 = 0
+        while i < 4 {
+            bj.value.note_object_start(mut h)
+            i += 1
+        }
+        let key_field = bj.value.string_from_str(mut h, "key")
+        let val_field = bj.value.string_from_str(mut h, "value")
+        let entries = Vec.with_capacity<bj.value.Val>(n)
+        i = 0
+        while i < n {
+            let ks = "k"
+            std.text.push_u64(mut ks, i)
+            let kv = bj.value.string_from_str(mut h, ks)
+            let pairs: [bj.value.SmallPair; 2] = [
+                bj.value.SmallPair { key: key_field, value: kv },
+                bj.value.SmallPair { key: val_field, value: bj.value.num(i.to_f64()) },
+            ]
+            entries.push(bj.value.object_from_small_pairs(mut h, pairs[0..2])?)
+            i += 1
+        }
+        let input = bj.value.array_from_slice(mut h, entries.view_of())
+        let ctx = bj.jq.native.NativeCtx {
+            path_active: false,
+            value_at_path: bj.value.Val.null(),
+            input_available: false,
+        }
+        let out = bj.jq.native.call_core(
+            mut h, id, input, [], ctx, bj.jq.native.IoState.none(),
+        )
+        let res = match out.result {
+            .Value(v) => v,
+            _ => bj.value.Val.null(),
+        }
+        assert (bj.value.object_len(h, res) ?? 0u64) == n
+        assert fet_obj_num(h, res, "k0") == 0.0
+        assert fet_obj_num(h, res, "k139999") == 139999.0
+
+        // Mutating the flat 140k object promotes to a level-3 chunked object.
+        let k0 = bj.value.string_from_str(mut h, "k0")
+        let updated = bj.value.object_set(mut h, res, k0, bj.value.num(999999.0))?
+        assert (bj.value.object_len(h, updated) ?? 0u64) == n
+        assert fet_obj_num(h, res, "k0") == 0.0
+        assert fet_obj_num(h, updated, "k0") == 999999.0
+        assert fet_obj_num(h, updated, "k70000") == 70000.0
+        assert fet_obj_num(h, updated, "k139999") == 139999.0
+    }
+}
