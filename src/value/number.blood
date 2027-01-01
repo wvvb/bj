@@ -6,10 +6,13 @@
 /// in arena text with a cached magnitude/f64, so parsing, formatting,
 /// comparison, negation and conversion take no decNumber FFI call. When the
 /// heap's opt-in `fast_ints` flag is set, parser literals in the exact f64
-/// safe range (`1..=2^53-1`) are stored as native `Val.num` instead. Everything
-/// else (exponents, >17 digits, leading zeros, NaN/Infinity, non-canonical
-/// forms) falls back to the exact decNumber path; canonical plain long tokens
-/// still keep their raw text for formatting.
+/// safe range (`1..=2^53-1`) are stored as native `Val.num` instead. Canonical
+/// long plain literals within the finite-f64 magnitude band stay raw-only
+/// (`DF_RAW` without a blob); formatting emits the raw text and `num_to_f64`
+/// lazily applies the decimal64 17-digit reduction. Canonical E-notation
+/// tokens matching decNumberToString keep raw text alongside their blob for
+/// direct formatting. Everything else (other exponents, NaN/Infinity,
+/// non-canonical forms and extreme long values) uses the exact decNumber blob.
 ///
 /// Functions that touch decNumber require `needs { bj.ffi.decnumber.DecNumber }`
 /// and are meant to be called under a normal `provide` at the CLI root/test.
@@ -154,13 +157,74 @@ priv struct PlainScan {
     mag: u64,
 }
 
+// True when bytes[at..] is a canonical decNumberToString E-form suffix for a
+// coefficient of `dd` digits (first digit nonzero unless zero_coeff) at
+// adjusted exponent `e`. The parser must still materialize the decNumber blob
+// for arithmetic, but formatting can emit the stored raw token unchanged.
+priv fn canonical_exp_tail(bytes: [u8], at: u64, dd: u64, zero_coeff: bool) -> bool {
+    let len = bytes.len()
+    if at >= len || bytes[at] != 'E' {
+        return false
+    }
+    let i = at + 1
+    if i >= len {
+        return false
+    }
+    let eneg = false
+    if bytes[i] == '+' {
+        i += 1
+    } else if bytes[i] == '-' {
+        eneg = true
+        i += 1
+    } else {
+        return false
+    }
+    if i >= len || bytes[i] == '0' {
+        return false
+    }
+    let e: i64 = 0
+    while i < len {
+        let b = bytes[i]
+        if !is_digit(b) {
+            return false
+        }
+        if e > 200000000 {
+            return false
+        }
+        e = e * 10 + (b - '0').to_i64()
+        i += 1
+    }
+    if eneg {
+        e = -e
+    }
+    if zero_coeff && dd != 1 {
+        return false
+    }
+    let ddi = dd.to_i64()
+    let exp = e - (ddi - 1)
+    if exp == 0 {
+        return false
+    }
+    let pre = ddi + exp
+    if !(exp > 0 || pre < -5) {
+        return false
+    }
+    // Keep only exponents that decNumberFromString stores without overflow,
+    // underflow, or finalize clamping.
+    if exp - 1 < -999999999 - ddi || exp - 1 > 999999999 - ddi {
+        return false
+    }
+    true
+}
+
 // Classifies a token before any FFI parse. kinds:
-//   0: not canonical plain syntax (fallback, no raw text kept)
+//   0: not canonical syntax (fallback, no raw text kept)
 //   1: canonical integer <=17 digits (fast int, no blob)
 //   2: canonical plain decimal whose decNumberToString equals the input and
 //      whose coefficient has <=17 digits (fast decimal, no blob)
 //   3: canonical plain syntax whose decNumberToString equals the input, but
 //      too many digits for the fast f64 cache (fallback blob + raw text)
+//   4: canonical decNumberToString E-notation (fallback blob + raw text)
 priv fn scan_plain_literal(bytes: [u8]) -> PlainScan {
     let len = bytes.len()
     let i: u64 = 0
@@ -201,6 +265,10 @@ priv fn scan_plain_literal(bytes: [u8]) -> PlainScan {
         return PlainScan { kind: 3, neg, mag: 0 }
     }
     if bytes[i] != '.' {
+        if bytes[i] == 'E' && int_digits == 1 &&
+            canonical_exp_tail(bytes, i, 1, int_zero) {
+            return PlainScan { kind: 4, neg, mag: 0 }
+        }
         return PlainScan { kind: 0, neg, mag: 0 }
     }
     i += 1
@@ -209,7 +277,14 @@ priv fn scan_plain_literal(bytes: [u8]) -> PlainScan {
         i += 1
     }
     let frac_len = i - frac_start
-    if frac_len == 0 || i != len {
+    if frac_len == 0 {
+        return PlainScan { kind: 0, neg, mag: 0 }
+    }
+    if i != len {
+        if !int_zero && int_digits == 1 && bytes[i] == 'E' &&
+            canonical_exp_tail(bytes, i, int_digits + frac_len, false) {
+            return PlainScan { kind: 4, neg, mag: 0 }
+        }
         return PlainScan { kind: 0, neg, mag: 0 }
     }
     if int_zero {
@@ -255,6 +330,30 @@ priv fn parse_fast_decimal(bytes: [u8]) -> Option<f64> {
     }
 }
 
+// Long canonical plain literals within a conservative finite-f64 magnitude
+// band can stay raw-only: formatting emits the token directly and lazy
+// reduction computes num_to_f64 only when arithmetic/comparison asks for it.
+priv fn raw_long_finite_band(bytes: [u8]) -> bool {
+    let len = bytes.len()
+    let i: u64 = if len > 0 && bytes[0] == '-' { 1 } else { 0 }
+    let start = i
+    while i < len && is_digit(bytes[i]) {
+        i += 1
+    }
+    let int_digits = i - start
+    if int_digits == 0 || int_digits > 305 {
+        return false
+    }
+    if i == len {
+        return true
+    }
+    if bytes[i] != '.' {
+        return false
+    }
+    let frac_len = len - i - 1
+    frac_len <= 400
+}
+
 /// Parses a numeric literal with jq 1.8.2 / decNumberFromString semantics.
 /// Bare NaN (and sNaN) are normalized to a native NaN value; NaN payloads,
 /// whitespace, NUL bytes and malformed literals fail `InvalidNumber`. Finite
@@ -273,6 +372,14 @@ pub fn num_literal(mut h: Heap, bytes: [u8]) -> Val needs { bj.ffi.decnumber.Dec
             .Some(x) => return num_fast_dec(mut h, bytes, x),
             .None => {}
         }
+    }
+    if scan.kind == 3 && raw_long_finite_band(bytes) {
+        let raw_off = ByteArena.append(mut h.dec_raw, bytes, Slab.len(h.dec_meta))
+        let bits: u8 = if bytes[0] == '-' { DECNEG } else { 0 }
+        Slab.push(mut h.dec_meta, dec_meta_pack(
+            0, raw_off, 0, len.to_u32(), 0, bits, DF_RAW,
+        ))
+        return Val.dec(Slab.len(h.dec_meta) - 1)
     }
     let max_units = (len + 2) / 3
     if max_units < 1 {

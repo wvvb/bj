@@ -252,6 +252,22 @@ priv fn cmp_fast_int_raw(ma: DecMeta, raw: [u8]) -> Ordering {
     raw_decimal_cmp(buf[0..n], raw)
 }
 
+priv fn raw_is_plain_at(h: Heap, m: DecMeta) -> bool {
+    if (m.flags & DF_RAW) == 0 {
+        return false
+    }
+    let bytes = ByteArena.slice_or_empty(h.dec_raw, m.raw_off, dec_raw_len(m).to_u64())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 'e' || b == 'E' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 // Exact comparison when both literals carry plain representations (fast ints
 // synthesize their digits; fast decimals/canonical long tokens have dec_raw).
 // Returns None when only blob-backed decNumber comparison can decide.
@@ -261,8 +277,8 @@ priv fn cmp_plain_literals(h: Heap, ma: DecMeta, mb: DecMeta) -> Option<Ordering
     if ai && bi {
         return .Some(cmp_fast_int(ma, mb))
     }
-    let ar = (ma.flags & DF_RAW) != 0
-    let br = (mb.flags & DF_RAW) != 0
+    let ar = raw_is_plain_at(h, ma)
+    let br = raw_is_plain_at(h, mb)
     if ai && br {
         let rb = ByteArena.slice_or_empty(h.dec_raw, mb.raw_off, dec_raw_len(mb).to_u64())
         return .Some(cmp_fast_int_raw(ma, rb))

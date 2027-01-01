@@ -49,7 +49,8 @@ pub fn num_is_normal(h: Heap, v: Val) -> bool {
 }
 
 /// Converts a number value to f64. Fast literals use the exact cached
-/// magnitude/decimal value; decNumber blobs use jq's decNumberReduce
+/// magnitude/decimal value; raw-only long literals lazily apply the same
+/// decimal64 17-digit reduction; decNumber blobs use jq's decNumberReduce
 /// (17 significant digits, decimal64 bounds) + correctly-rounded strtod path.
 pub fn num_to_f64(h: Heap, v: Val) -> f64 needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
     match v.view() {
@@ -76,6 +77,13 @@ pub fn num_to_f64(h: Heap, v: Val) -> f64 needs { bj.ffi.decnumber.DecNumber } f
                 return std.f64.from_bits(m.val)
             }
             if (m.flags & DF_BLOB) == 0 {
+                if (m.flags & DF_RAW) != 0 {
+                    let raw = ByteArena.slice_or_empty(h.dec_raw, m.raw_off, dec_raw_len(m).to_u64())
+                    match reduce_plain_f64(raw) {
+                        .Some(x) => return x,
+                        .None => {}
+                    }
+                }
                 fail ValueError.NotNumber
             }
             let blob = WordArena.slice_or_empty(h.dec_words, m.off, dec_words(m).to_u64())

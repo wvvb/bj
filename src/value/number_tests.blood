@@ -366,6 +366,71 @@ test "mixed literal/native comparisons and jq precision quirks" {
     }
 }
 
+priv fn blob_to_f64_reference(bytes: [u8]) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    let arr: [u32; 48] = [0; 48]
+    let rc = bj.ffi.decnumber.parse_literal(bytes, mut arr)
+    assert rc > 0
+    let blob = arr[0..rc.to_u64()]
+    bj.ffi.decnumber.to_f64(blob)
+}
+
+test "canonical exponent raw path and raw-only long literals" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let canon = num_literal(mut h, b"1.2300E-10")?
+        match canon.view() {
+            .Dec(idx) => {
+                let m = h.dec_meta.get_view(idx) ?? dec_meta_pack(0, 0, 0, 0, 0, 0, 0)
+                assert (m.flags & DF_RAW) != 0
+                assert (m.flags & DF_BLOB) != 0
+                let raw = ByteArena.slice_or_empty(h.dec_raw, m.raw_off, dec_raw_len(m).to_u64())
+                assert raw == b"1.2300E-10"
+            }
+            _ => assert false,
+        }
+        assert fmt_number_value(h, canon)? == "1.2300E-10"
+        let lower = num_literal(mut h, b"1.2300e-10")?
+        match lower.view() {
+            .Dec(idx) => {
+                let m = h.dec_meta.get_view(idx) ?? dec_meta_pack(0, 0, 0, 0, 0, 0, 0)
+                assert (m.flags & DF_RAW) == 0
+            }
+            _ => assert false,
+        }
+        assert fmt_number_value(h, lower)? == "1.2300E-10"
+        assert fmt_literal(mut h, b"0.0000001")? == "1E-7"
+        assert fmt_literal(mut h, b"1E+0")? == "1"
+        assert fmt_literal(mut h, b"0E-6")? == "0.000000"
+        assert fmt_literal(mut h, b"0E-7")? == "0E-7"
+        assert fmt_literal(mut h, b"-0E-7")? == "-0E-7"
+        assert fmt_literal(mut h, b"9999999999E999999990")? == "9.999999999E+999999999"
+        assert fmt_literal(mut h, b"9E+999999999")? == "9E+999999999"
+
+        let raw = b"123456789012345678901234567890.1234567890"
+        let long = num_literal(mut h, raw)?
+        match long.view() {
+            .Dec(idx) => {
+                let m = h.dec_meta.get_view(idx) ?? dec_meta_pack(0, 0, 0, 0, 0, 0, 0)
+                assert (m.flags & DF_RAW) != 0
+                assert (m.flags & DF_BLOB) == 0
+                assert dec_words(m) == 0u32
+            }
+            _ => assert false,
+        }
+        let f = num_to_f64(h, long)?
+        let fref = blob_to_f64_reference(raw)
+        assert std.f64.to_bits(f) == std.f64.to_bits(fref)
+        assert fmt_number_value(h, long)? == "123456789012345678901234567890.1234567890"
+        let neg = num_neg(mut h, long)?
+        assert fmt_number_value(h, neg)? == "-123456789012345678901234567890.1234567890"
+        assert std.f64.to_bits(num_to_f64(h, neg)?) == (std.f64.to_bits(f) ^ 0x8000000000000000)
+        assert num_cmp(h, long, num_neg(mut h, neg)?)? == .Equal
+        let huge = num_literal(mut h, b"123456789012345678901234567890.5")?
+        assert fmt_number_value(h, huge)? == "123456789012345678901234567890.5"
+        assert num_cmp(h, long, huge)? == .Less
+    }
+}
+
 test "heap reset clears literal raw and blob storage" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()

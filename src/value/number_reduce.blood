@@ -1,0 +1,150 @@
+namespace bj.value
+
+/// Reduces a canonical plain decimal literal to jq's decimal64 context
+/// (`digits = 17`, round-half-even) and parses the rounded value as f64.
+/// Used lazily for raw-only long literals that kept no decNumber blob.
+pub fn reduce_plain_f64(bytes: [u8]) -> Option<f64> {
+    let len = bytes.len()
+    if len == 0 {
+        return .None
+    }
+    let neg = bytes[0] == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    let frac_len: u64 = 0
+    let dot = false
+    let j = start
+    while j < len {
+        let b = bytes[j]
+        if b == '.' {
+            if dot {
+                return .None
+            }
+            dot = true
+        } else if b >= '0' && b <= '9' {
+            if dot {
+                frac_len += 1
+            }
+        } else {
+            return .None
+        }
+        j += 1
+    }
+
+    let kept: [u8; 18] = [0; 18]
+    let sig_count: u64 = 0
+    let kept_count: u64 = 0
+    let next_digit: u8 = 0
+    let rest_nonzero = false
+    let seen_nz = false
+    let j = start
+    while j < len {
+        let b = bytes[j]
+        j += 1
+        if b == '.' {
+            continue
+        }
+        let d = b - '0'
+        if !seen_nz && d == 0 {
+            continue
+        }
+        seen_nz = true
+        if kept_count < 17 {
+            kept[kept_count] = d
+            kept_count += 1
+        } else if sig_count == 17 {
+            next_digit = d
+        } else if d != 0 {
+            rest_nonzero = true
+        }
+        sig_count += 1
+    }
+    if !seen_nz {
+        return .None
+    }
+
+    let dlen = kept_count
+    let exp2 = 0 - frac_len.to_i64()
+    if sig_count > 17 {
+        exp2 += (sig_count - 17).to_i64()
+        let last = kept[16]
+        let round_up = next_digit > 5 ||
+            (next_digit == 5 && (rest_nonzero || (last & 1) == 1))
+        if round_up {
+            let k: u64 = 17
+            let carry = true
+            while k > 0 && carry {
+                k -= 1
+                if kept[k] == 9 {
+                    kept[k] = 0
+                } else {
+                    kept[k] += 1
+                    carry = false
+                }
+            }
+            if carry {
+                kept[0] = 1
+                dlen = 1
+                exp2 += 17
+            }
+        }
+    }
+
+    let buf: [u8; 64] = [0; 64]
+    let n: u64 = 0
+    if neg {
+        buf[n] = '-'
+        n += 1
+    }
+    buf[n] = '0' + kept[0]
+    n += 1
+    if dlen > 1 {
+        buf[n] = '.'
+        n += 1
+        let k = 1
+        while k < dlen {
+            buf[n] = '0' + kept[k]
+            n += 1
+            k += 1
+        }
+    }
+    buf[n] = 'e'
+    n += 1
+    let e = exp2 + dlen.to_i64() - 1
+    let abs_e: u64 = if e < 0 {
+        buf[n] = '-'
+        n += 1
+        (0 - e).to_u64()
+    } else {
+        buf[n] = '+'
+        n += 1
+        e.to_u64()
+    }
+    if abs_e == 0 {
+        buf[n] = '0'
+        n += 1
+    } else {
+        let tmp: [u8; 24] = [0; 24]
+        let tl: u64 = 0
+        let v = abs_e
+        while v > 0 {
+            tmp[tl] = '0' + (v % 10).to_u8()
+            tl += 1
+            v = v / 10
+        }
+        while tl > 0 {
+            tl -= 1
+            buf[n] = tmp[tl]
+            n += 1
+        }
+    }
+    match (try std.num.parse_f64_bytes(buf[0..n])) {
+        .Ok(x) => {
+            if std.f64.is_finite(x) {
+                .Some(x)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None,
+    }
+}
