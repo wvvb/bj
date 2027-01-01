@@ -1,0 +1,93 @@
+namespace bj.json
+
+priv fn psff_drain(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+) -> u64 {
+    let count: u64 = 0
+    let running = true
+    while running {
+        match StreamFast.next(mut st, mut p, mut h) {
+            .Value(_) => count += 1,
+            .NeedMore => assert false,
+            .Eof => running = false,
+            .Fallback => running = false,
+        }
+    }
+    count
+}
+
+test "stream fast shrinks path scratch when root path closes" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let st = StreamFast.new()
+        let p = Parser.new_with_flags(PARSE_RECOVER)
+        let h = bj.value.Heap.new()
+        let doc = std.bytes.Bytes.new()
+        doc.push_byte('{')
+        doc.push_byte('"')
+        let i: u64 = 0
+        while i < 6000 {
+            doc.push_byte('a')
+            i += 1
+        }
+        doc.push_bytes(b"\\n\":1}\n")
+        p.feed(doc.view_of())
+        p.finish()
+        let n = psff_drain(mut st, mut p, mut h)
+        assert n == 2
+        assert st.path_bytes.cap() <= 4096
+        assert st.path_bytes.len() == 0
+
+        // Escaped long value-key path bytes also shrink after closing.
+        let st2 = StreamFast.new()
+        let p2 = Parser.new_with_flags(PARSE_RECOVER)
+        let h2 = bj.value.Heap.new()
+        let doc2 = std.bytes.Bytes.new()
+        doc2.push_byte('{')
+        doc2.push_byte('"')
+        i = 0
+        while i < 3000 {
+            doc2.push_bytes(b"a\\n")
+            i += 1
+        }
+        doc2.push_bytes(b"\":1}\n")
+        p2.feed(doc2.view_of())
+        p2.finish()
+        let n2 = psff_drain(mut st2, mut p2, mut h2)
+        assert n2 == 2
+        assert st2.path_bytes.cap() <= 4096
+    }
+}
+
+test "stream fast escapes across single-byte feeds and EOF" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let st = StreamFast.new()
+        let p = Parser.new_with_flags(PARSE_RECOVER)
+        let h = bj.value.Heap.new()
+        let doc = std.bytes.of_str("{\"k\\n\":\"a\\u00e9\\ud83d\\ude00\\t\\\"b\\\\c\"}")
+        let i: u64 = 0
+        let events: u64 = 0
+        while i < doc.len() {
+            p.feed(doc.view_of()[i..i + 1])
+            match StreamFast.next(mut st, mut p, mut h) {
+                .Value(_) => events += 1,
+                .NeedMore => {}
+                .Eof => {}
+                .Fallback => assert false,
+            }
+            i += 1
+        }
+        p.finish()
+        let running = true
+        while running {
+            match StreamFast.next(mut st, mut p, mut h) {
+                .Value(_) => events += 1,
+                .NeedMore => assert false,
+                .Eof => running = false,
+                .Fallback => assert false,
+            }
+        }
+        assert events == 2
+    }
+}

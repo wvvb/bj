@@ -1,0 +1,399 @@
+namespace bj.cli.input
+
+priv fn sff_collect(
+    cfg: InputConfig,
+    files: [str],
+    pre: [u8],
+    pre_eof: bool,
+    pre_err: Option<str>,
+    canonical: bool,
+) -> str needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Stdio,
+    std.sys.Fs,
+} {
+    let h = bj.value.Heap.new()
+    let s = InputState.new(cfg, files)
+    s.fast_active = !canonical && s.fast_active
+    if pre.len() > 0 || pre_eof || pre_err.is_some() {
+        let pb = std.bytes.Bytes.with_capacity(pre.len())
+        pb.push_bytes(pre)
+        s.preload_stdin(move pb, pre_eof, pre_err.clone())
+    }
+    let out = ""
+    let running = true
+    while running {
+        match s.next(mut h) {
+            .Value(v) => {
+                out.push("V:")
+                out.push(bj.jq.ops.dump_compact(h, v))
+                out.push("|")
+                out.push(s.current_position())
+                out.push("\n")
+            }
+            .ParseError(msg) => {
+                out.push("PE:")
+                out.push(msg)
+                out.push("\n")
+                running = false
+            }
+            .IgnoredParseError(msg) => {
+                out.push("IE:")
+                out.push(msg)
+                out.push("\n")
+            }
+            .Eof => running = false,
+        }
+    }
+    out.push("FAIL:")
+    std.text.push_u64(mut out, s.failure_count())
+    while true {
+        match s.take_error() {
+            .Some(e) => {
+                out.push("|E:")
+                out.push(e)
+            }
+            .None => break,
+        }
+    }
+    s.close()
+    out
+}
+
+test "stream fast preload fallback parity canonical" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        let c = InputConfig.new()
+        c.stream = true
+        let cases: Vec<([u8], bool, Option<str>)> = [
+            (b"{\"k\":\"a\\nb\"}\n{\"z\":2}\n", true, .None),
+            (b"{\"k\":\"a\\q\"}\n{\"z\":2}\n", true, .None),
+            (b"{\"k\":\"a\\nb\"}\n", false, .Some("Input/output error")),
+            (b"{\"k\":\"a\\nb\"}", true, .None),
+            (b"[\"", false, .Some("Input/output error")),
+            (b"{\"k\":\"a\x01b\"}\n{\"z\":2}\n", true, .None),
+        ]
+        let i: u64 = 0
+        while i < cases.len() {
+            let (pre, pe, perr) = cases[i]
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let a = sff_collect(c, [], pre, pe, perr, false)
+            let b = sff_collect(c, [], pre, pe, perr, true)
+            assert a == b
+            i += 1
+        }
+    }
+}
+
+test "stream fast preload fallback parity across tails and errors" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        let c = InputConfig.new()
+        c.stream = true
+        let bodies: Vec<[u8]> = [
+            b"{\"k\":\"a\\nb\"}\n{\"z\":2}\n",
+            b"{\"k\":\"a\\nb\"}\n{\"z\":2}",
+            b"{\"k\":\"a\\q\"}\n{\"z\":2}\n",
+            b"{\"k\":\"a\\nb\"}\n{\"z\":\"tail\"}",
+            b"[\"a\\nb\",{\"z\":2}]\n",
+            b"{\"k\":\"a\\nb\"}\n{\"z\":2} trailing",
+            b"{\"k\":\"a\\nb\"}\n{\"z\":\"x\\qy\"}",
+            b"{\"k\":\"a\\nb\"",
+            b"{\"k\":\"a\\q\"",
+            b"{\"k\":\"a\\nb\"}\n{\"z\":2}\n{\"q\":",
+        ]
+        let eb: u64 = 0
+        while eb < 3 {
+            let pe = eb == 1
+            let perr: Option<str> = if eb == 2 { .Some("Input/output error") } else { .None }
+            let i: u64 = 0
+            while i < bodies.len() {
+                let body = bodies[i]
+                let a = sff_collect(c, [], body, pe, perr.clone(), false)
+                let b = sff_collect(c, [], body, pe, perr.clone(), true)
+                assert a == b
+                i += 1
+            }
+            eb += 1
+        }
+    }
+}
+
+priv fn sff_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn sff_app(args: [str]) -> (u8, str, str) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = bj.cli.app.run(args)
+    let so = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let se = std.sys.Stdio.Capture.stderr_text() ?? ""
+    (rc, so, se)
+}
+
+test "stream fast cache survives input builtin temp pins and path identity gating" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sff_write("/sff_cache", "{\"a\":1,\"b\":{\"c\":2,\"d\":3,\"e\":4}}\n")?
+        let r = sff_app(["--stream", "-c", "input", "/sff_cache"])
+        assert r.0 == 0u8
+        assert r.1 == "[[\"b\",\"c\"],2]\n[[\"b\",\"e\"],4]\n[[\"b\"]]\n"
+        assert r.2 == ""
+
+        sff_write("/sff_path", "{\"a\":{\"a\":1}}\n")?
+        let rp = sff_app([
+            "--stream",
+            "path(.[0][0] as $$x | .[0][1] | $$x)",
+            "/sff_path",
+        ])
+        assert rp.0 == 5u8
+        assert rp.1 == ""
+        let err = "jq: error (at /sff_path:1): Invalid path expression with result \"a\"\n"
+        assert rp.2 == "${err}${err}${err}"
+    }
+}
+
+test "stream fast pin depth epoch and cache covers API" {
+    let h = bj.value.Heap.new()
+    let s = bj.value.string_from_str(mut h, "pinned")
+    let m = bj.value.Heap.mark(h)
+    let e0 = bj.value.Heap.pin_epoch(h)
+    let p0 = bj.value.Heap.push_pin(mut h)
+    assert bj.value.Heap.pin_depth(h) == 1u32
+    assert bj.value.Heap.pin_epoch(h) != e0
+    let e1 = bj.value.Heap.pin_epoch(h)
+    bj.value.Heap.restore_pin(mut h, p0)
+    assert bj.value.Heap.pin_depth(h) == 0u32
+    assert bj.value.Heap.pin_epoch(h) != e1
+    assert !bj.value.Heap.pin_covers(h, m)
+    let pin = bj.value.Heap.pin(mut h)
+    assert bj.value.Heap.pin_covers(h, m)
+    assert bj.value.Heap.pin_covers(h, pin)
+    assert bj.value.string_bytes(h, s) == Option.Some(b"pinned")
+}
+
+test "stream fast line backtrack file switch and fallback parity" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(b"[\"")
+        let i: u64 = 0
+        while i < 4088 {
+            b.push_byte('a')
+            i += 1
+        }
+        b.push_bytes("é\"]\n")
+        let bt = std.text.from_utf8_lossy(b.view_of())
+        sff_write("/sff_bt", bt)?
+        let rb = sff_app(["--stream", "-c", "input_line_number", "/sff_bt"])
+        assert rb.0 == 0u8
+        assert rb.1 == "1\n1\n"
+        assert rb.2 == ""
+
+        let b2 = std.bytes.Bytes.new()
+        b2.push_bytes(b"[\"")
+        i = 0
+        while i < 4085 {
+            b2.push_byte('a')
+            i += 1
+        }
+        b2.push_bytes("é\"]\n")
+        sff_write("/sff_bt2", std.text.from_utf8_lossy(b2.view_of()))?
+        let rb2 = sff_app(["--stream", "-c", "input_line_number", "/sff_bt2"])
+        assert rb2.0 == 0u8
+        assert rb2.1 == "0\n1\n"
+
+        sff_write("/sff_f0", "{\"a\":1}")?
+        sff_write("/sff_f1", "{\"b\":2}\n")?
+        let rf = sff_app([
+            "--stream",
+            "-c",
+            "[.,input_filename,input_line_number]",
+            "/sff_f0",
+            "/sff_f1",
+        ])
+        assert rf.0 == 0u8
+        assert rf.1 ==
+            "[[[\"a\"],1],\"/sff_f0\",0]\n[[[\"a\"]],\"/sff_f1\",1]\n[[[\"b\"],2],\"/sff_f1\",1]\n[[[\"b\"]],\"/sff_f1\",1]\n"
+        assert rf.2 == ""
+
+        // A file ending exactly on a 4091-byte chunk boundary keeps the old
+        // filename for the pending closing event; the next call switches.
+        let bnd = std.bytes.Bytes.new()
+        let pad: u64 = 4091 - 7
+        let pi: u64 = 0
+        while pi < pad {
+            bnd.push_byte(' ')
+            pi += 1
+        }
+        bnd.push_bytes(b"{\"a\":1}")
+        sff_write("/sff_b0", std.text.from_utf8_lossy(bnd.view_of()))?
+        let rbd = sff_app([
+            "--stream",
+            "-c",
+            "[.,input_filename,input_line_number]",
+            "/sff_b0",
+            "/sff_f1",
+        ])
+        assert rbd.0 == 0u8
+        assert rbd.1 ==
+            "[[[\"a\"],1],\"/sff_b0\",0]\n[[[\"a\"]],\"/sff_b0\",0]\n[[[\"b\"],2],\"/sff_f1\",1]\n[[[\"b\"]],\"/sff_f1\",1]\n"
+        assert rbd.2 == ""
+
+        // A newline chunk spanning the 256 KiB read boundary must be visible
+        // before an event that lands earlier in that logical jq chunk.
+        let big = std.bytes.Bytes.new()
+        let bi: u64 = 0
+        while bi < 261900 {
+            big.push_byte(' ')
+            bi += 1
+        }
+        big.push_bytes(b"\"x\"")
+        bi = 0
+        while bi < 300 {
+            big.push_byte(' ')
+            bi += 1
+        }
+        big.push_bytes(b"\n2\n")
+        sff_write("/sff_bigline", std.text.from_utf8_lossy(big.view_of()))?
+        let rbl = sff_app([
+            "--stream", "-c", "[.,input_line_number]", "/sff_bigline",
+        ])
+        assert rbl.0 == 0u8
+        assert rbl.1 == "[[[],\"x\"],1]\n[[[],2],2]\n"
+        assert rbl.2 == ""
+    }
+}
+
+test "stream fast escaped strings keep fast path and inline errors" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        sff_write(
+            "/sff_esc_ok",
+            "{\"k\\n\":\"a\\nb\",\"u\":[\"\\u00e9\",\"\\ud83d\\ude00\",\"\\udc00\",\"\\\\\"]}\n",
+        )?
+        let c = InputConfig.new()
+        c.stream = true
+        let h = bj.value.Heap.new()
+        let s = InputState.new(c, ["/sff_esc_ok"])
+        let count: u64 = 0
+        let out = ""
+        let running = true
+        while running {
+            match s.next(mut h) {
+                .Value(v) => {
+                    count += 1
+                    out.push(bj.jq.ops.dump_compact(h, v))
+                    out.push("\n")
+                }
+                .Eof => running = false,
+                _ => assert false,
+            }
+        }
+        assert s.fast_active
+        assert count == 7
+        assert out ==
+            "[[\"k\\n\"],\"a\\nb\"]\n[[\"u\",0],\"é\"]\n[[\"u\",1],\"😀\"]\n[[\"u\",2],\"�\"]\n[[\"u\",3],\"\\\\\"]\n[[\"u\",3]]\n[[\"u\"]]\n"
+        s.close()
+
+        // Invalid escapes and control bytes fall back with canonical errors.
+        sff_write("/sff_esc_bad", "{\"k\":\"a\\q\"}\n")?
+        let s2 = InputState.new(c, ["/sff_esc_bad"])
+        match s2.next(mut h) {
+            .ParseError(msg) => {
+                assert msg == "Invalid escape at line 1, column 10"
+            }
+            _ => assert false,
+        }
+        assert !s2.fast_active
+        s2.close()
+
+        sff_write("/sff_esc_ctrl", "\"a\x01b\"\n")?
+        let s3 = InputState.new(c, ["/sff_esc_ctrl"])
+        match s3.next(mut h) {
+            .ParseError(msg) => {
+                assert msg ==
+                    "Invalid string: control characters from U+0000 through U+001F must be escaped at line 1, column 5"
+            }
+            _ => assert false,
+        }
+        s3.close()
+    }
+}
+
+test "stream fast large escaped value stays bounded" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+    } {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(b"{\"k\":\"")
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let i: u64 = 0
+        while i < 2048 {
+            chunk.push_bytes(b"a\\n")
+            i += 1
+        }
+        let reps: u64 = 0
+        while reps < 300 {
+            b.push_bytes(chunk.view_of())
+            reps += 1
+        }
+        b.push_bytes(b"\"}")
+        sff_write("/sff_big_esc", std.text.from_utf8_lossy(b.view_of()))?
+        let c = InputConfig.new()
+        c.stream = true
+        let h = bj.value.Heap.new()
+        let s = InputState.new(c, ["/sff_big_esc"])
+        match s.next(mut h) {
+            .Value(v) => {
+                let sv = bj.value.array_get(h, v, 1) ?? bj.value.Val.null()
+                assert (bj.value.string_len(h, sv) ?? 0) == 2048 * 2 * 300
+                assert bj.value.Heap.byte_cap(h) < 2500000
+            }
+            _ => assert false,
+        }
+        assert s.fast_active
+        s.close()
+    }
+}
