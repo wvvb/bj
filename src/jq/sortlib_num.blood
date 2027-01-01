@@ -1,0 +1,347 @@
+namespace bj.jq.sortlib
+
+/// Primitive numeric key: monotone IEEE-754 sort bits + original index.
+/// Equal bits form a contiguous run after radix sorting; exact ordering
+/// within such runs is repaired with the scalar comparator.
+@derive(Copy)
+priv struct NumKey {
+    bits: u64,
+    idx: u32,
+}
+
+priv const RADIX_BITS: u64 = 11
+priv const RADIX_MASK: u64 = 2047
+priv const RADIX_BUCKETS: u64 = 2048
+
+/// Maps a finite f64 to an unsigned key that preserves numeric order.
+/// Negative zero is canonicalized to +0 bits so equal zeros stay in one run
+/// and retain input order instead of being split across the sign boundary.
+priv fn f64_order_bits(x: f64) -> u64 {
+    let b = std.f64.to_bits(x)
+    let c = if b == 0x8000000000000000 { 0u64 } else { b }
+    if (c & 0x8000000000000000) != 0 {
+        ~c
+    } else {
+        c | 0x8000000000000000
+    }
+}
+
+/// Monotone key for a finite cached-f64 scalar; `None` forces fallback for
+/// NaN, infinities, non-numbers, uncovered/malformed Dec literals.
+priv fn fast_num_order_bits(h: bj.value.Heap, v: bj.value.Val) -> Option<u64> {
+    match bj.value.fast_num_f64(h, v) {
+        .Some(x) => if std.f64.is_finite(x) { .Some(f64_order_bits(x)) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Stable LSD radix sort over `NumKey.bits`; equal keys retain input order.
+priv fn radix_sort_num_keys(move items: Vec<NumKey>) -> Vec<NumKey> {
+    let n = items.len()
+    if n < 2 {
+        return items
+    }
+    let src = items
+    let dst = Vec.filled<NumKey>(n, NumKey { bits: 0, idx: 0 })
+    let shift: u64 = 0
+    while shift < 64 {
+        let counts: [u32; 2048] = [0; 2048]
+        let i: u64 = 0
+        while i < n {
+            let d = (src[i].bits >> shift) & RADIX_MASK
+            counts[d] += 1
+            i += 1
+        }
+        let total: u32 = 0
+        let b: u64 = 0
+        while b < RADIX_BUCKETS {
+            let c = counts[b]
+            counts[b] = total
+            total += c
+            b += 1
+        }
+        let j: u64 = 0
+        while j < n {
+            let it = src[j]
+            let d = (it.bits >> shift) & RADIX_MASK
+            let pos = counts[d]
+            dst[pos.to_u64()] = it
+            counts[d] = pos + 1
+            j += 1
+        }
+        let old = src
+        src = dst
+        dst = old
+        shift += RADIX_BITS
+    }
+    src
+}
+
+/// Exact scalar comparison for same-f64 run correction, with original index
+/// tie-break to preserve stable order for equal values and equal zeros.
+priv fn exact_scalar_num_cmp(
+    h: bj.value.Heap,
+    keys: [bj.value.Val],
+    a: NumKey,
+    b: NumKey,
+) -> Result<Ordering, str> needs { bj.ffi.decnumber.DecNumber } {
+    let ord = match scalar_cmp(h, keys[a.idx.to_u64()], keys[b.idx.to_u64()]) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(e),
+    }
+    match ord {
+        .Equal => {
+            if a.idx < b.idx {
+                .Ok(.Less)
+            } else if a.idx > b.idx {
+                .Ok(.Greater)
+            } else {
+                .Ok(.Equal)
+            }
+        }
+        other => .Ok(other),
+    }
+}
+
+priv fn exact_scalar_insertion(
+    h: bj.value.Heap,
+    keys: [bj.value.Val],
+    mut items: Vec<NumKey>,
+    start: u64,
+    end: u64,
+) -> Result<(), str> needs { bj.ffi.decnumber.DecNumber } {
+    let k = start + 1
+    while k < end {
+        let cur = items[k]
+        let j = k
+        let moving = true
+        while j > start && moving {
+            let prev = items[j - 1]
+            let ord = match exact_scalar_num_cmp(h, keys, prev, cur) {
+                .Ok(o) => o,
+                .Err(e) => return .Err(e),
+            }
+            match ord {
+                .Greater => {
+                    items[j] = prev
+                    j -= 1
+                }
+                _ => moving = false,
+            }
+        }
+        items[j] = cur
+        k += 1
+    }
+    .Ok(())
+}
+
+priv fn exact_scalar_merge_run(
+    h: bj.value.Heap,
+    keys: [bj.value.Val],
+    mut items: Vec<NumKey>,
+    start: u64,
+    end: u64,
+) -> Result<(), str> needs { bj.ffi.decnumber.DecNumber } {
+    let len = end - start
+    let tmp = Vec.filled<NumKey>(len, NumKey { bits: 0, idx: 0 })
+    let width: u64 = 1
+    while width < len {
+        let left = start
+        while left < end {
+            let mid0 = left + width
+            let mid = if mid0 < end { mid0 } else { end }
+            let right0 = mid0 + width
+            let right = if right0 < end { right0 } else { end }
+            let li = left
+            let ri = mid
+            let k = left
+            while li < mid && ri < right {
+                let a = items[li]
+                let b = items[ri]
+                let ord = match exact_scalar_num_cmp(h, keys, a, b) {
+                    .Ok(o) => o,
+                    .Err(e) => return .Err(e),
+                }
+                let take_left = match ord {
+                    .Greater => false,
+                    _ => true,
+                }
+                if take_left {
+                    tmp[k - start] = a
+                    li += 1
+                } else {
+                    tmp[k - start] = b
+                    ri += 1
+                }
+                k += 1
+            }
+            while li < mid {
+                tmp[k - start] = items[li]
+                li += 1
+                k += 1
+            }
+            while ri < right {
+                tmp[k - start] = items[ri]
+                ri += 1
+                k += 1
+            }
+            left += 2 * width
+        }
+        let q: u64 = 0
+        while q < len {
+            items[start + q] = tmp[q]
+            q += 1
+        }
+        width = width * 2
+    }
+    .Ok(())
+}
+
+priv fn num_keys_order(items: Vec<NumKey>) -> Vec<u64> {
+    let n = items.len()
+    let order = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    while i < n {
+        order.push(items[i].idx.to_u64())
+        i += 1
+    }
+    order
+}
+
+/// Direct numeric path for scalar keys: one eligibility/build pass with an
+/// inline sorted-input check, then radix sorting and exact equal-f64 run
+/// repair. Returns `None` for any ineligible key so callers fall back.
+priv fn scalar_num_order(
+    h: bj.value.Heap,
+    keys: [bj.value.Val],
+) -> Result<Option<Vec<u64>>, str> needs { bj.ffi.decnumber.DecNumber } {
+    let n = keys.len()
+    if n == 0 {
+        return .Ok(.Some(Vec.new<u64>()))
+    }
+    if n > 4294967295 {
+        return .Ok(.None)
+    }
+    let first = match fast_num_order_bits(h, keys[0]) {
+        .Some(b) => b,
+        .None => return .Ok(.None),
+    }
+    let items = Vec.with_capacity<NumKey>(n)
+    items.push(NumKey { bits: first, idx: 0 })
+    let prev = first
+    let sorted = true
+    let i: u64 = 1
+    while i < n {
+        let bits = match fast_num_order_bits(h, keys[i]) {
+            .Some(b) => b,
+            .None => return .Ok(.None),
+        }
+        if sorted {
+            if prev > bits {
+                sorted = false
+            } else if prev == bits {
+                match scalar_cmp(h, keys[i - 1], keys[i]) {
+                    .Ok(o) => if o == .Greater {
+                        sorted = false
+                    }
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+        items.push(NumKey { bits, idx: i.to_u32() })
+        prev = bits
+        i += 1
+    }
+    if sorted {
+        let order = Vec.with_capacity<u64>(n)
+        let q: u64 = 0
+        while q < n {
+            order.push(q)
+            q += 1
+        }
+        return .Ok(.Some(order))
+    }
+    if n <= 32 {
+        match exact_scalar_insertion(h, keys, mut items, 0, n) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Some(num_keys_order(items)))
+    }
+    let arr = radix_sort_num_keys(move items)
+    let start: u64 = 0
+    while start < n {
+        let end = start + 1
+        while end < n && arr[end].bits == arr[start].bits {
+            end += 1
+        }
+        if end - start > 1 {
+            if end - start <= 32 {
+                match exact_scalar_insertion(h, keys, mut arr, start, end) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                match exact_scalar_merge_run(h, keys, mut arr, start, end) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+        start = end
+    }
+    .Ok(.Some(num_keys_order(arr)))
+}
+
+/// Numeric path for pre-normalized Scalar/Wrapped slots (wrapped APIs and
+/// `sorted_slots`); extracts uniform inner values and shares the scalar path.
+priv fn try_numeric_sorted(
+    h: bj.value.Heap,
+    slots: Vec<KeySlot>,
+) -> Result<Option<Vec<u64>>, str> needs { bj.ffi.decnumber.DecNumber } {
+    let n = slots.len()
+    if n == 0 {
+        return .Ok(.Some(Vec.new<u64>()))
+    }
+    if n > 4294967295 {
+        return .Ok(.None)
+    }
+    let wrapped = match slots[0] {
+        .Scalar(_) => false,
+        .Wrapped(_, _) => true,
+        .Other(_) => return .Ok(.None),
+    }
+    let first = match slots[0] {
+        .Scalar(v) => if wrapped { return .Ok(.None) } else { v },
+        .Wrapped(_, v) => if wrapped { v } else { return .Ok(.None) },
+        .Other(_) => return .Ok(.None),
+    }
+    // Reject non-numeric first keys before allocating the inner value list.
+    match fast_num_order_bits(h, first) {
+        .Some(_) => {}
+        .None => return .Ok(.None),
+    }
+    let vals = Vec.with_capacity<bj.value.Val>(n)
+    vals.push(first)
+    let i: u64 = 1
+    while i < n {
+        let inner = match slots[i] {
+            .Scalar(v) => {
+                if wrapped {
+                    return .Ok(.None)
+                }
+                v
+            }
+            .Wrapped(_, v) => {
+                if !wrapped {
+                    return .Ok(.None)
+                }
+                v
+            }
+            .Other(_) => return .Ok(.None),
+        }
+        vals.push(inner)
+        i += 1
+    }
+    scalar_num_order(h, vals.view_of())
+}
