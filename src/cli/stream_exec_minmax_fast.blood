@@ -1,0 +1,137 @@
+/// Fast streaming min_by/max_by lane for pure field-chain key lambdas: raw
+/// scalar extraction via the projection scanner, no per-element VM, winner
+/// element kept as bytes and parsed once at EOF, deferred key compaction.
+namespace bj.cli.stream_exec
+
+pub fn agg_run_minmax_key_simple(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let is_min = plan.minmax_is_min
+    let cur_opt = SeElemCursor.new(path, scan.array_start)
+    let cursor = match cur_opt {
+        .Some(c) => c,
+        .None => return .Fallback,
+    }
+    let heap = bj.value.Heap.new()
+    if cp.identity_safe() {
+        bj.value.Heap.set_value_intern(mut heap, true)
+    }
+    if cp.fast_ints_safe() {
+        bj.value.Heap.set_fast_ints(mut heap, true)
+    }
+    let proj = agg_build_field_plan(plan.minmax_key_fields)
+    let pos = make_pos(path, scan.runtime_line)
+    let parser = bj.json.Parser.new()
+    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+    let emit_buf = std.bytes.Bytes.with_capacity(256)
+    let winner_bytes = std.bytes.Bytes.with_capacity(256)
+    let best_key = bj.value.Val.null()
+    let have_best = false
+    let i: u64 = 0
+    let ok = true
+    while i < scan.element_count && ok {
+        if !cursor.next(mut elem_bytes) {
+            ok = false
+        } else {
+            let cand = bj.value.Val.null()
+            let have_cand = false
+            let got_elem = true
+            if proj.is_eligible() {
+                match agg_raw_field_value(
+                    proj, elem_bytes.view_of(), mut emit_buf,
+                    mut parser, mut heap, false,
+                ) {
+                    .Val(v) => {
+                        cand = v
+                        have_cand = true
+                    }
+                    .Fallback => {}
+                }
+            }
+            if !have_cand && got_elem {
+                match agg_parse_elem(mut parser, mut heap, elem_bytes.view_of()) {
+                    .Some(elem) => {
+                        match agg_get_path(
+                            mut heap, elem, plan.minmax_key_fields,
+                        ) {
+                            .Ok(v) => {
+                                cand = v
+                                have_cand = true
+                            }
+                            .Err(msg) => {
+                                agg_write_msg_error(mut heap, pos, msg)
+                                cursor.close()
+                                return agg_done_ret(5, opts.exit_status)
+                            }
+                        }
+                    }
+                    .None => {
+                        ok = false
+                    }
+                }
+            }
+            if ok && have_cand {
+                let replace = !have_best
+                if have_best {
+                    match agg_raw_key_cmp(mut heap, cand, best_key) {
+                        .Ord(o) => {
+                            replace = if is_min {
+                                o == .Less
+                            } else {
+                                o != .Less
+                            }
+                        }
+                        .TooDeep => {
+                            agg_write_msg_error(
+                                mut heap, pos, "Comparison too deep",
+                            )
+                            cursor.close()
+                            return agg_done_ret(5, opts.exit_status)
+                        }
+                    }
+                }
+                if replace {
+                    winner_bytes.clear()
+                    winner_bytes.push_bytes(elem_bytes.view_of())
+                    best_key = cand
+                    have_best = true
+                }
+                if bj.value.Heap.ephemeral_bytes(heap) >= AGG_GC_THRESHOLD {
+                    if have_best {
+                        best_key = agg_rewind_one(mut heap, best_key)
+                    } else {
+                        bj.value.Heap.reset_to_pin(mut heap)
+                    }
+                }
+            }
+        }
+        agg_shrink_bytes(mut elem_bytes)
+        i += 1u64
+    }
+    cursor.close()
+    if !ok {
+        return .Fallback
+    }
+    if !have_best {
+        return agg_emit_single(
+            mut heap, bj.value.Val.null(), out_cfg, pos, opts.exit_status,
+        )
+    }
+    bj.value.Heap.reset_to_pin(mut heap)
+    let parser2 = bj.json.Parser.new()
+    match agg_parse_elem(mut parser2, mut heap, winner_bytes.view_of()) {
+        .Some(v) => agg_emit_single(
+            mut heap, v, out_cfg, pos, opts.exit_status,
+        ),
+        .None => .Fallback,
+    }
+}

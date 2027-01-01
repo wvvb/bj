@@ -353,3 +353,112 @@ test "stream aggregate parse atomicity and raw-output0 NUL parity" {
         sagt_cli_off()
     }
 }
+
+test "stream fast aggregates match canonical on edge keys and compaction" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sagt_write("/sfp_edge",
+            std.bytes.of_str("{\"items\":[{\"id\":1,\"name\":\"a\\tb\",\"k\":1,\"a\":{\"b\":2}},{\"id\":2,\"name\":\"é\",\"k\":1},{\"id\":3,\"name\":\"x\",\"k\":[1,2]},{\"id\":4,\"k\":null},{\"id\":5,\"name\":\"z\",\"k\":false},{\"id\":6,\"name\":\"0\",\"k\":0},{\"id\":7,\"name\":\"\",\"k\":\"\"},{\"id\":8,\"name\":\"q\",\"k\":[]},{\"id\":9,\"name\":\"r\",\"k\":{}},{\"id\":10,\"name\":\"s\",\"k\":1}]}"))?
+        let filters: [str; 18] = [
+            r#".items | reduce .[] as $x ([]; . + [$x.id])"#,
+            r#".items | reduce .[] as $x ([]; . + [$x.name])"#,
+            r#".items | reduce .[] as $x ([]; . + [$x.a.b])"#,
+            r#".items | reduce .[] as $x ([]; . + [$x.k])"#,
+            r#".items | reduce .[] as $x ([]; . + [$x.id + 1])"#,
+            r#".items | reduce .[] as $x ([]; . + [$x.id, $x.name])"#,
+            r#".items | reduce .[] as $x ([]; . + [.])"#,
+            r#".items | reduce .[] as $x ([]; . + [if $x.id == 3 then error("boom") else $x.id end])"#,
+            r#".items | reduce .[] as $x (""; . + $x.name)"#,
+            r#".items | reduce .[] as $x (""; . + ($x.name, "z"))"#,
+            r#".items | min_by(.k)"#,
+            r#".items | max_by(.k)"#,
+            r#".items | min_by(.name)"#,
+            r#".items | max_by(.a.b)"#,
+            r#".items | min_by(.k, .id)"#,
+            r#".items | min_by(.)"#,
+            r#".items | min_by(if (.id % 2) == 0 then nan else .id end)"#,
+            r#".items | min_by(if .id == 3 then halt_error(7) else .k end)"#,
+        ]
+        let i: u64 = 0
+        while i < filters.len() {
+            std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "0")
+            std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "0")
+            std.sys.Env.Test.set("BJ_STREAM_CHECKPOINT_STRIDE", "1")
+            let (rs, os, es) = sagt_cli(["-c", filters[i].clone(), "/sfp_edge"])
+            std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "999999999")
+            std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "999999999")
+            let (rc, oc, ec) = sagt_cli(["-c", filters[i].clone(), "/sfp_edge"])
+            assert rs == rc && os == oc && es == ec
+            i += 1u64
+        }
+        // Type error accumulator message and non-object key error parity.
+        sagt_write("/sfp_err", std.bytes.of_str("{\"items\":[\"x\",1]}"))?
+        std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "0")
+        std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "0")
+        let (es1, eo1, ee1) = sagt_cli([
+            "-c", r#".items | reduce .[] as $x (""; . + $x)"#, "/sfp_err",
+        ])
+        std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "999999999")
+        let (es2, eo2, ee2) = sagt_cli([
+            "-c", r#".items | reduce .[] as $x (""; . + $x)"#, "/sfp_err",
+        ])
+        assert es1 == es2 && eo1 == eo2 && ee1 == ee2
+        assert es1 == 5u8 && eo1.len() == 0u64
+        std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "0")
+        let (ks1, ko1, ke1) = sagt_cli([
+            "-c", r#".items | min_by(.k)"#, "/sfp_err",
+        ])
+        std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "999999999")
+        let (ks2, ko2, ke2) = sagt_cli([
+            "-c", r#".items | min_by(.k)"#, "/sfp_err",
+        ])
+        assert ks1 == ks2 && ko1 == ko2 && ke1 == ke2
+        assert ks1 == 5u8 && ko1.len() == 0u64
+
+        // >512 KiB of live keys/outputs exercises deferred compaction, batch
+        // pinning and the raw string/escaped-string fallback paths.
+        let big = "{\"items\":["
+        let bi: u64 = 0
+        while bi < 6000u64 {
+            if bi > 0u64 { big.push(",") }
+            big.push("{\"id\":")
+            std.text.push_u64(mut big, bi)
+            big.push(",\"name\":\"")
+            let cj: u64 = 0
+            while cj < 96u64 {
+                big.push("x")
+                cj += 1u64
+            }
+            big.push("\"}")
+            bi += 1u64
+        }
+        big.push("]}")
+        sagt_write("/sfp_big", std.bytes.of_str(big))?
+        let bfilters: [str; 4] = [
+            r#".items | reduce .[] as $x ([]; . + [$x.name])"#,
+            r#".items | min_by(.name)"#,
+            r#".items | max_by(.name, .id)"#,
+            r#".items | reduce .[] as $x (""; . + $x.name)"#,
+        ]
+        let bj: u64 = 0
+        while bj < bfilters.len() {
+            std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "0")
+            std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "0")
+            let (bs, bo, be) = sagt_cli(["-c", bfilters[bj].clone(), "/sfp_big"])
+            std.sys.Env.Test.set("BJ_STREAM_MIN_BYTES", "999999999")
+            std.sys.Env.Test.set("BJ_STREAM_ROOT_MIN_BYTES", "999999999")
+            let (bc, bco, bce) = sagt_cli(["-c", bfilters[bj].clone(), "/sfp_big"])
+            assert bs == bc && bo == bco && be == bce
+            bj += 1u64
+        }
+        sagt_cli_off()
+    }
+}
