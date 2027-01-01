@@ -173,3 +173,148 @@ pub fn intern_key_bytes(mut h: Heap, bytes: [u8]) -> Val {
     intern_key_valid_utf8(mut h, clean.view_of())
 }
 
+// ---------------------------------------------------------------------------
+// Per-document value-string intern table (bounded scratch cache)
+// ---------------------------------------------------------------------------
+// Shares the key_slots slab with the key table but keeps independent offsets
+// and caps. Invalidated with key metadata on every reset/truncate/compaction so
+// no bucket can outlive the strings it references. Only enabled when the
+// program cannot observe value-handle identity.
+
+priv const VAL_INTERN_MAX_KEYS: u64 = 8192
+priv const VAL_INTERN_MAX_BYTES: u64 = 256 * 1024
+priv const VAL_INTERN_MAX_LEN: u64 = 64
+
+@overflow(wrap)
+priv fn val_table_grow(mut h: Heap) {
+    let new_cap = if h.val_table_len == 0 { 16u64 } else { h.val_table_len * 2u64 }
+    let new_off = Slab.len(h.key_slots)
+    let z: u64 = 0
+    while z < new_cap {
+        Slab.push(mut h.key_slots, 0u64)
+        z += 1
+    }
+    let old_off = h.val_table_off
+    let old_cap = h.val_table_len
+    if old_cap > 0 {
+        let mask = new_cap - 1
+        let i: u64 = 0
+        while i < old_cap {
+            let ent = Slab.get_cloned(h.key_slots, old_off + i) ?? 0u64
+            if ent != 0 {
+                let kh = key_hash_string(h, ent - 1)
+                let bucket = kh & mask
+                let placed = false
+                while !placed {
+                    let cur = Slab.get_cloned(h.key_slots, new_off + bucket) ?? 0u64
+                    if cur == 0 {
+                        Slab.set(mut h.key_slots, new_off + bucket, ent)
+                        placed = true
+                    } else {
+                        bucket = (bucket + 1) & mask
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    h.val_table_off = new_off
+    h.val_table_len = new_cap
+}
+
+priv fn val_table_probe(h: Heap, kh: u64, bytes: [u8]) -> u64 {
+    if h.val_table_len == 0 {
+        return 0u64
+    }
+    let mask = h.val_table_len - 1
+    let bucket = kh & mask
+    let steps: u64 = 0
+    while steps < h.val_table_len {
+        let ent = Slab.get_cloned(h.key_slots, h.val_table_off + bucket) ?? 0u64
+        if ent == 0 {
+            return 0u64
+        }
+        let eq = match string_bytes(h, Val.str(ent - 1)) {
+            .Some(b) => b == bytes,
+            .None => false,
+        }
+        if eq {
+            return ent
+        }
+        bucket = (bucket + 1) & mask
+        steps += 1
+    }
+    0u64
+}
+
+/// True while value-string interning is configured and the per-document cap
+/// has not been hit. Parser paths check this before routing value strings.
+@inline(always)
+pub fn intern_values_enabled(h: Heap) -> bool {
+    h.value_intern && !h.val_disabled
+}
+
+/// Interns a non-key value string from bytes already known valid UTF-8.
+/// Repeated values return the same Val/string handle; over-cap or overlong
+/// values fall back to ordinary uninterned strings.
+pub fn intern_value_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
+    if !h.value_intern {
+        return string_from_valid_utf8(mut h, bytes)
+    }
+    let n = bytes.len()
+    if h.val_disabled || n > VAL_INTERN_MAX_LEN {
+        return string_from_valid_utf8(mut h, bytes)
+    }
+    let kh = key_hash_bytes(bytes)
+    let ent = val_table_probe(h, kh, bytes)
+    if ent != 0 {
+        return Val.str(ent - 1)
+    }
+    if h.val_count >= VAL_INTERN_MAX_KEYS ||
+        h.val_bytes + n > VAL_INTERN_MAX_BYTES {
+        h.val_disabled = true
+        return string_from_valid_utf8(mut h, bytes)
+    }
+    if h.val_table_len == 0 || (h.val_count + 1) * 2 > h.val_table_len {
+        val_table_grow(mut h)
+    }
+    let v = string_from_valid_utf8(mut h, bytes)
+    let sidx = match v.view() {
+        .Str(x) => x,
+        _ => 0u64,
+    }
+    let mask = h.val_table_len - 1
+    let bucket = kh & mask
+    let placed = false
+    while !placed {
+        let cur = Slab.get_cloned(h.key_slots, h.val_table_off + bucket) ?? 0u64
+        if cur == 0 {
+            Slab.set(mut h.key_slots, h.val_table_off + bucket, sidx + 1)
+            placed = true
+        } else {
+            bucket = (bucket + 1) & mask
+        }
+    }
+    h.val_count += 1
+    h.val_bytes += n
+    v
+}
+
+/// Interns a non-key value string from raw bytes, applying jq's UTF-8
+/// sanitization before the lookup so equivalent invalid spellings share one
+/// handle.
+pub fn intern_value_bytes(mut h: Heap, bytes: [u8]) -> Val {
+    if !h.value_intern {
+        return string_from_bytes(mut h, bytes)
+    }
+    if h.val_disabled || bytes.len() > VAL_INTERN_MAX_LEN {
+        return string_from_bytes(mut h, bytes)
+    }
+    if bj.value.utf8.is_valid(bytes) {
+        return intern_value_valid_utf8(mut h, bytes)
+    }
+    let clean = Vec.with_capacity<u8>(bytes.len())
+    bj.value.utf8.sanitize_into(bytes, mut clean)
+    intern_value_valid_utf8(mut h, clean.view_of())
+}
+

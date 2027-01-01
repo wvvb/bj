@@ -190,6 +190,58 @@ pub fn string_raw_finish(mut h: Heap, off: u64, ascii_only: bool) -> Val {
     Val.str(Slab.len(h.str_meta) - 1)
 }
 
+/// Commits raw arena bytes as a string value, interning when value-string
+/// interning is active and the decoded bytes fit the cap. Mirrors
+/// `string_raw_finish` (including side-chunk adoption) when interning is off
+/// or the token is over-cap.
+pub fn string_raw_finish_value_interned(mut h: Heap, off: u64, ascii_only: bool) -> Val {
+    let base = StrArena.committed_len(h.str_bytes)
+    let raw = StrArena.take_raw(mut h.str_bytes)
+    let start = if off > base { off - base } else { 0 }
+    let k = if start <= raw.len() { start } else { raw.len() }
+    let tail = raw.view_of()[k..]
+    let ok = if ascii_only {
+        true
+    } else {
+        bj.value.utf8.is_valid(tail)
+    }
+    if ok {
+        let n = tail.len()
+        if bj.value.intern_values_enabled(h) && n <= VAL_INTERN_MAX_LEN {
+            let v = intern_value_valid_utf8(mut h, tail)
+            raw.clear()
+            StrArena.restore_raw(mut h.str_bytes, raw)
+            return v
+        }
+        let owner = Slab.len(h.str_meta)
+        if start == 0 && n >= BYTE_SIDE_THRESHOLD {
+            let newoff = StrArena.adopt_side(mut h.str_bytes, raw, owner)
+            Slab.push(mut h.str_meta, StrMeta { off: newoff, len: n })
+            return Val.str(Slab.len(h.str_meta) - 1)
+        }
+        let newoff = StrArena.append_valid(mut h.str_bytes, tail, owner)
+        Slab.push(mut h.str_meta, StrMeta { off: newoff, len: n })
+        raw.clear()
+        StrArena.restore_raw(mut h.str_bytes, raw)
+        return Val.str(Slab.len(h.str_meta) - 1)
+    }
+    let bad = Vec.with_capacity<u8>(tail.len())
+    bj.value.utf8.sanitize_into(tail, mut bad)
+    let clean = bad.view_of()
+    if bj.value.intern_values_enabled(h) && clean.len() <= VAL_INTERN_MAX_LEN {
+        let v = intern_value_valid_utf8(mut h, clean)
+        raw.clear()
+        StrArena.restore_raw(mut h.str_bytes, raw)
+        return v
+    }
+    let owner = Slab.len(h.str_meta)
+    let newoff = StrArena.append_valid(mut h.str_bytes, clean, owner)
+    Slab.push(mut h.str_meta, StrMeta { off: newoff, len: clean.len() })
+    raw.clear()
+    StrArena.restore_raw(mut h.str_bytes, raw)
+    Val.str(Slab.len(h.str_meta) - 1)
+}
+
 @inline
 priv fn str_bytes_at(h: Heap, idx: u64) -> Option<[u8]> {
     match Slab.get_view(h.str_meta, idx) {

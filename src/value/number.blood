@@ -4,7 +4,9 @@
 /// Canonical plain integers (<=17 digits) and plain decimals (<=17
 /// coefficient digits, layout identical to decNumberToString) stay entirely
 /// in arena text with a cached magnitude/f64, so parsing, formatting,
-/// comparison, negation and conversion take no decNumber FFI call. Everything
+/// comparison, negation and conversion take no decNumber FFI call. When the
+/// heap's opt-in `fast_ints` flag is set, parser literals in the exact f64
+/// safe range (`1..=2^53-1`) are stored as native `Val.num` instead. Everything
 /// else (exponents, >17 digits, leading zeros, NaN/Infinity, non-canonical
 /// forms) falls back to the exact decNumber path; canonical plain long tokens
 /// still keep their raw text for formatting.
@@ -87,6 +89,10 @@ pub fn clinger_f64(coeff: u64, frac_len: u64, neg: bool) -> f64 {
     }
 }
 
+/// Largest integer where every math integer is exactly representable in f64
+/// and formats identically through `format_native` and the literal path.
+pub const MAX_SAFE_INT: u64 = 9007199254740991
+
 /// Creates a literal-backed canonical plain integer (`<=17` digits) with no
 /// raw text or decNumber blob. `mag` is the unsigned magnitude; `neg` sets
 /// the decNumber sign flag (so `mag == 0 && neg` is literal `-0`). Each call
@@ -96,6 +102,24 @@ pub fn num_fast_int(mut h: Heap, mag: u64, neg: bool) -> Val {
     let bits: u8 = if neg { DECNEG } else { 0 }
     h.dec_meta.push(dec_meta_pack(0, 0, mag, 0, 0, bits, DF_FAST_INT))
     Val.dec(h.dec_meta.len() - 1)
+}
+
+/// Canonical plain integer constructor used by parsing: when the heap's
+/// `fast_ints` flag is on and the value is in the safe nonzero range, return
+/// a native f64 `Val.num` instead of allocating a `DecMeta`. Safe-range
+/// integers are exact doubles and print/compare identically to the literal
+/// representation. Zero stays literal: jq's decNumberMinus canonicalizes
+/// literal zero negation to +0 while native negation would produce -0.
+@inline
+pub fn num_plain_int(mut h: Heap, mag: u64, neg: bool) -> Val {
+    if h.fast_ints && mag > 0 && mag <= MAX_SAFE_INT {
+        let f = mag.to_f64()
+        if neg {
+            return Val.num(-f)
+        }
+        return Val.num(f)
+    }
+    num_fast_int(mut h, mag, neg)
 }
 
 /// Creates a literal-backed canonical plain decimal with raw text stored and
@@ -242,7 +266,7 @@ pub fn num_literal(mut h: Heap, bytes: [u8]) -> Val needs { bj.ffi.decnumber.Dec
     }
     let scan = scan_plain_literal(bytes)
     if scan.kind == 1 {
-        return num_fast_int(mut h, scan.mag, scan.neg)
+        return num_plain_int(mut h, scan.mag, scan.neg)
     }
     if scan.kind == 2 {
         match parse_fast_decimal(bytes) {
