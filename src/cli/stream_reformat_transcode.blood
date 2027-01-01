@@ -1,0 +1,316 @@
+namespace bj.cli.input
+
+@derive(Copy)
+priv struct WsOutState {
+    in_string: bool,
+    depth: u64,
+    prim: bool,
+    safe: u64,
+    wrote: bool,
+}
+
+const WS_CHUNK_FLUSH: u64 = 131072
+const WS_READ_BUF: u64 = 1048576
+
+enum WsTranscodeOutcome {
+    Done
+    OpenFailed(str)
+    ReadFailed { wrote: bool, reason: str }
+    WriteFailed
+    Rejected
+}
+priv fn ws_flush_chunk(mut chunk: std.bytes.Bytes, mut out: bj.cli.app.OutputBuffer) -> bool needs { std.sys.Stdio } {
+    if chunk.len() == 0u64 {
+        return true
+    }
+    out.write_direct(chunk.view_of())
+    chunk.clear()
+    !out.failed
+}
+
+priv fn ws_skip_space(data: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    let sp: simd<u8, 16> = std.simd.u8x16.splat(' ')
+    let tb: simd<u8, 16> = std.simd.u8x16.splat('\t')
+    let cr: simd<u8, 16> = std.simd.u8x16.splat('\r')
+    let nl: simd<u8, 16> = std.simd.u8x16.splat('\n')
+    let all = 0xFFFFu32
+    while end - i >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m: simd<bool, 16> = (v == sp) | (v == tb) | (v == cr) | (v == nl)
+        let bits = m.bitmask()
+        if bits != all {
+            let inv = bits ^ all
+            let lane = inv.trailing_zeros()
+            return i + lane.to_u64()
+        }
+        i += 16u64
+    }
+    while i < end && ws_is_space(data[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn ws_transcode_feed(
+    mut st: WsOutState,
+    data: [u8],
+    mut chunk: std.bytes.Bytes,
+    mut out: bj.cli.app.OutputBuffer,
+) -> bool needs { std.sys.Stdio } {
+    let i: u64 = 0
+    let n = data.len()
+    let in_string = st.in_string
+    let depth = st.depth
+    let prim = st.prim
+    let safe = st.safe
+    let wrote = st.wrote
+    while i < n {
+        if in_string {
+            let scan = canon_scan_str(data, i, n)
+            let stop = scan.stop
+            if stop > i {
+                chunk.push_bytes(data[i..stop])
+                i = stop
+                if chunk.len() >= WS_CHUNK_FLUSH {
+                    if !ws_flush_chunk(mut chunk, mut out) {
+                        return false
+                    }
+                    wrote = true
+                    safe = 0u64
+                }
+            }
+            if i >= n {
+                break
+            }
+            // Validated input: the stop byte is always the closing quote.
+            chunk.push_byte(data[i])
+            i += 1u64
+            in_string = false
+            if depth == 0u64 {
+                chunk.push_byte('\n')
+                safe = chunk.len()
+            }
+            if chunk.len() >= WS_CHUNK_FLUSH {
+                if !ws_flush_chunk(mut chunk, mut out) {
+                    return false
+                }
+                wrote = true
+                safe = 0u64
+            }
+            continue
+        }
+        let b = data[i]
+        if ws_is_space(b) {
+            if prim {
+                chunk.push_byte('\n')
+                prim = false
+                safe = chunk.len()
+            }
+            i = ws_skip_space(data, i, n)
+            if chunk.len() >= WS_CHUNK_FLUSH {
+                if !ws_flush_chunk(mut chunk, mut out) {
+                    return false
+                }
+                wrote = true
+                safe = 0u64
+            }
+            continue
+        }
+        if b == '"' {
+            prim = false
+            chunk.push_byte(b)
+            in_string = true
+            i += 1u64
+            if chunk.len() >= WS_CHUNK_FLUSH {
+                if !ws_flush_chunk(mut chunk, mut out) {
+                    return false
+                }
+                wrote = true
+                safe = 0u64
+            }
+            continue
+        }
+        if b == '{' || b == '[' {
+            prim = false
+            chunk.push_byte(b)
+            depth += 1u64
+            i += 1u64
+            if chunk.len() >= WS_CHUNK_FLUSH {
+                if !ws_flush_chunk(mut chunk, mut out) {
+                    return false
+                }
+                wrote = true
+                safe = 0u64
+            }
+            continue
+        }
+        if b == '}' || b == ']' {
+            prim = false
+            chunk.push_byte(b)
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            i += 1u64
+            if depth == 0u64 {
+                chunk.push_byte('\n')
+                safe = chunk.len()
+            }
+            if chunk.len() >= WS_CHUNK_FLUSH {
+                if !ws_flush_chunk(mut chunk, mut out) {
+                    return false
+                }
+                wrote = true
+                safe = 0u64
+            }
+            continue
+        }
+        if b == ',' || b == ':' {
+            prim = false
+            chunk.push_byte(b)
+            i += 1u64
+            if chunk.len() >= WS_CHUNK_FLUSH {
+                if !ws_flush_chunk(mut chunk, mut out) {
+                    return false
+                }
+                wrote = true
+                safe = 0u64
+            }
+            continue
+        }
+        let start = i
+        while i < n {
+            let c = data[i]
+            if ws_is_space(c) || c == '{' || c == '}' || c == '[' || c == ']'
+                || c == ',' || c == ':' || c == '"' {
+                break
+            }
+            i += 1u64
+        }
+        chunk.push_bytes(data[start..i])
+        if depth == 0u64 {
+            prim = true
+        }
+        if chunk.len() >= WS_CHUNK_FLUSH {
+            if !ws_flush_chunk(mut chunk, mut out) {
+                return false
+            }
+            wrote = true
+            safe = 0u64
+        }
+    }
+    st.in_string = in_string
+    st.depth = depth
+    st.prim = prim
+    st.safe = safe
+    st.wrote = wrote
+    true
+}
+
+/// Rewrites a validated compact-canonical-with-whitespace file to jq -c .
+/// output. Returns a structured outcome so callers can report read/write
+/// failures instead of falling back after output.
+priv fn transcode_compact_ws_file(
+    path: str,
+    mut out: bj.cli.app.OutputBuffer,
+) -> WsTranscodeOutcome needs { std.sys.Fs, std.sys.Stdio } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(e) => return .OpenFailed(bj.cli.app.io_reason(e.kind)),
+    }
+    let buf = std.bytes.Bytes.with_capacity(WS_READ_BUF)
+    let chunk = std.bytes.Bytes.with_capacity(WS_CHUNK_FLUSH)
+    let st = WsOutState {
+        in_string: false,
+        depth: 0u64,
+        prim: false,
+        safe: 0u64,
+        wrote: false,
+    }
+    let bom: u8 = 0
+    let running = true
+    let read_failed = false
+    let read_reason = ""
+    let write_failed = false
+    while running {
+        buf.clear()
+        match (try std.sys.Fs.read_some_max(fd, mut buf, WS_READ_BUF)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    running = false
+                } else {
+                    let data = buf.view_of()
+                    let start: u64 = 0
+                    while start < n && bom < 3 {
+                        let b = data[start]
+                        if bom == 0 {
+                            if b == 0xEFu8 {
+                                bom = 1
+                                start += 1
+                            } else {
+                                bom = 3
+                            }
+                        } else if bom == 1 {
+                            if b == 0xBBu8 {
+                                bom = 2
+                                start += 1
+                            } else {
+                                std.sys.Fs.close_quiet(move fd)
+                                return .Rejected
+                            }
+                        } else {
+                            if b == 0xBFu8 {
+                                bom = 3
+                                start += 1
+                            } else {
+                                std.sys.Fs.close_quiet(move fd)
+                                return .Rejected
+                            }
+                        }
+                    }
+                    if bom == 3 && start < n {
+                        if !ws_transcode_feed(mut st, data[start..n], mut chunk, mut out) {
+                            write_failed = true
+                            running = false
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                read_failed = true
+                read_reason = bj.cli.app.io_reason(e.kind)
+                running = false
+            }
+        }
+    }
+    if write_failed {
+        std.sys.Fs.close_quiet(move fd)
+        return .WriteFailed
+    }
+    if read_failed {
+        if st.safe < chunk.len() {
+            chunk.truncate(st.safe)
+        }
+        let wrote = st.wrote
+        if chunk.len() > 0u64 {
+            if !ws_flush_chunk(mut chunk, mut out) {
+                std.sys.Fs.close_quiet(move fd)
+                return .WriteFailed
+            }
+            wrote = true
+        }
+        std.sys.Fs.close_quiet(move fd)
+        return .ReadFailed { wrote: wrote, reason: read_reason }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if st.prim {
+        chunk.push_byte('\n')
+    }
+    if chunk.len() > 0u64 {
+        if !ws_flush_chunk(mut chunk, mut out) {
+            return .WriteFailed
+        }
+    }
+    .Done
+}
+

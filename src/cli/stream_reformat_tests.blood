@@ -225,3 +225,51 @@ test "stream reformat deep whitespace document stays streaming and exact" {
         sr_check(["--parallel=4", "-c", ".", "/sr_deep"], 0, std.text.from_utf8_lossy(compact.view_of()), "")
     }
 }
+
+test "stream reformat scientific decimals fall back exact" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sr_write(
+            "/sr_sci",
+            std.bytes.of_str("{ \"a\" : 0.0000001, \"b\" : 0.0000000, \"c\" : 0.000001 }\n"),
+        )?
+        let expect = "{\"a\":1E-7,\"b\":0E-7,\"c\":0.000001}\n"
+        sr_check(["-c", ".", "/sr_sci"], 0, expect, "")
+        sr_check(["--parallel=4", "-c", ".", "/sr_sci"], 0, expect, "")
+        sr_write(
+            "/sr_sci_bare",
+            std.bytes.of_str("0.0000001\n0.0000000\n-0.0000001\n0.000001\n0.000000\n"),
+        )?
+        sr_check(
+            ["-c", ".", "/sr_sci_bare"],
+            0,
+            "1E-7\n0E-7\n-1E-7\n0.000001\n0.000000\n",
+            "",
+        )
+    }
+}
+
+test "stream reformat broken pipe reports write failure" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.BrokenPipe,
+        std.sys.Poll.Live,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sr_write("/sr_ws_bp", std.bytes.of_str("{ \"a\" : 1 }\n"))?
+        assert bj.cli.app.run(["-c", ".", "/sr_ws_bp"]) == 2u8
+        assert bj.cli.app.run(["--parallel=4", "-c", ".", "/sr_ws_bp"]) == 2u8
+    }
+}

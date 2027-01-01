@@ -11,12 +11,6 @@
 /// exact jq behavior and diagnostics.
 namespace bj.cli.input
 
-@derive(Copy)
-priv struct WsOutState {
-    in_string: bool,
-    depth: u64,
-    prim: bool,
-}
 
 @derive(Copy, Eq)
 pub enum CompactWsRun {
@@ -146,190 +140,18 @@ pub fn validate_compact_ws_file(path: str) -> CanonicalCheck needs { std.sys.Fs 
     CanonicalCheck { status: CANON_OK, needs_final_newline: false }
 }
 
-priv fn ws_push_byte(
-    mut chunk: std.bytes.Bytes,
-    b: u8,
-    mut out: bj.cli.app.OutputBuffer,
-) -> bool needs { std.sys.Stdio } {
-    chunk.push_byte(b)
-    if chunk.len() >= 131072u64 {
-        out.write_direct(chunk.view_of())
-        chunk.clear()
-        if out.failed {
-            return false
-        }
-    }
-    true
-}
-
-priv fn ws_transcode_feed(
-    mut st: WsOutState,
-    data: [u8],
-    mut chunk: std.bytes.Bytes,
-    mut out: bj.cli.app.OutputBuffer,
-) -> bool needs { std.sys.Stdio } {
-    let i: u64 = 0
-    let n = data.len()
-    while i < n {
-        let b = data[i]
-        if st.in_string {
-            if !ws_push_byte(mut chunk, b, mut out) {
-                return false
-            }
-            i += 1
-            if b == '"' {
-                st.in_string = false
-                if st.depth == 0 && !ws_push_byte(mut chunk, '\n', mut out) {
-                    return false
-                }
-            }
-            continue
-        }
-        if ws_is_space(b) {
-            if st.prim {
-                if !ws_push_byte(mut chunk, '\n', mut out) {
-                    return false
-                }
-                st.prim = false
-            }
-            i += 1
-            continue
-        }
-        if b == '"' {
-            st.prim = false
-            if !ws_push_byte(mut chunk, b, mut out) {
-                return false
-            }
-            st.in_string = true
-            i += 1
-            continue
-        }
-        if b == '{' || b == '[' {
-            st.prim = false
-            if !ws_push_byte(mut chunk, b, mut out) {
-                return false
-            }
-            st.depth += 1
-            i += 1
-            continue
-        }
-        if b == '}' || b == ']' {
-            st.prim = false
-            if !ws_push_byte(mut chunk, b, mut out) {
-                return false
-            }
-            if st.depth > 0 {
-                st.depth -= 1
-            }
-            if st.depth == 0 && !ws_push_byte(mut chunk, '\n', mut out) {
-                return false
-            }
-            i += 1
-            continue
-        }
-        if b == ',' || b == ':' {
-            st.prim = false
-            if !ws_push_byte(mut chunk, b, mut out) {
-                return false
-            }
-            i += 1
-            continue
-        }
-        if !ws_push_byte(mut chunk, b, mut out) {
-            return false
-        }
-        if st.depth == 0 {
-            st.prim = true
-        }
-        i += 1
-    }
-    true
-}
-
-/// Rewrites a validated compact-canonical-with-whitespace file to jq -c .
-/// output. Returns false on open/read/write failure.
-priv fn transcode_compact_ws_file(
-    path: str,
-    mut out: bj.cli.app.OutputBuffer,
-) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    let fd = match (try std.sys.Fs.open(path, .Read)) {
-        .Ok(f) => f,
-        .Err(_) => return false,
-    }
-    let buf = std.bytes.Bytes.with_capacity(READ_BUF_SIZE)
-    let chunk = std.bytes.Bytes.with_capacity(131072u64)
-    let st = WsOutState { in_string: false, depth: 0u64, prim: false }
-    let bom: u8 = 0
-    let ok = true
-    let eof = false
-    while ok && !eof {
-        buf.clear()
-        match (try std.sys.Fs.read_some_max(fd, mut buf, READ_BUF_SIZE)) {
-            .Ok(n) => {
-                if n == 0 {
-                    eof = true
-                } else {
-                    let data = buf.view_of()
-                    let start: u64 = 0
-                    while start < n && bom < 3 {
-                        let b = data[start]
-                        if bom == 0 {
-                            if b == 0xEFu8 {
-                                bom = 1
-                                start += 1
-                            } else {
-                                bom = 3
-                            }
-                        } else if bom == 1 {
-                            if b == 0xBBu8 {
-                                bom = 2
-                                start += 1
-                            } else {
-                                std.sys.Fs.close_quiet(move fd)
-                                return false
-                            }
-                        } else {
-                            if b == 0xBFu8 {
-                                bom = 3
-                                start += 1
-                            } else {
-                                std.sys.Fs.close_quiet(move fd)
-                                return false
-                            }
-                        }
-                    }
-                    if ok && bom == 3 && start < n {
-                        if !ws_transcode_feed(mut st, data[start..n], mut chunk, mut out) {
-                            ok = false
-                        }
-                    }
-                }
-            }
-            .Err(_) => ok = false,
-        }
-    }
-    std.sys.Fs.close_quiet(move fd)
-    if ok && st.prim {
-        if !ws_push_byte(mut chunk, '\n', mut out) {
-            ok = false
-        }
-    }
-    if ok && chunk.len() > 0 {
-        out.write_direct(chunk.view_of())
-        chunk.clear()
-        if out.failed {
-            ok = false
-        }
-    }
-    ok
-}
-
 priv fn ws_write_stderr_text(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.of_str(s)
     match (try std.sys.Stdio.write_err_bytes(b.view_of())) {
         .Ok(_) => {}
         .Err(_) => {}
     }
+}
+
+priv fn ws_emit_write_error(err: str) needs { std.sys.Stdio } {
+    ws_write_stderr_text("jq: error: writing output failed: ")
+    ws_write_stderr_text(err)
+    ws_write_stderr_text("\n")
 }
 
 /// Runs the whitespace-tolerant compact identity fast path for one regular
@@ -343,22 +165,34 @@ pub fn run_compact_ws_identity_file(path: str) -> CompactWsRun needs {
         return .Fallback
     }
     let out = bj.cli.app.OutputBuffer.new()
-    if !transcode_compact_ws_file(path, mut out) {
-        out.flush()
-        if out.failed {
-            ws_write_stderr_text("jq: error: writing output failed: ")
-            ws_write_stderr_text(out.error)
-            ws_write_stderr_text("\n")
-            return .Done(2)
+    match transcode_compact_ws_file(path, mut out) {
+        .Done => {
+            out.flush()
+            if out.failed {
+                ws_emit_write_error(out.error)
+                return .Done(2)
+            }
+            .Done(0)
         }
-        return .Fallback
+        .OpenFailed(_) => .Fallback,
+        .Rejected => .Fallback,
+        .ReadFailed { wrote, reason } => {
+            out.flush()
+            if out.failed {
+                ws_emit_write_error(out.error)
+                return .Done(2)
+            }
+            if wrote {
+                ws_write_stderr_text("jq: error: ")
+                ws_write_stderr_text(reason)
+                ws_write_stderr_text("\n")
+                return .Done(2)
+            }
+            .Fallback
+        }
+        .WriteFailed => {
+            ws_emit_write_error(out.error)
+            .Done(2)
+        }
     }
-    out.flush()
-    if out.failed {
-        ws_write_stderr_text("jq: error: writing output failed: ")
-        ws_write_stderr_text(out.error)
-        ws_write_stderr_text("\n")
-        return .Done(2)
-    }
-    .Done(0)
 }
