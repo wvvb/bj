@@ -314,3 +314,49 @@ test "string raw accumulation preserves view/truncate/finish and large commits" 
     string_raw_truncate(mut h, tmp_off)
     assert string_raw_view(h, tmp_off).len() == 0u64
 }
+
+test "string raw truncate_prefix releases oversized raw buffers" {
+    provide { bj.ffi.decnumber.DecNumber } {
+    let h = Heap.new()
+    let mark = Heap.mark(h)
+    let off = string_raw_start(h)
+    let chunk = ast_bytes(8192u64, 9u8)
+    let rem = 2u64 * 1024u64 * 1024u64
+    while rem > 0 {
+        string_raw_append(mut h, chunk.view_of())
+        rem -= 8192u64
+    }
+    assert string_raw_view(h, off).len() == 2u64 * 1024u64 * 1024u64
+    assert Heap.byte_cap(h) >= 2u64 * 1024u64 * 1024u64
+    Heap.reset_to(mut h, mark)
+    assert Heap.byte_len(h) == 0u64
+    assert Heap.byte_cap(h) <= 64u64 * 1024u64
+
+    // A giant unfinished fast-path string leaves an uncommitted raw tail;
+    // resetting after the parse error must release its oversized capacity.
+    let h2 = Heap.new()
+    let mark2 = Heap.mark(h2)
+    let p = bj.json.Parser.new()
+    let first = std.bytes.Bytes.with_capacity(1024u64 * 1024u64 + 8u64)
+    first.push_byte('"')
+    let i: u64 = 0
+    while i < 1024u64 * 1024u64 {
+        first.push_byte('a')
+        i += 1
+    }
+    p.feed(first.view_of())
+    match p.next(mut h2) {
+        .NeedMore => {}
+        _ => assert false,
+    }
+    assert Heap.byte_cap(h2) > 512u64 * 1024u64
+    p.finish()
+    match p.next(mut h2) {
+        .Error(_) => {}
+        _ => assert false,
+    }
+    Heap.reset_to(mut h2, mark2)
+    assert Heap.byte_len(h2) == 0u64
+    assert Heap.byte_cap(h2) <= 64u64 * 1024u64
+}
+}
