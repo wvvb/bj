@@ -191,6 +191,14 @@ priv fn next_json(
             .Error(e) => {
                 let msg = e.jq_message()
                 if s.config.seq {
+                    // Before any slurped value exists, an ignored parse error
+                    // leaves only heap garbage; drop it so long malformed
+                    // --seq runs stay bounded. Once values accumulate they live
+                    // in the same heap and must survive until EOF.
+                    if s.config.slurp
+                        && bj.value.ArrayBuilder.len(s.slurp_builders[0]) == 0 {
+                        bj.value.Heap.reset_to(mut h, bj.value.Heap.pin_mark(h))
+                    }
                     return .IgnoredParseError(msg)
                 }
                 return .ParseError(msg)
