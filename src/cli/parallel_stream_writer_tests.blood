@@ -1,0 +1,161 @@
+/// Writer fallback invariant + explicit reference-jq expectations for
+/// parallel streaming.
+namespace bj.cli.parallel
+
+priv fn pst_expect(
+    args: [str],
+    rc: u8,
+    out: str,
+    err: str,
+) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} {
+    let got = pst_run(args)
+    assert got.0 == rc
+    assert got.1 == std.bytes.of_str(out)
+    assert got.2 == std.bytes.of_str(err)
+}
+
+test "parallel stream writer never falls back after chunked stdout" {
+    provide { std.sys.Stdio.Capture } {
+        let credit_ch = std.sync.Channel.new<std.bytes.Bytes>(4u64)
+        let credit_sink = credit_ch.sink()
+        // Empty anomaly final before any stdout may fall back.
+        let ws0 = PsWriterState {
+            out: bj.cli.app.OutputBuffer.new(),
+            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+            emitted_any: false,
+            wrote_output: false,
+            fatal: false,
+            fallback: false,
+        }
+        let m0 = StreamMsg {
+            seq: 0u64,
+            final: true,
+            out: std.bytes.Bytes.new(),
+            err: std.bytes.Bytes.new(),
+            emitted: false,
+            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+            stop: false,
+            anomaly: 5u8,
+        }
+        assert ps_emit_msg(mut ws0, move m0, credit_sink) == .Fallback
+        assert ws0.fallback && !ws0.fatal && !ws0.wrote_output
+
+        // A nonfinal chunk writes stdout; a later anomaly must be fatal and
+        // preserve those exact stdout bytes instead of falling back.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ws1 = PsWriterState {
+            out: bj.cli.app.OutputBuffer.new(),
+            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+            emitted_any: false,
+            wrote_output: false,
+            fatal: false,
+            fallback: false,
+        }
+        let chunk = std.bytes.Bytes.with_capacity(70000u64)
+        let i: u64 = 0
+        while i < 70000u64 {
+            chunk.push_byte(65u8 + (i % 26u64).to_u8())
+            i += 1u64
+        }
+        let m1 = StreamMsg {
+            seq: 0u64,
+            final: false,
+            out: chunk,
+            err: std.bytes.Bytes.new(),
+            emitted: false,
+            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+            stop: false,
+            anomaly: 0u8,
+        }
+        assert ps_emit_msg(mut ws1, move m1, credit_sink) == .Continue
+        assert ws1.wrote_output && !ws1.fatal && !ws1.fallback
+        let m2 = StreamMsg {
+            seq: 0u64,
+            final: true,
+            out: std.bytes.Bytes.new(),
+            err: std.bytes.Bytes.new(),
+            emitted: false,
+            ret: bj.cli.app.JQ_OK_NO_OUTPUT,
+            stop: false,
+            anomaly: 5u8,
+        }
+        assert ps_emit_msg(mut ws1, move m2, credit_sink) == .Fatal
+        assert ws1.fatal && !ws1.fallback && ws1.ret == 5
+        ws1.out.flush()
+        let got = std.sys.Stdio.Capture.stdout_bytes()
+        assert got.len() == 70000u64
+        assert got[0] == 65u8
+        assert got[69999] == 65u8 + (69999u64 % 26u64).to_u8()
+        assert std.sys.Stdio.Capture.stderr_bytes().len() == 0u64
+        std.sync.Sink.release(move credit_sink)
+        std.sync.Channel.release(move credit_ch)
+    }
+}
+
+test "parallel stream explicit jq 1.8.2 output parity at four workers" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        pst_write("/ps_doc.json", std.bytes.of_str(
+            "{\"records\":[{\"id\":1,\"active\":true,\"a\":{\"b\":10}},{\"id\":2,\"active\":false,\"a\":{\"b\":20}},{\"id\":3,\"active\":true,\"a\":null},{\"x\":4},{\"id\":5,\"active\":true,\"a\":{\"b\":50}}]}"
+        ))?
+        pst_write("/ps_nul.json", std.bytes.of_str(
+            "{\"records\":[{\"id\":\"a\"},{\"id\":\"x\\u0000y\"},{\"id\":\"b\"}]}"
+        ))?
+        pst_set_env("2", "0")
+        pst_expect(["--parallel=4", "-c", ".records[] | .id", "/ps_doc.json"],
+            0u8, "1\n2\n3\nnull\n5\n", "")
+        pst_expect(["--parallel=4", "-c", ".records[] | select(.active) | .id",
+            "/ps_doc.json"], 0u8, "1\n3\n5\n", "")
+        pst_expect(["--parallel=4", "-c", ".records[].id", "/ps_doc.json"],
+            0u8, "1\n2\n3\nnull\n5\n", "")
+        pst_expect(["--parallel=4", "-c", "--arg", "x", "hi",
+            ".records[] | select(.active) | .id, $$x", "/ps_doc.json"],
+            0u8, "1\n\"hi\"\n3\n\"hi\"\n5\n\"hi\"\n", "")
+        pst_expect(["--parallel=4", "-c",
+            ".records[] | if .id == 2 then error(\"boom\") else .id end",
+            "/ps_doc.json"], 5u8, "1\n",
+            "jq: error (at /ps_doc.json:0): boom\n")
+        pst_expect(["--parallel=4", "-c",
+            ".records[] | if .id == 2 then halt else .id end",
+            "/ps_doc.json"], 0u8, "1\n", "")
+        pst_expect(["--parallel=4", "-c",
+            ".records[] | if .id == 2 then halt_error(7) else .id end",
+            "/ps_doc.json"], 7u8, "1\n",
+            "{\"id\":2,\"active\":false,\"a\":{\"b\":20}}\n")
+        pst_expect(["--parallel=4", "-c", ".records[] | select(false)",
+            "/ps_doc.json"], 0u8, "", "")
+        pst_expect(["--parallel=4", "-c", ".records[] | empty",
+            "/ps_doc.json"], 0u8, "", "")
+        pst_expect(["--parallel=4", "-e", "-c", ".records[] | empty",
+            "/ps_doc.json"], 4u8, "", "")
+        pst_expect(["--parallel=4", "--raw-output0", ".records[] | .id",
+            "/ps_nul.json"], 5u8, "a\u{0}",
+            "jq: error (at /ps_nul.json:0): Cannot dump a string containing NUL with --raw-output0 option\n")
+        // Odd checkpoint boundary: 5 elements with stride 3 -> 3/2 stripes.
+        pst_set_env("3", "0")
+        pst_expect(["--parallel=4", "-c", ".records[] | .id", "/ps_doc.json"],
+            0u8, "1\n2\n3\nnull\n5\n", "")
+        pst_expect(["--parallel=4", "-c", ".records[] | select(.active) | .id",
+            "/ps_doc.json"], 0u8, "1\n3\n5\n", "")
+        pst_clear_env()
+    }
+}

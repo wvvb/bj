@@ -15,6 +15,9 @@ struct PsWriterState {
     out: bj.cli.app.OutputBuffer,
     ret: i32,
     emitted_any: bool,
+    /// True once any stdout bytes (including nonfinal chunks) were handed to
+    /// the output buffer/stream; fallback is forbidden after that point.
+    wrote_output: bool,
     fatal: bool,
     fallback: bool,
 }
@@ -58,6 +61,9 @@ priv fn ps_write_stderr_text(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn ps_write_out(mut ws: PsWriterState, bytes: [u8]) needs { std.sys.Stdio } {
+    if bytes.len() > 0u64 {
+        ws.wrote_output = true
+    }
     if bytes.len() >= PS_WRITE_BUF_BYTES {
         ws.out.write_direct(bytes)
     } else if bytes.len() > 0u64 {
@@ -101,7 +107,9 @@ priv fn ps_emit_msg(
         anomaly,
     } = move msg
     if final && anomaly != 0u8 {
-        if !emitted && !ws.emitted_any && out.len() == 0u64 {
+        // Fallback is only legal before any stdout bytes were emitted;
+        // nonfinal chunks may have already been written by this range.
+        if !emitted && !ws.emitted_any && !ws.wrote_output && out.len() == 0u64 {
             ws.fallback = true
             return .Fallback
         }
