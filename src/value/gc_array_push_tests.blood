@@ -1,0 +1,295 @@
+namespace bj.value
+
+priv fn gap_node(h: Heap, v: Val) -> ArrayNode {
+    match v.view() {
+        .Arr(idx) => array_node_at(h, idx) ?? ArrayNode { backing: 0, start: 0, len: 0 },
+        _ => ArrayNode { backing: 0, start: 0, len: 0 },
+    }
+}
+
+priv fn gap_backing(h: Heap, idx: u64) -> ArrayBacking {
+    backing_at(h, idx)
+}
+
+priv fn gap_num(h: Heap, a: Val, i: u64) -> f64 {
+    match array_get(h, a, i) {
+        .Some(v) => match v.view() {
+            .Num(x) => x,
+            _ => -1.0e300,
+        },
+        .None => -2.0e300,
+    }
+}
+
+// Builds an inline flat array of n values 0..n-1, then one push so the
+// result has an explicit Grow backing that compaction canonicalizes to Flat.
+priv fn gap_grow_array(mut h: Heap, n: u64) -> Val fails { ValueError } {
+    let ab = ArrayBuilder.new()
+    let i: u64 = 0
+    while i < n {
+        ArrayBuilder.push(mut ab, num(i.to_f64()))
+        i += 1
+    }
+    let base = array_finish(mut h, ab)
+    array_push(mut h, base, num(n.to_f64()))?
+}
+
+test "array_push extends compacted tail flat backing in place and preserves snapshots" {
+    let h = Heap.new()
+    let grow = gap_grow_array(mut h, 12u64)?
+    let roots = Vec.new<Val>()
+    roots.push(grow)
+    let out = Heap.compact_ephemeral(mut h, move roots)
+    let arr = out[0]
+    let node0 = gap_node(h, arr)
+    let back0 = gap_backing(h, node0.backing)
+    assert (node0.backing & ARR_INLINE_TAG) == 0u64
+    assert node0.start == 0u64
+    assert node0.len == 13u64
+    assert back0.layout == ArrayLayout.Flat
+    assert back0.len == 13u64
+    assert back0.off + back0.len == h.array_vals.len()
+    let vals_before = h.array_vals.len()
+    let backings_before = h.array_backings.len()
+    let nodes_before = h.array_nodes.len()
+    let grow_before = h.array_grow.len()
+
+    let snaps = Vec.new<Val>()
+    let cur = arr
+    snaps.push(cur)
+    let i: u64 = 0
+    while i < 8u64 {
+        cur = array_push(mut h, cur, num((100u64 + i).to_f64()))?
+        snaps.push(cur)
+        i += 1
+    }
+    // O(1) tail extension: one value slot and one node per push, no new
+    // backing record and no Grow allocation/copy.
+    assert h.array_vals.len() == vals_before + 8u64
+    assert h.array_backings.len() == backings_before
+    assert h.array_nodes.len() == nodes_before + 8u64
+    assert h.array_grow.len() == grow_before
+    let nodec = gap_node(h, cur)
+    let backc = gap_backing(h, nodec.backing)
+    assert nodec.backing == node0.backing
+    assert nodec.start == 0u64 && nodec.len == 21u64
+    assert backc.off == back0.off && backc.len == 21u64 && backc.cap == 21u64
+    assert backc.layout == ArrayLayout.Flat
+
+    // Latest handle has all original and appended values.
+    assert (array_len(h, cur) ?? 0u64) == 21u64
+    let k: u64 = 0
+    while k < 13u64 {
+        assert gap_num(h, cur, k) == k.to_f64()
+        k += 1
+    }
+    let p: u64 = 0
+    while p < 8u64 {
+        assert gap_num(h, cur, 13u64 + p) == (100u64 + p).to_f64()
+        let snap = snaps[p]
+        assert (array_len(h, snap) ?? 0u64) == 13u64 + p
+        assert gap_num(h, snap, 12u64) == 12.0
+        if p > 0 {
+            assert gap_num(h, snap, 12u64 + p) == (99u64 + p).to_f64()
+        }
+        p += 1
+    }
+
+    // Pushing an older snapshot (len < backing.len) must not reuse the tail
+    // path; it falls back to a fresh Grow backing copy.
+    let old_push = array_push(mut h, arr, num(999.0))?
+    assert (array_len(h, arr) ?? 0u64) == 13u64
+    assert gap_num(h, arr, 12u64) == 12.0
+    assert (array_len(h, old_push) ?? 0u64) == 14u64
+    assert gap_num(h, old_push, 13u64) == 999.0
+    assert (array_len(h, cur) ?? 0u64) == 21u64
+    assert gap_num(h, cur, 20u64) == 107.0
+    assert gap_node(h, old_push).backing != node0.backing
+}
+
+test "compacted flat tail push preserves offsets, identity, and slice snapshots" {
+    let h = Heap.new()
+    let grow = gap_grow_array(mut h, 20u64)?
+    let sl = array_slice(mut h, grow, 5, 15)?
+    let roots = Vec.new<Val>()
+    roots.push(grow)
+    roots.push(sl)
+    let out = Heap.compact_ephemeral(mut h, move roots)
+    let full = out[0]
+    let slice = out[1]
+    let fnode = gap_node(h, full)
+    let fback = gap_backing(h, fnode.backing)
+    assert fnode.start == 0u64 && fnode.len == 21u64
+    assert fback.layout == ArrayLayout.Flat && fback.len == 21u64
+    assert array_offset(h, slice) == 5u64
+    assert (array_len(h, slice) ?? 0u64) == 10u64
+    assert gap_num(h, slice, 0u64) == 5.0
+    assert gap_num(h, slice, 9u64) == 14.0
+    let vals_before = h.array_vals.len()
+
+    let full2 = array_push(mut h, full, num(500.0))?
+    assert h.array_vals.len() == vals_before + 1u64
+    assert h.array_grow.len() == 0u64
+    assert array_offset(h, full2) == 0u64
+    assert (array_len(h, full2) ?? 0u64) == 22u64
+    assert gap_num(h, full2, 20u64) == 20.0
+    assert gap_num(h, full2, 21u64) == 500.0
+    assert gap_node(h, full2).backing == fnode.backing
+    assert identical(h, full2, array_slice(mut h, full2, 0, 22)?)
+    assert (array_len(h, full) ?? 0u64) == 21u64
+
+    // Non-zero offset slices keep their handle offset and are not eligible
+    // for the in-place tail extension.
+    let slice_push = array_push(mut h, slice, num(501.0))?
+    assert array_offset(h, slice) == 5u64
+    assert (array_len(h, slice) ?? 0u64) == 10u64
+    assert gap_num(h, slice, 0u64) == 5.0
+    assert gap_num(h, slice, 9u64) == 14.0
+    assert array_offset(h, slice_push) == 0u64
+    assert (array_len(h, slice_push) ?? 0u64) == 11u64
+    assert gap_num(h, slice_push, 0u64) == 5.0
+    assert gap_num(h, slice_push, 10u64) == 501.0
+    assert gap_node(h, slice_push).backing != fnode.backing
+    assert (array_len(h, full2) ?? 0u64) == 22u64
+}
+
+test "pinned flat tail backing is not extended in place" {
+    let h = Heap.new()
+    let grow = gap_grow_array(mut h, 10u64)?
+    let roots = Vec.new<Val>()
+    roots.push(grow)
+    let out = Heap.compact_ephemeral(mut h, move roots)
+    let pinned = out[0]
+    let pnode = gap_node(h, pinned)
+    let pback = gap_backing(h, pnode.backing)
+    assert pback.layout == ArrayLayout.Flat
+    assert pback.off + pback.len == h.array_vals.len()
+    let mark = Heap.pin(mut h)
+    let vals_pinned = h.array_vals.len()
+    let backs_pinned = h.array_backings.len()
+
+    let pushed = array_push(mut h, pinned, num(77.0))?
+    assert Heap.pin_mark(h) == mark
+    assert h.array_vals.len() == vals_pinned
+    assert h.array_backings.len() == backs_pinned + 1u64
+    assert h.array_grow.len() > 0u64
+    assert (array_len(h, pinned) ?? 0u64) == 11u64
+    assert gap_num(h, pinned, 10u64) == 10.0
+    assert (array_len(h, pushed) ?? 0u64) == 12u64
+    assert gap_num(h, pushed, 10u64) == 10.0
+    assert gap_num(h, pushed, 11u64) == 77.0
+    assert !identical(h, pinned, pushed)
+    let nnode = gap_node(h, pushed)
+    let nback = gap_backing(h, nnode.backing)
+    assert nback.layout == ArrayLayout.Grow
+    assert nnode.backing >= mark.array_backings
+
+    // Further pushes on the new Grow array use the Grow in-place path and
+    // leave the pinned Flat backing untouched.
+    let pushed2 = array_push(mut h, pushed, num(78.0))?
+    assert (array_len(h, pushed2) ?? 0u64) == 13u64
+    assert gap_num(h, pushed2, 12u64) == 78.0
+    assert (array_len(h, pinned) ?? 0u64) == 11u64
+    assert h.array_vals.len() == vals_pinned
+}
+
+test "flat backing away from arena tail falls back without corrupting siblings" {
+    let h = Heap.new()
+    let ga = gap_grow_array(mut h, 6u64)?
+    let gb = gap_grow_array(mut h, 9u64)?
+    let roots = Vec.new<Val>()
+    roots.push(ga)
+    roots.push(gb)
+    let out = Heap.compact_ephemeral(mut h, move roots)
+    let a = out[0]
+    let b = out[1]
+    let an = gap_node(h, a)
+    let bn = gap_node(h, b)
+    let ab = gap_backing(h, an.backing)
+    let bb = gap_backing(h, bn.backing)
+    assert ab.layout == ArrayLayout.Flat && bb.layout == ArrayLayout.Flat
+    assert ab.off + ab.len == bb.off
+    assert bb.off + bb.len == h.array_vals.len()
+    let vals_before = h.array_vals.len()
+    let backs_before = h.array_backings.len()
+
+    // a is not at the arena tail: fallback copies it into a fresh Grow backing.
+    let a2 = array_push(mut h, a, num(60.0))?
+    assert h.array_vals.len() == vals_before
+    assert h.array_backings.len() == backs_before + 1u64
+    assert h.array_grow.len() > 0u64
+    assert gap_backing(h, gap_node(h, a2).backing).layout == ArrayLayout.Grow
+    assert (array_len(h, a) ?? 0u64) == 7u64
+    assert gap_num(h, a, 6u64) == 6.0
+    assert (array_len(h, a2) ?? 0u64) == 8u64
+    assert gap_num(h, a2, 7u64) == 60.0
+    assert (array_len(h, b) ?? 0u64) == 10u64
+
+    // b is still at the tail: in-place extension works and leaves a alone.
+    let b2 = array_push(mut h, b, num(70.0))?
+    assert h.array_vals.len() == vals_before + 1u64
+    assert h.array_backings.len() == backs_before + 1u64
+    assert gap_node(h, b2).backing == bn.backing
+    assert (array_len(h, b2) ?? 0u64) == 11u64
+    assert gap_num(h, b2, 10u64) == 70.0
+    assert (array_len(h, b) ?? 0u64) == 10u64
+    assert (array_len(h, a) ?? 0u64) == 7u64
+    assert gap_num(h, a, 6u64) == 6.0
+}
+
+test "compacted flat tail stays O(1) across many pushes and compact cycles" {
+    let h = Heap.new()
+    let grow = gap_grow_array(mut h, 8u64)?
+    let roots = Vec.new<Val>()
+    roots.push(grow)
+    let out = Heap.compact_ephemeral(mut h, move roots)
+    let cur = out[0]
+    let base_back = gap_node(h, cur).backing
+    let vals_after_compact = h.array_vals.len()
+    let backs_after_compact = h.array_backings.len()
+    let n: u64 = 20000u64
+    let i: u64 = 0
+    while i < n {
+        cur = array_push(mut h, cur, num((1000u64 + i).to_f64()))?
+        i += 1
+    }
+    assert h.array_vals.len() == vals_after_compact + n
+    assert h.array_backings.len() == backs_after_compact
+    assert h.array_grow.len() == 0u64
+    assert gap_node(h, cur).backing == base_back
+    assert (array_len(h, cur) ?? 0u64) == 9u64 + n
+    assert gap_num(h, cur, 8u64) == 8.0
+    assert gap_num(h, cur, 9u64) == 1000.0
+    let j: u64 = 0
+    while j < n {
+        assert gap_num(h, cur, 9u64 + j) == (1000u64 + j).to_f64()
+        j += 1
+    }
+
+    // A second compaction canonicalizes the grown Flat backing to the arena
+    // tail again; later pushes still extend it in place.
+    let roots2 = Vec.new<Val>()
+    roots2.push(cur)
+    let out2 = Heap.compact_ephemeral(mut h, move roots2)
+    cur = out2[0]
+    let n2 = gap_node(h, cur)
+    let b2 = gap_backing(h, n2.backing)
+    assert !Heap.gc_last_skipped(h)
+    assert b2.layout == ArrayLayout.Flat
+    assert b2.off + b2.len == h.array_vals.len()
+    let vals2 = h.array_vals.len()
+    let backs2 = h.array_backings.len()
+    let m: u64 = 500u64
+    let k: u64 = 0
+    while k < m {
+        cur = array_push(mut h, cur, num((50000u64 + k).to_f64()))?
+        k += 1
+    }
+    assert h.array_vals.len() == vals2 + m
+    assert h.array_backings.len() == backs2
+    assert h.array_grow.len() == 0u64
+    assert (array_len(h, cur) ?? 0u64) == 9u64 + n + m
+    assert gap_num(h, cur, 9u64) == 1000.0
+    assert gap_num(h, cur, 9u64 + n) == 50000.0
+    assert gap_num(h, cur, 9u64 + n + m - 1u64) == 50499.0
+}

@@ -18,6 +18,22 @@ pub fn array_push(mut h: Heap, arr: Val, val: Val) -> Val fails { ValueError } {
         h.array_nodes.push(ArrayNode { backing: node.backing, start: 0, len: new_len })
         return Val.arr(new_node)
     }
+    if (node.backing & ARR_INLINE_TAG) == 0 && node.start == 0
+        && backing.layout == .Flat && node.len == backing.len
+        && std.u64.saturating_add(backing.off, backing.len) == h.array_vals.len()
+        && node.backing >= h.pin.array_backings
+        && h.array_vals.len() >= h.pin.array_vals {
+        // Compacted Flat backings sit at the arena tail with len == cap. Appending
+        // there is O(1); older nodes stay bounded by their own len. Never touch
+        // pinned backings or slots below the pin.
+        h.array_vals.push(val)
+        h.array_backings.set(node.backing, ArrayBacking {
+            off: backing.off, len: new_len, cap: new_len, layout: ArrayLayout.Flat,
+        })
+        let new_node = h.array_nodes.len()
+        h.array_nodes.push(ArrayNode { backing: node.backing, start: 0, len: new_len })
+        return Val.arr(new_node)
+    }
     let cap = array_grow_cap_for(new_len)
     let off = array_alloc_grow(mut h, cap)
     let i: u64 = 0
