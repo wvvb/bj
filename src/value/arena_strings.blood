@@ -5,23 +5,23 @@ namespace bj.value
 // ---------------------------------------------------------------------------
 
 pub fn null() -> Val {
-    Val.Null
+    Val.null()
 }
 
 pub fn bool_val(b: bool) -> Val {
     if b {
-        Val.True
+        Val.true_val()
     } else {
-        Val.False
+        Val.false_val()
     }
 }
 
 pub fn num(x: f64) -> Val {
-    Val.Num(x)
+    Val.num(x)
 }
 
 pub fn kind(v: Val) -> Kind {
-    match v {
+    match v.view() {
         .Null => .Null,
         .False | .True => .Boolean,
         .Num(_) | .Dec(_) => .Number,
@@ -32,7 +32,7 @@ pub fn kind(v: Val) -> Kind {
 }
 
 pub fn type_name(v: Val) -> str {
-    match v {
+    match v.view() {
         .Null => "null",
         .False | .True => "boolean",
         .Num(_) | .Dec(_) => "number",
@@ -43,7 +43,7 @@ pub fn type_name(v: Val) -> str {
 }
 
 pub fn is_truthy(v: Val) -> bool {
-    match v {
+    match v.view() {
         .Null | .False => false,
         _ => true,
     }
@@ -52,7 +52,7 @@ pub fn is_truthy(v: Val) -> bool {
 /// jq `jv_kind` ranking used by total ordering: null < false < true <
 /// number < string < array < object.
 priv fn rank(v: Val) -> i32 {
-    match v {
+    match v.view() {
         .Null => 1,
         .False => 2,
         .True => 3,
@@ -85,7 +85,7 @@ pub fn string_from_bytes(mut h: Heap, bytes: [u8]) -> Val {
         len = clean.len()
     }
     Slab.push(mut h.str_meta, StrMeta { off, len })
-    Val.Str(Slab.len(h.str_meta) - 1)
+    Val.str(Slab.len(h.str_meta) - 1)
 }
 
 /// Creates a string from bytes the caller has proven are valid UTF-8
@@ -96,7 +96,7 @@ pub fn string_from_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
     let owner = Slab.len(h.str_meta)
     let off = StrArena.append_valid(mut h.str_bytes, bytes, owner)
     Slab.push(mut h.str_meta, StrMeta { off, len: bytes.len() })
-    Val.Str(Slab.len(h.str_meta) - 1)
+    Val.str(Slab.len(h.str_meta) - 1)
 }
 
 /// Creates a string from a Blood `str` without re-validating UTF-8.
@@ -105,7 +105,7 @@ pub fn string_from_str(mut h: Heap, s: str) -> Val {
     let owner = Slab.len(h.str_meta)
     let off = StrArena.append_valid(mut h.str_bytes, s, owner)
     Slab.push(mut h.str_meta, StrMeta { off, len: s.len() })
-    Val.Str(Slab.len(h.str_meta) - 1)
+    Val.str(Slab.len(h.str_meta) - 1)
 }
 
 // Resumable raw-string accumulation for chunked parsers. Bytes live in the
@@ -171,13 +171,13 @@ pub fn string_raw_finish(mut h: Heap, off: u64, ascii_only: bool) -> Val {
         if start == 0 && n >= BYTE_SIDE_THRESHOLD {
             let newoff = StrArena.adopt_side(mut h.str_bytes, raw, owner)
             Slab.push(mut h.str_meta, StrMeta { off: newoff, len: n })
-            return Val.Str(Slab.len(h.str_meta) - 1)
+            return Val.str(Slab.len(h.str_meta) - 1)
         }
         let newoff = StrArena.append_valid(mut h.str_bytes, tail, owner)
         Slab.push(mut h.str_meta, StrMeta { off: newoff, len: n })
         raw.clear()
         StrArena.restore_raw(mut h.str_bytes, raw)
-        return Val.Str(Slab.len(h.str_meta) - 1)
+        return Val.str(Slab.len(h.str_meta) - 1)
     }
     let bad = Vec.with_capacity<u8>(tail.len())
     bj.value.utf8.sanitize_into(tail, mut bad)
@@ -187,7 +187,7 @@ pub fn string_raw_finish(mut h: Heap, off: u64, ascii_only: bool) -> Val {
     Slab.push(mut h.str_meta, StrMeta { off: newoff, len: clean.len() })
     raw.clear()
     StrArena.restore_raw(mut h.str_bytes, raw)
-    Val.Str(Slab.len(h.str_meta) - 1)
+    Val.str(Slab.len(h.str_meta) - 1)
 }
 
 @inline
@@ -201,7 +201,7 @@ priv fn str_bytes_at(h: Heap, idx: u64) -> Option<[u8]> {
 /// Borrowed bytes of a string value (empty slice for non-strings).
 @inline
 pub fn string_bytes(h: Heap, v: Val) -> Option<[u8]> {
-    match v {
+    match v.view() {
         .Str(idx) => str_bytes_at(h, idx),
         _ => .None,
     }
@@ -210,7 +210,7 @@ pub fn string_bytes(h: Heap, v: Val) -> Option<[u8]> {
 /// Raw bytes of a string value; callers must have checked `kind(v) is
 /// bj.value.Kind.String`. Non-strings yield an empty slice.
 priv fn str_bytes_or_empty(h: Heap, v: Val) -> [u8] {
-    match v {
+    match v.view() {
         .Str(idx) => match str_bytes_at(h, idx) {
             .Some(b) => b,
             .None => StrArena.empty_slice(h.str_bytes),

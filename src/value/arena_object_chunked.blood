@@ -58,7 +58,7 @@ priv fn object_chunked_append(
     if slot != 0 {
         let old_cid = obj_chunk_id(h, node, c)
         let existing = obj_chunk_entry(h, old_cid, slot)
-        let can_reuse = match existing.key {
+        let can_reuse = match existing.key.view() {
             .Null => old_cid != DIR_EMPTY && old_cid * CHUNK_SIZE + slot >= h.pin.obj_chunks,
             _ => false,
         }
@@ -154,7 +154,7 @@ priv fn object_lookup_rel(h: Heap, node: ObjectNode, key_bytes: [u8], hash: u64)
                 .Some(ks) => {
                     let i: u64 = 0
                     while i < node.len {
-                        if string_eq_bytes(h, Val.Str(ks[i]), key_bytes) {
+                        if string_eq_bytes(h, Val.str(ks[i]), key_bytes) {
                             return .Some(i)
                         }
                         i += 1
@@ -167,7 +167,7 @@ priv fn object_lookup_rel(h: Heap, node: ObjectNode, key_bytes: [u8], hash: u64)
             let i: u64 = 0
             while i < node.len {
                 let sidx = shape_key_idx_at(h, rec, i)
-                if string_eq_bytes(h, Val.Str(sidx), key_bytes) {
+                if string_eq_bytes(h, Val.str(sidx), key_bytes) {
                     return .Some(i)
                 }
                 i += 1
@@ -216,7 +216,7 @@ pub fn object_new(mut h: Heap) -> Val {
         shape: OBJ_NO_SHAPE,
         shape_key_off: 0,
     })
-    Val.Obj(node)
+    Val.obj(node)
 }
 
 /// One key/value pair for `object_from_small_pairs` (flat parser staging).
@@ -248,7 +248,7 @@ pub fn object_from_small_pairs_flat_parsed(mut h: Heap, pairs: [SmallPair]) -> V
     Slab.push(mut h.obj_nodes, ObjectRec {
         entry_off, len: n, cold_off: OBJ_NO_COLD,
     })
-    Val.Obj(node)
+    Val.obj(node)
 }
 
 @inline(always)
@@ -263,7 +263,7 @@ pub fn object_from_small_pairs(mut h: Heap, pairs: [SmallPair]) -> Val fails { V
         let entry_off = h.obj_entries.len()
         let i: u64 = 0
         while i < n {
-            match pairs[i].key {
+            match pairs[i].key.view() {
                 .Str(_) => {}
                 _ => {
                     h.obj_entries.truncate(entry_off)
@@ -277,11 +277,11 @@ pub fn object_from_small_pairs(mut h: Heap, pairs: [SmallPair]) -> Val fails { V
             entry_off, len: n, index_off: 0, index_len: 0, chunked: false,
             dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
         })
-        return Val.Obj(node)
+        return Val.obj(node)
     }
     let i: u64 = 0
     while i < n {
-        match pairs[i].key {
+        match pairs[i].key.view() {
             .Str(_) => {}
             _ => fail ValueError.NotString,
         }
@@ -301,10 +301,10 @@ pub fn object_from_small_pairs(mut h: Heap, pairs: [SmallPair]) -> Val fails { V
         entry_off, len: n, index_off: 0, index_len: 0, chunked: false,
         dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
     })
-    Val.Obj(node)
+    Val.obj(node)
 }
 pub fn object_len(h: Heap, v: Val) -> Option<u64> {
-    match v {
+    match v.view() {
         .Obj(idx) => match object_node_at(h, idx) {
             .Some(n) => .Some(n.len),
             .None => .None,
@@ -315,7 +315,7 @@ pub fn object_len(h: Heap, v: Val) -> Option<u64> {
 
 @inline
 pub fn object_get_bytes(h: Heap, obj: Val, key: [u8]) -> Option<Val> {
-    let node = match obj {
+    let node = match obj.view() {
         .Obj(idx) => object_node_at(h, idx) ?? return .None,
         _ => return .None,
     }
@@ -328,7 +328,7 @@ pub fn object_get_bytes(h: Heap, obj: Val, key: [u8]) -> Option<Val> {
                 .Some(ks) => {
                     let i: u64 = 0
                     while i < node.len {
-                        if string_eq_bytes(h, Val.Str(ks[i]), key) {
+                        if string_eq_bytes(h, Val.str(ks[i]), key) {
                             return h.obj_vals.get_cloned(node.entry_off + i)
                         }
                         i += 1
@@ -341,7 +341,7 @@ pub fn object_get_bytes(h: Heap, obj: Val, key: [u8]) -> Option<Val> {
             let i: u64 = 0
             while i < node.len {
                 let sidx = shape_key_idx_at(h, rec, i)
-                if string_eq_bytes(h, Val.Str(sidx), key) {
+                if string_eq_bytes(h, Val.str(sidx), key) {
                     return h.obj_vals.get_cloned(node.entry_off + i)
                 }
                 i += 1

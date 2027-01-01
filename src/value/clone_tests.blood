@@ -20,22 +20,22 @@ test "clone_into scalars, strings, arrays and objects" {
     provide { bj.ffi.decnumber.DecNumber } {
     let src = Heap.new()
     let dst = Heap.new()
-    assert kind(clone_into(src, Val.Null, mut dst)) == .Null
-    match clone_into(src, Val.False, mut dst) {
+    assert kind(clone_into(src, Val.null(), mut dst)) == .Null
+    match clone_into(src, Val.false_val(), mut dst).view() {
         .False => assert true,
         _ => assert false,
     }
-    match clone_into(src, Val.True, mut dst) {
+    match clone_into(src, Val.true_val(), mut dst).view() {
         .True => assert true,
         _ => assert false,
     }
-    let n = clone_into(src, Val.Num(-0.0), mut dst)
-    match n {
+    let n = clone_into(src, Val.num(-0.0), mut dst)
+    match n.view() {
         .Num(x) => assert f64_bits_identical(x, -0.0),
         _ => assert false,
     }
-    let nan = clone_into(src, Val.Num(std.f64.NAN), mut dst)
-    match nan {
+    let nan = clone_into(src, Val.num(std.f64.NAN), mut dst)
+    match nan.view() {
         .Num(x) => assert std.f64.is_nan(x),
         _ => assert false,
     }
@@ -46,34 +46,34 @@ test "clone_into scalars, strings, arrays and objects" {
     assert cl_str(dst, sc).byte(1) == 0
 
     let ab = ArrayBuilder.new()
-    ArrayBuilder.push(mut ab, Val.Num(1.0))
+    ArrayBuilder.push(mut ab, Val.num(1.0))
     ArrayBuilder.push(mut ab, s)
-    ArrayBuilder.push(mut ab, Val.True)
+    ArrayBuilder.push(mut ab, Val.true_val())
     let arr = array_finish(mut src, ab)
     let ac = clone_into(src, arr, mut dst)
     assert (array_len(dst, ac) ?? 0) == 3
-    match array_get(dst, ac, 0) ?? Val.Null {
+    match (array_get(dst, ac, 0) ?? Val.null()).view() {
         .Num(x) => assert x == 1.0,
         _ => assert false,
     }
-    match array_get(dst, ac, 1) ?? Val.Null {
+    match (array_get(dst, ac, 1) ?? Val.null()).view() {
         .Str(_) => assert true,
         _ => assert false,
     }
-    assert kind(clone_into(src, Val.Num(1.0), mut dst)) == .Number
+    assert kind(clone_into(src, Val.num(1.0), mut dst)) == .Number
 
     let ob = ObjectBuilder.new()
     let k1 = string_from_str(mut src, "b")
     let k2 = string_from_str(mut src, "a")
-    object_builder_set(mut ob, src, k1, Val.Num(1.0))?
-    object_builder_set(mut ob, src, k2, Val.Num(2.0))?
+    object_builder_set(mut ob, src, k1, Val.num(1.0))?
+    object_builder_set(mut ob, src, k2, Val.num(2.0))?
     let obj = object_finish(mut src, ob)
     let oc = clone_into(src, obj, mut dst)
     assert (object_len(dst, oc) ?? 0) == 2
-    assert cl_str(dst, object_key_at(dst, oc, 0) ?? Val.Null) == "b"
-    assert cl_str(dst, object_key_at(dst, oc, 1) ?? Val.Null) == "a"
-    assert cl_dump(dst, object_value_at(dst, oc, 0) ?? Val.Null) == "1"
-    assert cl_dump(dst, object_value_at(dst, oc, 1) ?? Val.Null) == "2"
+    assert cl_str(dst, object_key_at(dst, oc, 0) ?? Val.null()) == "b"
+    assert cl_str(dst, object_key_at(dst, oc, 1) ?? Val.null()) == "a"
+    assert cl_dump(dst, object_value_at(dst, oc, 0) ?? Val.null()) == "1"
+    assert cl_dump(dst, object_value_at(dst, oc, 1) ?? Val.null()) == "2"
     assert kind(clone_into(src, obj, mut dst)) == .Object
     }
 }
@@ -94,14 +94,14 @@ test "clone_into preserves literal number blobs and slices" {
         assert cl_dump(dst, hc) == "1E+123456789"
         assert cl_dump(src, lit) == cl_dump(dst, lc)
 
-        let arr = array_from_slice(mut src, [Val.Num(1.0), Val.Num(2.0), Val.Num(3.0)])
+        let arr = array_from_slice(mut src, [Val.num(1.0), Val.num(2.0), Val.num(3.0)])
         let sl = array_slice(mut src, arr, 1, 3)?
         assert array_offset(src, arr) == 0
         assert array_offset(src, sl) == 1
         let slc = clone_into(src, sl, mut dst)
         assert (array_len(dst, slc) ?? 0) == 2
-        assert cl_dump(dst, array_get(dst, slc, 0) ?? Val.Null) == "2"
-        assert cl_dump(dst, array_get(dst, slc, 1) ?? Val.Null) == "3"
+        assert cl_dump(dst, array_get(dst, slc, 0) ?? Val.null()) == "2"
+        assert cl_dump(dst, array_get(dst, slc, 1) ?? Val.null()) == "3"
     }
 }
 
@@ -109,7 +109,7 @@ test "clone_into handles deep values iteratively" {
     let src = Heap.new()
     let dst = Heap.new()
     let depth: u64 = 10050
-    let cur: Val = Val.Null
+    let cur: Val = Val.null()
     let i: u64 = 0
     while i < depth {
         let one: [Val; 1] = [cur]
@@ -121,7 +121,7 @@ test "clone_into handles deep values iteratively" {
     let count: u64 = 0
     let running = true
     while running {
-        match walk {
+        match walk.view() {
             .Arr(_) => {
                 count += 1
                 match array_get(dst, walk, 0) {
@@ -136,7 +136,7 @@ test "clone_into handles deep values iteratively" {
 
     // Deep object chain preserves each level's key.
     let key = string_from_str(mut src, "k")
-    let o: Val = Val.Null
+    let o: Val = Val.null()
     let j: u64 = 0
     while j < depth {
         let ob = ObjectBuilder.new()
@@ -149,7 +149,7 @@ test "clone_into handles deep values iteratively" {
     let ocount: u64 = 0
     let orun = true
     while orun {
-        match ow {
+        match ow.view() {
             .Obj(_) => {
                 ocount += 1
                 match object_value_at(dst, ow, 0) {

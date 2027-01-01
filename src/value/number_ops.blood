@@ -8,14 +8,14 @@ pub fn f64_bits_identical(a: f64, b: f64) -> bool {
 
 /// True for a literal-backed number (`Dec`).
 pub fn num_has_literal(v: Val) -> bool {
-    match v {
+    match v.view() {
         .Dec(_) => true,
         _ => false,
     }
 }
 
 pub fn num_is_nan(h: Heap, v: Val) -> bool {
-    match v {
+    match v.view() {
         .Num(x) => std.f64.is_nan(x),
         .Dec(idx) => match dec_meta_at(h, idx) {
             .Some(m) => (m.bits & (DECNAN | DECSNAN)) != 0,
@@ -26,7 +26,7 @@ pub fn num_is_nan(h: Heap, v: Val) -> bool {
 }
 
 pub fn num_is_infinite(h: Heap, v: Val) -> bool {
-    match v {
+    match v.view() {
         .Num(x) => std.f64.is_infinite(x),
         .Dec(idx) => match dec_meta_at(h, idx) {
             .Some(m) => (m.bits & DECINF) != 0,
@@ -38,7 +38,7 @@ pub fn num_is_infinite(h: Heap, v: Val) -> bool {
 
 /// Finite: neither NaN nor infinite (zero and subnormals count as normal).
 pub fn num_is_normal(h: Heap, v: Val) -> bool {
-    match v {
+    match v.view() {
         .Num(x) => std.f64.is_finite(x),
         .Dec(idx) => match dec_meta_at(h, idx) {
             .Some(m) => (m.bits & DECSPECIAL) == 0,
@@ -52,7 +52,7 @@ pub fn num_is_normal(h: Heap, v: Val) -> bool {
 /// magnitude/decimal value; decNumber blobs use jq's decNumberReduce
 /// (17 significant digits, decimal64 bounds) + correctly-rounded strtod path.
 pub fn num_to_f64(h: Heap, v: Val) -> f64 needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
-    match v {
+    match v.view() {
         .Num(x) => x,
         .Dec(idx) => {
             let m = match dec_meta_at(h, idx) {
@@ -112,7 +112,7 @@ priv fn dec_meta_f64(m: DecMeta) -> Option<f64> {
 /// blob-only literals and non-numbers return `None` so callers can fall back
 /// to the exact `num_to_f64` / native path.
 pub fn fast_num_f64(h: Heap, v: Val) -> Option<f64> {
-    match v {
+    match v.view() {
         .Num(x) => .Some(x),
         .Dec(idx) => match dec_meta_at(h, idx) {
             .Some(m) => dec_meta_f64(m),
@@ -129,7 +129,7 @@ pub fn fast_num_f64(h: Heap, v: Val) -> Option<f64> {
 /// `path(length)` observe). Negative and blob-only literals return `None` and
 /// fall back to `num_abs`.
 pub fn fast_num_abs_copy(mut h: Heap, v: Val) -> Option<Val> {
-    match v {
+    match v.view() {
         .Dec(idx) => {
             let m = match dec_meta_at(h, idx) {
                 .Some(x) => x,
@@ -143,13 +143,13 @@ pub fn fast_num_abs_copy(mut h: Heap, v: Val) -> Option<Val> {
                 h.dec_meta.push(dec_meta_pack(
                     0, 0, m.val, 0, 0, m.bits & (~DECNEG), DF_FAST_INT,
                 ))
-                return .Some(Val.Dec(h.dec_meta.len() - 1))
+                return .Some(Val.dec(h.dec_meta.len() - 1))
             }
             let r = copy_raw_adjusted(mut h, m, 0)
             h.dec_meta.push(dec_meta_pack(
                 0, r.off, m.val, r.len.to_u32(), 0, m.bits & (~DECNEG), m.flags,
             ))
-            .Some(Val.Dec(h.dec_meta.len() - 1))
+            .Some(Val.dec(h.dec_meta.len() - 1))
         }
         _ => .None,
     }
@@ -214,12 +214,12 @@ priv fn copy_raw_adjusted(mut h: Heap, m: DecMeta, effective_mode: i32) -> RawSi
 }
 
 priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnumber.DecNumber } fails { ValueError } {
-    match v {
+    match v.view() {
         .Num(x) => {
             if mode == 0 {
-                Val.Num(std.f64.abs(x))
+                Val.num(std.f64.abs(x))
             } else {
-                Val.Num(-x)
+                Val.num(-x)
             }
         }
         .Dec(idx) => {
@@ -247,7 +247,7 @@ priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnum
                 h.dec_meta.push(dec_meta_pack(
                     0, 0, new_val, 0, 0, new_bits, DF_FAST_INT,
                 ))
-                return Val.Dec(h.dec_meta.len() - 1)
+                return Val.dec(h.dec_meta.len() - 1)
             }
             if (m.flags & DF_BLOB) == 0 {
                 let r = copy_raw_adjusted(mut h, m, effective_mode)
@@ -264,7 +264,7 @@ priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnum
                 h.dec_meta.push(dec_meta_pack(
                     0, r.off, new_val, r.len.to_u32(), 0, new_bits, m.flags,
                 ))
-                return Val.Dec(h.dec_meta.len() - 1)
+                return Val.dec(h.dec_meta.len() - 1)
             }
             let n = dec_words(m).to_u64()
             let tmp = Vec.with_capacity<u32>(n)
@@ -293,7 +293,7 @@ priv fn num_neg_abs(mut h: Heap, v: Val, mode: i32) -> Val needs { bj.ffi.decnum
             Slab.push(mut h.dec_meta, dec_meta_pack(
                 new_off, 0, 0, 0, dec_words(m), new_bits, DF_BLOB,
             ))
-            Val.Dec(h.dec_meta.len() - 1)
+            Val.dec(h.dec_meta.len() - 1)
         }
         _ => fail ValueError.NotNumber,
     }

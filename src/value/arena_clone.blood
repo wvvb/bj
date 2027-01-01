@@ -7,7 +7,7 @@ namespace bj.value
 /// jq array handle offset (`jvp_array_offset`): the starting index of a
 /// slice in its backing array (0 for non-arrays and unsliced arrays).
 pub fn array_offset(h: Heap, v: Val) -> u64 {
-    match v {
+    match v.view() {
         .Arr(idx) => match array_node_at(h, idx) {
             .Some(n) => n.start,
             .None => 0,
@@ -66,7 +66,7 @@ priv fn clone_dec_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
     Slab.push(mut dst.dec_meta, dec_meta_pack(
         new_off, new_raw_off, m.val, raw_len_out, words_out, m.bits, m.flags,
     ))
-    Val.Dec(Slab.len(dst.dec_meta) - 1)
+    Val.dec(Slab.len(dst.dec_meta) - 1)
 }
 
 priv fn clone_str_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
@@ -78,7 +78,7 @@ priv fn clone_str_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
     let owner = Slab.len(dst.str_meta)
     let new_off = StrArena.append_valid(mut dst.str_bytes, bytes, owner)
     Slab.push(mut dst.str_meta, StrMeta { off: new_off, len: m.len })
-    Val.Str(Slab.len(dst.str_meta) - 1)
+    Val.str(Slab.len(dst.str_meta) - 1)
 }
 
 /// Deep-copies `v` from `src` into `dst`, preserving exact kinds: native
@@ -88,11 +88,11 @@ priv fn clone_str_meta(src: Heap, idx: u64, mut dst: Heap) -> Val {
 /// entries. `src` and `dst` must be distinct heaps. Iterative (explicit task
 /// stack): safe on 10000+ depth values.
 pub fn clone_into(src: Heap, v: Val, mut dst: Heap) -> Val {
-    match v {
-        .Null => return Val.Null,
-        .False => return Val.False,
-        .True => return Val.True,
-        .Num(f) => return Val.Num(f),
+    match v.view() {
+        .Null => return Val.null(),
+        .False => return Val.false_val(),
+        .True => return Val.true_val(),
+        .Num(f) => return Val.num(f),
         .Dec(idx) => return clone_dec_meta(src, idx, mut dst),
         .Str(idx) => return clone_str_meta(src, idx, mut dst),
         _ => {}
@@ -102,14 +102,14 @@ pub fn clone_into(src: Heap, v: Val, mut dst: Heap) -> Val {
     stack.push(.Visit(v))
     while stack.len() > 0 {
         let ti = stack.len() - 1
-        let task = stack.get_cloned(ti) ?? CloneTask.Visit(Val.Null)
+        let task = stack.get_cloned(ti) ?? CloneTask.Visit(Val.null())
         stack.truncate(ti)
         match task {
-            .Visit(x) => match x {
-                .Null => results.push(Val.Null),
-                .False => results.push(Val.False),
-                .True => results.push(Val.True),
-                .Num(f) => results.push(Val.Num(f)),
+            .Visit(x) => match x.view() {
+                .Null => results.push(Val.null()),
+                .False => results.push(Val.false_val()),
+                .True => results.push(Val.true_val()),
+                .Num(f) => results.push(Val.num(f)),
                 .Dec(idx) => results.push(clone_dec_meta(src, idx, mut dst)),
                 .Str(idx) => results.push(clone_str_meta(src, idx, mut dst)),
                 .Arr(_) => {
@@ -118,7 +118,7 @@ pub fn clone_into(src: Heap, v: Val, mut dst: Heap) -> Val {
                     let j = node.len
                     while j > 0 {
                         j -= 1
-                        let child = array_get(src, x, j) ?? Val.Null
+                        let child = array_get(src, x, j) ?? Val.null()
                         stack.push(.Visit(child))
                     }
                 }
@@ -146,8 +146,8 @@ pub fn clone_into(src: Heap, v: Val, mut dst: Heap) -> Val {
                 let ob = ObjectBuilder.new()
                 let i: u64 = 0
                 while i < n && base + i * 2 + 1 < results.len() {
-                    let k = results.get_cloned(base + i * 2) ?? Val.Null
-                    let val = results.get_cloned(base + i * 2 + 1) ?? Val.Null
+                    let k = results.get_cloned(base + i * 2) ?? Val.null()
+                    let val = results.get_cloned(base + i * 2 + 1) ?? Val.null()
                     match (try object_builder_set(mut ob, dst, k, val)) {
                         .Ok(_) => {}
                         .Err(_) => {}
@@ -160,7 +160,7 @@ pub fn clone_into(src: Heap, v: Val, mut dst: Heap) -> Val {
             }
         }
     }
-    results.get_cloned(0) ?? Val.Null
+    results.get_cloned(0) ?? Val.null()
 }
 
 

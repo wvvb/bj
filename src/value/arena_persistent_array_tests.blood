@@ -17,9 +17,9 @@ test "heap reset clears arenas and retains reuse" {
     assert (array_len(h, a2) ?? 0u64) == 0u64
     assert (object_len(h, o2) ?? 0u64) == 0u64
     // Handles restart at zero from the cleared arenas; old values are gone.
-    assert match s2 { .Str(i) => i == 0, _ => false }
-    assert match a2 { .Arr(i) => i == 0, _ => false }
-    assert match o2 { .Obj(i) => i == 0, _ => false }
+    assert match s2.view() { .Str(i) => i == 0, _ => false }
+    assert match a2.view() { .Arr(i) => i == 0, _ => false }
+    assert match o2.view() { .Obj(i) => i == 0, _ => false }
     provide { bj.ffi.decnumber.DecNumber } {
         let l = vt_lit(mut h, b"1e1000")?
         assert vt_token(h, l)? == "1E+1000"
@@ -72,7 +72,7 @@ test "persistent array push grow, aliases, slices and 65536 quirk" {
         let big_b = ArrayBuilder.new()
         let bi: u64 = 0
         while bi < 65540 {
-            ArrayBuilder.push(mut big_b, Val.Null)
+            ArrayBuilder.push(mut big_b, Val.null())
             bi += 1
         }
         let big = array_finish(mut h, big_b)
@@ -160,8 +160,8 @@ test "persistent array_set snapshots, gap fill and chunked promotion" {
         assert array_offset(h, g) == 0u64
         assert (array_len(h, s0) ?? 0u64) == 3u64
         assert (array_len(h, g) ?? 0u64) == 6u64
-        assert match (array_get(h, g, 3) ?? num(0.0)) { .Null => true, _ => false }
-        assert match (array_get(h, g, 4) ?? num(0.0)) { .Null => true, _ => false }
+        assert match (array_get(h, g, 3) ?? num(0.0)).view() { .Null => true, _ => false }
+        assert match (array_get(h, g, 4) ?? num(0.0)).view() { .Null => true, _ => false }
         assert vt_token(h, array_get(h, g, 5) ?? null())? == "7"
         let g2 = array_set(mut h, g, 7, num(8.0))?
         assert (array_len(h, g) ?? 0u64) == 6u64
@@ -205,8 +205,8 @@ test "persistent array_set snapshots, gap fill and chunked promotion" {
         assert (array_len(h, gapc) ?? 0u64) == 24u64
         assert vt_token(h, array_get(h, gapc, 5) ?? null())? == "555"
         assert vt_token(h, array_get(h, gapc, 19) ?? null())? == "777"
-        assert match (array_get(h, gapc, 20) ?? num(0.0)) { .Null => true, _ => false }
-        assert match (array_get(h, gapc, 22) ?? num(0.0)) { .Null => true, _ => false }
+        assert match (array_get(h, gapc, 20) ?? num(0.0)).view() { .Null => true, _ => false }
+        assert match (array_get(h, gapc, 22) ?? num(0.0)).view() { .Null => true, _ => false }
         assert vt_token(h, array_get(h, gapc, 23) ?? null())? == "42"
 
         let full = array_slice(mut h, up2, 0, 20)?
@@ -247,11 +247,11 @@ test "heap reset clears grow and chunked pools" {
 
         Heap.reset(mut h)
         let na = array_new(mut h)
-        assert match na { .Arr(idx) => idx == 0, _ => false }
+        assert match na.view() { .Arr(idx) => idx == 0, _ => false }
         let na1 = array_push(mut h, na, num(5.0))?
         assert (array_len(h, na1) ?? 0u64) == 1u64
         let no = object_new(mut h)
-        assert match no { .Obj(idx) => idx == 0, _ => false }
+        assert match no.view() { .Obj(idx) => idx == 0, _ => false }
         let nk = string_from_str(mut h, "x")
         let no1 = object_set(mut h, no, nk, num(1.0))?
         assert vt_token(h, object_get(h, no1, nk) ?? null())? == "1"
@@ -278,12 +278,12 @@ test "clone_into preserves raw and lazy literal representations" {
         let arr = array_finish(mut src, ab)
         let cl = clone_into(src, arr, mut dst)
         assert (array_len(dst, cl) ?? 0) == 6
-        let g0 = array_get(dst, cl, 0) ?? Val.Null
-        let g1 = array_get(dst, cl, 1) ?? Val.Null
-        let g2 = array_get(dst, cl, 2) ?? Val.Null
-        let g3 = array_get(dst, cl, 3) ?? Val.Null
-        let g4 = array_get(dst, cl, 4) ?? Val.Null
-        let g5 = array_get(dst, cl, 5) ?? Val.Null
+        let g0 = array_get(dst, cl, 0) ?? Val.null()
+        let g1 = array_get(dst, cl, 1) ?? Val.null()
+        let g2 = array_get(dst, cl, 2) ?? Val.null()
+        let g3 = array_get(dst, cl, 3) ?? Val.null()
+        let g4 = array_get(dst, cl, 4) ?? Val.null()
+        let g5 = array_get(dst, cl, 5) ?? Val.null()
         assert vt_token(dst, g0)? == "-12345"
         assert vt_token(dst, g1)? == "1.2300"
         assert vt_token(dst, g2)? == "123456789012345678901234567890.1234567890"
@@ -306,7 +306,7 @@ test "clone_into preserves raw and lazy literal representations" {
         assert dst2.dec_words.len() == 0
         // Fast ints carry no raw text; the fast decimal copies its raw bytes.
         assert dst2.dec_raw.len() == 6
-        match di {
+        match di.view() {
             .Dec(idx2) => {
                 let m2 = dst2.dec_meta.get_view(idx2) ?? dec_meta_pack(0, 0, 0, 0, 0, 0, 0)
                 assert (m2.flags & DF_FAST_INT) != 0
@@ -318,10 +318,10 @@ test "clone_into preserves raw and lazy literal representations" {
         // Cloning a cloned fallback value (raw + blob) keeps both usable.
         let dst3 = Heap.new()
         let gc = clone_into(dst, cl, mut dst3)
-        let h0 = array_get(dst3, gc, 0) ?? Val.Null
-        let h1 = array_get(dst3, gc, 1) ?? Val.Null
-        let h2 = array_get(dst3, gc, 2) ?? Val.Null
-        let h3 = array_get(dst3, gc, 3) ?? Val.Null
+        let h0 = array_get(dst3, gc, 0) ?? Val.null()
+        let h1 = array_get(dst3, gc, 1) ?? Val.null()
+        let h2 = array_get(dst3, gc, 2) ?? Val.null()
+        let h3 = array_get(dst3, gc, 3) ?? Val.null()
         assert vt_token(dst3, h0)? == "-12345"
         assert vt_token(dst3, h1)? == "1.2300"
         assert vt_token(dst3, h2)? == "123456789012345678901234567890.1234567890"

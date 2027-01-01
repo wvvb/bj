@@ -55,7 +55,7 @@ priv fn object_flat_copy_set(
         shape: OBJ_NO_SHAPE,
         shape_key_off: 0,
     })
-    Val.Obj(new_node)
+    Val.obj(new_node)
 }
 
 // Source chunked entries are all indexed and carry valid hashes.
@@ -88,11 +88,11 @@ priv fn object_node_to_flat_append(
         shape: OBJ_NO_SHAPE,
         shape_key_off: 0,
     })
-    Val.Obj(new_node)
+    Val.obj(new_node)
 }
 
 pub fn object_set(mut h: Heap, obj: Val, key: Val, value: Val) -> Val fails { ValueError } {
-    let node = match obj {
+    let node = match obj.view() {
         .Obj(idx) => object_node_at(h, idx) ?? fail ValueError.NotObject,
         _ => fail ValueError.NotObject,
     }
@@ -126,7 +126,7 @@ pub fn object_set(mut h: Heap, obj: Val, key: Val, value: Val) -> Val fails { Va
                 shape: OBJ_NO_SHAPE,
                 shape_key_off: 0,
             })
-            return Val.Obj(new_node)
+            return Val.obj(new_node)
         }
         let hash = if node.index_len > 0 { lookup_hash } else { hash_bytes(h, kb) }
         let new_len = node.len + 1
@@ -156,13 +156,13 @@ pub fn object_set(mut h: Heap, obj: Val, key: Val, value: Val) -> Val fails { Va
             shape: OBJ_NO_SHAPE,
             shape_key_off: 0,
         })
-        return Val.Obj(new_node)
+        return Val.obj(new_node)
     }
     // Flat object: small objects keep the flat copy path; larger ones promote.
     if has_rel {
         if node.len >= PROMOTE_LEN && node.len <= MAX_CHUNKED_ENTRIES {
             let built = object_flat_to_chunked(
-                mut h, node, true, rel, value, false, Val.Null, Val.Null,
+                mut h, node, true, rel, value, false, Val.null(), Val.null(),
             )
             let new_dir = built.0
             let new_len = built.1
@@ -193,7 +193,7 @@ pub fn object_set(mut h: Heap, obj: Val, key: Val, value: Val) -> Val fails { Va
                 shape: OBJ_NO_SHAPE,
                 shape_key_off: 0,
             })
-            return Val.Obj(new_node)
+            return Val.obj(new_node)
         }
         return object_flat_copy_set(mut h, node, true, rel, key, value)
     }
@@ -201,7 +201,7 @@ pub fn object_set(mut h: Heap, obj: Val, key: Val, value: Val) -> Val fails { Va
     if node.len >= PROMOTE_LEN && new_len <= MAX_CHUNKED_ENTRIES {
         let hash = if indexed { lookup_hash } else { hash_bytes(h, kb) }
         let built = object_flat_to_chunked(
-            mut h, node, false, 0, Val.Null, true, key, value,
+            mut h, node, false, 0, Val.null(), true, key, value,
         )
         let new_dir = built.0
         let pre = ObjectNode {
@@ -229,13 +229,13 @@ pub fn object_set(mut h: Heap, obj: Val, key: Val, value: Val) -> Val fails { Va
             shape: OBJ_NO_SHAPE,
             shape_key_off: 0,
         })
-        return Val.Obj(new_node)
+        return Val.obj(new_node)
     }
     object_flat_copy_set(mut h, node, false, 0, key, value)
 }
 
 pub fn object_key_at(h: Heap, obj: Val, i: u64) -> Option<Val> {
-    let idx = match obj {
+    let idx = match obj.view() {
         .Obj(x) => x,
         _ => return .None,
     }
@@ -252,14 +252,14 @@ pub fn object_key_at(h: Heap, obj: Val, i: u64) -> Option<Val> {
     }
     if (r.cold_off & OBJ_SHAPE_TAG) != 0 {
         let koff = r.cold_off & OBJ_SHAPE_KEY_MASK
-        return .Some(Val.Str(Slab.get_cloned(h.shape_keys, koff + i) ?? 0u64))
+        return .Some(Val.str(Slab.get_cloned(h.shape_keys, koff + i) ?? 0u64))
     }
     let node = object_node_at(h, idx) ?? return .None
     .Some(object_key_rel(h, node, i))
 }
 
 pub fn object_value_at(h: Heap, obj: Val, i: u64) -> Option<Val> {
-    let idx = match obj {
+    let idx = match obj.view() {
         .Obj(x) => x,
         _ => return .None,
     }
@@ -283,7 +283,7 @@ pub fn object_value_at(h: Heap, obj: Val, i: u64) -> Option<Val> {
 
 @inline
 pub fn object_entry_at(h: Heap, obj: Val, i: u64) -> Option<(Val, Val)> {
-    let idx = match obj {
+    let idx = match obj.view() {
         .Obj(x) => x,
         _ => return .None,
     }
@@ -301,8 +301,8 @@ pub fn object_entry_at(h: Heap, obj: Val, i: u64) -> Option<(Val, Val)> {
     if (r.cold_off & OBJ_SHAPE_TAG) != 0 {
         let koff = r.cold_off & OBJ_SHAPE_KEY_MASK
         let sidx = Slab.get_cloned(h.shape_keys, koff + i) ?? 0u64
-        let val = h.obj_vals.get_cloned(r.entry_off + i) ?? Val.Null
-        return .Some((Val.Str(sidx), val))
+        let val = h.obj_vals.get_cloned(r.entry_off + i) ?? Val.null()
+        return .Some((Val.str(sidx), val))
     }
     let node = object_node_at(h, idx) ?? return .None
     let e = object_entry_rel(h, node, i)
@@ -310,7 +310,7 @@ pub fn object_entry_at(h: Heap, obj: Val, i: u64) -> Option<(Val, Val)> {
 }
 
 pub fn object_keys_unsorted(h: Heap, obj: Val) -> Option<Vec<Val>> {
-    let node = match obj {
+    let node = match obj.view() {
         .Obj(idx) => object_node_at(h, idx) ?? return .None,
         _ => return .None,
     }
@@ -340,7 +340,7 @@ priv fn sorted_object_entries(h: Heap, node: ObjectNode) -> Vec<u64> {
 }
 
 pub fn object_keys_sorted(h: Heap, obj: Val) -> Option<Vec<Val>> {
-    let node = match obj {
+    let node = match obj.view() {
         .Obj(idx) => object_node_at(h, idx) ?? return .None,
         _ => return .None,
     }
