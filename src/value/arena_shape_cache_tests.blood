@@ -1,0 +1,102 @@
+namespace bj.value
+
+priv fn sct_activate(mut h: Heap) {
+    let i: u64 = 0
+    while !h.shape_active && i < 16u64 {
+        note_object_start(mut h)
+        i += 1
+    }
+    assert h.shape_active
+}
+
+priv fn sct_poison(mut h: Heap, tag: u64, sid: u64, key_off: u64) {
+    let base = (tag & SHAPE_CACHE_SET_MASK) * (SHAPE_CACHE_WAYS * 2u64)
+    h.shape_cache[base] = tag
+    h.shape_cache[base + 1u64] = (sid << OBJ_SHAPE_KEY_BITS) | key_off
+}
+
+test "shape cache hits validate stored record length, key offset and keys" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        sct_activate(mut h)
+        let ka = string_from_str(mut h, "a")
+        let kb = string_from_str(mut h, "b")
+        let kx = string_from_str(mut h, "x")
+        let ky = string_from_str(mut h, "y")
+        let keys: [Val; 2] = [ka, kb]
+        let o_ab = object_from_small_pairs(mut h, [
+            SmallPair { key: ka, value: num(1.0) },
+            SmallPair { key: kb, value: num(2.0) },
+        ])?
+        let n_ab = match o_ab.view() {
+            .Obj(idx) => object_node_at(h, idx) ?? ObjectNode {
+                entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false,
+                dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
+            },
+            _ => ObjectNode {
+                entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false,
+                dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
+            },
+        }
+        assert n_ab.shape == 0u64
+        let rec_ab = shape_rec_at(h, n_ab.shape)
+        assert rec_ab.len == 2u32
+        assert rec_ab.key_off == 0u64
+
+        // Cache tag for a one-key query whose bytes equal the prefix of the
+        // two-key shape; the stale packed entry points at shape 0.
+        let tag_a = shape_handle_tag_keys([ka], 1)
+        sct_poison(mut h, tag_a, n_ab.shape, rec_ab.key_off)
+        let keys_a: [Val; 1] = [ka]
+        let sid_a = shape_intern_keys(mut h, keys_a[0..1]) ?? OBJ_NO_SHAPE
+        assert sid_a != OBJ_NO_SHAPE
+        assert sid_a != n_ab.shape
+        let rec_a = shape_rec_at(h, sid_a)
+        assert rec_a.len == 1u32
+        assert rec_a.key_off != rec_ab.key_off
+
+        // Pairs path must reject the same stale cross-length cache hit.
+        let pairs_a: [SmallPair; 1] = [SmallPair { key: ka, value: num(3.0) }]
+        sct_poison(mut h, tag_a, n_ab.shape, rec_ab.key_off)
+        let sid_p = shape_intern_pairs(mut h, pairs_a[0..1]) ?? (OBJ_NO_SHAPE, 0u64)
+        assert sid_p.0 == sid_a
+        assert sid_p.1 == rec_a.key_off
+        let oa = object_from_small_pairs(mut h, pairs_a[0..1])?
+        assert object_get_bytes(h, oa, b"a").is_some()
+        assert is_truthy(object_get_bytes(h, oa, b"a") ?? Val.null())
+
+        // Same length, poisoned key offset pointing at a matching key slice of
+        // a different shape must reject the wrong shape id as well.
+        let o_xyab = object_from_small_pairs(mut h, [
+            SmallPair { key: kx, value: num(4.0) },
+            SmallPair { key: ky, value: num(5.0) },
+            SmallPair { key: ka, value: num(6.0) },
+            SmallPair { key: kb, value: num(7.0) },
+        ])?
+        let n_xyab = match o_xyab.view() {
+            .Obj(idx) => object_node_at(h, idx) ?? ObjectNode {
+                entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false,
+                dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
+            },
+            _ => ObjectNode {
+                entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false,
+                dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
+            },
+        }
+        assert n_xyab.shape != OBJ_NO_SHAPE
+        let rec_xyab = shape_rec_at(h, n_xyab.shape)
+        assert rec_xyab.len == 4u32
+        let tag_ab = shape_handle_tag_keys(keys, 2)
+        // key_off inside the longer shape where ["a","b"] lives.
+        sct_poison(mut h, tag_ab, n_xyab.shape, rec_xyab.key_off + 2u64)
+        let hits = shape_intern_keys(mut h, keys[0..2]) ?? OBJ_NO_SHAPE
+        assert hits == n_ab.shape
+        let pairs_ab: [SmallPair; 2] = [
+            SmallPair { key: ka, value: num(8.0) },
+            SmallPair { key: kb, value: num(9.0) },
+        ]
+        sct_poison(mut h, tag_ab, n_xyab.shape, rec_xyab.key_off + 2u64)
+        let hits_p = shape_intern_pairs(mut h, pairs_ab[0..2]) ?? (OBJ_NO_SHAPE, 0u64)
+        assert hits_p.0 == n_ab.shape
+    }
+}
