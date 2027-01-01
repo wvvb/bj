@@ -143,3 +143,59 @@ priv fn object_shape_set(mut h: Heap, node: ObjectNode, has_rel: bool, rel: u64,
     }
     object_shape_append(mut h, node, key, value)?
 }
+
+/// Interns the two fixed field names of a `to_entries` entry object and
+/// returns `(shape_id, key_off)` so entry construction can push directly.
+pub fn shape_intern_entry_pair(
+    mut h: Heap,
+    key_field: Val,
+    val_field: Val,
+) -> Option<(u64, u64)> {
+    let ks: [Val; 2] = [key_field, val_field]
+    match shape_intern_keys(mut h, ks[0..2]) {
+        .Some(sid) => {
+            let rec = shape_rec_at(h, sid)
+            .Some((sid, rec.key_off))
+        }
+        .None => .None,
+    }
+}
+
+/// Appends one shaped two-field entry object without re-reading its ShapeRec.
+@inline(always)
+pub fn shape_push_entry_pair(
+    mut h: Heap,
+    sid: u64,
+    key_off: u64,
+    v0: Val,
+    v1: Val,
+) -> Val {
+    let entry_off = Slab.len(h.obj_vals)
+    Slab.push(mut h.obj_vals, v0)
+    Slab.push(mut h.obj_vals, v1)
+    let idx = Slab.len(h.obj_nodes)
+    Slab.push(mut h.obj_nodes, ObjectRec {
+        entry_off,
+        len: 2,
+        cold_off: OBJ_SHAPE_TAG | (sid << OBJ_SHAPE_KEY_BITS) | key_off,
+    })
+    Val.obj(idx)
+}
+
+/// Pushes a value span into obj_vals and returns the new shape-object handle.
+pub fn shape_push_object(mut h: Heap, sid: u64, vals: [Val]) -> Val {
+    let entry_off = Slab.len(h.obj_vals)
+    let i: u64 = 0
+    while i < vals.len() {
+        Slab.push(mut h.obj_vals, vals[i])
+        i += 1
+    }
+    let rec = shape_rec_at(h, sid)
+    let idx = Slab.len(h.obj_nodes)
+    Slab.push(mut h.obj_nodes, ObjectRec {
+        entry_off,
+        len: vals.len(),
+        cold_off: OBJ_SHAPE_TAG | (sid << OBJ_SHAPE_KEY_BITS) | rec.key_off,
+    })
+    Val.obj(idx)
+}

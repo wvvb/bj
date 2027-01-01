@@ -166,10 +166,11 @@ test "value intern caps, disable fallback, reset and byte cap" {
     assert h.val_disabled
     assert intern_values_enabled(h)
     assert h.val_count == 8192u64
-    // Saturated table still answers cache hits for already interned values.
+    // Once saturated, lookups short-circuit before hashing/probing: even
+    // previously interned spellings allocate fresh handles.
     let first_again = intern_value_valid_utf8(mut h, std.bytes.of_str(first_s).view_of())
-    assert identical(h, first, first_again)
-    // New misses after saturation fall back to fresh uninterned handles.
+    assert !identical(h, first, first_again)
+    assert pdt_is(h, first_again, std.bytes.of_str(first_s).view_of())
     let again = intern_value_valid_utf8(mut h, b"overflow-key")
     assert !identical(h, extra, again)
     // reset_to(mark) drops buckets and re-enables for the next document.
@@ -201,7 +202,7 @@ test "value intern caps, disable fallback, reset and byte cap" {
     assert !identical(hb, over, intern_value_valid_utf8(mut hb, b"over-byte-cap"))
     let hit = intern_value_valid_utf8(mut hb, std.bytes.of_str(pdt_pad(5u64, 64u64)).view_of())
     let hit2 = intern_value_valid_utf8(mut hb, std.bytes.of_str(pdt_pad(5u64, 64u64)).view_of())
-    assert identical(hb, hit, hit2)
+    assert !identical(hb, hit, hit2)
 }
 
 test "value intern persists across compact clone and pin boundaries" {
@@ -312,4 +313,27 @@ test "interned values preserve object/array snapshots and entries" {
     let r2 = string_raw_finish_value_interned(mut h, off2, true)
     assert identical(h, r1, r2)
     assert pdt_is(h, r1, b"raw-tag")
+}
+
+test "key intern keeps probing frozen table for existing hot keys after cap" {
+    let h = Heap.new()
+    Heap.set_value_intern(mut h, true)
+    let hot = intern_key_valid_utf8(mut h, b"hot-key")
+    let i: u64 = 1
+    while i < 16384u64 {
+        let s = pdt_pad(i, 12u64)
+        let _ = intern_key_valid_utf8(mut h, std.bytes.of_str(s).view_of())
+        i += 1
+    }
+    assert !h.key_disabled
+    let overflow = intern_key_valid_utf8(mut h, b"overflow-key")
+    assert h.key_disabled
+    assert h.key_count == 16384u64
+    // Existing keys still resolve through the frozen table.
+    let hot_again = intern_key_valid_utf8(mut h, b"hot-key")
+    assert identical(h, hot, hot_again)
+    // New keys are not inserted and each occurrence gets a fresh handle.
+    let overflow_again = intern_key_valid_utf8(mut h, b"overflow-key")
+    assert !identical(h, overflow, overflow_again)
+    assert h.key_count == 16384u64
 }

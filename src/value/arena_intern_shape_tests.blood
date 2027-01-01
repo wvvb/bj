@@ -63,6 +63,7 @@ priv fn isp_obj_pairs(mut h: Heap, keys: [Val]) -> Val fails { ValueError } {
 test "parser interns repeated object keys and shares shapes" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()
+        Heap.set_value_intern(mut h, true)
         let root = isp_parse(
             mut h,
             b"[{},{},{},{\"a\":1,\"b\":2,\"c\":3},{\"a\":4,\"b\":5,\"c\":6},{\"a\":7,\"b\":8,\"c\":3}]",
@@ -105,6 +106,7 @@ test "parser interns repeated object keys and shares shapes" {
 test "parser duplicate keys keep first position and last value with escaped keys" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()
+        Heap.set_value_intern(mut h, true)
         isp_activate(mut h)
         let v = isp_parse(mut h, b"{\"outer\":[{\"x\":1,\"y\":2,\"x\":3},{\"y\":9,\"x\":4}]}")
         assert (object_len(h, v) ?? 0u64) == 1u64
@@ -125,6 +127,7 @@ test "parser duplicate keys keep first position and last value with escaped keys
         assert n0.shape != n1.shape
 
         let h2 = Heap.new()
+        Heap.set_value_intern(mut h2, true)
         isp_activate(mut h2)
         let v2 = isp_parse(mut h2, b"{\"top\":[{},{},{},{\"a\\u0062\":1},{\"ab\":2}]}")
         let arr2 = object_get_bytes(h2, v2, b"top") ?? Val.null()
@@ -142,6 +145,7 @@ test "parser duplicate keys keep first position and last value with escaped keys
 test "shape object CoW mutations order and delete semantics" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()
+        Heap.set_value_intern(mut h, true)
         let ka = string_from_str(mut h, "a")
         let kb = string_from_str(mut h, "b")
         let kc = string_from_str(mut h, "c")
@@ -194,6 +198,7 @@ test "shape object CoW mutations order and delete semantics" {
 test "shape objects promote at sixteen keys and shape cap falls back flat" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()
+        Heap.set_value_intern(mut h, true)
         let keys: [Val; 16] = [Val.null(); 16]
         let i: u64 = 0
         while i < 16 {
@@ -221,6 +226,7 @@ test "shape objects promote at sixteen keys and shape cap falls back flat" {
 
         // Exhaust the shape table with 4096 unique one-key shapes.
         let h2 = Heap.new()
+        Heap.set_value_intern(mut h2, true)
         let cap: u64 = SHAPE_MAX_RECS
         let s: u64 = 0
         while s < cap {
@@ -240,6 +246,11 @@ test "shape objects promote at sixteen keys and shape cap falls back flat" {
         assert nf.index_len == 0u64
         assert nf.dir_off == 0u64
         assert isp_num(h2, object_get_bytes(h2, fallback, b"over_cap") ?? Val.null()) == 0.0
+        // Once the shape table caps are exhausted pairs skip shape lookup and
+        // build flat objects even for a previously interned key.
+        let seen_key = string_from_str(mut h2, "capshape_0")
+        let seen = isp_obj_pairs(mut h2, [seen_key])?
+        assert isp_obj_node(h2, seen).shape == OBJ_NO_SHAPE
         // Flat fallback remains fully mutable and hashless at small size.
         let fb_upd = object_set(mut h2, fallback, extra_key, num(42.0))?
         assert isp_num(h2, object_get_bytes(h2, fb_upd, b"over_cap") ?? Val.null()) == 42.0
@@ -280,6 +291,7 @@ test "small flat objects reject inline hash and larger flat objects use obj_hash
 test "shape compaction both paths, clone, and reset preserve semantics" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()
+        Heap.set_value_intern(mut h, true)
         let _base = string_from_str(mut h, "pinned")
         let pin = Heap.pin(mut h)
         let base_len = Heap.byte_len(h)
@@ -330,6 +342,7 @@ test "shape compaction both paths, clone, and reset preserve semantics" {
 test "shape compaction keep-prefix path preserves shape storage and keys" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()
+        Heap.set_value_intern(mut h, true)
         let big_bytes = Vec.with_capacity<u8>(1024u64 * 1024u64 + 16u64)
         let i: u64 = 0
         while i < 1024u64 * 1024u64 + 16u64 {
@@ -371,6 +384,7 @@ test "shape compaction keep-prefix path preserves shape storage and keys" {
 test "lazy shape activation keeps small records flat and resets" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()
+        Heap.set_value_intern(mut h, true)
         let small = isp_parse(mut h, b"{\"id\":1,\"meta\":{\"a\":2,\"nested\":{\"b\":3}}}")
         assert !h.shape_active
         assert h.shape_seen == 3u32
@@ -411,6 +425,7 @@ test "lazy shape activation keeps small records flat and resets" {
 test "flat and shape objects interoperate across mutations compaction and clone" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()
+        Heap.set_value_intern(mut h, true)
         let ka = string_from_str(mut h, "a")
         let kb = string_from_str(mut h, "b")
         let kc = string_from_str(mut h, "c")

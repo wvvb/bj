@@ -400,3 +400,55 @@ test "stream fast large escaped value stays bounded" {
         s.close()
     }
 }
+
+test "CLI object key path identity and stream path match jq" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sff_write("/kf_doc", "[{},{},{},{},{\"a\":1},{\"a\":2}]\n")?
+        let err = "jq: error (at /kf_doc:1): Invalid path expression with result \"a\"\n"
+        let e1 = sff_app([
+            "-c",
+            "map(keys_unsorted) | path(.[4][0] as $$x | .[5][0] | $$x)",
+            "/kf_doc",
+        ])
+        assert e1.0 == 5u8
+        assert e1.1 == ""
+        assert e1.2 == err
+        let e2 = sff_app([
+            "-c",
+            "map(to_entries) | path(.[4][0].key as $$x | .[5][0].key | $$x)",
+            "/kf_doc",
+        ])
+        assert e2.0 == 5u8
+        assert e2.1 == ""
+        assert e2.2 == err
+        sff_write("/kf_same", "{\"a\":1}\n")?
+        let ok = sff_app([
+            "-c",
+            "[keys_unsorted, keys_unsorted] | path(.[0][0] as $$x | .[1][0] | $$x)",
+            "/kf_same",
+        ])
+        assert ok.0 == 0u8
+        assert ok.1 == "[1,0]\n"
+        assert ok.2 == ""
+        sff_write("/kf_stream", "{\"a\":{\"a\":1}}\n")?
+        let st = sff_app([
+            "--stream",
+            "-c",
+            "path(.[0][0] as $$x | .[0][1] | $$x)",
+            "/kf_stream",
+        ])
+        assert st.0 == 5u8
+        assert st.1 == ""
+        let serr = "jq: error (at /kf_stream:1): Invalid path expression with result \"a\"\n"
+        assert st.2 == "${serr}${serr}${serr}"
+    }
+}

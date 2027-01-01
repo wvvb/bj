@@ -363,3 +363,51 @@ test "identity-sensitive filters stay byte exact with dedup flags on" {
         assert !bj.value.intern_values_enabled(plain)
     }
 }
+
+test "object key extraction exposes fresh handles for identity-sensitive filters" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let doc = "[{},{},{},{},{\"a\":1},{\"a\":2}]"
+        let err = "E:\"Invalid path expression with result \\\"a\\\"\""
+        assert dit_run_auto(
+            "map(keys_unsorted) | path(.[4][0] as $$x | .[5][0] | $$x)",
+            doc,
+        ) == err
+        assert dit_run_auto(
+            "map(keys) | path(.[4][0] as $$x | .[5][0] | $$x)",
+            doc,
+        ) == err
+        assert dit_run_auto(
+            "map(to_entries) | path(.[4][0].key as $$x | .[5][0].key | $$x)",
+            doc,
+        ) == err
+        assert dit_run_auto(
+            "map([path(.[])]) | path(.[4][0][0] as $$x | .[5][0][0] | $$x)",
+            doc,
+        ) == err
+        assert dit_run_auto(
+            "map([paths]) | path(.[4][0][0] as $$x | .[5][0][0] | $$x)",
+            doc,
+        ) == err
+        // Keys of the same object still share one handle across extractions.
+        assert dit_run_auto(
+            "[keys_unsorted, keys_unsorted] | path(.[0][0] as $$x | .[1][0] | $$x)",
+            "{\"a\":1}",
+        ) == "[1,0]"
+        assert dit_run_auto(
+            "[to_entries, to_entries] | path(.[0][0].key as $$x | .[1][0].key | $$x)",
+            "{\"a\":1}",
+        ) == "[1,0,\"key\"]"
+        // Identity-safe extraction still emits the same values with sharing on.
+        assert dit_run_auto("map(keys_unsorted)", doc) ==
+            "[[],[],[],[],[\"a\"],[\"a\"]]"
+        assert dit_run_auto("map(to_entries) | map(.[0].key)", doc) ==
+            "[null,null,null,null,\"a\",\"a\"]"
+    }
+}

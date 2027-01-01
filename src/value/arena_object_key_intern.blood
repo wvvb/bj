@@ -123,18 +123,20 @@ priv fn key_table_probe(h: Heap, kh: u64, bytes: [u8]) -> u64 {
 }
 
 /// True once the lazy per-document activation threshold has enabled key
-/// interning and shape creation.
+/// interning and shape creation. Sharing is gated on value_intern, which the
+/// drivers set only for programs that cannot observe handle identity.
 @inline(always)
 pub fn intern_keys_enabled(h: Heap) -> bool {
     h.shape_active
 }
 
 /// Interns a key from bytes already known to be valid UTF-8. Repeated keys
-/// return the same Val/string handle; once the table caps are reached new
-/// keys fall back to ordinary uninterned strings.
+/// return the same Val/string handle; once the table caps are reached the
+/// table freezes and still answers existing hits, while new keys fall back to
+/// ordinary uninterned strings.
 pub fn intern_key_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
     let n = bytes.len()
-    if h.key_disabled || n > KEY_INTERN_MAX_LEN {
+    if !h.value_intern || n > KEY_INTERN_MAX_LEN {
         return string_from_valid_utf8(mut h, bytes)
     }
     let kh = key_hash_bytes(bytes)
@@ -142,7 +144,8 @@ pub fn intern_key_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
     if ent != 0 {
         return Val.str(ent - 1)
     }
-    if h.key_count >= KEY_INTERN_MAX_KEYS || h.key_bytes + n > KEY_INTERN_MAX_BYTES {
+    if h.key_disabled || h.key_count >= KEY_INTERN_MAX_KEYS ||
+        h.key_bytes + n > KEY_INTERN_MAX_BYTES {
         h.key_disabled = true
         return string_from_valid_utf8(mut h, bytes)
     }
@@ -175,6 +178,9 @@ pub fn intern_key_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
 /// input before the intern lookup (so distinct invalid spellings that sanitize
 /// to the same bytes share one handle).
 pub fn intern_key_bytes(mut h: Heap, bytes: [u8]) -> Val {
+    if !h.value_intern || bytes.len() > KEY_INTERN_MAX_LEN {
+        return string_from_bytes(mut h, bytes)
+    }
     if bj.value.utf8.is_valid(bytes) {
         return intern_key_valid_utf8(mut h, bytes)
     }
@@ -272,10 +278,9 @@ priv fn val_table_probe(h: Heap, kh: u64, bytes: [u8]) -> u64 {
     0u64
 }
 
-/// True when value-string interning is configured. Even after the per-document
-/// cap saturates (`val_disabled`), parser paths keep routing through the table
-/// so repeated values already interned before saturation still share handles;
-/// misses fall back to ordinary uninterned strings without growing the table.
+/// True when value-string interning is configured. Once the per-document cap
+/// saturates (`val_disabled`), lookups short-circuit before hashing/probing:
+/// misses are common there and the frozen table would only add probe cost.
 @inline(always)
 pub fn intern_values_enabled(h: Heap) -> bool {
     h.value_intern
@@ -284,10 +289,15 @@ pub fn intern_values_enabled(h: Heap) -> bool {
 /// Interns a non-key value string from bytes already known valid UTF-8.
 /// Repeated values return the same Val/string handle; over-cap or overlong
 /// values fall back to ordinary uninterned strings.
+@inline
 pub fn intern_value_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
-    if !h.value_intern {
+    if !h.value_intern || h.val_disabled || bytes.len() > VAL_INTERN_MAX_LEN {
         return string_from_valid_utf8(mut h, bytes)
     }
+    intern_value_valid_slow(mut h, bytes)
+}
+
+priv fn intern_value_valid_slow(mut h: Heap, bytes: [u8]) -> Val {
     let n = bytes.len()
     if n > VAL_INTERN_MAX_LEN {
         return string_from_valid_utf8(mut h, bytes)
@@ -309,7 +319,7 @@ pub fn intern_value_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
             }
             i += 1
         }
-        if h.val_disabled || h.val_count >= VAL_INTERN_MAX_KEYS ||
+        if h.val_count >= VAL_INTERN_MAX_KEYS ||
             h.val_bytes + n > VAL_INTERN_MAX_BYTES {
             h.val_disabled = true
             return string_from_valid_utf8(mut h, bytes)
@@ -333,7 +343,7 @@ pub fn intern_value_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
         if ent != 0 {
             return Val.str(ent - 1)
         }
-        if h.val_disabled || h.val_count >= VAL_INTERN_MAX_KEYS ||
+        if h.val_count >= VAL_INTERN_MAX_KEYS ||
             h.val_bytes + n > VAL_INTERN_MAX_BYTES {
             h.val_disabled = true
             return string_from_valid_utf8(mut h, bytes)
@@ -356,14 +366,19 @@ pub fn intern_value_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
 /// Interns a non-key value string from raw bytes, applying jq's UTF-8
 /// sanitization before the lookup so equivalent invalid spellings share one
 /// handle.
+@inline
 pub fn intern_value_bytes(mut h: Heap, bytes: [u8]) -> Val {
-    if !h.value_intern || bytes.len() > VAL_INTERN_MAX_LEN {
+    if !h.value_intern || h.val_disabled || bytes.len() > VAL_INTERN_MAX_LEN {
         return string_from_bytes(mut h, bytes)
     }
+    intern_value_bytes_slow(mut h, bytes)
+}
+
+priv fn intern_value_bytes_slow(mut h: Heap, bytes: [u8]) -> Val {
     if bj.value.utf8.is_valid(bytes) {
-        return intern_value_valid_utf8(mut h, bytes)
+        return intern_value_valid_slow(mut h, bytes)
     }
     let clean = Vec.with_capacity<u8>(bytes.len())
     bj.value.utf8.sanitize_into(bytes, mut clean)
-    intern_value_valid_utf8(mut h, clean.view_of())
+    intern_value_valid_slow(mut h, clean.view_of())
 }

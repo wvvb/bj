@@ -10,8 +10,12 @@ priv const SHAPE_MAX_KEYS: u64 = 65536
 priv const SHAPE_ACTIVATE_OBJECTS: u32 = 4
 
 /// Activates intern/shape mode before the threshold object's keys are parsed.
+/// Identity-sensitive heaps stay flat so exposed keys remain fresh handles.
 @inline(always)
 pub fn note_object_start(mut h: Heap) {
+    if !h.value_intern {
+        return
+    }
     if !h.shape_active {
         h.shape_seen += 1
         if h.shape_seen >= SHAPE_ACTIVATE_OBJECTS {
@@ -22,6 +26,9 @@ pub fn note_object_start(mut h: Heap) {
 
 @inline(always)
 priv fn shape_maybe_activate(mut h: Heap) -> bool {
+    if !h.value_intern {
+        return false
+    }
     if h.shape_active {
         return true
     }
@@ -157,7 +164,8 @@ priv fn shape_table_lookup(h: Heap, keys: [Val], sh: u64) -> Option<u64> {
         }
         let sid = ent - 1
         let rec = shape_rec_at(h, sid)
-        if rec.hash == sh && shape_keys_equal(h, rec, keys) {
+        if rec.hash == sh && rec.len.to_u64() == keys.len() &&
+            shape_keys_equal(h, rec, keys) {
             return .Some(sid)
         }
         bucket = (bucket + 1) & mask
@@ -254,6 +262,10 @@ priv fn shape_intern_keys(mut h: Heap, keys: [Val]) -> Option<u64> {
         return .None
     }
     let n = keys.len()
+    if Slab.len(h.shape_recs) >= SHAPE_MAX_RECS ||
+        Slab.len(h.shape_keys) + n > SHAPE_MAX_KEYS {
+        return .None
+    }
     let i: u64 = 0
     while i < n {
         match keys[i].view() {
@@ -282,10 +294,6 @@ priv fn shape_intern_keys(mut h: Heap, keys: [Val]) -> Option<u64> {
             return .Some(sid)
         }
         .None => {}
-    }
-    if Slab.len(h.shape_recs) >= SHAPE_MAX_RECS ||
-        Slab.len(h.shape_keys) + n > SHAPE_MAX_KEYS {
-        return .None
     }
     if h.shape_table_len == 0 || (h.shape_count + 1) * 2 > h.shape_table_len {
         shape_table_grow(mut h)
@@ -393,7 +401,8 @@ priv fn shape_table_lookup_pairs(h: Heap, pairs: [SmallPair], n: u64, sh: u64) -
         }
         let sid = ent - 1
         let rec = shape_rec_at(h, sid)
-        if rec.hash == sh && shape_keys_equal_pairs(h, rec, pairs, n) {
+        if rec.hash == sh && rec.len.to_u64() == n &&
+            shape_keys_equal_pairs(h, rec, pairs, n) {
             return .Some(sid)
         }
         bucket = (bucket + 1) & mask
@@ -405,7 +414,14 @@ priv fn shape_table_lookup_pairs(h: Heap, pairs: [SmallPair], n: u64, sh: u64) -
 /// Pairs-slice variant used by the parser hot path to avoid copying keys/vals
 /// through stack arrays on every parsed object.
 priv fn shape_intern_pairs(mut h: Heap, pairs: [SmallPair]) -> Option<(u64, u64)> {
+    if !h.value_intern {
+        return .None
+    }
     let n = pairs.len()
+    if Slab.len(h.shape_recs) >= SHAPE_MAX_RECS ||
+        Slab.len(h.shape_keys) + n > SHAPE_MAX_KEYS {
+        return .None
+    }
     let ctag = shape_handle_tag_pairs(pairs, n)
     let cpacked = shape_cache_lookup(h, ctag)
     if cpacked != OBJ_NO_SHAPE {
@@ -426,10 +442,6 @@ priv fn shape_intern_pairs(mut h: Heap, pairs: [SmallPair]) -> Option<(u64, u64)
             return .Some((sid, rec.key_off))
         }
         .None => {}
-    }
-    if Slab.len(h.shape_recs) >= SHAPE_MAX_RECS ||
-        Slab.len(h.shape_keys) + n > SHAPE_MAX_KEYS {
-        return .None
     }
     if h.shape_table_len == 0 || (h.shape_count + 1) * 2 > h.shape_table_len {
         shape_table_grow(mut h)
@@ -475,24 +487,6 @@ priv fn shape_push_pairs(mut h: Heap, sid: u64, key_off: u64, pairs: [SmallPair]
         entry_off,
         len: pairs.len(),
         cold_off: OBJ_SHAPE_TAG | (sid << OBJ_SHAPE_KEY_BITS) | key_off,
-    })
-    Val.obj(idx)
-}
-
-/// Pushes a value span into obj_vals and returns the new shape-object handle.
-priv fn shape_push_object(mut h: Heap, sid: u64, vals: [Val]) -> Val {
-    let entry_off = Slab.len(h.obj_vals)
-    let i: u64 = 0
-    while i < vals.len() {
-        Slab.push(mut h.obj_vals, vals[i])
-        i += 1
-    }
-    let rec = shape_rec_at(h, sid)
-    let idx = Slab.len(h.obj_nodes)
-    Slab.push(mut h.obj_nodes, ObjectRec {
-        entry_off,
-        len: vals.len(),
-        cold_off: OBJ_SHAPE_TAG | (sid << OBJ_SHAPE_KEY_BITS) | rec.key_off,
     })
     Val.obj(idx)
 }

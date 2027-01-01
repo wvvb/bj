@@ -51,6 +51,7 @@ priv fn eval_to_entries(
     let ob = bj.value.ObjectBuilder.new()
     let key_k = bj.value.string_from_str(mut heap, "key")
     let val_k = bj.value.string_from_str(mut heap, "value")
+    let entry_shape = bj.value.shape_intern_entry_pair(mut heap, key_k, val_k)
     let i: u64 = 0
     while i < n {
         let kv = if k == .Object {
@@ -61,15 +62,22 @@ priv fn eval_to_entries(
                 bj.value.array_get(heap, input, i) ?? bj.value.Val.null(),
             )
         }
-        match (try bj.value.object_builder_set(mut ob, heap, key_k, kv.0)) {
-            .Ok(_) => {}
-            .Err(_) => return .Fallback,
+        let entry = match entry_shape {
+            .Some(shape) => bj.value.shape_push_entry_pair(
+                mut heap, shape.0, shape.1, kv.0, kv.1,
+            ),
+            .None => {
+                match (try bj.value.object_builder_set(mut ob, heap, key_k, kv.0)) {
+                    .Ok(_) => {}
+                    .Err(_) => return .Fallback,
+                }
+                match (try bj.value.object_builder_set(mut ob, heap, val_k, kv.1)) {
+                    .Ok(_) => {}
+                    .Err(_) => return .Fallback,
+                }
+                bj.value.object_finish_reuse(mut heap, mut ob)
+            },
         }
-        match (try bj.value.object_builder_set(mut ob, heap, val_k, kv.1)) {
-            .Ok(_) => {}
-            .Err(_) => return .Fallback,
-        }
-        let entry = bj.value.object_finish_reuse(mut heap, mut ob)
         bj.value.ArrayBuilder.push(mut outer, entry)
         i += 1
     }

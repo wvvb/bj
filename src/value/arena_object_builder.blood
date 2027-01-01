@@ -218,7 +218,7 @@ pub fn object_builder_delete(mut b: ObjectBuilder, h: Heap, key: Val) -> bool fa
     }
 }
 
-pub fn object_finish(mut h: Heap, b: ObjectBuilder) -> Val {
+priv fn builder_live_count(b: ObjectBuilder) -> u64 {
     let i: u64 = 0
     let count: u64 = 0
     while i < b.entries.len() {
@@ -228,54 +228,127 @@ pub fn object_finish(mut h: Heap, b: ObjectBuilder) -> Val {
         }
         i += 1
     }
-    if count <= HASH_THRESHOLD {
-        let keys: [Val; 16] = [Val.null(); 16]
-        let vals: [Val; 16] = [Val.null(); 16]
-        let k: u64 = 0
-        i = 0
-        while i < b.entries.len() {
-            let e = builder_entry_at(b, i)
-            if e.alive {
-                keys[k] = e.key
-                vals[k] = e.value
-                k += 1
-            }
-            i += 1
-        }
-        match shape_intern_keys(mut h, keys[0..count]) {
-            .Some(sid) => return shape_push_object(mut h, sid, vals[0..count]),
-            .None => {}
-        }
-        let entry_off = h.obj_entries.len()
-        k = 0
-        while k < count {
-            h.obj_entries.push(FlatEntry { key: keys[k], value: vals[k] })
+    count
+}
+
+priv fn finish_small_object(mut h: Heap, b: ObjectBuilder, count: u64) -> Val {
+    let keys: [Val; 16] = [Val.null(); 16]
+    let vals: [Val; 16] = [Val.null(); 16]
+    let k: u64 = 0
+    let i: u64 = 0
+    while i < b.entries.len() {
+        let e = builder_entry_at(b, i)
+        if e.alive {
+            keys[k] = e.key
+            vals[k] = e.value
             k += 1
         }
-        let node = object_node_push(mut h, ObjectNode {
-            entry_off,
-            len: count,
-            index_off: 0,
-            index_len: 0,
-            chunked: false,
-            dir_off: 0,
-            shape: OBJ_NO_SHAPE,
-            shape_key_off: 0,
-        })
-        return Val.obj(node)
+        i += 1
+    }
+    match shape_intern_keys(mut h, keys[0..count]) {
+        .Some(sid) => return shape_push_object(mut h, sid, vals[0..count]),
+        .None => {}
     }
     let entry_off = h.obj_entries.len()
+    k = 0
+    while k < count {
+        h.obj_entries.push(FlatEntry { key: keys[k], value: vals[k] })
+        k += 1
+    }
+    let node = object_node_push(mut h, ObjectNode {
+        entry_off,
+        len: count,
+        index_off: 0,
+        index_len: 0,
+        chunked: false,
+        dir_off: 0,
+        shape: OBJ_NO_SHAPE,
+        shape_key_off: 0,
+    })
+    Val.obj(node)
+}
+
+priv fn finish_wide_prefix(mut h: Heap, b: ObjectBuilder) -> (u64, u64) {
+    let entry_off = h.obj_entries.len()
+    let i: u64 = 0
+    while i < b.entries.len() {
+        let e = builder_entry_at(b, i)
+        if e.alive {
+            h.obj_entries.push(FlatEntry { key: e.key, value: e.value })
+        }
+        i += 1
+    }
     let hash_off = h.obj_hashes.len()
     i = 0
     while i < b.entries.len() {
         let e = builder_entry_at(b, i)
         if e.alive {
-            h.obj_entries.push(FlatEntry { key: e.key, value: e.value })
             h.obj_hashes.push(e.hash)
         }
         i += 1
     }
-    let (index_off, index_len) = build_flat_index(mut h, hash_off, count)
+    (entry_off, hash_off)
+}
+
+pub fn object_finish(mut h: Heap, b: ObjectBuilder) -> Val {
+    let count = builder_live_count(b)
+    if count <= HASH_THRESHOLD {
+        return finish_small_object(mut h, b, count)
+    }
+    let (entry_off, hash_off) = finish_wide_prefix(mut h, b)
+    let idx = build_flat_index(mut h, hash_off, count)
+    let node = object_node_push(mut h, ObjectNode {
+        entry_off,
+        len: count,
+        index_off: idx.0,
+        index_len: idx.1,
+        chunked: false,
+        dir_off: hash_off,
+        shape: OBJ_NO_SHAPE,
+        shape_key_off: 0,
+    })
+    Val.obj(node)
+}
+
+/// Finishes `b` into an object snapshot and clears the builder, retaining its
+/// buffers for reuse. Earlier snapshots are unaffected because finish copies
+/// entries into the heap. Parser wide objects reuse the builder's populated
+/// index slots (moving the Vec into the arena) instead of probing a second
+/// table.
+pub fn object_finish_reuse(mut h: Heap, mut b: ObjectBuilder) -> Val {
+    let count = builder_live_count(b)
+    if count <= HASH_THRESHOLD {
+        let v = finish_small_object(mut h, b, count)
+        ObjectBuilder.clear(mut b)
+        return v
+    }
+    let (entry_off, hash_off) = finish_wide_prefix(mut h, b)
+    let index_off: u64 = 0
+    let index_len: u64 = 0
+    let can_reuse = b.live == count &&
+        b.entries.len() == count && b.index.len() >= count * 2u64 &&
+        (b.index.len() & (b.index.len() - 1u64)) == 0u64
+    if can_reuse {
+        // Builder live entries are in insertion order, so its bucket indices
+        // match the arena copy. Move its index buffer into obj_index without
+        // rehashing; the builder's index Vec is replaced by an empty one.
+        let n = b.index.len()
+        let moved = std.mem.replace(mut b.index, Vec.new<u64>())
+        let cap = moved.cap()
+        let tmp = Slab.new<u64>()
+        tmp.head = moved
+        tmp.len = n
+        tmp.head_cap = n
+        tmp.cap_total = cap
+        tmp.tail_cap = 0
+        index_off = Slab.len(h.obj_index)
+        Slab.append_move(mut h.obj_index, mut tmp)
+        index_len = n
+    } else {
+        let idx = build_flat_index(mut h, hash_off, count)
+        index_off = idx.0
+        index_len = idx.1
+    }
     let node = object_node_push(mut h, ObjectNode {
         entry_off,
         len: count,
@@ -284,17 +357,9 @@ pub fn object_finish(mut h: Heap, b: ObjectBuilder) -> Val {
         chunked: false,
         dir_off: hash_off,
         shape: OBJ_NO_SHAPE,
-            shape_key_off: 0,
+        shape_key_off: 0,
     })
-    Val.obj(node)
-}
-
-/// Finishes `b` into an object snapshot and clears the builder, retaining its
-/// buffers for reuse. Earlier snapshots are unaffected because finish copies
-/// entries into the heap.
-pub fn object_finish_reuse(mut h: Heap, mut b: ObjectBuilder) -> Val {
-    let v = object_finish(mut h, b)
     ObjectBuilder.clear(mut b)
-    v
+    Val.obj(node)
 }
 

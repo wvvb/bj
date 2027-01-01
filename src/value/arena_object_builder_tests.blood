@@ -296,6 +296,7 @@ test "object_finish_reuse snapshots, clears and retains capacity" {
 test "object_from_small_pairs builds flat hashless objects with validation" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()
+        Heap.set_value_intern(mut h, true)
         let ai: u64 = 0
         while ai < 4u64 {
             note_object_start(mut h)
@@ -403,4 +404,43 @@ test "object_from_small_pairs builds flat hashless objects with validation" {
         assert vt_token(h, object_get(h, out[0], pk) ?? null())? == "9"
         assert vt_token(h, object_get(h, out[1], k2) ?? null())? == "1.50"
     }
+}
+
+test "object_finish_reuse moves builder index and preserves lookup semantics" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let b = ObjectBuilder.new()
+        let keys = Vec.with_capacity<Val>(64)
+        let i: u64 = 0
+        while i < 64u64 {
+            let ks = "rk"
+            std.text.push_u64(mut ks, i)
+            let k = string_from_str(mut h, ks)
+            keys.push(k)
+            object_builder_set(mut b, h, k, num(i.to_f64()))?
+            i += 1
+        }
+        let obj = object_finish_reuse(mut h, mut b)
+        assert ObjectBuilder.len(b) == 0
+        assert (object_len(h, obj) ?? 0u64) == 64u64
+        assert h.obj_index.len() > 0u64
+        // Moved slots answer lookups for every key and missing keys.
+        i = 0
+        while i < 64u64 {
+            let k = keys.get_cloned(i) ?? Val.null()
+            assert vt_token(h, object_get(h, obj, k) ?? Val.null())? == vt_u64_str(i)
+            i += 1
+        }
+        assert object_get_bytes(h, obj, b"missing").is_none()
+        // Builder can be reused after its index Vec was moved out.
+        object_builder_set(mut b, h, keys.get_cloned(0) ?? Val.null(), num(999.0))?
+        let next = object_finish_reuse(mut h, mut b)
+        assert vt_token(h, object_get_bytes(h, next, b"rk0") ?? Val.null())? == "999"
+    }
+}
+
+priv fn vt_u64_str(i: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, i)
+    s
 }
