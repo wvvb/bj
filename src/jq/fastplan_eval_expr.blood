@@ -207,6 +207,16 @@ priv fn eval_expr(
             }
             .One(bj.value.array_finish(mut heap, ob))
         }
+        .ObjectLit { start, len, unique } => eval_object_lit(
+            plan,
+            mut s,
+            mut heap,
+            consts,
+            start,
+            len,
+            unique,
+            input,
+        ),
         .Format { arg, fmt_slot, fmt } => {
             if fmt == .Csv || fmt == .Tsv {
                 match plan.exprs.get_cloned(arg.to_u64()) {
@@ -317,6 +327,39 @@ priv fn eval_expr(
                             .Some(x) => .One(x),
                             .None => .Fallback,
                         }
+                    }
+                }
+            }
+        }
+        .RegexTest { arg, pat_slot, flags_slot, flags_present } => {
+            let aout = eval_expr(plan, mut s, mut heap, consts, arg, input)
+            match aout {
+                .Fallback => .Fallback,
+                .Err(x) => .Err(x),
+                .Zero => .Zero,
+                .One(v) => {
+                    let pv = match materialize_const(mut s, mut heap, consts, pat_slot) {
+                        .Some(x) => x,
+                        .None => return .Fallback,
+                    }
+                    let fv = if flags_present {
+                        match materialize_const(mut s, mut heap, consts, flags_slot) {
+                            .Some(x) => x,
+                            .None => return .Fallback,
+                        }
+                    } else {
+                        bj.value.Val.null()
+                    }
+                    match bj.jq.regex.match_impl_cached(
+                        mut heap,
+                        mut s.regex_cache,
+                        v,
+                        pv,
+                        fv,
+                        bj.value.Val.true_val(),
+                    ) {
+                        .Ok(x) => .One(x),
+                        .Err(msg) => error_from_str(mut heap, msg),
                     }
                 }
             }

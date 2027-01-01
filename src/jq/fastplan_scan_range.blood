@@ -162,7 +162,26 @@ priv fn scan_range(
                 pc += 2
             }
             .Pop => {
-                return .None
+                if !pop_object_literal(b, mut stack) {
+                    return .None
+                }
+                pc += 1
+            }
+            .Insert => {
+                if stack.len() < 4 {
+                    return .None
+                }
+                let stktop = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                let vt = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                let kt = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                let objt = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
+                let nid = match build_insert_object(p, mut b, objt, kt, vt) {
+                    .Some(x) => x,
+                    .None => return .None,
+                }
+                stack.push(.E(nid))
+                stack.push(stktop)
+                pc += 1
             }
             .Loadk => {
                 if pc + 2 > end {
@@ -418,31 +437,19 @@ priv fn scan_range(
                     let base_id = match tok_expr(p, mut b, base_t) { .Some(x) => x, .None => return .None }
                     let eid = b_add(mut b, .Select { pred: pred_out.expr, base: base_id }, true)
                     stack.push(.E(eid))
-                } else if nargs == 2 || nargs == 3 {
-                    let dec = match decode_regex_call(p, fid, callee_fid, nargs, pc) {
-                        .Some(x) => x,
-                        .None => return .None,
-                    }
-                    if stack.len() == 0 {
+                } else if nargs == 1 || nargs == 2 {
+                    if scan_emit_regex_test(p, fid, callee_fid, nargs, pc, mut b, mut stack) {
+                    } else if nargs == 2 {
+                        if !scan_emit_regex_replace(p, fid, callee_fid, nargs, pc, mut b, mut stack) {
+                            return .None
+                        }
+                    } else {
                         return .None
                     }
-                    let vt = match st_pop(mut stack) { .Some(x) => x, .None => return .None }
-                    let arg = match tok_expr(p, mut b, vt) { .Some(x) => x, .None => return .None }
-                    let arg_opt = tok_opt(b, vt)
-                    let eid = b_add(
-                        mut b,
-                        .RegexReplace {
-                            arg: arg,
-                            pat_slot: dec.pat_slot,
-                            rep_slot: dec.rep_slot,
-                            flags_slot: dec.flags_slot,
-                            flags_present: dec.flags_present,
-                            global: dec.global,
-                            literal: dec.literal,
-                        },
-                        arg_opt,
-                    )
-                    stack.push(.E(eid))
+                } else if nargs == 3 {
+                    if !scan_emit_regex_replace(p, fid, callee_fid, nargs, pc, mut b, mut stack) {
+                        return .None
+                    }
                 } else {
                     return .None
                 }

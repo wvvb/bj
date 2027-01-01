@@ -1,0 +1,240 @@
+namespace bj.jq.fastplan
+
+priv fn tok_const_string_slot(
+    p: bj.jq.bytecode.Program,
+    b: Build,
+    t: Tok,
+) -> Option<u64> {
+    let slot = match t {
+        .Raw(s) => s,
+        .E(id) => match b.exprs.get_cloned(id.to_u64()) {
+            .Some(.Const { slot }) => slot,
+            _ => return .None,
+        },
+    }
+    match p.consts.const_val(slot) {
+        .Some(v) => if bj.value.kind(v) == .String { .Some(slot) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn tok_empty_object_const(
+    p: bj.jq.bytecode.Program,
+    t: Tok,
+) -> bool {
+    match t {
+        .Raw(slot) => match p.consts.const_val(slot) {
+            .Some(v) => bj.value.kind(v) == .Object &&
+                (bj.value.object_len(p.consts.heap, v) ?? 1) == 0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn key_differs_from_old(
+    p: bj.jq.bytecode.Program,
+    b: Build,
+    old_start: u32,
+    old_len: u32,
+    key: Tok,
+) -> bool {
+    let new_slot = match tok_const_string_slot(p, b, key) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let nv = match p.consts.const_val(new_slot) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let nb = bj.value.string_bytes(p.consts.heap, nv) ?? b""
+    let i: u64 = 0
+    while i < old_len.to_u64() {
+        let kid = match b.args.get_cloned(old_start.to_u64() + i * 2u64) {
+            .Some(x) => x,
+            .None => return false,
+        }
+        let ok = match b.exprs.get_cloned(kid.to_u64()) {
+            .Some(.Const { slot }) => match p.consts.const_val(slot) {
+                .Some(ov) => {
+                    let ob = bj.value.string_bytes(p.consts.heap, ov) ?? b""
+                    ob != nb
+                }
+                .None => false,
+            },
+            _ => false,
+        }
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Extends an in-progress static-key object literal from `op_insert` stack
+/// inputs `(obj, key, value, saved_input)`. Returns the new expression id.
+priv fn build_insert_object(
+    p: bj.jq.bytecode.Program,
+    mut b: Build,
+    obj: Tok,
+    key: Tok,
+    value: Tok,
+) -> Option<u32> {
+    if tok_const_string_slot(p, b, key).is_none() {
+        return .None
+    }
+    let vid = match tok_expr(p, mut b, value) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let vopt = tok_opt(b, value)
+    let old_start: u32 = 0
+    let old_len: u32 = 0
+    let old_opt = false
+    let old_unique = true
+    match obj {
+        .Raw(slot) => {
+            if !tok_empty_object_const(p, .Raw(slot)) {
+                return .None
+            }
+        }
+        .E(id) => match b.exprs.get_cloned(id.to_u64()) {
+            .Some(.ObjectLit { start, len, unique }) => {
+                old_start = start
+                old_len = len
+                old_opt = b_opt(b, id)
+                old_unique = unique
+            }
+            _ => return .None,
+        },
+    }
+    let new_unique = old_unique && key_differs_from_old(p, b, old_start, old_len, key)
+    let key_id = match key {
+        .E(id) => id,
+        .Raw(slot) => b_add(mut b, .Const { slot }, false),
+    }
+    let nstart = b.args.len().to_u32()
+    let i: u64 = 0
+    while i < old_len.to_u64() {
+        let kid = match b.args.get_cloned(old_start.to_u64() + i * 2u64) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let vid0 = match b.args.get_cloned(old_start.to_u64() + i * 2u64 + 1u64) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        b.args.push(kid)
+        b.args.push(vid0)
+        i += 1
+    }
+    b.args.push(key_id)
+    b.args.push(vid)
+    let new_opt = old_opt || vopt
+    .Some(b_add(
+        mut b,
+        .ObjectLit { start: nstart, len: old_len + 1u32, unique: new_unique },
+        new_opt,
+    ))
+}
+
+/// Closes an object literal: `op_insert` leaves `(object_expr, input)` on the
+/// stack and the trailing `POP` discards the saved input.
+priv fn pop_object_literal(
+    b: Build,
+    mut stack: Vec<Tok>,
+) -> bool {
+    let n = stack.len()
+    if n < 2 {
+        return false
+    }
+    let below = stack.get_cloned(n - 2) ?? return false
+    let is_obj = match below {
+        .E(id) => match b.exprs.get_cloned(id.to_u64()) {
+            .Some(.ObjectLit { .. }) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+    if !is_obj {
+        return false
+    }
+    match st_pop(mut stack) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Appends a constant-pattern `test(...)` expression consuming the current
+/// input token from `stack`.
+priv fn scan_emit_regex_test(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    callee_fid: u64,
+    nargs: u64,
+    pc: u64,
+    mut b: Build,
+    mut stack: Vec<Tok>,
+) -> bool {
+    let td = match decode_regex_test(p, fid, callee_fid, nargs, pc) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if stack.len() == 0 {
+        return false
+    }
+    let vt = match st_pop(mut stack) { .Some(x) => x, .None => return false }
+    let arg = match tok_expr(p, mut b, vt) { .Some(x) => x, .None => return false }
+    let arg_opt = tok_opt(b, vt)
+    let eid = b_add(
+        mut b,
+        .RegexTest {
+            arg: arg,
+            pat_slot: td.pat_slot,
+            flags_slot: td.flags_slot,
+            flags_present: td.flags_present,
+        },
+        arg_opt,
+    )
+    stack.push(.E(eid))
+    true
+}
+
+/// Appends a constant-pattern `sub`/`gsub` expression consuming the current
+/// input token from `stack`.
+priv fn scan_emit_regex_replace(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    callee_fid: u64,
+    nargs: u64,
+    pc: u64,
+    mut b: Build,
+    mut stack: Vec<Tok>,
+) -> bool {
+    let dec = match decode_regex_call(p, fid, callee_fid, nargs, pc) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if stack.len() == 0 {
+        return false
+    }
+    let vt = match st_pop(mut stack) { .Some(x) => x, .None => return false }
+    let arg = match tok_expr(p, mut b, vt) { .Some(x) => x, .None => return false }
+    let arg_opt = tok_opt(b, vt)
+    let eid = b_add(
+        mut b,
+        .RegexReplace {
+            arg: arg,
+            pat_slot: dec.pat_slot,
+            rep_slot: dec.rep_slot,
+            flags_slot: dec.flags_slot,
+            flags_present: dec.flags_present,
+            global: dec.global,
+            literal: dec.literal,
+        },
+        arg_opt,
+    )
+    stack.push(.E(eid))
+    true
+}

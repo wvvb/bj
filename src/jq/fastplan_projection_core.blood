@@ -282,6 +282,56 @@ priv fn proj_analyze_value(
             }
             .Some(.Val)
         }
+        .ObjectLit { start, len, .. } => {
+            // Output keys are static constants independent of the input; each
+            // value may consume input fields and must fit the active schema.
+            let n = len.to_u64()
+            let i: u64 = 0
+            while i < n {
+                let kid = match plan.arg_exprs.get_cloned(start.to_u64() + i * 2u64) {
+                    .Some(x) => x,
+                    .None => {
+                        proj_fail(mut st, .UnsupportedExpr)
+                        return .None
+                    }
+                }
+                let kslot = match plan.exprs.get_cloned(kid.to_u64()) {
+                    .Some(.Const { slot }) => slot,
+                    _ => {
+                        proj_fail(mut st, .UnsupportedExpr)
+                        return .None
+                    }
+                }
+                match consts.const_val(kslot) {
+                    .Some(kv) => if bj.value.kind(kv) != .String {
+                        proj_fail(mut st, .BadKey)
+                        return .None
+                    },
+                    .None => {
+                        proj_fail(mut st, .UnsupportedExpr)
+                        return .None
+                    }
+                }
+                let vid = match plan.arg_exprs.get_cloned(start.to_u64() + i * 2u64 + 1u64) {
+                    .Some(x) => x,
+                    .None => {
+                        proj_fail(mut st, .UnsupportedExpr)
+                        return .None
+                    }
+                }
+                if !proj_complete(plan, mut st, vid, ctx, consts) {
+                    return .None
+                }
+                i += 1
+            }
+            .Some(.Val)
+        }
+        .RegexTest { arg, .. } => {
+            if !proj_complete(plan, mut st, arg, ctx, consts) {
+                return .None
+            }
+            .Some(.Val)
+        }
         .Format { arg, fmt_slot, fmt: _ } => {
             st.plan.has_format = true
             if !proj_complete(plan, mut st, arg, ctx, consts) {

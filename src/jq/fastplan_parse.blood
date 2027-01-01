@@ -97,7 +97,7 @@ priv fn parse_tuple_body(
         }
         fi += 1
     }
-    let args_start = b.args.len().to_u32()
+    let elem_ids = Vec.with_capacity<u32>(n)
     let ei: u64 = 0
     while ei < n {
         let st = starts.get_cloned(ei) ?? return .None
@@ -139,8 +139,16 @@ priv fn parse_tuple_body(
         if out.optional {
             return .None
         }
-        b.args.push(out.expr)
+        elem_ids.push(out.expr)
         ei += 1
+    }
+    // Append element ids only after parsing every element: nested array/object
+    // literals may append their own slices to the shared arg_exprs vector.
+    let args_start = b.args.len().to_u32()
+    let ai: u64 = 0
+    while ai < elem_ids.len() {
+        b.args.push(elem_ids.get_cloned(ai) ?? return .None)
+        ai += 1
     }
     let id = b_add(mut b, .ArrayLit { start: args_start, len: n.to_u32() }, false)
     .Some(id)
@@ -297,6 +305,43 @@ priv fn subst_expr(
             let no = old_opt || repl_opt
             .Some((b_add(mut b, .ArrayLit { start: nstart, len }, no), true))
         }
+        .ObjectLit { start, len, unique } => {
+            let n = len.to_u64()
+            let pairs = Vec.with_capacity<u32>(n * 2u64)
+            let changed = false
+            let i: u64 = 0
+            while i < n {
+                let kid = match b.args.get_cloned(start.to_u64() + i * 2u64) {
+                    .Some(x) => x,
+                    .None => return .None,
+                }
+                let vid = match b.args.get_cloned(start.to_u64() + i * 2u64 + 1u64) {
+                    .Some(x) => x,
+                    .None => return .None,
+                }
+                let (nv, rv) = match subst_expr(p, mut b, vid, repl) {
+                    .Some(x) => x,
+                    .None => return .None,
+                }
+                if rv {
+                    changed = true
+                }
+                pairs.push(kid)
+                pairs.push(nv)
+                i += 1
+            }
+            if !changed {
+                return .Some((id, false))
+            }
+            let nstart = b.args.len().to_u32()
+            let j: u64 = 0
+            while j < pairs.len() {
+                b.args.push(pairs.get_cloned(j) ?? return .None)
+                j += 1
+            }
+            let no = old_opt || repl_opt
+            .Some((b_add(mut b, .ObjectLit { start: nstart, len, unique }, no), true))
+        }
         .Format { arg, fmt_slot, fmt } => {
             let (na, ra) = match subst_expr(p, mut b, arg, repl) {
                 .Some(x) => x,
@@ -307,6 +352,21 @@ priv fn subst_expr(
             }
             let no = old_opt || repl_opt
             .Some((b_add(mut b, .Format { arg: na, fmt_slot, fmt }, no), true))
+        }
+        .RegexTest { arg, pat_slot, flags_slot, flags_present } => {
+            let (na, ra) = match subst_expr(p, mut b, arg, repl) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if !ra {
+                return .Some((id, false))
+            }
+            let no = old_opt || repl_opt
+            .Some((b_add(
+                mut b,
+                .RegexTest { arg: na, pat_slot, flags_slot, flags_present },
+                no,
+            ), true))
         }
         .RegexReplace { arg, pat_slot, rep_slot, flags_slot, flags_present, global, literal } => {
             let (na, ra) = match subst_expr(p, mut b, arg, repl) {

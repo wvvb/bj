@@ -1,0 +1,495 @@
+// FastPlan support for static-key object literals and constant-pattern test().
+namespace bj.jq.fastplan
+
+priv fn fpor_compile(src: str) -> bj.jq.compile.CompileResult needs {
+    bj.ffi.decnumber.DecNumber, std.sys.Env
+} {
+    let parsed = bj.jq.parse.parse_str(src, "<top-level>")
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    bj.jq.compile.jq_compile(move parsed, args)
+}
+
+priv fn fpor_plan(src: str) -> FastPlan needs {
+    bj.ffi.decnumber.DecNumber, std.sys.Env
+} {
+    let c = fpor_compile(src)
+    if !c.is_ok() {
+        return FastPlan.none()
+    }
+    recognize(c.program)
+}
+
+priv fn fpor_json(mut h: bj.value.Heap, s: str) -> bj.value.Val needs {
+    bj.ffi.decnumber.DecNumber
+} {
+    let bytes = std.bytes.of_str(s)
+    let p = bj.json.Parser.new()
+    p.feed(bytes.view_of())
+    p.finish()
+    match p.next(mut h) {
+        .Value(v) => v,
+        _ => bj.value.Val.null(),
+    }
+}
+
+priv fn fpor_vm_run(
+    mut vm: bj.jq.vm.Vm,
+    input_json: str,
+    fast: bool,
+) -> str needs {
+    bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio,
+} {
+    let heap = bj.value.Heap.new()
+    let input = fpor_json(mut heap, input_json)
+    vm.set_fast_plan_enabled(fast)
+    vm.start(input)
+    let io = bj.jq.native.IoState.none()
+    let out = ""
+    let running = true
+    let steps: u64 = 0
+    while running && steps < 4000 {
+        steps += 1
+        match vm.next(mut heap, mut io) {
+            .Value(v) => {
+                out.push("V:")
+                out.push(bj.jq.ops.dump_compact(heap, v))
+                out.push("|")
+            }
+            .Done => {
+                out.push("D|")
+                running = false
+            }
+            .Error(e) => {
+                out.push("E:")
+                out.push(bj.jq.ops.dump_compact(heap, e.payload))
+                out.push(":")
+                std.text.push_u64(mut out, e.wrap.to_u64())
+                out.push("|")
+                running = false
+            }
+            .Halted => {
+                out.push("H|")
+                running = false
+            }
+        }
+    }
+    if running {
+        out.push("CAP|")
+    }
+    out
+}
+
+priv fn fpor_same(src: str, inputs: [str]) needs {
+    bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio,
+} {
+    let c = fpor_compile(src)
+    assert c.is_ok()
+    let vm = bj.jq.vm.Vm.new(move c.program)
+    for inp in inputs {
+        let slow = fpor_vm_run(mut vm, inp, false)
+        let fast = fpor_vm_run(mut vm, inp, true)
+        if slow != fast {
+            std.sys.Stdio.eprintln("diff $src on $inp")
+        }
+        assert slow == fast
+    }
+}
+
+priv fn fpor_same_fast(src: str, inputs: [str]) needs {
+    bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio,
+} {
+    let c = fpor_compile(src)
+    assert c.is_ok()
+    let p = recognize(c.program)
+    assert !p.is_none()
+    let vm = bj.jq.vm.Vm.new(move c.program)
+    for inp in inputs {
+        let slow = fpor_vm_run(mut vm, inp, false)
+        let fast = fpor_vm_run(mut vm, inp, true)
+        if slow != fast {
+            std.sys.Stdio.eprintln("diff $src on $inp")
+        }
+        assert slow == fast
+    }
+}
+
+
+test "object literal fastplan recognition and projection keys" {
+    provide {
+        bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty,
+    } {
+        let p = fpor_plan("{id, name, score}")
+        assert !p.is_none()
+        match p.kind {
+            .Single { expr } => match p.exprs.get_cloned(expr.to_u64()) {
+                .Some(.ObjectLit { start, len }) => {
+                    assert len == 3
+                    assert !p.arg_exprs.get_cloned(start.to_u64() + 1u64).is_none()
+                }
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        let pr = p.projection(fpor_compile("{id, name, score}").program.consts)
+        assert pr.is_eligible()
+        assert pr.kind == .ObjectSparse
+        assert pr.total_keys == 3
+        assert pr_edge_key(pr, 0, b"id")
+        assert pr_edge_key(pr, 0, b"name")
+        assert pr_edge_key(pr, 0, b"score")
+
+        let c2 = fpor_compile("{\"k\": .a + 1, \"n\": {x: .b}}")
+        assert c2.is_ok()
+        let p2 = recognize(c2.program)
+        assert !p2.is_none()
+        let pr2 = p2.projection(c2.program.consts)
+        assert pr2.is_eligible()
+        assert pr2.kind == .ObjectSparse
+        assert pr2.total_keys == 2
+        assert pr_edge_key(pr2, 0, b"a")
+        assert pr_edge_key(pr2, 0, b"b")
+
+        let c3 = fpor_compile("{a: .x, a: .y}")
+        assert c3.is_ok()
+        let p3 = recognize(c3.program)
+        assert !p3.is_none()
+        let pr3 = p3.projection(c3.program.consts)
+        assert pr3.is_eligible()
+        assert pr3.total_keys == 2
+        assert pr_edge_key(pr3, 0, b"x")
+        assert pr_edge_key(pr3, 0, b"y")
+
+        // Dynamic keys and whole-root value leaks stay on the canonical path.
+        let pdyn = fpor_plan("{(.k): .v}")
+        assert pdyn.is_none()
+        let croot = fpor_compile("{all: .}")
+        assert croot.is_ok()
+        let proot = recognize(croot.program)
+        assert !proot.is_none()
+        let prroot = proot.projection(croot.program.consts)
+        assert !prroot.is_eligible()
+        assert prroot.reject == .IdentityLeak
+
+        // Array/map plans with nested object literals remain recognized.
+        let cm = fpor_compile("map({id: .id, n: .name | length})")
+        assert cm.is_ok()
+        let pm = recognize(cm.program)
+        assert !pm.is_none()
+        let prm = pm.projection(cm.program.consts)
+        assert prm.is_eligible()
+        assert prm.kind == .ArrayElemSparse
+        assert prm.total_keys == 2
+        assert pr_edge_key(prm, 0, b"id")
+        assert pr_edge_key(prm, 0, b"name")
+
+        let ca = fpor_compile(".[] | {id, name, score}")
+        assert ca.is_ok()
+        let pa = recognize(ca.program)
+        assert !pa.is_none()
+        let pra = pa.projection(ca.program.consts)
+        assert pra.is_eligible()
+        assert pra.kind == .ArrayElemSparse
+        assert pra.total_keys == 3
+    }
+}
+
+priv fn pr_edge_key(plan: bj.json.project.ProjectionPlan, node: u32, name: [u8]) -> bool {
+    plan.edge_for_key(node, name) is .Some(_)
+}
+
+test "regex test fastplan recognition and projection keys" {
+    provide {
+        bj.ffi.decnumber.DecNumber, std.sys.Env.Snapshot, std.sys.Fs.Empty,
+    } {
+        let c = fpor_compile(".name | test(\"a+\")")
+        assert c.is_ok()
+        let p = recognize(c.program)
+        assert !p.is_none()
+        let found = false
+        let i: u64 = 0
+        while i < p.exprs.len() {
+            match p.exprs.get_cloned(i) {
+                .Some(.RegexTest { arg, flags_present, .. }) => {
+                    found = true
+                    assert !flags_present
+                    match p.exprs.get_cloned(arg.to_u64()) {
+                        .Some(.FieldStr { .. }) => {}
+                        _ => assert false,
+                    }
+                }
+                _ => {}
+            }
+            i += 1
+        }
+        assert found
+        let pr = p.projection(c.program.consts)
+        assert pr.is_eligible()
+        assert pr.kind == .ObjectSparse
+        assert pr.total_keys == 1
+        assert pr_edge_key(pr, 0, b"name")
+
+        let c2 = fpor_compile("test(\"a+\"; \"i\")")
+        assert c2.is_ok()
+        let p2 = recognize(c2.program)
+        assert !p2.is_none()
+        let found2 = false
+        i = 0
+        while i < p2.exprs.len() {
+            match p2.exprs.get_cloned(i) {
+                .Some(.RegexTest { flags_present, .. }) => {
+                    found2 = true
+                    assert flags_present
+                }
+                _ => {}
+            }
+            i += 1
+        }
+        assert found2
+        let pr2 = p2.projection(c2.program.consts)
+        assert !pr2.is_eligible()
+        assert pr2.reject == .IdentityLeak
+
+        let cm = fpor_compile("map(.name | test(\"a+\"; \"i\"))")
+        assert cm.is_ok()
+        let pm = recognize(cm.program)
+        assert !pm.is_none()
+        let prm = pm.projection(cm.program.consts)
+        assert prm.is_eligible()
+        assert prm.kind == .ArrayElemSparse
+        assert prm.total_keys == 1
+        assert pr_edge_key(prm, 0, b"name")
+
+        let ca = fpor_compile(".[] | .name | test(\"a+\")")
+        assert ca.is_ok()
+        let pa = recognize(ca.program)
+        assert !pa.is_none()
+        let pra = pa.projection(ca.program.consts)
+        assert pra.is_eligible()
+        assert pra.kind == .ArrayElemSparse
+        assert pr_edge_key(pra, 0, b"name")
+
+        // Dynamic patterns/flags, array-form test and shadowed test() fallback.
+        assert fpor_plan("test(.re)").is_none()
+        assert fpor_plan("test(\"a\"; .mode)").is_none()
+        assert fpor_plan("test([\"a\", \"i\"])").is_none()
+        assert fpor_plan("def test($$v): false; test(\"a\")").is_none()
+        assert fpor_plan("def test(re; mode): false; test(\"a\"; \"i\")").is_none()
+        // Non-string constant pattern/flags also fall back.
+        assert fpor_plan("test(1)").is_none()
+        assert fpor_plan("test(\"a\"; 1)").is_none()
+    }
+}
+
+test "object literal fastplan differential outputs order duplicates errors" {
+    provide {
+        bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
+        std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null,
+    } {
+        let inputs = [
+            "{\"id\":1,\"name\":\"ab\",\"score\":2.5,\"extra\":[1,2]}",
+            "{\"id\":null,\"name\":\"x\"}",
+            "{}", "null", "1", "\"str\"", "[1,2]",
+            "{\"x\":1,\"y\":2,\"z\":3}",
+            "{\"x\":-1,\"y\":2}",
+            "{\"x\":9007199254740993,\"y\":0.1}",
+            "{\"x\":1.0,\"y\":-0.0}",
+            "{\"x\":1e400,\"y\":-1e-400}",
+            "{\"x\":nan,\"y\":1.25}",
+            "{\"x\":\"oops\",\"y\":null}",
+        ]
+        for src in [
+            "{id, name, score}",
+            "{\"k\": .x + 1, \"n\": .y}",
+            "{a: .x, a: .y}",
+            "{b: .x, a: .y, b: .z}",
+            "{a: {b: .x}, c: [.y, .z]}",
+            "{a: .x | length, b: .y | tostring}",
+            "{a: .x?, b: .y}",
+            "{a: .x | select(. > 0), b: .y}",
+            "{a: .x} | .a",
+            "[{id: .x}, {name: .y}]",
+            "{a: .x} + {b: .y}",
+            "{a: .x | test(\"a+\"), b: .y}",
+            "{a: .x, b: .x}",
+            "{a: .x, b: 1e400, c: -0.0, d: 1e-400}",
+            "{a: .x + 1.5, b: .y / 3}",
+        ] {
+            fpor_same_fast(src, inputs)
+        }
+        // Large object literal (>8 pairs) uses the builder path.
+        fpor_same_fast(
+            "{a0: .id, a1: .name, a2: .score, a3: .id, a4: .name, a5: .score, a6: .id, a7: .name, a8: .score, a9: .id}",
+            inputs,
+        )
+        // Collector/if substitution lowers object-literal values and nested
+        // regex-test arguments onto a non-identity base token.
+        for src in [
+            ".x | [{a: .}, {b: .}]",
+            ".x | if . then {a: .} else {b: .} end",
+            ".name | [test(\"a+\"), test(\"^nope\"; \"i\")]",
+        ] {
+            fpor_same_fast(src, inputs)
+        }
+        // All-constant literals are constant-folded by the compiler.
+        fpor_same("{a: 1, b: 2}", inputs)
+        // Computed error/empty values are not recognized and stay canonical.
+        for src in [
+            "{a: error(\"boom\"), b: .x}",
+            "{a: .x | select(. > 0), b: error(\"x\")}",
+            "{a: empty}",
+            "{a: empty, b: error(\"x\")}",
+        ] {
+            fpor_same(src, inputs)
+        }
+    }
+}
+
+test "regex test fastplan differential flags escapes unicode and errors" {
+    provide {
+        bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
+        std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null,
+    } {
+        let inputs = [
+            "{\"name\":\"aaa\",\"extra\":1}",
+            "{\"name\":\"aAa\"}",
+            "{\"name\":\"a\\nb\"}",
+            "{\"name\":\"café\"}",
+            "{\"name\":\"Āáàä\"}",
+            "{\"name\":\"東京\"}",
+            "{\"name\":\"\"}",
+            "{\"name\":\"a12b\"}",
+            "{}", "{\"name\":null}", "{\"name\":1}",
+            "\"aaa\"", "\"abc\"", "null", "1", "[1]",
+        ]
+        for src in [
+            ".name | test(\"a+\")",
+            ".name | test(\"a+\"; \"i\")",
+            ".name | test(\"a.b\"; \"m\")",
+            ".name | test(\"a.b\"; \"s\")",
+            ".name | test(\"a.b\"; \"p\")",
+            ".name | test(\"a b c\"; \"x\")",
+            ".name | test(\"a+?\"; \"l\")",
+            ".name | test(\"( )*\"; \"gn\")",
+            ".name | test(\"a+\"; \"g\")",
+            ".name | test(\"\\\\d+\")",
+            ".name | test(\"^a\")",
+            ".name | test(\"a$\")",
+            ".name | test(\"[é]+\")",
+            ".name | test(\"東京\")",
+            ".name | test(\"\")",
+            ".name | test(\"a\"; null)",
+            ".name | test(\"a\"; \"\")",
+            ".name | test(\"(\")",
+            ".name | test(\"[a\")",
+            ".name | test(\"*\")",
+            ".name | test(\"(?<1>a)\")",
+            ".name | test(\"a{2,1}\")",
+            ".name | test(\"a\"; \"z\")",
+            ".name | test(\"a\"; \"é\")",
+            ".name | test(\"a\"; \"giz\")",
+            ".name | test(\"a\"; \"p\")",
+            ".name | test(\"a\\u0000b\")",
+        ] {
+            fpor_same_fast(src, inputs)
+        }
+        for src in [
+            "test(\"a+\")",
+            "test(\"a+\"; \"i\")",
+            "test([\"a\", \"i\"])",
+        ] {
+            fpor_same(src, ["\"aaa\"", "\"xyz\"", "\"\"", "null", "1", "[1]"])
+        }
+    }
+}
+
+test "object and regex test projection materialize parity" {
+    provide {
+        bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
+        std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null,
+    } {
+        let obj_docs = [
+            "{\"id\":1,\"name\":\"ab\",\"score\":2.5,\"extra\":{\"x\":[1,2]}}",
+            "{\"id\":2,\"name\":\"cd\"}",
+            "{\"name\":\"x\",\"id\":3,\"score\":null}",
+            "{\"id\":4,\"id\":5,\"name\":\"e\",\"score\":1}",
+            "{\"score\":1e100,\"id\":-0,\"name\":\"\\u00e9\"}",
+        ]
+        for doc_str in obj_docs {
+            let doc_b = std.bytes.of_str(doc_str)
+            let doc = doc_b.view_of()
+            assert fptp_check_materialize("{id, name, score}", doc, true)
+            assert fptp_check_materialize("{name: .name | test(\"a+\")}", doc, true)
+        }
+        for doc_str in [
+            "{\"name\":\"aaa\",\"extra\":[1,2,3]}",
+            "{\"name\":\"xyz\"}",
+            "{\"name\":null}",
+            "{\"name\":1}",
+            "{}",
+        ] {
+            let doc_b = std.bytes.of_str(doc_str)
+            let doc = doc_b.view_of()
+            assert fptp_check_materialize(".name | test(\"a+\")", doc, true)
+            assert fptp_check_materialize(".name | test(\"a+\"; \"i\")", doc, true)
+        }
+        let arr_docs = [
+            "[{\"id\":1,\"name\":\"a\",\"score\":2,\"x\":1},{\"name\":\"b\",\"id\":2,\"score\":3}]",
+            "[{\"id\":1,\"name\":\"aaa\"},{\"name\":\"bbb\"},{\"name\":null},{}]",
+            "[]",
+        ]
+        for doc_str in arr_docs {
+            let doc_b = std.bytes.of_str(doc_str)
+            let doc = doc_b.view_of()
+            assert fptp_check_materialize("map(.name | test(\"a+\"; \"i\"))", doc, true)
+            assert fptp_check_materialize(".[] | {id, score}", doc, true)
+            assert fptp_check_materialize(
+                ".[] | select(.active) | {id, ok: .name | test(\"a+\"; \"i\")}",
+                doc,
+                true,
+            )
+        }
+        // Malformed / non-object docs must fall back exactly.
+        assert !fptp_check_materialize(".name | test(\"a+\")", b"{\"name\":\"a\",}", false)
+        assert !fptp_check_materialize("{id, name, score}", b"2", false)
+        assert !fptp_check_materialize(".name | test(\"a+\")", b"{\"name\":01}", false)
+    }
+}
+
+test "select object regex projection preserves zero and errors" {
+    provide {
+        bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
+        std.sys.Env.Snapshot, std.sys.Fs.Empty, std.sys.Stdio.Null,
+    } {
+        let inputs = [
+            "[{\"active\":true,\"id\":1,\"name\":\"aaa\",\"score\":2},{\"active\":false,\"id\":2,\"name\":\"bbb\",\"score\":3}]",
+            "[{\"active\":null,\"id\":1,\"name\":\"a\"},{\"active\":0,\"id\":2,\"name\":\"b\"},{\"active\":1,\"id\":3,\"name\":\"ccc\"}]",
+            "[{\"active\":true,\"name\":\"a\"},{\"active\":true,\"name\":null},{\"active\":true}]",
+            "[{\"active\":true,\"name\":1}]",
+            "[{\"active\":[],\"id\":1},{\"active\":{},\"id\":2}]",
+            "[]", "null", "1",
+        ]
+        for src in [
+            ".[] | select(.active) | {id, ok: .name | test(\"a+\"; \"i\")}",
+            ".[] | select(.active) | {id, name, score}",
+            ".[] | {id, ok: .name | test(\"a+\")}",
+            "map(select(.active) | {id, n: .name | length})",
+        ] {
+            fpor_same_fast(src, inputs)
+        }
+        let c = fpor_compile(".[] | select(.active) | {id, ok: .name | test(\"a+\"; \"i\")}")
+        assert c.is_ok()
+        let p = recognize(c.program)
+        assert !p.is_none()
+        let pr = p.projection(c.program.consts)
+        assert pr.is_eligible()
+        assert pr.kind == .ArrayElemSparse
+        assert pr.has_select
+        assert pr_edge_key(pr, 0, b"active")
+        assert pr_edge_key(pr, 0, b"id")
+        assert pr_edge_key(pr, 0, b"name")
+    }
+}

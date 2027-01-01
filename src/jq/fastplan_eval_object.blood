@@ -1,0 +1,142 @@
+namespace bj.jq.fastplan
+
+/// Evaluates an object-literal value on the outer input. Simple root field
+/// reads on an object input bypass recursive expression dispatch.
+@inline(always)
+priv fn eval_object_value(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    vid: u32,
+    input: bj.value.Val,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    match plan.exprs.get_cloned(vid.to_u64()) {
+        .Some(.FieldStr { base, slot, opt: _ }) => {
+            if base == 0 && bj.value.kind(input) == .Object {
+                let kv = match consts.const_val(slot) {
+                    .Some(x) => x,
+                    .None => return .Fallback,
+                }
+                if bj.value.kind(kv) != .String {
+                    return .Fallback
+                }
+                let kb = bj.value.string_bytes(consts.heap, kv) ?? b""
+                return .One(bj.value.object_get_bytes(heap, input, kb) ?? bj.value.Val.null())
+            }
+        }
+        _ => {}
+    }
+    eval_expr(plan, mut s, mut heap, consts, vid, input)
+}
+
+/// Evaluates a static-key object literal. Values run left-to-right on `input`;
+/// a zero-output value short-circuits the whole object like canonical jq, and
+/// duplicate keys keep their first position with the last value.
+priv fn eval_object_lit(
+    plan: FastPlan,
+    mut s: FastState,
+    mut heap: bj.value.Heap,
+    consts: bj.jq.ops.ConstPool,
+    start: u32,
+    len: u32,
+    unique: bool,
+    input: bj.value.Val,
+) -> Out needs { bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig } {
+    let n = len.to_u64()
+    if n <= 8u64 {
+        let pairs: [bj.value.SmallPair; 8] = [
+            bj.value.SmallPair { key: bj.value.Val.null(), value: bj.value.Val.null() };
+            8
+        ]
+        let count: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let kid = match plan.arg_exprs.get_cloned(start.to_u64() + i * 2u64) {
+                .Some(x) => x,
+                .None => return .Fallback,
+            }
+            let vid = match plan.arg_exprs.get_cloned(start.to_u64() + i * 2u64 + 1u64) {
+                .Some(x) => x,
+                .None => return .Fallback,
+            }
+            let kslot = match plan.exprs.get_cloned(kid.to_u64()) {
+                .Some(.Const { slot }) => slot,
+                _ => return .Fallback,
+            }
+            let kv = match materialize_const(mut s, mut heap, consts, kslot) {
+                .Some(x) => x,
+                .None => return .Fallback,
+            }
+            if bj.value.kind(kv) != .String {
+                return .Fallback
+            }
+            let v = match eval_object_value(plan, mut s, mut heap, consts, vid, input) {
+                .Fallback => return .Fallback,
+                .Err(x) => return .Err(x),
+                .Zero => return .Zero,
+                .One(x) => x,
+            }
+            if unique {
+                pairs[count] = bj.value.SmallPair { key: kv, value: v }
+                count += 1
+            } else {
+                let kb = bj.value.string_bytes(heap, kv) ?? b""
+                let found = false
+                let j: u64 = 0
+                while j < count {
+                    let eb = bj.value.string_bytes(heap, pairs[j].key) ?? b""
+                    if eb == kb {
+                        pairs[j].value = v
+                        found = true
+                        j = count
+                    } else {
+                        j += 1
+                    }
+                }
+                if !found {
+                    pairs[count] = bj.value.SmallPair { key: kv, value: v }
+                    count += 1
+                }
+            }
+            i += 1
+        }
+        return .One(bj.value.object_from_small_pairs_flat_parsed(mut heap, pairs[0..count]))
+    }
+    let ob = bj.value.ObjectBuilder.new()
+    let i: u64 = 0
+    while i < n {
+        let kid = match plan.arg_exprs.get_cloned(start.to_u64() + i * 2u64) {
+            .Some(x) => x,
+            .None => return .Fallback,
+        }
+        let vid = match plan.arg_exprs.get_cloned(start.to_u64() + i * 2u64 + 1u64) {
+            .Some(x) => x,
+            .None => return .Fallback,
+        }
+        let kslot = match plan.exprs.get_cloned(kid.to_u64()) {
+            .Some(.Const { slot }) => slot,
+            _ => return .Fallback,
+        }
+        let kv = match materialize_const(mut s, mut heap, consts, kslot) {
+            .Some(x) => x,
+            .None => return .Fallback,
+        }
+        if bj.value.kind(kv) != .String {
+            return .Fallback
+        }
+        let vout = eval_expr(plan, mut s, mut heap, consts, vid, input)
+        let v = match vout {
+            .Fallback => return .Fallback,
+            .Err(x) => return .Err(x),
+            .Zero => return .Zero,
+            .One(x) => x,
+        }
+        match (try bj.value.object_builder_set(mut ob, heap, kv, v)) {
+            .Ok(_) => {}
+            .Err(_) => return .Fallback,
+        }
+        i += 1
+    }
+    .One(bj.value.object_finish(mut heap, ob))
+}
