@@ -1,0 +1,79 @@
+/// Canonical validator regression tests for scientific-notation decimals and
+/// object-key depth accounting.
+namespace bj.cli.input
+
+priv fn ica_obj_depth(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n * 6u64 + 8u64)
+    let i: u64 = 0
+    while i < n {
+        b.push_str("{\"a\":")
+        i += 1
+    }
+    b.push_byte('1')
+    i = 0
+    while i < n {
+        b.push_byte('}')
+        i += 1
+    }
+    b.push_byte('\n')
+    b
+}
+
+test "input canonical validator decimal scientific fallback rule" {
+    provide { std.sys.MemFs } {
+        assert it_canon_bytes("0.000001\n", false).status == CANON_OK
+        assert it_canon_bytes("0.0000010\n", false).status == CANON_OK
+        assert it_canon_bytes("0.000000\n", false).status == CANON_OK
+        assert it_canon_bytes("-0.000001\n", false).status == CANON_OK
+        assert it_canon_bytes("-0.000000\n", false).status == CANON_OK
+        assert it_canon_bytes("0.0000001\n", false).status == CANON_REJECT
+        assert it_canon_bytes("-0.0000001\n", false).status == CANON_REJECT
+        assert it_canon_bytes("0.0000000\n", false).status == CANON_REJECT
+        assert it_canon_bytes("-0.0000000\n", false).status == CANON_REJECT
+        assert it_canon_bytes("{\"a\":0.0000001}\n", false).status == CANON_REJECT
+        assert it_canon_bytes("0.123456789012345\n", false).status == CANON_OK
+        assert it_canon_bytes("10.0000000000\n", false).status == CANON_OK
+        let wsb = std.bytes.of_str("{ \"a\" : 0.0000001 }")
+        assert validate_compact_ws_bytes(wsb.view_of()).status == CANON_REJECT
+        let wsg = std.bytes.of_str("{ \"a\" : 0.000001 }")
+        assert validate_compact_ws_bytes(wsg.view_of()).status == CANON_OK
+        it_canon_chunk_matrix_str("0.0000001\n")
+        it_canon_chunk_matrix_str("-0.0000001\n")
+        it_canon_chunk_matrix_str("0.0000000\n")
+        it_canon_chunk_matrix_str("0.000000\n")
+    }
+}
+
+test "input canonical validator pending key depth accounting" {
+    provide { std.sys.MemFs } {
+        let ok = ica_obj_depth(5000)
+        assert validate_canonical_bytes(ok.view_of(), false).status == CANON_OK
+        let over = ica_obj_depth(5001)
+        assert validate_canonical_bytes(over.view_of(), false).status == CANON_REJECT
+
+        // 3333 array/object/key triples plus a final array hit 10000 entries.
+        let mix = std.bytes.Bytes.with_capacity(3333u64 * 9u64 + 16u64)
+        let i: u64 = 0
+        while i < 3333u64 {
+            mix.push_str("[{\"a\":")
+            i += 1
+        }
+        mix.push_str("[0]")
+        i = 0
+        while i < 3333u64 {
+            mix.push_str("}]")
+            i += 1
+        }
+        mix.push_byte('\n')
+        assert validate_canonical_bytes(mix.view_of(), false).status == CANON_OK
+        // One extra array plus object at the deepest level exceeds 10000.
+        let over_mix = std.bytes.Bytes.with_capacity(3333u64 * 9u64 + 16u64)
+        let oi: u64 = 0
+        while oi < 3333u64 {
+            over_mix.push_str("[{\"a\":")
+            oi += 1
+        }
+        over_mix.push_str("[{\n")
+        assert validate_canonical_bytes(over_mix.view_of(), true).status == CANON_REJECT
+    }
+}

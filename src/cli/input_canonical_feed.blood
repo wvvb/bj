@@ -23,6 +23,10 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
     let utf8_lo = cs.utf8_lo
     let utf8_hi = cs.utf8_hi
     let allow_ws = cs.allow_ws
+    let key_entries = cs.key_entries
+    let num_int_zero = cs.num_int_zero
+    let num_lead_zeros = cs.num_lead_zeros
+    let num_seen_nz = cs.num_seen_nz
     while i < end {
         if state == CS_STR {
             while i < end && state == CS_STR {
@@ -155,11 +159,26 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
             if !canon_is_digit(data[i]) {
                 return false
             }
+            num_lead_zeros = 0
+            num_seen_nz = false
             state = CS_NUM_FRAC
             continue
         }
         if state == CS_NUM_FRAC {
             while i < end && canon_is_digit(data[i]) {
+                if num_int_zero && !num_seen_nz {
+                    if data[i] == '0' {
+                        num_lead_zeros += 1
+                        if num_lead_zeros > 6u64 {
+                            return false
+                        }
+                    } else {
+                        num_seen_nz = true
+                        if num_lead_zeros > 5u64 {
+                            return false
+                        }
+                    }
+                }
                 i += 1
             }
             if i >= end {
@@ -175,11 +194,13 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
         if state == CS_NUM_SIGN {
             let b = data[i]
             if b == '0' {
+                num_int_zero = true
                 state = CS_NUM_ZERO
                 i += 1
                 continue
             }
             if b >= '1' && b <= '9' {
+                num_int_zero = false
                 state = CS_NUM_INT
                 continue
             }
@@ -206,7 +227,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
         }
         if state == CS_VALUE {
             if b == '{' {
-                if cs.stack.len() >= CANON_DEPTH_MAX {
+                if cs.stack.len() + key_entries >= CANON_DEPTH_MAX {
                     return false
                 }
                 cs.stack.push(2)
@@ -217,7 +238,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                 continue
             }
             if b == '[' {
-                if cs.stack.len() >= CANON_DEPTH_MAX {
+                if cs.stack.len() + key_entries >= CANON_DEPTH_MAX {
                     return false
                 }
                 cs.stack.push(1)
@@ -239,11 +260,13 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
                 continue
             }
             if b == '0' {
+                num_int_zero = true
                 state = CS_NUM_ZERO
                 i += 1
                 continue
             }
             if b >= '1' && b <= '9' {
+                num_int_zero = false
                 state = CS_NUM_INT
                 continue
             }
@@ -343,6 +366,7 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
         if state == CS_OBJ_COLON {
             if b == ':' {
                 state = CS_VALUE
+                key_entries += 1
                 i += 1
                 continue
             }
@@ -350,11 +374,17 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
         }
         if state == CS_OBJ_AFTER {
             if b == ',' {
+                if key_entries > 0 {
+                    key_entries -= 1
+                }
                 state = CS_OBJ_KEY
                 i += 1
                 continue
             }
             if b == '}' {
+                if key_entries > 0 {
+                    key_entries -= 1
+                }
                 canon_pop(mut cs)
                 state = canon_after_state(cs)
                 i += 1
@@ -381,6 +411,10 @@ priv fn canon_feed(mut cs: CanonState, data: [u8]) -> bool {
     cs.utf8_rem = utf8_rem
     cs.utf8_lo = utf8_lo
     cs.utf8_hi = utf8_hi
+    cs.key_entries = key_entries
+    cs.num_int_zero = num_int_zero
+    cs.num_lead_zeros = num_lead_zeros
+    cs.num_seen_nz = num_seen_nz
     true
 }
 
@@ -388,12 +422,13 @@ priv fn canon_finish(mut cs: CanonState) -> CanonicalCheck {
     let state = cs.state
     if state == CS_NUM_ZERO || state == CS_NUM_INT || state == CS_NUM_FRAC || state == CS_LIT_END {
         let ns = canon_after_state(cs)
-        if cs.utf8_rem != 0 || cs.stack.len() != 0 || ns != CS_TOP_AFTER {
+        if cs.utf8_rem != 0 || cs.stack.len() != 0 || cs.key_entries != 0
+            || ns != CS_TOP_AFTER {
             return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
         }
         return CanonicalCheck { status: CANON_OK, needs_final_newline: true }
     }
-    if cs.utf8_rem != 0 || cs.stack.len() != 0 {
+    if cs.utf8_rem != 0 || cs.stack.len() != 0 || cs.key_entries != 0 {
         return CanonicalCheck { status: CANON_REJECT, needs_final_newline: false }
     }
     if state == CS_TOP_AFTER {
