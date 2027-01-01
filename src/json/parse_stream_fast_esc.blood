@@ -1,0 +1,322 @@
+namespace bj.json
+
+// ---------------------------------------------------------------------------
+// Inline escape decoding for StreamFast key/value strings
+// ---------------------------------------------------------------------------
+//
+// Valid JSON escapes are decoded directly into the path/key or value string
+// destination so escaped documents stay on the fast engine. Invalid escapes
+// and raw control bytes fall back to the canonical parser at the escape
+// start (or the control byte), reconstructing only the raw escape prefix and
+// the unread suffix. That keeps byte-exact canonical error text/positions
+// without retaining a full raw copy of the string.
+
+priv const SF_ESC_NONE: u8 = 0
+priv const SF_ESC_SLASH: u8 = 1
+priv const SF_ESC_U1: u8 = 2
+priv const SF_ESC_HIGH_SLASH: u8 = 3
+priv const SF_ESC_HIGH_U: u8 = 4
+priv const SF_ESC_U2: u8 = 5
+
+@overflow(wrap)
+priv fn sf_esc_reset(mut st: StreamFast) {
+    st.esc_state = SF_ESC_NONE
+    st.esc_u = 0
+    st.esc_acc = 0
+    st.esc_need = 0
+    st.esc_buf.clear()
+}
+
+@overflow(wrap)
+priv fn sf_esc_begin(
+    mut st: StreamFast,
+    line: u64,
+    column: u64,
+    offset: u64,
+) {
+    st.esc_buf.clear()
+    st.esc_buf.push_byte('\\')
+    st.esc_start_line = line
+    st.esc_start_col = column
+    st.esc_start_off = offset
+    st.esc_state = SF_ESC_SLASH
+    st.esc_u = 0
+    st.esc_acc = 0
+    st.esc_need = 0
+}
+
+@overflow(wrap)
+priv fn sf_esc_emit(
+    mut st: StreamFast,
+    mut h: bj.value.Heap,
+    is_key: bool,
+    bytes: [u8],
+) {
+    if bytes.len() == 0 {
+        return
+    }
+    if bytes[0] >= 0x80 {
+        st.str_ascii = false
+    }
+    if is_key {
+        st.path_bytes.push_bytes(bytes)
+    } else {
+        sf_string_append(mut st, mut h, bytes)
+    }
+}
+
+@overflow(wrap)
+priv fn sf_esc_emit_byte(
+    mut st: StreamFast,
+    mut h: bj.value.Heap,
+    is_key: bool,
+    b: u8,
+) {
+    let one: [u8; 1] = [b]
+    sf_esc_emit(mut st, mut h, is_key, one)
+}
+
+/// jvp_utf8_encode semantics (lone surrogates are encoded and later
+/// sanitized by the destination finish path, matching jq).
+@overflow(wrap)
+priv fn sf_esc_emit_cp(
+    mut st: StreamFast,
+    mut h: bj.value.Heap,
+    is_key: bool,
+    cp: u32,
+) {
+    let buf: [u8; 4] = [0, 0, 0, 0]
+    let n: u64 = 0
+    if cp <= 0x7F {
+        buf[0] = cp.to_u8()
+        n = 1
+    } else if cp <= 0x7FF {
+        buf[0] = (0xC0 | ((cp >> 6) & 0x1F)).to_u8()
+        buf[1] = (0x80 | (cp & 0x3F)).to_u8()
+        n = 2
+    } else if cp <= 0xFFFF {
+        buf[0] = (0xE0 | ((cp >> 12) & 0x0F)).to_u8()
+        buf[1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
+        buf[2] = (0x80 | (cp & 0x3F)).to_u8()
+        n = 3
+    } else {
+        buf[0] = (0xF0 | ((cp >> 18) & 0x07)).to_u8()
+        buf[1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8()
+        buf[2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
+        buf[3] = (0x80 | (cp & 0x3F)).to_u8()
+        n = 4
+    }
+    sf_esc_emit(mut st, mut h, is_key, buf[0..n])
+}
+
+@overflow(wrap)
+priv fn sf_discard_value_accum(mut st: StreamFast, mut h: bj.value.Heap) {
+    if st.str_chunked {
+        sf_chunks_release(mut st)
+    } else {
+        bj.value.string_raw_truncate(mut h, st.str_off)
+    }
+}
+
+/// Canonical handoff at an invalid escape sequence: replace parser input with
+/// the stored escape prefix plus the unread suffix so canonical decode sees
+/// the full raw escape and reports exact error text/position. Prefix content
+/// before the escape is irrelevant because decoding will fail.
+@overflow(wrap)
+priv fn sf_esc_fallback(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos: u64,
+    is_key: bool,
+) -> SfStep {
+    if !is_key {
+        sf_discard_value_accum(mut st, mut h)
+    }
+    let line = st.esc_start_line
+    let column = st.esc_start_col
+    let offset = st.esc_start_off
+    sf_fallback_base(mut st, mut p, mut h, pos, line, column, offset)
+    p.token.clear()
+    p.in_string = true
+    p.escaped = false
+    st.esc_state = SF_ESC_NONE
+    st.esc_u = 0
+    st.esc_acc = 0
+    st.esc_need = 0
+    st.fb_reconstruct = true
+    sf_step_fb(pos, line, column, offset)
+}
+
+/// Canonical handoff at a raw control byte inside a string. Starting at the
+/// control byte yields the same control-character diagnostic and closing
+/// position; the decoded prefix is discarded on this error path.
+@overflow(wrap)
+priv fn sf_string_control_fallback(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+    is_value: bool,
+) -> SfStep {
+    if is_value && st.mode == SF_MODE_VALUE_STR {
+        sf_discard_value_accum(mut st, mut h)
+    }
+    sf_esc_reset(mut st)
+    st.mode = SF_MODE_NORMAL
+    sf_fallback_base(mut st, mut p, mut h, pos, line, column, offset)
+    p.token.clear()
+    p.in_string = true
+    p.escaped = false
+    sf_step_fb(pos, line, column, offset)
+}
+
+/// Advances an in-progress escape sequence over `data[pos..]`.
+@overflow(wrap)
+priv fn sf_esc_process(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos_in: u64,
+    line: u64,
+    column_in: u64,
+    offset_in: u64,
+    is_key: bool,
+) -> SfStep {
+    let pos = pos_in
+    let column = column_in
+    let offset = offset_in
+    let len = data.len()
+    while st.esc_state != SF_ESC_NONE && pos < len {
+        let b = data[pos]
+        if st.esc_state == SF_ESC_SLASH {
+            if b == '"' || b == '\\' || b == '/' || b == 'b' ||
+                b == 'f' || b == 'n' || b == 'r' || b == 't' || b == 'u' {
+                st.esc_buf.push_byte(b)
+                pos += 1
+                column += 1
+                offset += 1
+                if b == 'u' {
+                    st.esc_state = SF_ESC_U1
+                    st.esc_u = 0
+                    st.esc_acc = 0
+                    st.esc_need = 4
+                    continue
+                }
+                let out: u8 = if b == '"' {
+                    '"'
+                } else if b == '\\' {
+                    '\\'
+                } else if b == '/' {
+                    '/'
+                } else if b == 'b' {
+                    0x08
+                } else if b == 'f' {
+                    0x0C
+                } else if b == 'n' {
+                    0x0A
+                } else if b == 'r' {
+                    0x0D
+                } else {
+                    0x09
+                }
+                sf_esc_emit_byte(mut st, mut h, is_key, out)
+                st.esc_state = SF_ESC_NONE
+                break
+            }
+            return sf_esc_fallback(mut st, mut p, mut h, data, pos, is_key)
+        }
+        if st.esc_state == SF_ESC_U1 || st.esc_state == SF_ESC_U2 {
+            let hv = hex_val(b)
+            if hv < 0 {
+                return sf_esc_fallback(mut st, mut p, mut h, data, pos, is_key)
+            }
+            st.esc_buf.push_byte(b)
+            pos += 1
+            column += 1
+            offset += 1
+            st.esc_acc = (st.esc_acc << 4) | hv.to_u32()
+            st.esc_need -= 1
+            if st.esc_need == 0 {
+                let cp = st.esc_acc
+                if st.esc_state == SF_ESC_U1 {
+                    if cp >= 0xD800 && cp <= 0xDBFF {
+                        st.esc_u = cp
+                        st.esc_state = SF_ESC_HIGH_SLASH
+                        continue
+                    }
+                    sf_esc_emit_cp(mut st, mut h, is_key, cp)
+                    st.esc_state = SF_ESC_NONE
+                    break
+                }
+                let hi = st.esc_u
+                if cp < 0xDC00 || cp > 0xDFFF {
+                    return sf_esc_fallback(mut st, mut p, mut h, data, pos, is_key)
+                }
+                let full = 0x10000u32 + ((hi - 0xD800u32) << 10) + (cp - 0xDC00u32)
+                sf_esc_emit_cp(mut st, mut h, is_key, full)
+                st.esc_state = SF_ESC_NONE
+                break
+            }
+            continue
+        }
+        if st.esc_state == SF_ESC_HIGH_SLASH {
+            if b != '\\' {
+                return sf_esc_fallback(mut st, mut p, mut h, data, pos, is_key)
+            }
+            st.esc_buf.push_byte(b)
+            pos += 1
+            column += 1
+            offset += 1
+            st.esc_state = SF_ESC_HIGH_U
+            continue
+        }
+        // SF_ESC_HIGH_U: expect 'u' after the high surrogate's backslash.
+        if b != 'u' {
+            return sf_esc_fallback(mut st, mut p, mut h, data, pos, is_key)
+        }
+        st.esc_buf.push_byte(b)
+        pos += 1
+        column += 1
+        offset += 1
+        st.esc_state = SF_ESC_U2
+        st.esc_acc = 0
+        st.esc_need = 4
+    }
+    sf_step_cont(pos, line, column, offset)
+}
+
+/// Processes pending escape bytes for a key string.
+@overflow(wrap)
+priv fn sf_escape_key(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SfStep {
+    sf_esc_process(mut st, mut p, mut h, data, pos, line, column, offset, true)
+}
+
+/// Processes pending escape bytes for a value string.
+@overflow(wrap)
+priv fn sf_escape_value(
+    mut st: StreamFast,
+    mut p: Parser,
+    mut h: bj.value.Heap,
+    data: [u8],
+    pos: u64,
+    line: u64,
+    column: u64,
+    offset: u64,
+) -> SfStep {
+    sf_esc_process(mut st, mut p, mut h, data, pos, line, column, offset, false)
+}

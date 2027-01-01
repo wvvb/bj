@@ -31,6 +31,15 @@ pub struct StreamFast {
     str_start: u64,
     str_ascii: bool,
     str_chunked: bool,
+    esc_state: u8,
+    esc_u: u32,
+    esc_acc: u32,
+    esc_need: u8,
+    esc_start_line: u64,
+    esc_start_col: u64,
+    esc_start_off: u64,
+    esc_buf: Vec<u8>,
+    fb_reconstruct: bool,
     s_chunks: Vec<std.bytes.Bytes>,
     s_cur: std.bytes.Bytes,
     s_total: u64,
@@ -38,17 +47,22 @@ pub struct StreamFast {
     // Reusable scratch for event/materialization arrays.
     mat_vals: Vec<bj.value.Val>,
     ev_vals: Vec<bj.value.Val>,
-    // Logical fgets-chunk line tracker for input_line_number.
-    line_marks: Vec<u64>,
+    // Logical fgets-chunk line tracker (UTF-8 backtrack aware).
+    line_ends: Vec<u64>,
+    line_nl: Vec<u8>,
     line_head: u64,
     line_visible: u64,
+    line_loaded_end: u64,
+    line_prefetch: bool,
     tr_chunk_start: u64,
     tr_chunk_count: u64,
     tr_pos: u64,
-    line_ce: Vec<u64>,
-    line_ce_head: u64,
+    tr_bt_need: u64,
+    tr_tail_len: u64,
+    tr_tail: [u8; 4],
     // Pinned key-string cache (sentinel-validated against heap resets).
     cache_ready: bool,
+    cache_epoch: u64,
     cache_pin: bj.value.HeapMark,
     cache_sentinel: bj.value.Val,
     root_val: bj.value.Val,
@@ -96,8 +110,9 @@ priv const SF_KEY_BYTES_MAX: u64 = 256 * 1024
 priv const SF_KEY_HT_SIZE: u64 = 4096
 priv const SF_KEY_HT_MASK: u64 = SF_KEY_HT_SIZE - 1
 priv const SF_CACHE_MARKER: str = "bj.streamfast.path-cache.v1"
-priv const SF_STR_DIRECT_LIMIT: u64 = 1024 * 1024
+priv const SF_STR_DIRECT_LIMIT: u64 = 64 * 1024 * 1024
 priv const SF_STR_SEGMENT: u64 = 64 * 1024 * 1024
+priv const SF_PATH_SCRATCH_KEEP: u64 = 4096
 
 @overflow(wrap)
 pub fn StreamFast.new() -> StreamFast {
@@ -122,21 +137,35 @@ pub fn StreamFast.new() -> StreamFast {
         str_start: 0,
         str_ascii: true,
         str_chunked: false,
+        esc_state: SF_ESC_NONE,
+        esc_u: 0,
+        esc_acc: 0,
+        esc_need: 0,
+        esc_start_line: 0,
+        esc_start_col: 0,
+        esc_start_off: 0,
+        esc_buf: Vec.new<u8>(),
+        fb_reconstruct: false,
         s_chunks: Vec.new<std.bytes.Bytes>(),
         s_cur: std.bytes.Bytes.new(),
         s_total: 0,
         tok: Vec.new<u8>(),
         mat_vals: Vec.new<bj.value.Val>(),
         ev_vals: Vec.new<bj.value.Val>(),
-        line_marks: Vec.new<u64>(),
+        line_ends: Vec.new<u64>(),
+        line_nl: Vec.new<u8>(),
         line_head: 0,
         line_visible: 0,
+        line_loaded_end: 0,
+        line_prefetch: false,
         tr_chunk_start: 0,
         tr_chunk_count: 0,
         tr_pos: 0,
-        line_ce: Vec.new<u64>(),
-        line_ce_head: 0,
+        tr_bt_need: 0,
+        tr_tail_len: 0,
+        tr_tail: [0u8; 4],
         cache_ready: false,
+        cache_epoch: 0,
         cache_pin: bj.value.HeapMark {
             str_bytes: 0, str_meta: 0, array_nodes: 0, array_backings: 0,
             array_vals: 0, array_grow: 0, array_chunks: 0, array_dirs: 0,
@@ -160,10 +189,11 @@ pub fn StreamFast.new() -> StreamFast {
 /// Drops large parser-owned buffers after fallback/close.
 @overflow(wrap)
 pub fn StreamFast.release(mut st: StreamFast) {
-    if st.path_bytes.cap() > 65536 {
+    if st.path_bytes.cap() > SF_PATH_SCRATCH_KEEP {
         let _ = std.mem.replace(mut st.path_bytes, Vec.new<u8>())
     }
     let _ = std.mem.replace(mut st.tok, Vec.new<u8>())
+    st.esc_buf.clear()
     let _ = std.mem.replace(mut st.s_chunks, Vec.new<std.bytes.Bytes>())
     let _ = std.mem.replace(mut st.s_cur, std.bytes.Bytes.new())
 }
@@ -198,6 +228,9 @@ priv fn sf_path_pop(mut st: StreamFast) {
     st.p_len.truncate(i)
     st.p_base.truncate(i)
     st.p_kval.truncate(i)
+    if i == 0 && st.path_bytes.cap() > SF_PATH_SCRATCH_KEEP {
+        let _ = std.mem.replace(mut st.path_bytes, Vec.new<u8>())
+    }
 }
 
 @overflow(wrap)

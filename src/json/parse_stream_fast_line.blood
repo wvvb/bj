@@ -4,12 +4,203 @@ namespace bj.json
 // jq util.c fgets-chunk line/end tracker (for input_line_number + fallback)
 // ---------------------------------------------------------------------------
 //
-// jq reads input in 4091-byte or through-newline chunks and increments
-// current_line for each chunk containing a newline. The fast input path feeds
-// much larger chunks, so we track the same logical chunk boundaries behind
-// the parser: newline chunks give visibility marks for input_line_number and
-// every chunk end lets fallback hand canonical Parser exactly one logical
-// chunk (plus source pushback) so PARSE_RECOVER discards only its remainder.
+// jq reads input in 4091-byte or through-newline chunks, extends a 4091-byte
+// chunk with up to three missing UTF-8 continuation bytes, and increments
+// current_line for each chunk whose fgets portion contained a newline. The
+// fast input path feeds much larger chunks, so we track the same logical
+// chunk boundaries behind the parser: loaded chunks give visibility marks for
+// input_line_number and chunk ends let fallback hand canonical Parser exactly
+// one logical chunk (plus source pushback) so PARSE_RECOVER discards only its
+// remainder.
+
+priv fn sf_coding_length(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if b < 0xC0 {
+        0xFF
+    } else if b < 0xC2 {
+        0
+    } else if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else if b < 0xF5 {
+        4
+    } else {
+        0
+    }
+}
+
+priv fn sf_missing_from_tail(st: StreamFast) -> u64 {
+    let n = st.tr_tail_len
+    if n <= 1 {
+        return 0
+    }
+    let idx = n - 1
+    let seen: u64 = 1
+    let length = sf_coding_length(st.tr_tail[idx])
+    while length == 0xFF && idx > 0 {
+        idx -= 1
+        seen += 1
+        length = sf_coding_length(st.tr_tail[idx])
+    }
+    if length == 0 || length == 0xFF || length < seen {
+        return 0
+    }
+    length - seen
+}
+
+priv fn sf_tail_append_slice(mut st: StreamFast, bytes: [u8], from: u32, to: u32) {
+    let f = from.to_u64()
+    let e = to.to_u64()
+    if e <= f {
+        return
+    }
+    let take = e - f
+    if take >= 4 {
+        st.tr_tail[0] = bytes[e - 4]
+        st.tr_tail[1] = bytes[e - 3]
+        st.tr_tail[2] = bytes[e - 2]
+        st.tr_tail[3] = bytes[e - 1]
+        st.tr_tail_len = 4
+        return
+    }
+    let j = f
+    while j < e {
+        let b = bytes[j]
+        if st.tr_tail_len < 4 {
+            st.tr_tail[st.tr_tail_len] = b
+            st.tr_tail_len += 1
+        } else {
+            st.tr_tail[0] = st.tr_tail[1]
+            st.tr_tail[1] = st.tr_tail[2]
+            st.tr_tail[2] = st.tr_tail[3]
+            st.tr_tail[3] = b
+        }
+        j += 1
+    }
+}
+
+priv fn sf_line_load_next(mut st: StreamFast) -> bool {
+    let n = st.line_ends.len()
+    let idx = st.line_head
+    while idx < n {
+        let e = st.line_ends[idx]
+        if e > st.line_loaded_end {
+            st.line_loaded_end = e
+            if st.line_nl[idx] != 0 {
+                st.line_visible += 1
+            }
+            return true
+        }
+        idx += 1
+    }
+    false
+}
+
+priv fn sf_line_push_chunk(mut st: StreamFast, end: u64, nl: bool) {
+    st.line_ends.push(end)
+    st.line_nl.push(if nl { 1u8 } else { 0u8 })
+    if st.line_prefetch && end > st.line_loaded_end {
+        st.line_loaded_end = end
+        if nl {
+            st.line_visible += 1
+        }
+        st.line_prefetch = false
+    }
+}
+
+
+priv fn sf_missing_in_slice(bytes: [u8], start: u64, end: u64) -> u64 {
+    if end <= start || end - start <= 1 {
+        return 0
+    }
+    let idx = end - 1
+    let seen: u64 = 1
+    let length = sf_coding_length(bytes[idx])
+    while length == 0xFF && idx > start {
+        idx -= 1
+        seen += 1
+        length = sf_coding_length(bytes[idx])
+    }
+    if length == 0 || length == 0xFF || length < seen {
+        return 0
+    }
+    length - seen
+}
+
+
+/// End offset of the first complete logical chunk in `bytes` (which starts at
+/// a chunk boundary), or 0 when the chunk is incomplete so far.
+@overflow(wrap)
+pub fn stream_fast_first_chunk_prefix(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0 {
+        return 0
+    }
+    let scan_end = if n < 4091 { n } else { 4091 }
+    let nl = std.bytes.find_byte(bytes, 0, scan_end, '\n')
+    if nl < scan_end {
+        return nl + 1
+    }
+    if n < 4091 {
+        return 0
+    }
+    let missing = sf_missing_in_slice(bytes, 0, 4091)
+    if missing > 0 {
+        if 4091 + missing <= n {
+            return 4091 + missing
+        }
+        return 0
+    }
+    4091
+}
+
+/// Length of the prefix of `bytes` that ends on complete logical jq chunk
+/// boundaries (newline, 4091-byte chunk plus UTF-8 backtrack, or custom EOF
+/// handling by the caller). Trailing partial-chunk bytes are held back so the
+/// parser never observes a chunk before jq has loaded it.
+@overflow(wrap)
+pub fn stream_fast_complete_prefix(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let i: u64 = 0
+    let chunk_start: u64 = 0
+    let count: u64 = 0
+    let complete: u64 = 0
+    while i < n {
+        let rem = 4091 - count
+        let scan_end = if i + rem < n { i + rem } else { n }
+        let nl = std.bytes.find_byte(bytes, i, scan_end, '\n')
+        if nl < scan_end {
+            i = nl + 1
+            chunk_start = i
+            count = 0
+            complete = i
+        } else {
+            let take = scan_end - i
+            i = scan_end
+            count += take
+            if count == 4091 {
+                let missing = sf_missing_in_slice(bytes, chunk_start, i)
+                if missing > 0 {
+                    if i + missing <= n {
+                        i += missing
+                        chunk_start = i
+                        count = 0
+                        complete = i
+                    } else {
+                        return complete
+                    }
+                } else {
+                    chunk_start = i
+                    count = 0
+                    complete = i
+                }
+            }
+        }
+    }
+    complete
+}
 
 @overflow(wrap)
 pub fn StreamFast.line_begin_file(
@@ -17,14 +208,17 @@ pub fn StreamFast.line_begin_file(
     base_abs: u64,
     start_line: u64,
 ) {
-    st.line_marks.clear()
+    st.line_ends.clear()
+    st.line_nl.clear()
     st.line_head = 0
-    st.line_ce.clear()
-    st.line_ce_head = 0
     st.line_visible = start_line
+    st.line_loaded_end = base_abs
+    st.line_prefetch = true
     st.tr_chunk_start = base_abs
     st.tr_chunk_count = 0
     st.tr_pos = base_abs
+    st.tr_bt_need = 0
+    st.tr_tail_len = 0
 }
 
 @overflow(wrap)
@@ -32,6 +226,21 @@ pub fn StreamFast.line_feed(mut st: StreamFast, bytes: [u8]) {
     let i: u64 = 0
     let n = bytes.len()
     while i < n {
+        if st.tr_bt_need > 0 {
+            let rem = n - i
+            let take = if rem < st.tr_bt_need { rem } else { st.tr_bt_need }
+            i += take
+            st.tr_pos += take
+            st.tr_chunk_count += take
+            st.tr_bt_need -= take
+            if st.tr_bt_need == 0 {
+                sf_line_push_chunk(mut st, st.tr_pos, false)
+                st.tr_chunk_start = st.tr_pos
+                st.tr_chunk_count = 0
+                st.tr_tail_len = 0
+            }
+            continue
+        }
         let remain = 4091 - st.tr_chunk_count
         let scan_end = if i + remain < n { i + remain } else { n }
         let nl = std.bytes.find_byte(bytes, i, scan_end, '\n')
@@ -40,56 +249,94 @@ pub fn StreamFast.line_feed(mut st: StreamFast, bytes: [u8]) {
             i = nl + 1
             st.tr_pos += take
             st.tr_chunk_count += take
-            st.line_marks.push(st.tr_chunk_start)
-            st.line_ce.push(st.tr_pos)
+            sf_line_push_chunk(mut st, st.tr_pos, true)
             st.tr_chunk_start = st.tr_pos
             st.tr_chunk_count = 0
+            st.tr_tail_len = 0
         } else {
+            let start_i = i
             let take = scan_end - i
             i = scan_end
             st.tr_pos += take
             st.tr_chunk_count += take
-            if st.tr_chunk_count == 4091 {
-                st.line_ce.push(st.tr_pos)
-                st.tr_chunk_start = st.tr_pos
-                st.tr_chunk_count = 0
+            if take > 0 {
+                sf_tail_append_slice(mut st, bytes, start_i.to_u32(), scan_end.to_u32())
             }
+            if st.tr_chunk_count == 4091 {
+                let missing = sf_missing_from_tail(st)
+                if missing > 0 {
+                    st.tr_bt_need = missing
+                } else {
+                    sf_line_push_chunk(mut st, st.tr_pos, false)
+                    st.tr_chunk_start = st.tr_pos
+                    st.tr_chunk_count = 0
+                    st.tr_tail_len = 0
+                }
+            }
+        }
+    }
+}
+
+/// Finalizes the trailing partial chunk when the current source hits EOF or
+/// a read error (jq fill_chunk returns it without a newline mark).
+@overflow(wrap)
+pub fn StreamFast.line_file_eof(mut st: StreamFast) {
+    if st.tr_chunk_count > 0 || st.tr_bt_need > 0 {
+        sf_line_push_chunk(mut st, st.tr_pos, false)
+    }
+    st.tr_chunk_start = st.tr_pos
+    st.tr_chunk_count = 0
+    st.tr_bt_need = 0
+    st.tr_tail_len = 0
+}
+
+/// Prepares visibility for one parser pull at byte `consumed`. When the
+/// previous call consumed exactly a chunk end, jq reads the next chunk before
+/// running the parser, so load that chunk now (or when line_feed completes it).
+@overflow(wrap)
+pub fn StreamFast.line_prepare_pull(mut st: StreamFast, consumed: u64) {
+    st.line_prefetch = false
+    if st.line_loaded_end == consumed {
+        if !sf_line_load_next(mut st) {
+            st.line_prefetch = true
         }
     }
 }
 
 @overflow(wrap)
 pub fn StreamFast.line_visible(mut st: StreamFast, consumed: u64) -> u64 {
-    while st.line_head < st.line_marks.len() &&
-        st.line_marks[st.line_head] < consumed {
-        st.line_visible += 1
+    let looping = true
+    while looping && st.line_loaded_end < consumed {
+        if !sf_line_load_next(mut st) {
+            looping = false
+        }
+    }
+    let len = st.line_ends.len()
+    while st.line_head < len && st.line_ends[st.line_head] <= consumed {
         st.line_head += 1
     }
-    if st.line_head == st.line_marks.len() && st.line_head > 0 {
-        st.line_marks.clear()
+    if st.line_head == len && len > 0 {
+        st.line_ends.clear()
+        st.line_nl.clear()
         st.line_head = 0
-    }
-    while st.line_ce_head < st.line_ce.len() &&
-        st.line_ce[st.line_ce_head] <= consumed {
-        st.line_ce_head += 1
-    }
-    if st.line_ce_head == st.line_ce.len() && st.line_ce_head > 0 {
-        st.line_ce.clear()
-        st.line_ce_head = 0
     }
     st.line_visible
 }
 
 @overflow(wrap)
 pub fn StreamFast.line_visible_for_fallback(mut st: StreamFast, at: u64) -> u64 {
-    while st.line_head < st.line_marks.len() &&
-        st.line_marks[st.line_head] <= at {
-        st.line_visible += 1
-        st.line_head += 1
-    }
-    if st.line_head == st.line_marks.len() && st.line_head > 0 {
-        st.line_marks.clear()
-        st.line_head = 0
+    let looping = true
+    while looping {
+        if st.line_loaded_end < at {
+            if !sf_line_load_next(mut st) {
+                looping = false
+            }
+        } else if st.line_loaded_end == at {
+            let _ = sf_line_load_next(mut st)
+            looping = false
+        } else {
+            looping = false
+        }
     }
     st.line_visible
 }
@@ -103,12 +350,14 @@ pub fn StreamFast.line_chunk_end_for(
     at: u64,
     file_eof: bool,
 ) -> u64 {
-    while st.line_ce_head < st.line_ce.len() &&
-        st.line_ce[st.line_ce_head] <= at {
-        st.line_ce_head += 1
-    }
-    if st.line_ce_head < st.line_ce.len() {
-        return st.line_ce[st.line_ce_head]
+    let len = st.line_ends.len()
+    let idx = st.line_head
+    while idx < len {
+        let e = st.line_ends[idx]
+        if e > at {
+            return e
+        }
+        idx += 1
     }
     if file_eof {
         if st.tr_pos > at {

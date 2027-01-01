@@ -1,11 +1,15 @@
 namespace bj.cli.input
 
-/// Fast source read path for plain `--stream`: one source read per chunk
-/// instead of fgets 4091-byte framing. File switching, preload/resume, and
-/// read-error timing mirror `read_more`.
+/// Fast source read path for plain `--stream`: delivers complete logical jq
+/// chunks (newline, 4091 bytes + UTF-8 backtrack) from larger source reads.
+/// File switching, preload/resume, and read-error timing mirror `read_more`;
+/// a trailing partial chunk is held in raw_acc until completed.
 @overflow(wrap)
-priv fn fast_read_more(mut s: InputState) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+priv fn fast_read_current(mut s: InputState, allow_switch: bool) -> bool needs { std.sys.Stdio, std.sys.Fs } {
     if s.src_kind == SRC_NONE || s.src_eof || s.src_error {
+        if !allow_switch && (s.src_kind != SRC_NONE || s.src_eof || s.src_error) {
+            return s.curr_file == s.files.len() && s.src_kind == SRC_NONE
+        }
         if s.src_kind != SRC_NONE && s.src_error {
             s.errors.push("jq: error: ${s.src_err_msg}")
         }
@@ -22,6 +26,7 @@ priv fn fast_read_more(mut s: InputState) -> bool needs { std.sys.Stdio, std.sys
             s.has_current_filename = true
             s.current_filename_value = f.clone()
             s.current_line_value = 0
+            s.raw_acc.clear()
             if f == "-" {
                 s.src_kind = SRC_STDIN
                 s.current_filename_value = "<stdin>"
@@ -64,8 +69,121 @@ priv fn fast_read_more(mut s: InputState) -> bool needs { std.sys.Stdio, std.sys
     }
     s.chunk.clear()
     if s.src_kind != SRC_NONE {
-        if src_avail(s) == 0 && !s.src_eof && !s.src_error {
-            src_compact(mut s)
+        let reading = true
+        while reading {
+            if s.raw_acc.len() == 0 {
+                if src_avail(s) == 0 {
+                    if s.src_eof || s.src_error {
+                        bj.json.StreamFast.line_file_eof(mut s.fast_stream)
+                        reading = false
+                        break
+                    }
+                    src_compact(mut s)
+                    let n = source_read_underlying(mut s)
+                    if s.src_error {
+                        s.failures += 1
+                    } else if n == 0 {
+                        s.src_eof = true
+                    }
+                    continue
+                }
+                let view = s.src_buf.view_of()
+                let start = s.src_pos
+                let avail = view.len() - start
+                let part = view[start..view.len()]
+                let take = bj.json.stream_fast_complete_prefix(part)
+                if take > 0 {
+                    s.chunk.push_bytes(part[0..take])
+                    s.src_pos = start + take
+                    bj.json.StreamFast.line_feed(
+                        mut s.fast_stream, s.chunk.view_of(),
+                    )
+                    return s.curr_file == s.files.len() && s.src_kind == SRC_NONE
+                }
+                if s.src_eof || s.src_error {
+                    s.chunk.push_bytes(part)
+                    s.src_pos = start + avail
+                    bj.json.StreamFast.line_feed(
+                        mut s.fast_stream, s.chunk.view_of(),
+                    )
+                    bj.json.StreamFast.line_file_eof(mut s.fast_stream)
+                    return s.curr_file == s.files.len() && s.src_kind == SRC_NONE
+                }
+                // Hold the trailing partial chunk bytes in raw_acc while
+                // src_buf is emptied so reads never grow its capacity.
+                s.raw_acc.clear()
+                s.raw_acc.push_bytes(part)
+                s.src_pos = start + avail
+                src_compact(mut s)
+                continue
+            }
+            if src_avail(s) > 0 {
+                let base_len = s.raw_acc.len()
+                let view = s.src_buf.view_of()
+                let start = s.src_pos
+                let avail = view.len() - start
+                let take = if avail > 4097 { 4097 } else { avail }
+                s.raw_acc.push_bytes(view[start..start + take])
+                let ready = bj.json.stream_fast_first_chunk_prefix(s.raw_acc.view_of())
+                if ready > 0 {
+                    let used = ready - base_len
+                    s.src_pos = start + used
+                    s.chunk.push_bytes(s.raw_acc.view_of()[0..ready])
+                    s.raw_acc.clear()
+                    let rest_view = s.src_buf.view_of()
+                    let budget = if ready < 262144 { 262144 - ready } else { 0 }
+                    if budget > 0 && s.src_pos < rest_view.len() {
+                        let rest = rest_view[s.src_pos..]
+                        let slice_len = if rest.len() < budget { rest.len() } else { budget }
+                        let more = bj.json.stream_fast_complete_prefix(rest[0..slice_len])
+                        if more > 0 {
+                            s.chunk.push_bytes(rest[0..more])
+                            s.src_pos += more
+                        }
+                    }
+                    if s.src_pos == rest_view.len() {
+                        src_compact(mut s)
+                    }
+                    bj.json.StreamFast.line_feed(
+                        mut s.fast_stream, s.chunk.view_of(),
+                    )
+                    return s.curr_file == s.files.len() && s.src_kind == SRC_NONE
+                }
+                // Incomplete chunk: all available bytes were appended.
+                s.src_pos = start + avail
+                src_compact(mut s)
+                if s.src_eof || s.src_error {
+                    s.chunk.push_bytes(s.raw_acc.view_of())
+                    s.raw_acc.clear()
+                    bj.json.StreamFast.line_feed(
+                        mut s.fast_stream, s.chunk.view_of(),
+                    )
+                    bj.json.StreamFast.line_file_eof(mut s.fast_stream)
+                    return s.curr_file == s.files.len() && s.src_kind == SRC_NONE
+                }
+                let n = source_read_underlying(mut s)
+                if s.src_error {
+                    s.failures += 1
+                } else if n == 0 {
+                    s.src_eof = true
+                }
+                continue
+            }
+            if s.src_eof || s.src_error {
+                if s.raw_acc.len() > 0 {
+                    s.chunk.push_bytes(s.raw_acc.view_of())
+                    s.raw_acc.clear()
+                    bj.json.StreamFast.line_feed(
+                        mut s.fast_stream, s.chunk.view_of(),
+                    )
+                }
+                bj.json.StreamFast.line_file_eof(mut s.fast_stream)
+                if s.chunk.len() > 0 {
+                    return s.curr_file == s.files.len() && s.src_kind == SRC_NONE
+                }
+                reading = false
+                break
+            }
             let n = source_read_underlying(mut s)
             if s.src_error {
                 s.failures += 1
@@ -73,34 +191,41 @@ priv fn fast_read_more(mut s: InputState) -> bool needs { std.sys.Stdio, std.sys
                 s.src_eof = true
             }
         }
-        if !s.src_error && src_avail(s) > 0 {
-            let take = src_avail(s)
-            let start = s.src_pos
-            s.chunk.push_bytes(s.src_buf.view_of()[start..start + take])
-            s.src_pos = start + take
-            bj.json.StreamFast.line_feed(mut s.fast_stream, s.chunk.view_of())
-        }
     }
     s.curr_file == s.files.len() && s.src_kind == SRC_NONE
 }
 
 @overflow(wrap)
+priv fn fast_read_more(mut s: InputState) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    fast_read_current(mut s, true)
+}
+
+@overflow(wrap)
 priv fn push_back_source(mut s: InputState, rem: std.bytes.Bytes) {
-    if rem.len() == 0 {
+    let held = s.raw_acc.len()
+    if rem.len() == 0 && held == 0 {
         return
     }
     let avail = src_avail(s)
-    let nb = std.bytes.Bytes.with_capacity(rem.len() + avail)
-    nb.push_bytes(rem.view_of())
+    let nb = std.bytes.Bytes.with_capacity(rem.len() + held + avail)
+    if rem.len() > 0 {
+        nb.push_bytes(rem.view_of())
+    }
+    if held > 0 {
+        nb.push_bytes(s.raw_acc.view_of())
+        s.raw_acc.clear()
+    }
     if avail > 0 {
         nb.push_bytes(s.src_buf.view_of()[s.src_pos..s.src_pos + avail])
     }
     s.src_buf = nb
     s.src_pos = 0
-    // Pushed-back bytes belong to the current file; let the canonical reader
-    // drain them before observing EOF again.
-    if s.src_eof {
-        s.src_eof = false
+    // Pushed-back bytes belong before the current source's EOF/error; clear
+    // EOF so the canonical reader drains them before observing it again.
+    if rem.len() > 0 || held > 0 {
+        if s.src_eof {
+            s.src_eof = false
+        }
     }
 }
 
@@ -110,6 +235,10 @@ priv fn next_json_stream_fast(
 ) -> InputOutcome needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio, std.sys.Fs } {
     let running = true
     while running {
+        bj.json.StreamFast.line_prepare_pull(
+            mut s.fast_stream,
+            bj.json.Parser.position_offset(s.parser),
+        )
         if bj.json.Parser.remaining(s.parser) == 0 && !s.parser_finished {
             let is_last = fast_read_more(mut s)
             if s.chunk.len() > 0 {
@@ -154,6 +283,7 @@ priv fn next_json_stream_fast(
             }
             .Fallback => {
                 s.fast_active = false
+                bj.json.stream_fast_apply_fallback(mut s.fast_stream, mut s.parser)
                 let at = bj.json.Parser.position_offset(s.parser)
                 let file_eof = s.parser_finished || s.src_eof || s.src_error
                 let b = bj.json.StreamFast.line_chunk_end_for(
@@ -164,7 +294,7 @@ priv fn next_json_stream_fast(
                 while fb_running {
                     // Need more source bytes to finish the logical jq chunk
                     // containing `at`; this only reads from the current file.
-                    let _ = fast_read_more(mut s)
+                    let _ = fast_read_current(mut s, false)
                     if s.chunk.len() > 0 {
                         bj.json.Parser.feed(mut s.parser, s.chunk.view_of())
                     }

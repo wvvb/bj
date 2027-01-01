@@ -93,6 +93,27 @@ priv fn sf_fallback_base(
     p.retain_input = false
 }
 
+/// Rebuilds parser input after an invalid escape fallback: the stored raw
+/// escape prefix (esc_buf) precedes the unread suffix currently at p.head.
+/// Called by stream_input before any fallback chunks are fed.
+@overflow(wrap)
+pub fn stream_fast_apply_fallback(mut st: StreamFast, mut p: Parser) {
+    if !st.fb_reconstruct {
+        return
+    }
+    st.fb_reconstruct = false
+    let view = p.input.view_of()
+    let head = if p.head <= view.len() { p.head } else { view.len() }
+    let nb = std.bytes.Bytes.with_capacity(st.esc_buf.len() + (view.len() - head))
+    nb.push_bytes(st.esc_buf.view_of())
+    if head < view.len() {
+        nb.push_bytes(view[head..])
+    }
+    p.input = nb
+    p.head = 0
+    st.esc_buf.clear()
+}
+
 /// Keeps the first `keep` unread bytes of `p.input` (starting at `p.head`)
 /// for canonical Parser and returns the remaining bytes for source pushback.
 /// Never adjusts p.head/line/column/offset: p.head becomes 0 and the cursor

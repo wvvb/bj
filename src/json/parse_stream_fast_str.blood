@@ -54,6 +54,7 @@ priv fn sf_start_key(
     st.str_start = st.path_bytes.len()
     st.str_ascii = true
     st.mode = SF_MODE_KEY_STR
+    sf_esc_reset(mut st)
     let scan = scan_str_stop(data, content, len)
     let hit = scan.stop
     if scan.non_ascii {
@@ -80,17 +81,16 @@ priv fn sf_start_key(
         st.mode = SF_MODE_NORMAL
         return sf_step_cont(hit + 1, line, q1_col + 1, q1_off + 1)
     }
-    // Backslash or control: hand the prefix to the canonical parser.
-    sf_fallback_base(mut st, mut p, mut h, hit, line, q1_col, q1_off)
-    if st.path_bytes.len() > st.str_start {
-        p.token.push_bytes(st.path_bytes.view_of()[st.str_start..])
-    }
     if hit > content {
-        p.token.push_bytes(data[content..hit])
+        st.path_bytes.push_bytes(data[content..hit])
     }
-    p.in_string = true
-    st.mode = SF_MODE_NORMAL
-    sf_step_fb(hit, line, q1_col, q1_off)
+    if data[hit] == '\\' {
+        sf_esc_begin(mut st, line, q1_col, q1_off)
+        return sf_step_cont(hit + 1, line, q1_col + 1, q1_off + 1)
+    }
+    return sf_string_control_fallback(
+        mut st, mut p, mut h, hit, line, q1_col, q1_off, false,
+    )
 }
 
 /// Continues a key string whose opening quote/prefix was consumed earlier.
@@ -100,46 +100,73 @@ priv fn sf_continue_key(
     mut p: Parser,
     mut h: bj.value.Heap,
     data: [u8],
-    pos: u64,
+    pos_in: u64,
     line: u64,
     column: u64,
     offset: u64,
 ) -> SfStep {
     let len = data.len()
-    let scan = scan_str_stop(data, pos, len)
-    let hit = scan.stop
-    if scan.non_ascii {
-        st.str_ascii = false
-    }
-    let n = hit - pos
-    let off2 = offset + n
-    let col2 = column + n
-    if hit >= len {
-        if len > pos {
-            st.path_bytes.push_bytes(data[pos..len])
+    let pos = pos_in
+    let col = column
+    let off = offset
+    let running = true
+    while running {
+        if st.esc_state != SF_ESC_NONE {
+            let estep = sf_escape_key(mut st, mut p, mut h, data, pos, line, col, off)
+            if estep.kind == 2 {
+                return estep
+            }
+            pos = estep.pos
+            col = estep.column
+            off = estep.offset
+            if st.esc_state != SF_ESC_NONE {
+                return sf_step_cont(pos, line, col, off)
+            }
+            if pos >= len {
+                return sf_step_cont(len, line, col, off)
+            }
         }
-        return sf_step_cont(len, line, col2, off2)
-    }
-    if data[hit] == '"' {
+        let scan = scan_str_stop(data, pos, len)
+        let hit = scan.stop
+        if scan.non_ascii {
+            st.str_ascii = false
+        }
+        let n = hit - pos
+        let off2 = off + n
+        let col2 = col + n
+        if hit >= len {
+            if len > pos {
+                st.path_bytes.push_bytes(data[pos..len])
+            }
+            return sf_step_cont(len, line, col2, off2)
+        }
+        if data[hit] == '"' {
+            if hit > pos {
+                st.path_bytes.push_bytes(data[pos..hit])
+            }
+            sf_sanitize_path_tail(mut st, st.str_start, st.str_ascii)
+            st.key_off = st.str_start
+            st.key_len = st.path_bytes.len() - st.str_start
+            st.key_pending = true
+            st.last_seen = SF_LS_VALUE
+            st.mode = SF_MODE_NORMAL
+            return sf_step_cont(hit + 1, line, col2 + 1, off2 + 1)
+        }
         if hit > pos {
             st.path_bytes.push_bytes(data[pos..hit])
         }
-        sf_sanitize_path_tail(mut st, st.str_start, st.str_ascii)
-        st.key_off = st.str_start
-        st.key_len = st.path_bytes.len() - st.str_start
-        st.key_pending = true
-        st.last_seen = SF_LS_VALUE
-        st.mode = SF_MODE_NORMAL
-        return sf_step_cont(hit + 1, line, col2 + 1, off2 + 1)
+        if data[hit] == '\\' {
+            sf_esc_begin(mut st, line, col2, off2)
+            pos = hit + 1
+            col = col2 + 1
+            off = off2 + 1
+            continue
+        }
+        return sf_string_control_fallback(
+            mut st, mut p, mut h, hit, line, col2, off2, false,
+        )
     }
-    sf_fallback_base(mut st, mut p, mut h, hit, line, col2, off2)
-    p.token.push_bytes(st.path_bytes.view_of()[st.str_start..])
-    if hit > pos {
-        p.token.push_bytes(data[pos..hit])
-    }
-    p.in_string = true
-    st.mode = SF_MODE_NORMAL
-    sf_step_fb(hit, line, col2, off2)
+    sf_step_cont(len, line, col, off)
 }
 
 /// Accepts a completed value string: root values emit immediately, nested
@@ -196,20 +223,27 @@ priv fn sf_start_value(
         }
         return sf_value_string_done(mut st, mut h, v, hit + 1, line, col2 + 1, off2 + 1)
     }
-    if hit < len {
-        sf_fallback_base(mut st, mut p, mut h, hit, line, col2, off2)
-        p.token.push_bytes(data[content..hit])
-        p.in_string = true
-        return sf_step_fb(hit, line, col2, off2)
+    if hit < len && data[hit] != '\\' {
+        return sf_string_control_fallback(
+            mut st, mut p, mut h, hit, line, col2, off2, true,
+        )
     }
     st.str_off = bj.value.string_raw_start(h)
     st.str_chunked = false
     st.str_ascii = !scan.non_ascii
-    if len > content {
-        sf_string_append(mut st, mut h, data[content..len])
-    }
     st.mode = SF_MODE_VALUE_STR
-    sf_step_cont(len, line, col2, off2)
+    sf_esc_reset(mut st)
+    if hit >= len {
+        if len > content {
+            sf_string_append(mut st, mut h, data[content..len])
+        }
+        return sf_step_cont(len, line, col2, off2)
+    }
+    if hit > content {
+        sf_string_append(mut st, mut h, data[content..hit])
+    }
+    sf_esc_begin(mut st, line, col2, off2)
+    sf_step_cont(hit + 1, line, col2 + 1, off2 + 1)
 }
 
 /// Continues a value string accumulated directly in the heap string arena.
@@ -219,43 +253,73 @@ priv fn sf_continue_value(
     mut p: Parser,
     mut h: bj.value.Heap,
     data: [u8],
-    pos: u64,
+    pos_in: u64,
     line: u64,
     column: u64,
     offset: u64,
 ) -> SfStep {
     let len = data.len()
-    let scan = scan_str_stop(data, pos, len)
-    let hit = scan.stop
-    if scan.non_ascii {
-        st.str_ascii = false
-    }
-    let n = hit - pos
-    let off2 = offset + n
-    let col2 = column + n
-    if hit >= len {
-        if len > pos {
-            sf_string_append(mut st, mut h, data[pos..len])
+    let pos = pos_in
+    let col = column
+    let off = offset
+    let running = true
+    while running {
+        if st.esc_state != SF_ESC_NONE {
+            let estep = sf_escape_value(mut st, mut p, mut h, data, pos, line, col, off)
+            if estep.kind == 2 {
+                return estep
+            }
+            pos = estep.pos
+            col = estep.column
+            off = estep.offset
+            if st.esc_state != SF_ESC_NONE {
+                return sf_step_cont(pos, line, col, off)
+            }
+            if pos >= len {
+                return sf_step_cont(len, line, col, off)
+            }
         }
-        return sf_step_cont(len, line, col2, off2)
-    }
-    if data[hit] == '"' {
+        let scan = scan_str_stop(data, pos, len)
+        let hit = scan.stop
+        if scan.non_ascii {
+            st.str_ascii = false
+        }
+        let n = hit - pos
+        let off2 = off + n
+        let col2 = col + n
+        if hit >= len {
+            if len > pos {
+                sf_string_append(mut st, mut h, data[pos..len])
+            }
+            return sf_step_cont(len, line, col2, off2)
+        }
+        if data[hit] == '"' {
+            if hit > pos {
+                sf_string_append(mut st, mut h, data[pos..hit])
+            }
+            let v = if st.str_chunked {
+                sf_string_finish_chunked(mut st, mut h)
+            } else {
+                bj.value.string_raw_finish(mut h, st.str_off, st.str_ascii)
+            }
+            st.mode = SF_MODE_NORMAL
+            return sf_value_string_done(mut st, mut h, v, hit + 1, line, col2 + 1, off2 + 1)
+        }
         if hit > pos {
             sf_string_append(mut st, mut h, data[pos..hit])
         }
-        let v = if st.str_chunked {
-            sf_string_finish_chunked(mut st, mut h)
-        } else {
-            bj.value.string_raw_finish(mut h, st.str_off, st.str_ascii)
+        if data[hit] == '\\' {
+            sf_esc_begin(mut st, line, col2, off2)
+            pos = hit + 1
+            col = col2 + 1
+            off = off2 + 1
+            continue
         }
-        st.mode = SF_MODE_NORMAL
-        return sf_value_string_done(mut st, mut h, v, hit + 1, line, col2 + 1, off2 + 1)
+        return sf_string_control_fallback(
+            mut st, mut p, mut h, hit, line, col2, off2, true,
+        )
     }
-    sf_fallback_base(mut st, mut p, mut h, hit, line, col2, off2)
-    sf_string_take_prefix(mut st, mut p, mut h, data[pos..hit])
-    p.in_string = true
-    st.mode = SF_MODE_NORMAL
-    sf_step_fb(hit, line, col2, off2)
+    sf_step_cont(len, line, col, off)
 }
 
 // ---------------------------------------------------------------------------

@@ -315,6 +315,29 @@ priv struct ShrinkPolicy {
     min_capacity: u64,
 }
 
+
+/// Number of active temporary `push_pin` frames.
+pub fn Heap.pin_depth(h: Heap) -> u32 { h.pin_depth }
+
+/// Monotonic pin-state change counter (changes on pin, push/restore, reset).
+pub fn Heap.pin_epoch(h: Heap) -> u64 { h.pin_epoch }
+
+/// True when every arena component of `m` is still covered by the current
+/// pin, i.e. cached handles allocated at or below `m` remain valid.
+pub fn Heap.pin_covers(h: Heap, m: HeapMark) -> bool {
+    h.pin.str_bytes >= m.str_bytes && h.pin.str_meta >= m.str_meta &&
+    h.pin.array_nodes >= m.array_nodes && h.pin.array_backings >= m.array_backings &&
+    h.pin.array_vals >= m.array_vals && h.pin.array_grow >= m.array_grow &&
+    h.pin.array_chunks >= m.array_chunks && h.pin.array_dirs >= m.array_dirs &&
+    h.pin.obj_nodes >= m.obj_nodes && h.pin.obj_entries >= m.obj_entries &&
+    h.pin.obj_chunks >= m.obj_chunks && h.pin.obj_dirs >= m.obj_dirs &&
+    h.pin.obj_index >= m.obj_index && h.pin.obj_hashes >= m.obj_hashes &&
+    h.pin.obj_vals >= m.obj_vals && h.pin.shape_recs >= m.shape_recs &&
+    h.pin.shape_keys >= m.shape_keys && h.pin.key_slots >= m.key_slots &&
+    h.pin.shape_slots >= m.shape_slots && h.pin.dec_meta >= m.dec_meta &&
+    h.pin.dec_words >= m.dec_words && h.pin.dec_raw >= m.dec_raw
+}
+
 priv fn zero_mark() -> HeapMark {
     HeapMark {
         str_bytes: 0,
@@ -419,6 +442,10 @@ pub struct Heap {
     hash_k0: u64,
     hash_k1: u64,
     pin: HeapMark,
+    // Temporary push_pin nesting and a change counter so handle caches can
+    // detect pin transitions that may drop previously pinned epochs.
+    pin_depth: u32,
+    pin_epoch: u64,
     small_streak: u32,
     // GC compaction probes: cumulative counts plus last-collection metrics.
     gc_compactions: u64,

@@ -27,6 +27,19 @@ priv fn sf_cache_validate(mut st: StreamFast, h: bj.value.Heap) {
     if !st.cache_ready {
         return
     }
+    if !bj.value.intern_values_enabled(h) {
+        sf_cache_reset(mut st)
+        return
+    }
+    // Keys are only safe while the permanent pin covers them and no
+    // temporary push_pin is active (a restore below the key handles would
+    // otherwise leave stale cache entries).
+    if bj.value.Heap.pin_depth(h) != 0 ||
+        !bj.value.Heap.pin_covers(h, st.cache_pin) {
+        sf_cache_reset(mut st)
+        return
+    }
+    st.cache_epoch = bj.value.Heap.pin_epoch(h)
     match bj.value.string_bytes(h, st.cache_sentinel) {
         .Some(b) => {
             if b != b"bj.streamfast.path-cache.v1" {
@@ -39,7 +52,9 @@ priv fn sf_cache_validate(mut st: StreamFast, h: bj.value.Heap) {
 
 @overflow(wrap)
 priv fn sf_cache_init(mut st: StreamFast, mut h: bj.value.Heap) -> bool {
-    if bj.value.Heap.mark(h) != bj.value.Heap.pin_mark(h) {
+    if !bj.value.intern_values_enabled(h) ||
+        bj.value.Heap.pin_depth(h) != 0 ||
+        bj.value.Heap.mark(h) != bj.value.Heap.pin_mark(h) {
         return false
     }
     let sent = bj.value.string_from_str(mut h, SF_CACHE_MARKER)
@@ -59,6 +74,7 @@ priv fn sf_cache_init(mut st: StreamFast, mut h: bj.value.Heap) -> bool {
     st.cache_sentinel = sent
     st.root_val = root
     st.cache_pin = bj.value.Heap.pin(mut h)
+    st.cache_epoch = bj.value.Heap.pin_epoch(h)
     st.cache_ready = true
     let j: u64 = 0
     while j < st.p_kval.len() {
@@ -124,6 +140,10 @@ priv fn sf_key_intern(
     mut h: bj.value.Heap,
     key: [u8],
 ) -> u32 {
+    if !bj.value.intern_values_enabled(h) ||
+        bj.value.Heap.pin_depth(h) != 0 {
+        return SF_K_NONE
+    }
     if !st.cache_ready {
         if bj.value.Heap.mark(h) != bj.value.Heap.pin_mark(h) {
             return SF_K_NONE
@@ -134,7 +154,8 @@ priv fn sf_key_intern(
     if found != SF_K_NONE {
         return found
     }
-    if !st.cache_ready || bj.value.Heap.mark(h) != bj.value.Heap.pin_mark(h) {
+    if !st.cache_ready || bj.value.Heap.pin_depth(h) != 0 ||
+        bj.value.Heap.mark(h) != bj.value.Heap.pin_mark(h) {
         return SF_K_NONE
     }
     if key.len() > SF_KEY_MAX || st.k_count >= SF_KEY_CACHE_MAX ||
@@ -184,7 +205,7 @@ priv fn sf_key_intern_top(mut st: StreamFast, mut h: bj.value.Heap) {
 priv fn sf_materialize_path(mut st: StreamFast, mut h: bj.value.Heap) -> bj.value.Val {
     let depth = st.p_kind.len()
     if depth == 0 {
-        if st.cache_ready {
+        if st.cache_ready && bj.value.intern_values_enabled(h) {
             return st.root_val
         }
         return bj.value.array_new(mut h)
@@ -197,7 +218,8 @@ priv fn sf_materialize_path(mut st: StreamFast, mut h: bj.value.Heap) -> bj.valu
             st.mat_vals.push(bj.value.num(st.p_num[i].to_f64()))
         } else if kind == SF_PK_KEY {
             let kidx = st.p_kval[i]
-            if kidx != SF_K_NONE && st.cache_ready {
+            if kidx != SF_K_NONE && st.cache_ready &&
+                bj.value.intern_values_enabled(h) {
                 st.mat_vals.push(st.k_val[kidx.to_u64()])
             } else {
                 let off = st.p_off[i]
