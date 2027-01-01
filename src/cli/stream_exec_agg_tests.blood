@@ -231,3 +231,55 @@ test "stream map-add fold activation and error precedence" {
         )
     }
 }
+
+test "stream reduce append and string fast patterns exact outputs" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sag_write("/srf_doc",
+            std.bytes.of_str("{\"items\":[{\"id\":1,\"k\":3,\"name\":\"a\",\"a\":{\"b\":2}},{\"id\":2,\"k\":1,\"name\":\"b\"},{\"id\":3,\"k\":2,\"name\":\"c\",\"a\":{\"b\":1}}]}"))?
+        let filters: [str; 12] = [
+            r#".items | reduce .[] as $x ([]; . + [$x.id])"#,
+            r#".items | reduce .[] as $x ([]; . + [$x.a.b])"#,
+            r#".items | reduce .[] as $x ([]; . + [$x.id + 1])"#,
+            r#".items | reduce .[] as $x ([]; . + [$x.id, $x.k])"#,
+            r#".items | reduce .[] as $x ([]; . + [1, 2])"#,
+            r#".items | reduce .[] as $x ([]; . + [])"#,
+            r#".items | reduce .[] as $x ([]; . + [.])"#,
+            r#".items | reduce .[] as $x (""; . + $x.name)"#,
+            r#".items | reduce .[] as $x (""; . + "ab")"#,
+            r#".items | reduce .[] as $x (""; . + ($x.name, "z"))"#,
+            r#".items | reduce .[] as $x (""; . + ($x.id | tostring))"#,
+            r#".items | min_by([.k])"#,
+        ]
+        let outs: [str; 12] = [
+            "[1,2,3]\n",
+            "[2,null,1]\n",
+            "[2,3,4]\n",
+            "[1,3,2,1,3,2]\n",
+            "[1,2,1,2,1,2]\n",
+            "[]\n",
+            "[[],[[]],[[],[[]]]]\n",
+            "\"abc\"\n",
+            "\"ababab\"\n",
+            "\"zzz\"\n",
+            "\"123\"\n",
+            "{\"id\":2,\"k\":1,\"name\":\"b\"}\n",
+        ]
+        let i: u64 = 0
+        while i < filters.len() {
+            let (res, out, err) = sag_run("/srf_doc", filters[i].clone(), 0u64, 0u64)
+            assert sag_is_done(res, 0u8)
+            assert out == std.bytes.of_str(outs[i].clone())
+            assert err.len() == 0u64
+            i += 1u64
+        }
+    }
+}

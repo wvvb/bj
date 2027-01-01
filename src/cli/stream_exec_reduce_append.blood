@@ -1,0 +1,273 @@
+/// Fast streaming reduce for `init []` and `. + [expr]` / `$x` element
+/// appends: accumulates output roots in batches, pins compacted batches and
+/// emits the array once at EOF without quadratic array concatenation.
+namespace bj.cli.stream_exec
+
+priv fn agg_reduce_append_const(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Stdio,
+} {
+    let _ = cp
+    let aux_prog = match bj.jq.streamplan.StreamPlan.aux_clone(plan) {
+        .Some(p) => p,
+        .None => return .Fallback,
+    }
+    let heap = bj.value.Heap.new()
+    let arr = match agg_materialize_const(
+        aux_prog, plan.reduce_rhs_slot, mut heap,
+    ) {
+        .Some(v) => v,
+        .None => return .Fallback,
+    }
+    bj.value.Heap.pin(mut heap)
+    let n = bj.value.array_len(heap, arr) ?? 0u64
+    let count = scan.element_count
+    let pos = make_pos(path, scan.runtime_line)
+    if n > 0u64 && count > AGG_MAX_ARRAY_LEN / n {
+        agg_write_msg_error(mut heap, pos, "Array index too large")
+        return agg_done_ret(5, opts.exit_status)
+    }
+    let out = AggArrOut.new(out_cfg)
+    let i: u64 = 0
+    while i < count {
+        let k: u64 = 0
+        while k < n {
+            let v = bj.value.array_get(heap, arr, k) ?? bj.value.Val.null()
+            agg_arr_push(mut out, heap, v)
+            k += 1u64
+        }
+        i += 1u64
+    }
+    agg_arr_finish(mut out)
+    agg_finish_single_out(mut out.out, bj.cli.app.JQ_OK, opts.exit_status)
+}
+
+pub fn agg_run_reduce_append_fast(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+    io: bj.jq.native.IoState,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if plan.reduce_rhs_const {
+        return agg_reduce_append_const(cp, opts, out_cfg, plan, path, scan)
+    }
+    let cur_opt = SeElemCursor.new(path, scan.array_start)
+    let cursor = match cur_opt {
+        .Some(c) => c,
+        .None => return .Fallback,
+    }
+    let heap = bj.value.Heap.new()
+    if cp.identity_safe() {
+        bj.value.Heap.set_value_intern(mut heap, true)
+    }
+    if cp.fast_ints_safe() {
+        bj.value.Heap.set_fast_ints(mut heap, true)
+    }
+    let simple = plan.reduce_expr_simple
+    let fields = plan.reduce_expr_fields
+    let identity = simple && fields.len() == 0u64
+    let proj = if simple && fields.len() > 0u64 {
+        agg_build_field_plan(fields)
+    } else {
+        bj.json.project.ProjectionPlan.none()
+    }
+    let aux_cp: Option<bj.jq.vm.CompiledProgram> = if !simple {
+        match bj.jq.streamplan.StreamPlan.aux_clone(plan) {
+            .Some(p) => .Some(bj.jq.vm.CompiledProgram.new(move p)),
+            .None => {
+                cursor.close()
+                return .Fallback
+            }
+        }
+    } else {
+        Option.None
+    }
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    if !simple {
+        match aux_cp {
+            .Some(acp) => {
+                let _mark = bj.jq.vm.VmState.pin_constants(
+                    mut vmst, acp, mut heap,
+                )
+                bj.jq.vm.VmState.set_gc_enabled(mut vmst, false)
+            }
+            .None => {
+                cursor.close()
+                return .Fallback
+            }
+        }
+    }
+    let io_run = clone_io_for_stream(io, path, scan.runtime_line)
+    let no_slots = Vec.new<u64>()
+    let pos = make_pos(path, scan.runtime_line)
+    let parser = bj.json.Parser.new()
+    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+    let emit_buf = std.bytes.Bytes.with_capacity(256)
+    let vals = if simple {
+        Vec.with_capacity<bj.value.Val>(scan.element_count)
+    } else {
+        Vec.new<bj.value.Val>()
+    }
+    let flush_start: u64 = 0u64
+    let total: u64 = 0u64
+    let i: u64 = 0
+    let ok = true
+    while i < scan.element_count && ok {
+        if !cursor.next(mut elem_bytes) {
+            ok = false
+        } else {
+            if simple {
+                let have_v = false
+                let v = bj.value.Val.null()
+                if identity {
+                    match agg_parse_elem(
+                        mut parser, mut heap, elem_bytes.view_of(),
+                    ) {
+                        .Some(elem) => {
+                            v = elem
+                            have_v = true
+                        }
+                        .None => {
+                            ok = false
+                        }
+                    }
+                } else {
+                    if proj.is_eligible() {
+                        match agg_raw_field_value(
+                            proj, elem_bytes.view_of(), mut emit_buf,
+                            mut parser, mut heap, true,
+                        ) {
+                            .Val(x) => {
+                                v = x
+                                have_v = true
+                            }
+                            .Fallback => {}
+                        }
+                    }
+                    if !have_v && ok {
+                        match agg_parse_elem(
+                            mut parser, mut heap, elem_bytes.view_of(),
+                        ) {
+                            .Some(elem) => {
+                                match agg_get_path(
+                                    mut heap, elem, fields,
+                                ) {
+                                    .Ok(x) => {
+                                        v = x
+                                        have_v = true
+                                    }
+                                    .Err(msg) => {
+                                        agg_write_msg_error(mut heap, pos, msg)
+                                        cursor.close()
+                                        return agg_done_ret(5, opts.exit_status)
+                                    }
+                                }
+                            }
+                            .None => {
+                                ok = false
+                            }
+                        }
+                    }
+                }
+                if ok && have_v {
+                    let nt = agg_try_push(mut vals, v, total)
+                    if nt == u64.MAX {
+                        agg_write_msg_error(
+                            mut heap, pos, "Array index too large",
+                        )
+                        cursor.close()
+                        return agg_done_ret(5, opts.exit_status)
+                    }
+                    total = nt
+                }
+            } else {
+                let acp = match aux_cp {
+                    .Some(x) => x,
+                    .None => {
+                        cursor.close()
+                        return .Fallback
+                    }
+                }
+                match agg_parse_elem(mut parser, mut heap, elem_bytes.view_of()) {
+                    .Some(elem) => {
+                        bj.jq.vm.VmState.start_at_with(
+                            mut vmst, acp, mut heap, elem, 0u64,
+                            no_slots.view_of(),
+                        )
+                        let running = true
+                        while running {
+                            match bj.jq.vm.exec_next(
+                                acp, mut vmst, mut heap, mut io_run,
+                            ) {
+                                .Value(v) => {
+                                    let nt = agg_try_push(mut vals, v, total)
+                                    if nt == u64.MAX {
+                                        agg_write_msg_error(
+                                            mut heap, pos,
+                                            "Array index too large",
+                                        )
+                                        cursor.close()
+                                        return agg_done_ret(
+                                            5, opts.exit_status,
+                                        )
+                                    }
+                                    total = nt
+                                }
+                                .Done => {
+                                    running = false
+                                }
+                                .Error(e) => {
+                                    agg_write_runtime_error(
+                                        heap, pos, e.payload,
+                                    )
+                                    cursor.close()
+                                    return agg_done_ret(
+                                        5, opts.exit_status,
+                                    )
+                                }
+                                .Halted => {
+                                    let h = agg_halt_from(vmst, heap)
+                                    agg_write_halt(heap, h)
+                                    cursor.close()
+                                    return agg_done_ret(
+                                        h.ret, opts.exit_status,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        ok = false
+                    }
+                }
+            }
+            if ok && bj.value.Heap.ephemeral_bytes(heap) >= AGG_GC_THRESHOLD {
+                flush_start = agg_flush_vals(mut heap, mut vals, flush_start)
+            }
+        }
+        agg_shrink_bytes(mut elem_bytes)
+        i += 1u64
+    }
+    cursor.close()
+    if !ok {
+        return .Fallback
+    }
+    agg_emit_vals_array(heap, vals.view_of(), out_cfg, opts.exit_status)
+}

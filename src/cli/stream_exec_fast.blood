@@ -1,0 +1,278 @@
+/// Shared fast-path helpers for streaming aggregates: field-chain projection
+/// schemas, direct path extraction, raw scalar key scanning and key compares.
+namespace bj.cli.stream_exec
+
+pub const AGG_MAX_ARRAY_LEN: u64 = 536870911
+pub const AGG_STRING_LIMIT: u64 = 2147483639
+pub const AGG_GC_THRESHOLD: u64 = 524288
+
+/// Builds a Tier 1A `FieldChain` projection schema for one pure field path.
+pub fn agg_build_field_plan(fields: Vec<str>) -> bj.json.project.ProjectionPlan {
+    let plan = bj.json.project.ProjectionPlan.empty(.FieldChain)
+    let n = fields.len()
+    if n == 0u64 || n > bj.json.project.PROJ_MAX_SCHEMA_DEPTH {
+        return bj.json.project.ProjectionPlan.rejected(.TooDeep)
+    }
+    let i: u64 = 0
+    while i < n {
+        if !bj.json.project.key_is_eligible_str(fields[i]) {
+            return bj.json.project.ProjectionPlan.rejected(.BadKey)
+        }
+        plan.key_names.push(fields[i].clone())
+        plan.key_slots.push(bj.json.project.PROJ_NO_SLOT)
+        let child: i32 = if i + 1u64 < n { (i + 1u64).to_i32() } else { -1 }
+        plan.key_children.push(child)
+        plan.nodes.push(bj.json.project.ProjNode {
+            key_first: i.to_u32(),
+            key_len: 1u32,
+            depth: i.to_u32(),
+        })
+        i += 1u64
+    }
+    plan.kind = .FieldChain
+    plan.eligible = true
+    plan.reject = .None
+    plan.chain_len = n.to_u32()
+    plan.max_schema_depth = (n - 1u64).to_u32()
+    plan.total_keys = n.to_u32()
+    plan
+}
+
+/// Directly evaluates a pure field path on a materialized value with jq's
+/// exact null passthrough and `Cannot index ...` error strings.
+pub fn agg_get_path(
+    mut heap: bj.value.Heap,
+    input: bj.value.Val,
+    fields: Vec<str>,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let cur = input
+    let i: u64 = 0
+    while i < fields.len() {
+        match cur.view() {
+            .Null => {
+                cur = bj.value.Val.null()
+            }
+            .Obj(_) => {
+                let name = fields[i]
+                let kb: [u8] = name
+                cur = bj.value.object_get_bytes(heap, cur, kb)
+                    ?? bj.value.Val.null()
+            }
+            _ => {
+                let name = fields[i]
+                let kb: [u8] = name
+                let kv = bj.value.string_from_bytes(mut heap, kb)
+                match bj.jq.vops.jv_get(mut heap, cur, kv) {
+                    .Ok(v) => cur = v,
+                    .Err(msg) => return .Err(msg),
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(cur)
+}
+
+@derive(Copy)
+pub enum AggFastRaw {
+    Val(bj.value.Val),
+    Fallback,
+}
+
+/// Runs the Tier 1A field-chain scanner over one complete element's bytes and
+/// parses its emitted scalar token. Anything non-scalar, escaped or malformed
+/// returns `.Fallback` so the caller can use the canonical element parser.
+priv fn agg_fast_int_token(tok: [u8]) -> Option<bj.value.Val> {
+    let n = tok.len()
+    if n == 0u64 {
+        return .None
+    }
+    let neg = tok[0] == '-'
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    let dlen = n - start
+    if dlen == 0u64 || dlen > 15u64 {
+        return .None
+    }
+    if dlen > 1u64 && tok[start] == '0' {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i = start
+    while i < n {
+        let b = tok[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    if val == 0u64 && neg {
+        return .None
+    }
+    let f = val.to_f64()
+    if neg {
+        .Some(bj.value.num(-f))
+    } else {
+        .Some(bj.value.num(f))
+    }
+}
+
+pub fn agg_raw_field_value(
+    proj: bj.json.project.ProjectionPlan,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+    mut parser: bj.json.Parser,
+    mut heap: bj.value.Heap,
+    fast_ints: bool,
+) -> AggFastRaw needs { bj.ffi.decnumber.DecNumber } {
+    if !proj.is_eligible() {
+        return .Fallback
+    }
+    out.clear()
+    let emit_opts = bj.json.project.EmitOptions.new()
+    match bj.json.project.scan_field_chain(
+        proj, data, 0u64, mut out, emit_opts,
+    ) {
+        .Emitted { consumed, .. } => {
+            if consumed != data.len() || out.len() == 0u64 {
+                return .Fallback
+            }
+            if fast_ints {
+                match agg_fast_int_token(out.view_of()) {
+                    .Some(v) => return .Val(v),
+                    .None => {}
+                }
+            }
+            match bj.json.Parser.parse_slice_step(
+                mut parser, mut heap, out.view_of(), true, 1u64, 0u64, 0u64,
+            ) {
+                .Value { value, consumed: c } => {
+                    if c != out.len() {
+                        return .Fallback
+                    }
+                    .Val(value)
+                }
+                _ => .Fallback,
+            }
+        }
+        _ => .Fallback,
+    }
+}
+
+/// Parses one complete element byte span; returns None on any parse anomaly
+/// so the caller can fall back without emitting partial output.
+pub fn agg_parse_elem(
+    mut parser: bj.json.Parser,
+    mut heap: bj.value.Heap,
+    data: [u8],
+) -> Option<bj.value.Val> needs { bj.ffi.decnumber.DecNumber } {
+    if data.len() == 0u64 {
+        return .None
+    }
+    match bj.json.Parser.parse_slice_step(
+        mut parser, mut heap, data, true, 1u64, 0u64, 0u64,
+    ) {
+        .Value { value, consumed } => {
+            if consumed == data.len() { .Some(value) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn agg_fast_scalar(v: bj.value.Val) -> bool {
+    match v.view() {
+        .Null | .False | .True | .Num(_) | .Dec(_) | .Str(_) => true,
+        .Arr(_) | .Obj(_) => false,
+    }
+}
+
+/// Compares raw min_by/max_by keys with the same container-depth semantics as
+/// jq's `[key]` wrapper arrays: scalar keys compare directly, container keys
+/// compare wrapped in one-element arrays.
+pub fn agg_raw_key_cmp(
+    mut heap: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> AggCmp needs { bj.ffi.decnumber.DecNumber } {
+    if agg_fast_scalar(a) && agg_fast_scalar(b) {
+        return agg_cmp(heap, a, b)
+    }
+    let ab = bj.value.ArrayBuilder.new()
+    bj.value.ArrayBuilder.push(mut ab, a)
+    let wa = bj.value.array_finish(mut heap, ab)
+    let bb = bj.value.ArrayBuilder.new()
+    bj.value.ArrayBuilder.push(mut bb, b)
+    let wb = bj.value.array_finish(mut heap, bb)
+    agg_cmp(heap, wa, wb)
+}
+
+pub fn agg_write_msg_error(
+    mut heap: bj.value.Heap,
+    pos: str,
+    msg: str,
+) needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    let payload = bj.value.string_from_str(mut heap, msg)
+    agg_write_runtime_error(heap, pos, payload)
+}
+
+/// Emits a reduce array fast-path result directly from accumulated root
+/// values using the same array framing as collect (no temporary result array
+/// materialized).
+pub fn agg_emit_vals_array(
+    heap: bj.value.Heap,
+    vals: [bj.value.Val],
+    out_cfg: bj.cli.output.OutputConfig,
+    exit_status: bool,
+) -> StreamOutcome needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    let arr = AggArrOut.new(out_cfg)
+    let i: u64 = 0
+    while i < vals.len() {
+        agg_arr_push(mut arr, heap, vals[i])
+        i += 1u64
+    }
+    agg_arr_finish(mut arr)
+    agg_finish_single_out(mut arr.out, bj.cli.app.JQ_OK, exit_status)
+}
+
+/// Compacts the unpinned suffix `vals[flush_start..]`, advances the heap pin
+/// so those handles stay stable, and writes remapped handles back in place.
+pub fn agg_flush_vals(
+    mut heap: bj.value.Heap,
+    mut vals: Vec<bj.value.Val>,
+    flush_start: u64,
+) -> u64 {
+    let n = vals.len()
+    if flush_start >= n {
+        return flush_start
+    }
+    let roots = Vec.with_capacity<bj.value.Val>(n - flush_start)
+    let i: u64 = flush_start
+    while i < n {
+        roots.push(vals[i])
+        i += 1u64
+    }
+    let mapped = bj.value.Heap.compact_ephemeral(mut heap, move roots)
+    bj.value.Heap.pin(mut heap)
+    let j: u64 = 0
+    i = flush_start
+    while i < n {
+        vals[i] = mapped[j]
+        i += 1u64
+        j += 1u64
+    }
+    n
+}
+
+/// Appends one value while enforcing jq's array length limit; returns the new
+/// count or u64.MAX when the append would fail with "Array index too large".
+pub fn agg_try_push(
+    mut pending: Vec<bj.value.Val>,
+    v: bj.value.Val,
+    total: u64,
+) -> u64 {
+    if total >= AGG_MAX_ARRAY_LEN {
+        return u64.MAX
+    }
+    pending.push(v)
+    total + 1u64
+}
