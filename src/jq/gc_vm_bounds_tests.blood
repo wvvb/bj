@@ -6,6 +6,10 @@ struct GcvRun {
     final_ep: u64,
     final_len: u64,
     max_ep: u64,
+    skips: u64,
+    compactions: u64,
+    max_peak: u64,
+    copied_total: u64,
 }
 
 priv fn gcv_err_text(h: bj.value.Heap, e: VmError) -> str needs { bj.ffi.decnumber.DecNumber } {
@@ -36,7 +40,10 @@ priv fn gcv_run_doc(
 } {
     let c = gcv_compile(src)
     if !c.is_ok() {
-        return GcvRun { out: "COMPILE_ERR", collections: 0, final_ep: 0, final_len: 0, max_ep: 0 }
+        return GcvRun {
+            out: "COMPILE_ERR", collections: 0, final_ep: 0, final_len: 0,
+            max_ep: 0, skips: 0, compactions: 0, max_peak: 0, copied_total: 0,
+        }
     }
     let heap = bj.value.Heap.new()
     let vm = Vm.new(move c.program)
@@ -55,12 +62,17 @@ priv fn gcv_run_doc(
     let io = bj.jq.native.IoState.none()
     let out = ""
     let max_ep = bj.value.Heap.ephemeral_bytes(heap)
+    let max_peak = 0u64
     let running = true
     while running {
         let nxt = vm.next(mut heap, mut io)
         let ep = bj.value.Heap.ephemeral_bytes(heap)
         if ep > max_ep {
             max_ep = ep
+        }
+        let pk = bj.value.Heap.gc_last_peak_bytes(heap)
+        if pk > max_peak {
+            max_peak = pk
         }
         match nxt {
             .Value(v) => {
@@ -105,6 +117,10 @@ priv fn gcv_run_doc(
         final_ep: bj.value.Heap.ephemeral_bytes(heap),
         final_len: bj.value.Heap.byte_len(heap),
         max_ep,
+        skips: bj.value.Heap.gc_skip_count(heap),
+        compactions: bj.value.Heap.gc_compaction_count(heap),
+        max_peak,
+        copied_total: bj.value.Heap.gc_copied_bytes_total(heap),
     }
     vm.clear_regex_cache()
     r

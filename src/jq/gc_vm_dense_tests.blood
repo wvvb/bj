@@ -1,0 +1,126 @@
+namespace bj.jq.vm
+
+priv fn gcd_repeat(s: str, reps: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < reps {
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+priv fn gcd_int_array(n: u64) -> str {
+    let s = "["
+    let i: u64 = 0
+    while i < n {
+        if i > 0 {
+            s.push(",")
+        }
+        std.text.push_u64(mut s, i)
+        i += 1
+    }
+    s.push("]")
+    s
+}
+
+priv fn gcd_str_array(n: u64, item: str) -> str {
+    let s = "["
+    let i: u64 = 0
+    while i < n {
+        if i > 0 {
+            s.push(",")
+        }
+        s.push("\"")
+        s.push(item)
+        s.push("\"")
+        i += 1
+    }
+    s.push("]")
+    s
+}
+
+test "gc vm dense live map skips relocation and bounds collections" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let item = gcd_repeat("s", 100u64)
+        let input = gcd_str_array(30000u64, item)
+        let src = "map(. + \"PADPADPAD\") | [length, (.[0] | length), (.[-1] | length)]"
+        let r = gcv_run_doc(src, input, true, 1024u64 * 1024u64, true, false)
+        assert r.out == "[30000,109,109]"
+        assert r.collections > 0u64
+        assert r.skips > 0u64
+        assert r.compactions == 0u64
+        assert r.copied_total == 0u64
+        assert r.skips + r.compactions == r.collections
+        assert r.collections <= 12u64
+        assert r.max_ep < 64u64 * 1024u64 * 1024u64
+        assert r.max_peak < r.max_ep + r.max_ep / 2u64
+    }
+}
+
+priv fn gcd_fast_plan_present(src: str) -> bool needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let c = gcv_compile(src)
+    if !c.is_ok() {
+        return false
+    }
+    let cp = CompiledProgram.new(move c.program)
+    CompiledProgram.has_fast_plan(cp)
+}
+
+test "gc vm fastplan reduce and map collect outputs stay equivalent under gc" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let ints = gcd_int_array(4000u64)
+        let map_src = "map(. + 1) | add"
+        assert gcd_fast_plan_present(map_src)
+        let off = gcv_run_doc(map_src, ints, false, 4096, true, true)
+        let fast = gcv_run_doc(map_src, ints, true, 4096, true, true)
+        let canon = gcv_run_doc(map_src, ints, true, 4096, true, false)
+        assert off.out == "8002000"
+        assert fast.out == off.out
+        assert canon.out == off.out
+        assert canon.collections > 0u64
+        assert canon.skips + canon.compactions == canon.collections
+        assert fast.skips + fast.compactions == fast.collections
+
+        let strs = gcd_str_array(4000u64, "ab")
+        let reduce_src = r#"reduce .[] as $x (0; . + (($x + "paddingpaddingpadding") | length))"#
+        assert gcd_fast_plan_present(reduce_src)
+        let r_off = gcv_run_doc(reduce_src, strs, false, 4096, true, true)
+        let r_fast = gcv_run_doc(reduce_src, strs, true, 4096, true, true)
+        let r_canon = gcv_run_doc(reduce_src, strs, true, 4096, true, false)
+        assert r_off.out == "92000"
+        assert r_fast.out == r_off.out
+        assert r_canon.out == r_off.out
+        assert r_canon.collections > 0u64
+        assert r_canon.skips + r_canon.compactions == r_canon.collections
+        assert r_fast.skips + r_fast.compactions == r_fast.collections
+
+        let obj_src = "map({id: ., v: (. + 1)}) | [length, .[0].v, .[-1].v]"
+        let o_off = gcv_run_doc(obj_src, ints, false, 4096, true, true)
+        let o_fast = gcv_run_doc(obj_src, ints, true, 4096, true, true)
+        let o_canon = gcv_run_doc(obj_src, ints, true, 4096, true, false)
+        assert o_off.out == "[4000,1,4000]"
+        assert o_fast.out == o_off.out
+        assert o_canon.out == o_off.out
+        assert o_canon.collections > 0u64
+        assert o_canon.skips + o_canon.compactions == o_canon.collections
+        assert o_fast.skips + o_fast.compactions == o_fast.collections
+    }
+}

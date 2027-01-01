@@ -1,0 +1,379 @@
+namespace bj.value
+
+// Helpers shared by adaptive compaction tests.
+
+priv fn gat_payload(unit: str, reps: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < reps {
+        s.push(unit)
+        i += 1
+    }
+    s
+}
+
+priv fn gat_object_node(h: Heap, v: Val) -> ObjectNode {
+    match v.view() {
+        .Obj(idx) => object_node_at(h, idx) ?? ObjectNode {
+            entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false,
+            dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
+        },
+        _ => ObjectNode {
+            entry_off: 0, len: 0, index_off: 0, index_len: 0, chunked: false,
+            dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
+        },
+    }
+}
+
+priv fn gat_activate_shapes(mut h: Heap) {
+    let i: u64 = 0
+    while i < 8u64 {
+        note_object_start(mut h)
+        i += 1
+    }
+}
+
+priv fn gat_shaped_obj(mut h: Heap, ka: Val, kb: Val) -> Val fails { ValueError } {
+    object_from_small_pairs(mut h, [
+        SmallPair { key: ka, value: num(11.0) },
+        SmallPair { key: kb, value: num(22.0) },
+    ])?
+}
+
+priv fn gat_big_flat_obj(mut h: Heap) -> Val fails { ValueError } {
+    let ob = ObjectBuilder.new()
+    let i: u64 = 0
+    while i < 20u64 {
+        let k = "flat-key-"
+        std.text.push_u64(mut k, i)
+        object_builder_set(mut ob, h, string_from_str(mut h, k), num(i.to_f64()))?
+        i += 1
+    }
+    object_finish(mut h, ob)
+}
+
+priv fn gat_make_grow(mut h: Heap) -> Val fails { ValueError } {
+    let a = array_from_slice(mut h, [num(1.0)])
+    let a = array_push(mut h, a, num(2.0))?
+    let a = array_push(mut h, a, num(3.0))?
+    array_push(mut h, a, num(4.0))?
+}
+
+priv fn gat_make_chunk_slice(mut h: Heap) -> Val fails { ValueError } {
+    let ab = ArrayBuilder.new()
+    let i: u64 = 0
+    while i < 40u64 {
+        ArrayBuilder.push(mut ab, num(i.to_f64()))
+        i += 1
+    }
+    let base = array_finish(mut h, ab)
+    let c = array_set(mut h, base, 5, num(555.0))?
+    array_slice(mut h, c, 2, 35)?
+}
+
+priv fn gat_seed_intern_table(mut h: Heap) {
+    let i: u64 = 0
+    while i < 20u64 {
+        let s = "intern-seed-"
+        std.text.push_u64(mut s, i)
+        let v = intern_value_valid_utf8(mut h, std.bytes.of_str(s).view_of())
+        let _ = v
+        i += 1
+    }
+}
+
+test "compact_ephemeral dense live heap skips relocation and preserves all kinds" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x1234ABCD5678EF90, 0x0FEDCBA987654321)
+        Heap.set_value_intern(mut h, true)
+        let _pk = string_from_str(mut h, "pinned")
+        let pin = Heap.pin(mut h)
+        let base_len = Heap.byte_len(h)
+
+        gat_activate_shapes(mut h)
+        let ka = string_from_str(mut h, "alpha")
+        let kb = string_from_str(mut h, "beta")
+        let shaped = gat_shaped_obj(mut h, ka, kb)?
+        let sh = string_from_str(mut h, "shared-dense")
+        let sh2 = string_from_str(mut h, "shared-dense")
+        let iv1 = intern_value_valid_utf8(mut h, b"interned-dense-value")
+        let iv2 = intern_value_valid_utf8(mut h, b"interned-dense-value")
+        assert identical(h, iv1, iv2)
+        gat_seed_intern_table(mut h)
+        let d_fast = gc_lit(mut h, b"12345")?
+        let d_blob = gc_lit(mut h, b"1.5e1000")?
+        let d_raw = gc_lit(mut h, b"1.50e40")?
+        let flat = array_from_slice(mut h, [sh, sh2, d_fast, d_blob, d_raw])
+        let slice = array_slice(mut h, flat, 1, 4)?
+        let grow = gat_make_grow(mut h)?
+        let chunk_slice = gat_make_chunk_slice(mut h)?
+        let bigobj = gat_big_flat_obj(mut h)?
+
+        let payload = gat_payload("abcdefghijklmnopqrstuvwxyz0123456789ABCDEF", 12u64)
+        assert payload.len() == 504u64
+        let ab = ArrayBuilder.new()
+        let i: u64 = 0
+        while i < 4000u64 {
+            ArrayBuilder.push(mut ab, string_from_str(mut h, payload))
+            i += 1
+        }
+        let dense = array_finish(mut h, ab)
+
+        let ep_before = Heap.ephemeral_bytes(h)
+        let len_before = Heap.byte_len(h)
+        assert ep_before > 2u64 * 1024u64 * 1024u64
+        assert Heap.byte_len(h) == base_len + ep_before
+
+        let roots = Vec.new<Val>()
+        roots.push(dense)
+        roots.push(sh)
+        roots.push(sh2)
+        roots.push(d_fast)
+        roots.push(d_blob)
+        roots.push(d_raw)
+        roots.push(flat)
+        roots.push(slice)
+        roots.push(grow)
+        roots.push(chunk_slice)
+        roots.push(shaped)
+        roots.push(bigobj)
+        roots.push(iv1)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+
+        // Adaptive skip: no relocation, no destination copy, low temp metadata.
+        assert Heap.gc_last_skipped(h)
+        assert Heap.gc_skip_count(h) == 1u64
+        assert Heap.gc_compaction_count(h) == 0u64
+        assert Heap.gc_last_copied_bytes(h) == 0u64
+        assert Heap.gc_copied_bytes_total(h) == 0u64
+        assert Heap.gc_last_live_bytes(h) * 100u64 >= ep_before * 65u64
+        assert Heap.gc_last_temp_bytes(h) < ep_before / 8u64
+        assert Heap.gc_last_temp_bytes(h) < 65536u64
+        assert Heap.gc_last_peak_bytes(h) < len_before + ep_before / 4u64
+        assert Heap.ephemeral_bytes(h) == ep_before
+        assert Heap.byte_len(h) == len_before
+        assert Heap.pin_mark(h) == pin
+        assert Heap.mark(h) != pin
+        assert h.gc_compactions == 0u64
+
+        // Roots and every value kind are unchanged and share identities.
+        assert out.len() == 13u64
+        assert identical(h, out[0], dense)
+        assert identical(h, out[1], sh)
+        assert identical(h, out[2], sh2)
+        assert !identical(h, sh, sh2)
+        assert identical(h, out[12], iv1)
+        assert gc_str(h, out[1]) == "shared-dense"
+        assert gc_str(h, out[2]) == "shared-dense"
+        assert gc_dump(h, out[3]) == "12345"
+        assert gc_dump(h, out[4]) == "1.5E+1000"
+        assert gc_dump(h, out[5]) == "1.50E+40"
+        assert gc_dump(h, out[6]) == "[\"shared-dense\",\"shared-dense\",12345,1.5E+1000,1.50E+40]"
+        assert (array_len(h, out[6]) ?? 0u64) == 5u64
+        assert identical(h, array_get(h, out[6], 0) ?? Val.null(), sh)
+        assert identical(h, array_get(h, out[6], 1) ?? Val.null(), sh2)
+        assert array_offset(h, out[7]) == 1u64
+        assert gc_dump(h, out[7]) == "[\"shared-dense\",12345,1.5E+1000]"
+        assert gc_dump(h, out[8]) == "[1,2,3,4]"
+        assert array_offset(h, out[9]) == 2u64
+        assert (array_len(h, out[9]) ?? 0u64) == 33u64
+        assert gc_arr_get_num(h, out[9], 3) == 555.0
+        assert gc_dump(h, out[10]) == "{\"alpha\":11,\"beta\":22}"
+        assert gat_object_node(h, out[10]).shape != OBJ_NO_SHAPE
+        assert gc_str(h, object_key_at(h, out[10], 0) ?? Val.null()) == "alpha"
+        assert gc_dump(h, out[11]) == "{\"flat-key-0\":0,\"flat-key-1\":1,\"flat-key-2\":2,\"flat-key-3\":3,\"flat-key-4\":4,\"flat-key-5\":5,\"flat-key-6\":6,\"flat-key-7\":7,\"flat-key-8\":8,\"flat-key-9\":9,\"flat-key-10\":10,\"flat-key-11\":11,\"flat-key-12\":12,\"flat-key-13\":13,\"flat-key-14\":14,\"flat-key-15\":15,\"flat-key-16\":16,\"flat-key-17\":17,\"flat-key-18\":18,\"flat-key-19\":19}"
+        assert gc_str(h, array_get(h, out[0], 3999) ?? Val.null()) == payload
+        assert gc_str(h, array_get(h, out[0], 0) ?? Val.null()) == payload
+        assert !identical(h,
+            array_get(h, out[0], 0) ?? Val.null(),
+            array_get(h, out[0], 1) ?? Val.null())
+
+        // Value-intern table and keys remain valid; table is still enabled.
+        assert intern_values_enabled(h)
+        let iv3 = intern_value_valid_utf8(mut h, b"interned-dense-value")
+        assert identical(h, iv3, iv1)
+        let iv4 = intern_value_valid_utf8(mut h, b"post-skip-new-value")
+        assert gc_str(h, iv4) == "post-skip-new-value"
+        let shaped2 = gat_shaped_obj(mut h, ka, kb)?
+        assert equal(h, shaped, shaped2)?
+        assert Heap.pin_mark(h) == pin
+    }
+}
+
+test "compact_ephemeral sparse heap relocates with compact metadata and preserves all kinds" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0xAABBCCDDEEFF0011, 0x1122334455667788)
+        Heap.set_value_intern(mut h, true)
+        let pk = string_from_str(mut h, "pinned-sparse")
+        let pin = Heap.pin(mut h)
+        let base_len = Heap.byte_len(h)
+
+        gat_activate_shapes(mut h)
+        let ka = string_from_str(mut h, "alpha")
+        let kb = string_from_str(mut h, "beta")
+        let shaped = gat_shaped_obj(mut h, ka, kb)?
+        let sh = string_from_str(mut h, "shared-sparse")
+        let sh2 = string_from_str(mut h, "shared-sparse")
+        let iv1 = intern_value_valid_utf8(mut h, b"interned-sparse-value")
+        let iv2 = intern_value_valid_utf8(mut h, b"interned-sparse-value")
+        assert identical(h, iv1, iv2)
+        let d_fast = gc_lit(mut h, b"12345")?
+        let d_blob = gc_lit(mut h, b"1.5e1000")?
+        let d_raw = gc_lit(mut h, b"1.50e40")?
+        let flat = array_from_slice(mut h, [sh, sh2, d_fast, d_blob, d_raw])
+        let slice = array_slice(mut h, flat, 1, 4)?
+        let grow = gat_make_grow(mut h)?
+        let chunk_slice = gat_make_chunk_slice(mut h)?
+        let bigobj = gat_big_flat_obj(mut h)?
+
+        // Large unreachable garbage: strings, arrays, objects, decimals.
+        let junk = gat_payload("junk-payload-0123456789abcdef", 24u64)
+        let gi: u64 = 0
+        while gi < 4500u64 {
+            let _gs = string_from_str(mut h, junk)
+            let _ga = array_from_slice(mut h, [_gs, num(gi.to_f64())])
+            if (gi & 15u64) == 0u64 {
+                let _go = object_set(
+                    mut h, object_new(mut h),
+                    string_from_str(mut h, "g"), _ga,
+                )?
+            }
+            gi += 1
+        }
+        let ep_before = Heap.ephemeral_bytes(h)
+        assert ep_before > 3u64 * 1024u64 * 1024u64
+
+        let roots = Vec.new<Val>()
+        roots.push(sh)
+        roots.push(sh2)
+        roots.push(iv1)
+        roots.push(d_fast)
+        roots.push(d_blob)
+        roots.push(d_raw)
+        roots.push(flat)
+        roots.push(slice)
+        roots.push(grow)
+        roots.push(chunk_slice)
+        roots.push(shaped)
+        roots.push(bigobj)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+
+        let ep_after = Heap.ephemeral_bytes(h)
+        assert !Heap.gc_last_skipped(h)
+        assert Heap.gc_compaction_count(h) == 1u64
+        assert Heap.gc_skip_count(h) == 0u64
+        assert Heap.gc_last_copied_bytes(h) > 0u64
+        assert Heap.gc_last_copied_bytes(h) < ep_before / 4u64
+        // Compact bitsets/cover replaced 8-byte forwarding maps and bounds.
+        assert Heap.gc_last_temp_bytes(h) < 65536u64
+        assert Heap.gc_last_temp_bytes(h) < ep_before / 32u64
+        assert ep_after < ep_before / 8u64
+        assert Heap.byte_len(h) == base_len + ep_after
+        assert Heap.pin_mark(h) == pin
+        assert Heap.gc_copied_bytes_total(h) == Heap.gc_last_copied_bytes(h)
+
+        assert gc_str(h, out[0]) == "shared-sparse"
+        assert gc_str(h, out[1]) == "shared-sparse"
+        assert !identical(h, out[0], out[1])
+        assert gc_str(h, out[2]) == "interned-sparse-value"
+        assert gc_dump(h, out[3]) == "12345"
+        assert gc_dump(h, out[4]) == "1.5E+1000"
+        assert gc_dump(h, out[5]) == "1.50E+40"
+        assert gc_dump(h, out[6]) == "[\"shared-sparse\",\"shared-sparse\",12345,1.5E+1000,1.50E+40]"
+        assert array_offset(h, out[7]) == 1u64
+        assert gc_dump(h, out[7]) == "[\"shared-sparse\",12345,1.5E+1000]"
+        assert identical(h, array_get(h, out[6], 0) ?? Val.null(), out[0])
+        assert identical(h, array_get(h, out[6], 1) ?? Val.null(), out[1])
+        assert gc_dump(h, out[8]) == "[1,2,3,4]"
+        assert array_offset(h, out[9]) == 2u64
+        assert gc_arr_get_num(h, out[9], 3) == 555.0
+        assert gc_dump(h, out[10]) == "{\"alpha\":11,\"beta\":22}"
+        assert gat_object_node(h, out[10]).shape != OBJ_NO_SHAPE
+        assert gc_str(h, object_key_at(h, out[10], 0) ?? Val.null()) == "alpha"
+        assert gc_num(object_get_bytes(h, out[10], b"beta") ?? Val.null()) == 22.0
+        assert (object_len(h, out[11]) ?? 0u64) == 20u64
+        assert gc_num(object_get_bytes(h, out[11], b"flat-key-19") ?? Val.null()) == 19.0
+        assert intern_values_enabled(h)
+        let after_iv = intern_value_valid_utf8(mut h, b"interned-sparse-value")
+        assert gc_str(h, after_iv) == "interned-sparse-value"
+        let after_iv_dup = intern_value_valid_utf8(mut h, b"interned-sparse-value")
+        assert identical(h, after_iv, after_iv_dup)
+        let after_iv2 = intern_value_valid_utf8(mut h, b"after-compact-value")
+        assert gc_str(h, after_iv2) == "after-compact-value"
+        assert Heap.pin_mark(h) == pin
+        assert gc_str(h, pk) == "pinned-sparse"
+    }
+}
+
+test "adaptive skip and keep-prefix compaction preserve a large pinned input" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.with_hash_keys(0x55AA55AA12345678, 0x87654321AA55AA55)
+        let big_text = gat_payload("P", 1024u64 * 1024u64 + 32u64)
+        let big = string_from_str(mut h, big_text)
+        let pobj = gate_keep_obj(mut h)?
+        let pin = Heap.pin(mut h)
+        let doc_prefix_bytes = Heap.byte_len(h)
+        assert doc_prefix_bytes > 1024u64 * 1024u64
+        assert Heap.ephemeral_bytes(h) == 0u64
+
+        // Large dense ephemeral set with the pinned document prefix retained.
+        let payload = gat_payload("abcdefghijklmnopqrstuvwxyz0123456789ABCDEF", 12u64)
+        let ab = ArrayBuilder.new()
+        let i: u64 = 0
+        while i < 3000u64 {
+            ArrayBuilder.push(mut ab, string_from_str(mut h, payload))
+            i += 1
+        }
+        let dense = array_finish(mut h, ab)
+        let small = string_from_str(mut h, "small-live")
+        let ep_dense = Heap.ephemeral_bytes(h)
+        assert ep_dense > 1024u64 * 1024u64
+
+        let roots = Vec.new<Val>()
+        roots.push(dense)
+        roots.push(small)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert Heap.gc_last_skipped(h)
+        assert Heap.gc_last_copied_bytes(h) == 0u64
+        assert Heap.ephemeral_bytes(h) == ep_dense
+        assert Heap.byte_len(h) - Heap.ephemeral_bytes(h) == doc_prefix_bytes
+        assert Heap.pin_mark(h) == pin
+        assert identical(h, out[0], dense)
+        assert gc_str(h, out[1]) == "small-live"
+        assert gc_str(h, big) == big_text
+        assert (object_len(h, pobj) ?? 0u64) == 1u64
+
+        // Dropping the dense set makes the ephemeral side sparse: compaction
+        // now takes the keep-prefix path and merges only the small live tail.
+        let roots2 = Vec.new<Val>()
+        roots2.push(small)
+        roots2.push(gc_lit(mut h, b"1.5e1000")?)
+        roots2.push(flat_keep_arr(mut h))
+        let out2 = Heap.compact_ephemeral(mut h, move roots2)
+        let ep_small = Heap.ephemeral_bytes(h)
+        assert !Heap.gc_last_skipped(h)
+        assert Heap.gc_compaction_count(h) == 1u64
+        assert Heap.gc_last_copied_bytes(h) > 0u64
+        assert Heap.gc_last_copied_bytes(h) < ep_dense / 8u64
+        assert ep_small < ep_dense / 8u64
+        assert Heap.byte_len(h) - ep_small == doc_prefix_bytes
+        assert Heap.pin_mark(h) == pin
+        assert gc_str(h, big) == big_text
+        assert (object_len(h, pobj) ?? 0u64) == 1u64
+        assert gc_str(h, out2[0]) == "small-live"
+        assert gc_dump(h, out2[1]) == "1.5E+1000"
+        assert gc_dump(h, out2[2]) == "[\"tail-string\",22]"
+        assert gc_str(h, array_get(h, out2[2], 0) ?? Val.null()) == "tail-string"
+        assert Heap.byte_cap(h) >= Heap.byte_len(h)
+    }
+}
+
+priv fn gate_keep_obj(mut h: Heap) -> Val fails { ValueError } {
+    let k = string_from_str(mut h, "pk")
+    object_set(mut h, object_new(mut h), k, num(7.0))?
+}
+
+priv fn flat_keep_arr(mut h: Heap) -> Val {
+    let ts = string_from_str(mut h, "tail-string")
+    array_from_slice(mut h, [ts, num(22.0)])
+}
