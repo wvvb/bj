@@ -1,0 +1,474 @@
+namespace bj.value
+
+// Ryu d2s (small-table 64-bit path) ported to Blood for stack-only shortest
+// f64 formatting. Based on Ulf Adams' Ryu (Apache-2.0 / Boost-1.0); the
+// produced digits/layout match `std.text.push_f64_shortest_compact` followed
+// by jq's `jvp_dtoa_fmt` split.
+@derive(Copy)
+priv struct F64Decimal {
+    mantissa: u64,
+    exp: i32,
+}
+
+priv fn log10_pow2(e: i32) -> u32 {
+    (e.to_u32() * 78913u32) >> 18
+}
+
+priv fn log10_pow5(e: i32) -> u32 {
+    (e.to_u32() * 732923u32) >> 20
+}
+
+priv fn pow5bits(e: i32) -> i32 {
+    ((e.to_u32() * 1217359u32) >> 19).to_i32() + 1
+}
+
+@overflow(wrap)
+priv fn umul128(a: u64, b: u64) -> (u64, u64) {
+    let alo = a & 0xFFFFFFFFu64
+    let ahi = a >> 32
+    let blo = b & 0xFFFFFFFFu64
+    let bhi = b >> 32
+    let b00 = alo * blo
+    let b01 = alo * bhi
+    let b10 = ahi * blo
+    let b11 = ahi * bhi
+    let b00lo = b00 & 0xFFFFFFFFu64
+    let b00hi = b00 >> 32
+    let mid1 = b10 + b00hi
+    let mid1lo = mid1 & 0xFFFFFFFFu64
+    let mid1hi = mid1 >> 32
+    let mid2 = b01 + mid1lo
+    let mid2lo = mid2 & 0xFFFFFFFFu64
+    let mid2hi = mid2 >> 32
+    let phi = b11 + mid1hi + mid2hi
+    let plo = (mid2lo << 32) | b00lo
+    (plo, phi)
+}
+
+@overflow(wrap)
+priv fn shiftright128(lo: u64, hi: u64, dist: u32) -> u64 {
+    if dist == 0 {
+        return lo
+    }
+    let d = dist.to_u64()
+    (hi << (64u64 - d)) | (lo >> d)
+}
+
+@overflow(wrap)
+priv fn mul_shift_all64(
+    m_in: u64,
+    mul_lo: u64,
+    mul_hi: u64,
+    j: i32,
+    mm_shift: u32,
+) -> (u64, u64, u64) {
+    let m = m_in << 1
+    let (lo, tmp) = umul128(m, mul_lo)
+    let (low1, high0) = umul128(m, mul_hi)
+    let mid = tmp + low1
+    let hi = high0 + (if mid < tmp { 1u64 } else { 0u64 })
+    let lo2 = lo + mul_lo
+    let mid2 = mid + mul_hi + (if lo2 < lo { 1u64 } else { 0u64 })
+    let hi2 = hi + (if mid2 < mid { 1u64 } else { 0u64 })
+    let vp = shiftright128(mid2, hi2, (j - 65).to_u32())
+    if mm_shift == 1 {
+        let lo3 = lo - mul_lo
+        let mid3 = mid - mul_hi - (if lo3 > lo { 1u64 } else { 0u64 })
+        let hi3 = hi - (if mid3 > mid { 1u64 } else { 0u64 })
+        let vm = shiftright128(mid3, hi3, (j - 65).to_u32())
+        let vr = shiftright128(mid, hi, (j - 65).to_u32())
+        (vr, vp, vm)
+    } else {
+        let lo3 = lo + lo
+        let mid3 = mid + mid + (if lo3 < lo { 1u64 } else { 0u64 })
+        let hi3 = hi + hi + (if mid3 < mid { 1u64 } else { 0u64 })
+        let lo4 = lo3 - mul_lo
+        let mid4 = mid3 - mul_hi - (if lo4 > lo3 { 1u64 } else { 0u64 })
+        let hi4 = hi3 - (if mid4 > mid3 { 1u64 } else { 0u64 })
+        let vm = shiftright128(mid4, hi4, (j - 64).to_u32())
+        let vr = shiftright128(mid, hi, (j - 65).to_u32())
+        (vr, vp, vm)
+    }
+}
+
+priv fn compute_pow5(i: u32) -> (u64, u64) {
+    let base = i / 26u32
+    let base2 = base * 26u32
+    let offset = i - base2
+    let bi = base.to_u64()
+    if offset == 0 {
+        return (POW5_SPLIT2_LO[bi], POW5_SPLIT2_HI[bi])
+    }
+    let m = POW5_TABLE[offset.to_u64()]
+    let (low0, high0) = umul128(m, POW5_SPLIT2_LO[bi])
+    let (low1, high1) = umul128(m, POW5_SPLIT2_HI[bi])
+    let sum = high0 + low1
+    let hi1 = high1 + (if sum < high0 { 1u64 } else { 0u64 })
+    let delta = (pow5bits(i.to_i32()) - pow5bits(base2.to_i32())).to_u32()
+    let offbits = (POW5_OFFSETS[(i / 16u32).to_u64()] >> ((i % 16u32) * 2u32)) & 3u32
+    let res0 = shiftright128(low0, sum, delta) + offbits.to_u64()
+    let res1 = shiftright128(sum, hi1, delta)
+    (res0, res1)
+}
+
+priv fn compute_inv_pow5(i: u32) -> (u64, u64) {
+    let base = (i + 25u32) / 26u32
+    let base2 = base * 26u32
+    let offset = base2 - i
+    let bi = base.to_u64()
+    if offset == 0 {
+        return (POW5_INV_SPLIT2_LO[bi], POW5_INV_SPLIT2_HI[bi])
+    }
+    let m = POW5_TABLE[offset.to_u64()]
+    let (low0, high0) = umul128(m, POW5_INV_SPLIT2_LO[bi] - 1u64)
+    let (low1, high1) = umul128(m, POW5_INV_SPLIT2_HI[bi])
+    let sum = high0 + low1
+    let hi1 = high1 + (if sum < high0 { 1u64 } else { 0u64 })
+    let delta = (pow5bits(base2.to_i32()) - pow5bits(i.to_i32())).to_u32()
+    let offbits = (POW5_INV_OFFSETS[(i / 16u32).to_u64()] >> ((i % 16u32) * 2u32)) & 3u32
+    let res0 = shiftright128(low0, sum, delta) + 1u64 + offbits.to_u64()
+    let res1 = shiftright128(sum, hi1, delta)
+    (res0, res1)
+}
+
+@overflow(wrap)
+priv fn pow5_factor(value_in: u64) -> u32 {
+    let value = value_in
+    let count: u32 = 0
+    let running = true
+    while running {
+        value = value * 14757395258967641293u64
+        if value > 3689348814741910323u64 {
+            running = false
+        } else {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn multiple_of_power_of_5(value: u64, p: u32) -> bool {
+    pow5_factor(value) >= p
+}
+
+priv fn multiple_of_power_of_2(value: u64, p: u32) -> bool {
+    (value & ((1u64 << p.to_u64()) - 1u64)) == 0
+}
+
+priv fn d2d(mant_in: u64, ieee_exp: u32) -> F64Decimal {
+    let e2: i32 = if ieee_exp == 0 {
+        1 - 1023 - 52 - 2
+    } else {
+        ieee_exp.to_i32() - 1023 - 52 - 2
+    }
+    let m2: u64 = if ieee_exp == 0 {
+        mant_in
+    } else {
+        (1u64 << 52) | mant_in
+    }
+    let accept_bounds = (m2 & 1u64) == 0
+    let mv = 4u64 * m2
+    let mm_shift: u32 = if mant_in != 0 || ieee_exp <= 1 { 1 } else { 0 }
+    let vr: u64 = 0
+    let vp: u64 = 0
+    let vm: u64 = 0
+    let e10: i32 = 0
+    let vm_tz = false
+    let vr_tz = false
+    if e2 >= 0 {
+        let q = log10_pow2(e2) - (if e2 > 3 { 1u32 } else { 0u32 })
+        e10 = q.to_i32()
+        let k = 125 + pow5bits(q.to_i32()) - 1
+        let i = -e2 + q.to_i32() + k
+        let (lo, hi) = compute_inv_pow5(q)
+        let (rv, rp, rm) = mul_shift_all64(m2, lo, hi, i, mm_shift)
+        vr = rv
+        vp = rp
+        vm = rm
+        if q <= 21u32 {
+            if (mv % 5u64) == 0 {
+                vr_tz = multiple_of_power_of_5(mv, q)
+            } else if accept_bounds {
+                vm_tz = multiple_of_power_of_5(mv - 1u64 - mm_shift.to_u64(), q)
+            } else if multiple_of_power_of_5(mv + 2u64, q) {
+                vp -= 1u64
+            }
+        }
+    } else {
+        let neg_e2 = (-e2).to_u32()
+        let q = log10_pow5(neg_e2.to_i32()) - (if neg_e2 > 1 { 1u32 } else { 0u32 })
+        e10 = q.to_i32() + e2
+        let i = neg_e2 - q
+        let k = pow5bits(i.to_i32()) - 125
+        let j = q.to_i32() - k
+        let (lo, hi) = compute_pow5(i)
+        let (rv, rp, rm) = mul_shift_all64(m2, lo, hi, j, mm_shift)
+        vr = rv
+        vp = rp
+        vm = rm
+        if q <= 1u32 {
+            vr_tz = true
+            if accept_bounds {
+                vm_tz = mm_shift == 1u32
+            } else {
+                vp -= 1u64
+            }
+        } else if q < 63u32 {
+            vr_tz = multiple_of_power_of_2(mv, q)
+        }
+    }
+
+    let removed: i32 = 0
+    let last_removed: u8 = 0
+    let output: u64 = 0
+    if vm_tz || vr_tz {
+        let running = true
+        while running {
+            let vp10 = vp / 10u64
+            let vm10 = vm / 10u64
+            if vp10 <= vm10 {
+                running = false
+            } else {
+                let vm_mod = vm - 10u64 * vm10
+                let vr10 = vr / 10u64
+                let vr_mod = vr - 10u64 * vr10
+                vm_tz = vm_tz && vm_mod == 0u64
+                vr_tz = vr_tz && last_removed == 0u8
+                last_removed = vr_mod.to_u8()
+                vr = vr10
+                vp = vp10
+                vm = vm10
+                removed += 1
+            }
+        }
+        if vm_tz {
+            let trimming = true
+            while trimming {
+                let vm10 = vm / 10u64
+                let vm_mod = vm - 10u64 * vm10
+                if vm_mod != 0u64 {
+                    trimming = false
+                } else {
+                    let vp10 = vp / 10u64
+                    let vr10 = vr / 10u64
+                    let vr_mod = vr - 10u64 * vr10
+                    vr_tz = vr_tz && last_removed == 0u8
+                    last_removed = vr_mod.to_u8()
+                    vr = vr10
+                    vp = vp10
+                    vm = vm10
+                    removed += 1
+                }
+            }
+        }
+        if vr_tz && last_removed == 5u8 && (vr % 2u64) == 0u64 {
+            last_removed = 4u8
+        }
+        let round_up = (vr == vm && (!accept_bounds || !vm_tz)) || last_removed >= 5u8
+        output = vr + (if round_up { 1u64 } else { 0u64 })
+    } else {
+        let round_up = false
+        let vp100 = vp / 100u64
+        let vm100 = vm / 100u64
+        if vp100 > vm100 {
+            let vr100 = vr / 100u64
+            let vr_mod = vr - 100u64 * vr100
+            round_up = vr_mod >= 50u64
+            vr = vr100
+            vp = vp100
+            vm = vm100
+            removed += 2
+        }
+        let running = true
+        while running {
+            let vp10 = vp / 10u64
+            let vm10 = vm / 10u64
+            if vp10 <= vm10 {
+                running = false
+            } else {
+                let vr10 = vr / 10u64
+                let vr_mod = vr - 10u64 * vr10
+                round_up = vr_mod >= 5u64
+                vr = vr10
+                vp = vp10
+                vm = vm10
+                removed += 1
+            }
+        }
+        output = vr + (if (vr == vm || round_up) { 1u64 } else { 0u64 })
+    }
+    F64Decimal { mantissa: output, exp: e10 + removed }
+}
+
+priv fn d2d_small_int(mant: u64, ieee_exp: u32) -> Option<F64Decimal> {
+    let m2 = (1u64 << 52) | mant
+    let e2 = ieee_exp.to_i32() - 1023 - 52
+    if e2 > 0 || e2 < -52 {
+        return .None
+    }
+    let shift = (-e2).to_u32()
+    let mask = (1u64 << shift.to_u64()) - 1u64
+    if (m2 & mask) != 0u64 {
+        return .None
+    }
+    .Some(F64Decimal { mantissa: m2 >> shift.to_u64(), exp: 0 })
+}
+
+/// Formats `x` like jq's `jvp_dtoa_fmt` into stack buffer `out` (40 bytes is
+/// enough for the longest fixed layout plus sign) and returns the byte count.
+/// Caller handles NaN/infinities.
+pub fn format_f64_shortest_jq(x: f64, mut out: [u8]) -> u64 {
+    let bits = std.f64.to_bits(x)
+    let sign = (bits >> 63) != 0u64
+    let mant = bits & 0x000FFFFFFFFFFFFFu64
+    let ieee_exp = ((bits >> 52) & 0x7FFu64).to_u32()
+    if ieee_exp == 0u32 && mant == 0u64 {
+        if sign {
+            out[0] = '-'
+            out[1] = '0'
+            return 2
+        }
+        out[0] = '0'
+        return 1
+    }
+
+    let output: u64 = 0
+    let exp: i32 = 0
+    match d2d_small_int(mant, ieee_exp) {
+        .Some(v) => {
+            let m = v.mantissa
+            let e = v.exp
+            while m > 0u64 && (m % 10u64) == 0u64 {
+                m = m / 10u64
+                e += 1
+            }
+            output = m
+            exp = e
+        }
+        .None => {
+            let v = d2d(mant, ieee_exp)
+            output = v.mantissa
+            exp = v.exp
+        }
+    }
+
+    let buf: [u8; 24] = [0; 24]
+    let n = output
+    let count: u64 = 0
+    while n > 0u64 {
+        count += 1
+        buf[24 - count] = '0' + (n % 10u64).to_u8()
+        n = n / 10u64
+    }
+    let start = 24 - count
+    let len = count
+    let e = exp
+    while len > 1u64 && buf[start + len - 1] == '0' {
+        len -= 1
+        e += 1
+    }
+    let l = len
+    let decpt = e.to_i64() + l.to_i64()
+    let pos: u64 = 0
+    if sign {
+        out[0] = '-'
+        pos = 1
+    }
+    if decpt <= -4 || decpt > l.to_i64() + 15 {
+        out[pos] = buf[start]
+        pos += 1
+        if l > 1u64 {
+            out[pos] = '.'
+            pos += 1
+            let k: u64 = 1
+            while k < l {
+                out[pos] = buf[start + k]
+                pos += 1
+                k += 1
+            }
+        }
+        out[pos] = 'e'
+        pos += 1
+        let ex = decpt - 1
+        let abs_e: u64 = if ex < 0 {
+            out[pos] = '-'
+            pos += 1
+            (0 - ex).to_u64()
+        } else {
+            out[pos] = '+'
+            pos += 1
+            ex.to_u64()
+        }
+        if abs_e < 10u64 {
+            out[pos] = '0'
+            pos += 1
+            out[pos] = '0' + abs_e.to_u8()
+            pos += 1
+        } else if abs_e < 100u64 {
+            out[pos] = '0' + (abs_e / 10u64).to_u8()
+            pos += 1
+            out[pos] = '0' + (abs_e % 10u64).to_u8()
+            pos += 1
+        } else {
+            out[pos] = '0' + (abs_e / 100u64).to_u8()
+            pos += 1
+            let r = abs_e % 100u64
+            out[pos] = '0' + (r / 10u64).to_u8()
+            pos += 1
+            out[pos] = '0' + (r % 10u64).to_u8()
+            pos += 1
+        }
+        return pos
+    }
+    if decpt <= 0 {
+        out[pos] = '0'
+        pos += 1
+        out[pos] = '.'
+        pos += 1
+        let z: i64 = 0
+        let zeros = 0 - decpt
+        while z < zeros {
+            out[pos] = '0'
+            pos += 1
+            z += 1
+        }
+        let k: u64 = 0
+        while k < l {
+            out[pos] = buf[start + k]
+            pos += 1
+            k += 1
+        }
+        return pos
+    }
+    let d = decpt.to_u64()
+    if d >= l {
+        let k: u64 = 0
+        while k < l {
+            out[pos] = buf[start + k]
+            pos += 1
+            k += 1
+        }
+        let pad = d - l
+        let z: u64 = 0
+        while z < pad {
+            out[pos] = '0'
+            pos += 1
+            z += 1
+        }
+    } else {
+        let k: u64 = 0
+        while k < d {
+            out[pos] = buf[start + k]
+            pos += 1
+            k += 1
+        }
+        out[pos] = '.'
+        pos += 1
+        while k < l {
+            out[pos] = buf[start + k]
+            pos += 1
+            k += 1
+        }
+    }
+    pos
+}

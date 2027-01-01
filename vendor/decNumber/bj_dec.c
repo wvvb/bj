@@ -68,9 +68,7 @@ int64_t bj_dec_parse_literal(const uint8_t *literal, size_t literal_len,
                              uint32_t *out, size_t out_words) {
   if (literal_len > (size_t)DEC_MAX_DIGITS) return 0;
   if (literal_len == 0) return 0;
-  for (size_t i = 0; i < literal_len; i++) {
-    if (literal[i] == '\0') return 0;
-  }
+  if (memchr(literal, '\0', literal_len) != NULL) return 0;
 
   size_t max_units = (literal_len + DECDPUN - 1) / DECDPUN;
   if (max_units < 1) max_units = 1;
@@ -79,7 +77,12 @@ int64_t bj_dec_parse_literal(const uint8_t *literal, size_t literal_len,
   size_t need_words = (need_bytes + sizeof(uint32_t) - 1) / sizeof(uint32_t);
   if (out_words < need_words) return -2;
 
-  memset(out, 0, out_words * sizeof(uint32_t));
+  // decNumberFromString writes the fields and coefficient units it uses; clear
+  // the 12-byte header word span so struct padding stays deterministic without
+  // zeroing the caller's whole (often oversized) literal buffer.
+  out[0] = 0;
+  out[1] = 0;
+  out[2] = 0;
   decNumber *n = (decNumber *)out;
 
   char stack_buf[512];
@@ -111,6 +114,10 @@ int64_t bj_dec_parse_literal(const uint8_t *literal, size_t literal_len,
   size_t used_bytes =
       offsetof(decNumber, lsu) + units * sizeof(decNumberUnit);
   size_t used_words = (used_bytes + sizeof(uint32_t) - 1) / sizeof(uint32_t);
+  // An even unit count leaves two unused high bytes in the final word.
+  if ((used_bytes & (sizeof(uint32_t) - 1)) != 0) {
+    out[used_words - 1] &= 0xFFFFu;
+  }
   return (int64_t)used_words;
 }
 
@@ -133,19 +140,105 @@ int32_t bj_dec_compare(const uint32_t *a, size_t a_words, const uint32_t *b,
   return 1;
 }
 
+static const char BJ_DIGITS2[201] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
 /*
- * Formats a stored literal with decNumberToString (preserving precision and
- * exponent). Returns the byte length written on success, or -needed when the
- * output buffer must be at least `needed` bytes (digits + 15, as in jq).
+ * Formats a stored literal exactly like decNumberToString (preserving
+ * precision and exponent), but writes base-1000 units with constant-divisor
+ * digit extraction instead of decToString's per-digit power division.
+ * Returns the byte length written on success, or -needed when the output
+ * buffer must be at least `needed` bytes (digits + 15, as in jq).
  */
 int64_t bj_dec_format(const uint32_t *blob, size_t words, uint8_t *out,
                       size_t out_cap) {
   (void)words;
   const decNumber *n = (const decNumber *)blob;
-  size_t needed = (size_t)n->digits + 15;
+  size_t digits = (size_t)n->digits;
+  size_t needed = digits + 15;
   if (out_cap < needed) return -(int64_t)needed;
-  decNumberToString(n, (char *)out);
-  return (int64_t)strlen((const char *)out);
+  if ((n->bits & DECSPECIAL) != 0) {
+    decNumberToString(n, (char *)out);
+    return (int64_t)strlen((const char *)out);
+  }
+
+  char *base = (char *)out;
+  char *p = base;
+  if ((n->bits & DECNEG) != 0) *p++ = '-';
+  char *digits_start = p;
+  size_t units = (digits + DECDPUN - 1) / DECDPUN;
+  size_t top = digits - (units - 1) * DECDPUN;
+  for (size_t ui = units; ui-- > 0;) {
+    unsigned u = n->lsu[ui];
+    size_t width = (ui == units - 1) ? top : DECDPUN;
+    if (width == 3) {
+      unsigned h = u / 100;
+      unsigned r = u - h * 100;
+      *p++ = (char)('0' + h);
+      *p++ = BJ_DIGITS2[r * 2];
+      *p++ = BJ_DIGITS2[r * 2 + 1];
+    } else if (width == 2) {
+      unsigned t = u / 10;
+      *p++ = (char)('0' + t);
+      *p++ = (char)('0' + (u - t * 10));
+    } else {
+      *p++ = (char)('0' + u);
+    }
+  }
+
+  int64_t exp = (int64_t)n->exponent;
+  if (exp == 0) {
+    *p = '\0';
+    return (int64_t)(p - base);
+  }
+  int64_t pre = (int64_t)digits + exp;
+  if (exp > 0 || pre < -5) {
+    if (digits > 1) {
+      memmove(digits_start + 2, digits_start + 1, digits - 1);
+      digits_start[1] = '.';
+      p++;
+    }
+    *p++ = 'E';
+    int64_t e = exp + (int64_t)digits - 1;
+    if (e < 0) {
+      *p++ = '-';
+      e = -e;
+    } else {
+      *p++ = '+';
+    }
+    char tmp[20];
+    int k = 0;
+    do {
+      tmp[k++] = (char)('0' + (int)(e % 10));
+      e /= 10;
+    } while (e != 0);
+    while (k > 0) *p++ = tmp[--k];
+    *p = '\0';
+    return (int64_t)(p - base);
+  }
+  if (pre > 0) {
+    if ((size_t)pre < digits) {
+      memmove(digits_start + pre + 1, digits_start + pre,
+              digits - (size_t)pre);
+      digits_start[pre] = '.';
+      p++;
+    }
+    *p = '\0';
+    return (int64_t)(p - base);
+  }
+  size_t zeros = (size_t)(-pre);
+  size_t shift = 2 + zeros;
+  memmove(digits_start + shift, digits_start, digits);
+  digits_start[0] = '0';
+  digits_start[1] = '.';
+  if (zeros != 0) memset(digits_start + 2, '0', zeros);
+  p = digits_start + shift + digits;
+  *p = '\0';
+  return (int64_t)(p - base);
 }
 
 /*

@@ -1,8 +1,9 @@
 namespace bj.value
 
-/// Formats a native f64 exactly like jq's `jvp_dtoa_fmt` (Gay dtoa mode 0 +
-/// jq's fixed/scientific split). NaN renders as `null`; infinities clamp to
-/// +/-DBL_MAX like `jv_print.c`; `-0` renders as `-0`.
+/// Formats a native f64 exactly like jq's `jvp_dtoa_fmt` (shortest round-trip
+/// digits + jq's fixed/scientific split) using stack buffers only. NaN renders
+/// as `null`; infinities clamp to +/-DBL_MAX like `jv_print.c`; `-0` renders
+/// as `-0`.
 pub fn format_native(x: f64, mut out: std.bytes.Bytes) {
     if std.f64.is_nan(x) {
         out.push_bytes(b"null")
@@ -24,151 +25,11 @@ pub fn format_native(x: f64, mut out: std.bytes.Bytes) {
         out.push_i64(v.to_i64())
         return
     }
-    let s = ""
-    std.text.push_f64_shortest_compact(mut s, v)
-    format_shortest_bytes(s, mut out)
-}
-
-/// Renders the compact shortest-decimal text from
-/// `std.text.push_f64_shortest_compact` with jq's layout rule. Takes the
-/// string as a borrowed byte slice so the single pass avoids repeated
-/// `s.byte(i)` bounds-checked scans.
-priv fn format_shortest_bytes(bytes: [u8], mut out: std.bytes.Bytes) {
-    let slen = bytes.len()
-    let i: u64 = 0
-    let neg = false
-    if slen > 0 && bytes[0] == '-' {
-        neg = true
-        i = 1
-    }
-    let digits: [u8; 24] = [0; 24]
-    let seen_dot = false
-    let before_dec: i64 = 0
-    let digit_pos: u64 = 0
-    let first_nz: i64 = -1
-    let sig_len: u64 = 0
-    let epos = slen
-    let m = i
-    while m < slen {
-        let b = bytes[m]
-        if b == 'e' || b == 'E' {
-            epos = m
-            break
-        }
-        if b == '.' {
-            seen_dot = true
-        } else if b >= '0' && b <= '9' {
-            if !seen_dot {
-                before_dec += 1
-            }
-            if first_nz < 0 && b != '0' {
-                first_nz = digit_pos.to_i64()
-            }
-            if first_nz >= 0 {
-                if sig_len < 24 {
-                    digits[sig_len] = b
-                }
-                sig_len += 1
-            }
-            digit_pos += 1
-        }
-        m += 1
-    }
-    let exp: i64 = 0
-    if epos < slen {
-        let j = epos + 1
-        let eneg = false
-        if j < slen && bytes[j] == '-' {
-            eneg = true
-            j += 1
-        } else if j < slen && bytes[j] == '+' {
-            j += 1
-        }
-        while j < slen {
-            let d = bytes[j]
-            if d >= '0' && d <= '9' {
-                exp = exp * 10 + (d - '0').to_i64()
-            }
-            j += 1
-        }
-        if eneg {
-            exp = -exp
-        }
-    }
-    if first_nz < 0 {
-        if neg {
-            out.push_byte('-')
-        }
-        out.push_byte('0')
-        return
-    }
-    let decpt = before_dec - first_nz + exp
-    // Trailing zeros are place value, not significant digits (Gay's dtoa
-    // strips them before jvp_dtoa_fmt applies its layout rule).
-    while sig_len > 0 && digits[sig_len - 1] == '0' {
-        sig_len -= 1
-    }
-    if decpt <= -4 || decpt > sig_len.to_i64() + 15 {
-        if neg {
-            out.push_byte('-')
-        }
-        out.push_byte(digits[0])
-        if sig_len > 1 {
-            out.push_byte('.')
-            let d: u64 = 1
-            while d < sig_len {
-                out.push_byte(digits[d])
-                d += 1
-            }
-        }
-        out.push_byte('e')
-        let e = decpt - 1
-        let abs_e: u64 = if e < 0 {
-            out.push_byte('-')
-            (0 - e).to_u64()
-        } else {
-            out.push_byte('+')
-            e.to_u64()
-        }
-        if abs_e < 10 {
-            out.push_byte('0')
-        }
-        out.push_u64(abs_e)
-    } else if decpt <= 0 {
-        if neg {
-            out.push_byte('-')
-        }
-        out.push_byte('0')
-        out.push_byte('.')
-        let z: i64 = 0
-        while z < -decpt {
-            out.push_byte('0')
-            z += 1
-        }
-        let d: u64 = 0
-        while d < sig_len {
-            out.push_byte(digits[d])
-            d += 1
-        }
-    } else {
-        if neg {
-            out.push_byte('-')
-        }
-        let rem = decpt
-        let d: u64 = 0
-        while d < sig_len {
-            out.push_byte(digits[d])
-            rem -= 1
-            if rem == 0 && d + 1 < sig_len {
-                out.push_byte('.')
-            }
-            d += 1
-        }
-        while rem > 0 {
-            out.push_byte('0')
-            rem -= 1
-        }
-    }
+    // Stack-only shortest formatting: avoids per-float heap `str` allocation.
+    // 40 bytes covers jq's longest fixed layout (sign + 32 digits).
+    let buf: [u8; 40] = [0; 40]
+    let n = format_f64_shortest_jq(v, mut buf)
+    out.push_bytes(buf[0..n])
 }
 
 /// Appends jq's JSON number token for a number value (literal preservation,
@@ -199,7 +60,9 @@ pub fn format_number(h: Heap, v: Val, mut out: std.bytes.Bytes) needs { bj.ffi.d
                 out.push_bytes(bytes)
             } else {
                 let blob = WordArena.slice_or_empty(h.dec_words, m.off, dec_words(m).to_u64())
-                let scratch: [u8; 64] = [0; 64]
+                // 256 bytes covers practical JSON literals (digits + 15);
+                // larger values retain the exact heap fallback below.
+                let scratch: [u8; 256] = [0; 256]
                 let rc = bj.ffi.decnumber.format(blob, mut scratch)
                 if rc >= 0 {
                     out.push_bytes(scratch[0..rc.to_u64()])

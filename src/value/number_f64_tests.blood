@@ -1,0 +1,79 @@
+namespace bj.value
+
+priv fn f64_bytes_eq(got: [u8], want: str) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < got.len() {
+        if got[i] != want.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "stack f64 formatter matches jq layout and allocates nothing" {
+    let samples: [f64] = [
+        1.2345678901234567e31, -1.2345678901234567e31, 1e16, 1.5e16,
+        1e-5, 1.5e-7, 5e-324, 2.2250738585072014e-308,
+        1.7976931348623157e308, -0.0, 0.1, 100.0,
+    ]
+    let expected = [
+        "12345678901234567000000000000000",
+        "-12345678901234567000000000000000",
+        "1e+16",
+        "15000000000000000",
+        "1e-05",
+        "1.5e-07",
+        "5e-324",
+        "2.2250738585072014e-308",
+        "1.7976931348623157e+308",
+        "-0",
+        "0.1",
+        "100",
+    ]
+    let before = std.perf.heap_allocs()
+    let buf: [u8; 40] = [0; 40]
+    let i: u64 = 0
+    while i < samples.len() {
+        let n = format_f64_shortest_jq(samples[i], mut buf)
+        assert n > 0 && n <= 40
+        assert f64_bytes_eq(buf[0..n], expected[i])
+        i += 1
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+priv fn f64_rt_ok(x: f64) -> bool {
+    let buf: [u8; 40] = [0; 40]
+    let n = format_f64_shortest_jq(x, mut buf)
+    match (try std.num.parse_f64_bytes(buf[0..n])) {
+        .Ok(y) => std.f64.to_bits(y) == std.f64.to_bits(x),
+        .Err(_) => false,
+    }
+}
+
+@overflow(wrap)
+priv fn f64_tests_lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "stack f64 formatter round-trips random finite bits" {
+    let state: u64 = 0x9E3779B97F4A7C15
+    let i: u64 = 0
+    while i < 4000 {
+        state = f64_tests_lcg_next(state)
+        let bits = state
+        let exp = (bits >> 52) & 0x7FFu64
+        if exp != 0x7FFu64 {
+            let x = std.f64.from_bits(bits)
+            if !std.f64.is_nan(x) && !std.f64.is_infinite(x) {
+                assert f64_rt_ok(x)
+            }
+        }
+        i += 1
+    }
+    assert i == 4000u64
+}
