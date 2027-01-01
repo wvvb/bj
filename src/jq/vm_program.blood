@@ -277,6 +277,40 @@ pub fn CompiledProgram.worker_eligible_with_context(cp: CompiledProgram) -> bool
     worker_scan(cp, true)
 }
 
+/// True when the program cannot observe jq value-handle identity. The VM's
+/// `identical()` checks are only reachable while path tracking is active,
+/// which is entered by PATH_BEGIN/PATH_END (the `path` builtin and filters
+/// such as `del`, assignment and `paths` that link it). Parse-time dedup may
+/// only merge handles for equal parsed numbers/strings when this is true.
+pub fn CompiledProgram.identity_safe(cp: CompiledProgram) -> bool {
+    let nf = cp.program.funcs.len()
+    let fid: u64 = 0
+    while fid < nf {
+        match cp.program.funcs.get_view(fid) {
+            .Some(f) => {
+                let code = f.code.view_of()
+                let clen = f.code.len()
+                let pc: u64 = 0
+                while pc < clen {
+                    match bj.jq.bytecode.code_op(code[pc]) {
+                        .Some(.PathBegin) | .Some(.PathEnd) => return false,
+                        _ => {}
+                    }
+                    let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+                    if step == 0 {
+                        pc += 1
+                    } else {
+                        pc += step
+                    }
+                }
+            }
+            .None => {}
+        }
+        fid += 1
+    }
+    true
+}
+
 /// Materializes every constant referenced by bytecode into `heap` once,
 /// fills the state constant cache, pins the arena prefix, and keeps those
 /// cache entries across `VmState.start` calls. Call on a fresh document heap
