@@ -1,0 +1,32 @@
+namespace bj.value
+
+priv fn gsr_build(mut h: Heap, n: u64) -> Val {
+    let ab = ArrayBuilder.new()
+    let i: u64 = 0
+    while i < n {
+        ArrayBuilder.push(mut ab, num(i.to_f64()))
+        i += 1
+    }
+    array_finish(mut h, ab)
+}
+
+test "compact_ephemeral reclaims a two-million slot dead slice prefix" {
+    let h = Heap.new()
+    let n: u64 = 2000000u64
+    let big = gsr_build(mut h, n)
+    let s = array_slice(mut h, big, 1999999, 2000000)?
+    assert (array_len(h, s) ?? 0u64) == 1u64
+    let roots = Vec.new<Val>()
+    roots.push(s)
+    let out = Heap.compact_ephemeral(mut h, move roots)
+    assert !Heap.gc_last_skipped(h)
+    assert Heap.gc_last_copied_bytes(h) < 4096u64
+    assert h.array_vals.len() == 1u64
+    assert array_offset(h, out[0]) == 0u64
+    match (array_get(h, out[0], 0) ?? Val.null()).view() {
+        .Num(x) => assert x == 1999999.0,
+        _ => assert false,
+    }
+    // The large dead prefix is gone from the compacted heap.
+    assert Heap.ephemeral_bytes(h) < 1024u64 * 1024u64
+}
