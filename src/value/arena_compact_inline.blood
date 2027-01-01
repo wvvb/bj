@@ -1,0 +1,290 @@
+namespace bj.value
+
+// Inline flat array compaction support. Inline flat nodes encode their base
+// offset in array_vals (or a distinct empty id); reachable slices sharing a
+// base are coalesced into one compact range preserving offsets/holes, and
+// only ranges whose synthesized backing length would not match the old
+// backing span are materialized as ArrayBacking records.
+
+@derive(Copy)
+priv struct InlineGroup {
+    old_base: u64,
+    max_end: u64,
+    head: u64,
+}
+
+priv struct InlineCompact {
+    table: Vec<u64>,
+    groups: Vec<InlineGroup>,
+    nodes: Vec<CompactCoverNode>,
+    pending_node: Vec<u64>,
+    pending_group: Vec<u64>,
+}
+
+priv fn inline_compact_new() -> InlineCompact {
+    InlineCompact {
+        table: Vec.new<u64>(),
+        groups: Vec.new<InlineGroup>(),
+        nodes: Vec.new<CompactCoverNode>(),
+        pending_node: Vec.new<u64>(),
+        pending_group: Vec.new<u64>(),
+    }
+}
+
+@overflow(wrap)
+priv fn inline_mix(x: u64) -> u64 {
+    let z = x
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+priv fn inline_rehash(mut ic: InlineCompact) {
+    let cap = if ic.table.len() == 0 { 16u64 } else { ic.table.len() * 2u64 }
+    let nt = Vec.filled<u64>(cap, 0u64)
+    ic.table = nt
+    let mask = cap - 1
+    let i: u64 = 0
+    while i < ic.groups.len() {
+        let old_base = ic.groups[i].old_base
+        let bucket = inline_mix(old_base) & mask
+        let placed = false
+        while !placed {
+            let cur = ic.table.get_cloned(bucket) ?? 0u64
+            if cur == 0 {
+                ic.table[bucket] = i + 1
+                placed = true
+            } else {
+                bucket = (bucket + 1) & mask
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn inline_group_for(mut ic: InlineCompact, old_base: u64) -> u64 {
+    if ic.table.len() == 0 || (ic.groups.len() + 1) * 2 > ic.table.len() {
+        inline_rehash(mut ic)
+    }
+    let mask = ic.table.len() - 1
+    let bucket = inline_mix(old_base) & mask
+    let steps: u64 = 0
+    while steps < ic.table.len() {
+        let ent = ic.table.get_cloned(bucket) ?? 0u64
+        if ent == 0 {
+            let gi = ic.groups.len()
+            ic.groups.push(InlineGroup { old_base, max_end: 0, head: COMPACT_NONE })
+            ic.table[bucket] = gi + 1
+            return gi
+        }
+        let gi = ent - 1
+        if ic.groups[gi].old_base == old_base {
+            return gi
+        }
+        bucket = (bucket + 1) & mask
+        steps += 1
+    }
+    // Table is power-of-two and at most half full, so this is unreachable;
+    // grow and retry defensively.
+    inline_rehash(mut ic)
+    inline_group_for(mut ic, old_base)
+}
+
+priv fn inline_enqueue_range(h: Heap, old_base: u64, start: u64, end: u64, mut work: Vec<Val>) {
+    let p = start
+    while p < end {
+        let v = h.array_vals.get_cloned(old_base + p) ?? Val.Null
+        if compact_needs(h, v) {
+            work.push(v)
+        }
+        p += 1
+    }
+}
+
+priv fn inline_cover_range(
+    h: Heap,
+    old_base: u64,
+    gi: u64,
+    s: u64,
+    e: u64,
+    mut ic: InlineCompact,
+    mut work: Vec<Val>,
+) {
+    if e <= s {
+        return
+    }
+    let g = ic.groups[gi]
+    if e > g.max_end {
+        ic.groups[gi].max_end = e
+    }
+    let list = Vec.new<CompactCoverRange>()
+    let cur = g.head
+    while cur != COMPACT_NONE {
+        match ic.nodes.get_cloned(cur) {
+            .Some(c) => {
+                list.push(CompactCoverRange { start: c.start, end: c.end })
+                cur = c.next
+            }
+            .None => cur = COMPACT_NONE,
+        }
+    }
+    let pos = s
+    let li: u64 = 0
+    let had_new = false
+    while li < list.len() && pos < e {
+        let r = list[li]
+        if r.end <= pos {
+            li += 1
+            continue
+        }
+        if r.start >= e {
+            break
+        }
+        if r.start > pos {
+            let gend = if r.start < e { r.start } else { e }
+            inline_enqueue_range(h, old_base, pos, gend, mut work)
+            had_new = true
+            pos = gend
+        }
+        if r.end > pos {
+            pos = r.end
+        }
+        li += 1
+    }
+    if pos < e {
+        inline_enqueue_range(h, old_base, pos, e, mut work)
+        had_new = true
+    }
+    if !had_new {
+        return
+    }
+    let merged = Vec.new<CompactCoverRange>()
+    let ns = s
+    let ne = e
+    let inserted = false
+    let mi: u64 = 0
+    while mi < list.len() {
+        let r = list[mi]
+        if r.end < ns {
+            merged.push(r)
+        } else if r.start > ne {
+            if !inserted {
+                merged.push(CompactCoverRange { start: ns, end: ne })
+                inserted = true
+            }
+            merged.push(r)
+        } else {
+            if r.start < ns {
+                ns = r.start
+            }
+            if r.end > ne {
+                ne = r.end
+            }
+        }
+        mi += 1
+    }
+    if !inserted {
+        merged.push(CompactCoverRange { start: ns, end: ne })
+    }
+    let head = COMPACT_NONE
+    let k = merged.len()
+    while k > 0 {
+        k -= 1
+        let rr = merged[k]
+        let idx = ic.nodes.len()
+        ic.nodes.push(CompactCoverNode { start: rr.start, end: rr.end, next: head })
+        head = idx
+    }
+    ic.groups[gi].head = head
+}
+
+priv fn inline_add_pending(mut ic: InlineCompact, node_idx: u64, gi: u64) {
+    ic.pending_node.push(node_idx)
+    ic.pending_group.push(gi)
+}
+
+/// Copies compacted inline group ranges into dst.array_vals (after any pinned
+/// prefix or in the keep-prefix tail) and rewrites pending ArrayNodes. Groups
+/// whose slice views no longer end at the shared backing max_end are
+/// materialized as ArrayBacking records to preserve backing span semantics.
+priv fn inline_finalize(
+    h: Heap,
+    pin: HeapMark,
+    maps: CompactMaps,
+    mut ic: InlineCompact,
+    mut dst: Heap,
+    vals_add: u64,
+    backings_add: u64,
+) {
+    let ng = ic.groups.len()
+    let need_backing = Vec.filled<u8>(ng, 0u8)
+    let pi: u64 = 0
+    while pi < ic.pending_node.len() {
+        let idx = ic.pending_node[pi]
+        let gi = ic.pending_group[pi]
+        match Slab.get_view(dst.array_nodes, idx) {
+            .Some(n) => {
+                if n.start + n.len != ic.groups[gi].max_end {
+                    need_backing[gi] = 1u8
+                }
+            }
+            .None => {}
+        }
+        pi += 1
+    }
+    let final_backing = Vec.filled<u64>(ng, 0u64)
+    let gi: u64 = 0
+    while gi < ng {
+        let g = ic.groups[gi]
+        let new_len = g.max_end
+        let local_off = dst.array_vals.len()
+        dst.array_vals.reserve(new_len)
+        let z: u64 = 0
+        while z < new_len {
+            dst.array_vals.push(Val.Null)
+            z += 1
+        }
+        let cur = g.head
+        let node_i = cur
+        while node_i != COMPACT_NONE {
+            match ic.nodes.get_cloned(node_i) {
+                .Some(c) => {
+                    let pos = c.start
+                    while pos < c.end {
+                        let old_v = h.array_vals.get_cloned(g.old_base + pos) ?? Val.Null
+                        let new_v = compact_remap(pin, maps, old_v)
+                        dst.array_vals.set(local_off + pos, new_v)
+                        pos += 1
+                    }
+                    node_i = c.next
+                }
+                .None => node_i = COMPACT_NONE,
+            }
+        }
+        let abs_off = vals_add + local_off
+        if need_backing[gi] != 0 {
+            let local_b = dst.array_backings.len()
+            dst.array_backings.push(ArrayBacking {
+                off: abs_off, len: new_len, cap: new_len, layout: ArrayLayout.Flat,
+            })
+            final_backing[gi] = backings_add + local_b
+        } else {
+            final_backing[gi] = ARR_INLINE_TAG | abs_off
+        }
+        gi += 1
+    }
+    let pi2: u64 = 0
+    while pi2 < ic.pending_node.len() {
+        let idx = ic.pending_node[pi2]
+        let gi2 = ic.pending_group[pi2]
+        match Slab.get_view(dst.array_nodes, idx) {
+            .Some(n) => {
+                Slab.set(mut dst.array_nodes, idx, ArrayNode {
+                    backing: final_backing[gi2], start: n.start, len: n.len,
+                })
+            }
+            .None => {}
+        }
+        pi2 += 1
+    }
+}

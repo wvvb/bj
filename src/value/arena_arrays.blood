@@ -26,6 +26,44 @@ priv fn backing_at(h: Heap, idx: u64) -> ArrayBacking {
     }
 }
 
+// Resolves either an inline flat node or an ArrayBacking record. For inline
+// non-empty nodes the synthesized backing length covers this slice's end;
+// array accesses are bounded by node.len first, so this is exact for all ops.
+@inline(always)
+priv fn array_backing_of(h: Heap, node: ArrayNode) -> ArrayBacking {
+    if (node.backing & ARR_INLINE_TAG) != 0 {
+        if (node.backing & ARR_EMPTY_ID_BIT) != 0 {
+            return ArrayBacking { off: 0, len: 0, cap: 0, layout: ArrayLayout.Flat }
+        }
+        return ArrayBacking {
+            off: node.backing & ARR_INLINE_MASK,
+            len: node.start + node.len,
+            cap: node.len,
+            layout: ArrayLayout.Flat,
+        }
+    }
+    backing_at(h, node.backing)
+}
+
+@inline(always)
+priv fn array_empty_backing(mut h: Heap) -> u64 {
+    let id = h.array_flat_id
+    h.array_flat_id = id + 1
+    ARR_INLINE_TAG | ARR_EMPTY_ID_BIT | (id & (ARR_EMPTY_ID_BIT - 1))
+}
+
+@inline(always)
+priv fn array_inline_flat(mut h: Heap, off: u64, len: u64) -> Val {
+    let backing = if len == 0 {
+        array_empty_backing(mut h)
+    } else {
+        ARR_INLINE_TAG | off
+    }
+    let node = h.array_nodes.len()
+    h.array_nodes.push(ArrayNode { backing, start: 0, len })
+    Val.Arr(node)
+}
+
 priv fn array_grow_cap_for(need: u64) -> u64 {
     let doubled = need * 2
     if doubled < 8 { 8 } else { doubled }
@@ -188,12 +226,7 @@ priv fn array_build_with_update(mut h: Heap, arr: Val, node: ArrayNode, update_i
 }
 
 pub fn array_new(mut h: Heap) -> Val {
-    let off = h.array_vals.len()
-    let backing = h.array_backings.len()
-    h.array_backings.push(ArrayBacking { off, len: 0, cap: 0, layout: ArrayLayout.Flat })
-    let node = h.array_nodes.len()
-    h.array_nodes.push(ArrayNode { backing, start: 0, len: 0 })
-    Val.Arr(node)
+    array_inline_flat(mut h, h.array_vals.len(), 0)
 }
 
 @inline(always)
@@ -206,11 +239,7 @@ pub fn array_from_slice(mut h: Heap, vals: [Val]) -> Val {
         h.array_vals.push(vals[i])
         i += 1
     }
-    let backing = h.array_backings.len()
-    h.array_backings.push(ArrayBacking { off, len, cap: len, layout: ArrayLayout.Flat })
-    let node = h.array_nodes.len()
-    h.array_nodes.push(ArrayNode { backing, start: 0, len })
-    Val.Arr(node)
+    array_inline_flat(mut h, off, len)
 }
 
 @inline
@@ -232,7 +261,7 @@ pub fn array_get(h: Heap, v: Val, index: u64) -> Option<Val> {
             if index >= node.len {
                 return .None
             }
-            let backing = backing_at(h, node.backing)
+            let backing = array_backing_of(h, node)
             array_backing_get(h, backing, node.start + index)
         }
         _ => .None,

@@ -1,0 +1,194 @@
+namespace bj.value
+
+priv fn ap_node(h: Heap, v: Val) -> ArrayNode {
+    match v {
+        .Arr(idx) => array_node_at(h, idx) ?? ArrayNode { backing: 0, start: 0, len: 0 },
+        _ => ArrayNode { backing: 0, start: 0, len: 0 },
+    }
+}
+
+priv fn ap_get(h: Heap, v: Val, i: u64) -> f64 needs { bj.ffi.decnumber.DecNumber } {
+    match (try num_to_f64(h, array_get(h, v, i) ?? Val.Null)) {
+        .Ok(x) => x,
+        .Err(_) => -999999.0,
+    }
+}
+
+test "inline flat arrays preserve slices, empty identity, and CoW mutations" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let a = array_from_slice(mut h, [num(1.0), num(2.0), num(3.0), num(4.0)])
+        let na = ap_node(h, a)
+        assert (na.backing & ARR_INLINE_TAG) != 0
+        assert h.array_backings.len() == 0u64
+        assert h.array_backings.cap() == 0u64
+        assert (array_len(h, a) ?? 0u64) == 4u64
+        assert ap_get(h, a, 0) == 1.0
+        assert ap_get(h, a, 3) == 4.0
+
+        let sl = array_slice(mut h, a, 1, 3)?
+        assert array_offset(h, sl) == 1u64
+        assert (array_len(h, sl) ?? 0u64) == 2u64
+        assert ap_get(h, sl, 0) == 2.0
+        assert ap_get(h, sl, 1) == 3.0
+        assert (ap_node(h, sl).backing & ARR_INLINE_MASK) == (na.backing & ARR_INLINE_MASK)
+        let full = array_slice(mut h, a, 0, 4)?
+        assert identical(h, a, full)
+        let sl2 = array_slice(mut h, sl, 0, 2)?
+        assert identical(h, sl, sl2)
+
+        let e1 = array_new(mut h)
+        let e2 = array_new(mut h)
+        let e3 = array_from_slice(mut h, [])
+        assert (ap_node(h, e1).backing & ARR_INLINE_TAG) != 0
+        assert (array_len(h, e1) ?? 99u64) == 0u64
+        assert !identical(h, e1, e2)
+        assert !identical(h, e1, e3)
+
+        let pushed = array_push(mut h, a, num(5.0))?
+        assert (array_len(h, pushed) ?? 0u64) == 5u64
+        assert ap_get(h, pushed, 4) == 5.0
+        assert (array_len(h, a) ?? 0u64) == 4u64
+        assert ap_get(h, a, 3) == 4.0
+        assert array_offset(h, pushed) == 0u64
+        assert h.array_backings.len() == 1u64
+        assert !((ap_node(h, pushed).backing & ARR_INLINE_TAG) != 0)
+
+        let set = array_set(mut h, a, 1, num(99.0))?
+        assert (ap_node(h, set).backing & ARR_INLINE_TAG) != 0
+        assert ap_get(h, a, 1) == 2.0
+        assert ap_get(h, set, 1) == 99.0
+        assert (array_len(h, a) ?? 0u64) == 4u64
+        assert (array_len(h, set) ?? 0u64) == 4u64
+
+        let cat = array_concat(mut h, sl, array_from_slice(mut h, [num(9.0)]))?
+        assert (array_len(h, cat) ?? 0u64) == 3u64
+        assert ap_get(h, cat, 0) == 2.0
+        assert ap_get(h, cat, 1) == 3.0
+        assert ap_get(h, cat, 2) == 9.0
+        assert (array_len(h, sl) ?? 0u64) == 2u64
+
+        let mutator = array_set(mut h, array_from_slice(mut h, [num(1.0), num(2.0)]), 0, num(7.0))?
+        assert ap_get(h, mutator, 0) == 7.0
+    }
+}
+
+test "inline array compaction preserves root values, slices, holes, and clone" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let keep = array_from_slice(mut h, [num(11.0), num(22.0), num(33.0)])
+        let _drop = array_from_slice(mut h, [string_from_str(mut h, "dropped-string")])
+        let before = Heap.byte_len(h)
+        let roots = Vec.new<Val>()
+        roots.push(keep)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let nk = out[0]
+        assert (ap_node(h, nk).backing & ARR_INLINE_TAG) != 0
+        assert h.array_backings.len() == 0u64
+        assert (array_len(h, nk) ?? 0u64) == 3u64
+        assert ap_get(h, nk, 2) == 33.0
+        assert h.str_meta.len() == 0u64
+        assert Heap.byte_len(h) < before
+
+        let h2 = Heap.new()
+        let ab = ArrayBuilder.new()
+        let i: u64 = 0
+        while i < 10u64 {
+            ArrayBuilder.push(mut ab, num(i.to_f64()))
+            i += 1
+        }
+        let base = array_finish(mut h2, ab)
+        let s1 = array_slice(mut h2, base, 0, 2)?
+        let s2 = array_slice(mut h2, base, 8, 10)?
+        let roots2 = Vec.new<Val>()
+        roots2.push(s1)
+        roots2.push(s2)
+        let out2 = Heap.compact_ephemeral(mut h2, move roots2)
+        let a1 = out2[0]
+        let a2 = out2[1]
+        assert array_offset(h2, a1) == 0u64
+        assert array_offset(h2, a2) == 8u64
+        assert ap_get(h2, a1, 1) == 1.0
+        assert ap_get(h2, a2, 0) == 8.0
+        assert ap_get(h2, a2, 1) == 9.0
+        let ng = ap_node(h2, a1)
+        assert (ng.backing & ARR_INLINE_TAG) == 0u64
+        assert ap_node(h2, a2).backing == ng.backing
+        match h2.array_backings.get_view(ng.backing) {
+            .Some(b) => {
+                assert b.len == 10u64
+                assert b.layout == ArrayLayout.Flat
+                assert match h2.array_vals.get_view(b.off + 4u64) {
+                    .Some(Val.Null) => true,
+                    _ => false,
+                }
+            }
+            .None => assert false,
+        }
+        assert identical(h2, a2, array_slice(mut h2, a2, 0, 2)?)
+
+        let h3 = Heap.new()
+        let ab3 = ArrayBuilder.new()
+        let j: u64 = 0
+        while j < 8u64 {
+            ArrayBuilder.push(mut ab3, num(j.to_f64()))
+            j += 1
+        }
+        let b3 = array_finish(mut h3, ab3)
+        let sl3 = array_slice(mut h3, b3, 2, 5)?
+        let dst = Heap.new()
+        let cloned = clone_into(h3, sl3, mut dst)
+        assert (ap_node(dst, cloned).backing & ARR_INLINE_TAG) != 0
+        assert dst.array_backings.len() == 0u64
+        assert (array_len(dst, cloned) ?? 0u64) == 3u64
+        assert ap_get(dst, cloned, 0) == 2.0
+        assert ap_get(dst, cloned, 2) == 4.0
+    }
+}
+
+test "inline array compaction keep-prefix path and pinned backing slices" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let big = Vec.with_capacity<u8>(1024u64 * 1024u64 + 16u64)
+        let i: u64 = 0
+        while i < 1024u64 * 1024u64 + 16u64 {
+            big.push(97u8)
+            i += 1
+        }
+        let _big = string_from_valid_utf8(mut h, big.view_of())
+        let pbase = array_from_slice(mut h, [num(10.0), num(20.0), num(30.0)])
+        let pin = Heap.pin(mut h)
+        let pin_len = Heap.byte_len(h)
+        let ebase = array_from_slice(mut h, [num(1.0), num(2.0), num(3.0)])
+        let eslice = array_slice(mut h, ebase, 1, 3)?
+        let roots = Vec.new<Val>()
+        roots.push(eslice)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        let ne = out[0]
+        assert Heap.pin_mark(h) == pin
+        assert array_offset(h, pbase) == 0u64
+        assert ap_get(h, pbase, 0) == 10.0
+        assert array_offset(h, ne) == 1u64
+        assert (array_len(h, ne) ?? 0u64) == 2u64
+        assert ap_get(h, ne, 0) == 2.0
+        assert ap_get(h, ne, 1) == 3.0
+        let nn = ap_node(h, ne)
+        assert (nn.backing & ARR_INLINE_TAG) != 0
+        assert (nn.backing & ARR_INLINE_MASK) >= pin.array_vals
+        let pslice = array_slice(mut h, pbase, 1, 3)?
+        let roots2 = Vec.new<Val>()
+        roots2.push(pslice)
+        let out2 = Heap.compact_ephemeral(mut h, move roots2)
+        let nps = out2[0]
+        assert array_offset(h, nps) == 1u64
+        assert ap_get(h, nps, 0) == 20.0
+        assert ap_get(h, nps, 1) == 30.0
+        assert (ap_node(h, nps).backing & ARR_INLINE_TAG) != 0
+        assert (ap_node(h, nps).backing & ARR_INLINE_MASK) < pin.array_vals
+        Heap.reset_to_pin(mut h)
+        assert Heap.mark(h) == pin
+        assert Heap.byte_len(h) == pin_len
+        assert array_offset(h, pbase) == 0u64
+        assert ap_get(h, pbase, 1) == 20.0
+    }
+}

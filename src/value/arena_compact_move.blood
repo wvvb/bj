@@ -92,6 +92,7 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
     let dst = Heap.with_hash_keys(h.hash_k0, h.hash_k1)
     dst.pin = pin
     dst.small_streak = h.small_streak
+    dst.array_flat_id = h.array_flat_id
     compact_copy_pinned(mut dst, h, pin)
     compact_copy_prefix(h.array_nodes, mut dst.array_nodes, pin.array_nodes)
     compact_copy_prefix(h.array_backings, mut dst.array_backings, pin.array_backings)
@@ -127,6 +128,7 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
     let work = Vec.new<Val>()
     let reach_objs = Vec.new<u64>()
     let reach_backings = Vec.new<u64>()
+    let ic = inline_compact_new()
 
     // Seed the transient worklist from roots.
     let ri: u64 = 0
@@ -221,37 +223,69 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
                     .Some(n) => n,
                     .None => ArrayNode { backing: 0, start: 0, len: 0 },
                 }
-                let new_b: u64 = 0
-                if node.backing < pin.array_backings {
-                    new_b = node.backing
-                } else if node.backing < old_arr_backings_len {
-                    let brel = node.backing - pin.array_backings
-                    let mapped_b = maps.backing_map[brel]
-                    if mapped_b == COMPACT_NONE {
-                        let nb = dst.array_backings.len()
-                        dst.array_backings.push(ArrayBacking {
-                            off: 0, len: 0, cap: 0, layout: ArrayLayout.Flat,
+                if (node.backing & ARR_INLINE_TAG) != 0 {
+                    if node.len == 0 {
+                        let new_idx = dst.array_nodes.len()
+                        dst.array_nodes.push(ArrayNode {
+                            backing: array_empty_backing(mut dst), start: 0, len: 0,
                         })
-                        maps.backing_map[brel] = nb
-                        reach_backings.push(node.backing)
-                        new_b = nb
+                        maps.arr_map[rel] = new_idx
                     } else {
-                        new_b = mapped_b
+                        let base = node.backing & ARR_INLINE_MASK
+                        if base < pin.array_vals {
+                            let new_idx = dst.array_nodes.len()
+                            dst.array_nodes.push(ArrayNode {
+                                backing: node.backing, start: node.start, len: node.len,
+                            })
+                            maps.arr_map[rel] = new_idx
+                        } else {
+                            let gi = inline_group_for(mut ic, base)
+                            let new_idx = dst.array_nodes.len()
+                            inline_add_pending(mut ic, new_idx, gi)
+                            dst.array_nodes.push(ArrayNode {
+                                backing: ARR_INLINE_TAG, start: node.start, len: node.len,
+                            })
+                            maps.arr_map[rel] = new_idx
+                            inline_cover_range(
+                                h, base, gi, node.start,
+                                std.u64.saturating_add(node.start, node.len),
+                                mut ic, mut work,
+                            )
+                        }
                     }
-                    let old_b = backing_at(h, node.backing)
-                    let abs_end = std.u64.saturating_add(node.start, node.len)
-                    compact_cover_range(
-                        h, old_b, pin.array_backings, node.backing,
-                        node.start, abs_end, mut cov, mut work,
-                    )
                 } else {
-                    new_b = 0
+                    let new_b: u64 = 0
+                    if node.backing < pin.array_backings {
+                        new_b = node.backing
+                    } else if node.backing < old_arr_backings_len {
+                        let brel = node.backing - pin.array_backings
+                        let mapped_b = maps.backing_map[brel]
+                        if mapped_b == COMPACT_NONE {
+                            let nb = dst.array_backings.len()
+                            dst.array_backings.push(ArrayBacking {
+                                off: 0, len: 0, cap: 0, layout: ArrayLayout.Flat,
+                            })
+                            maps.backing_map[brel] = nb
+                            reach_backings.push(node.backing)
+                            new_b = nb
+                        } else {
+                            new_b = mapped_b
+                        }
+                        let old_b = backing_at(h, node.backing)
+                        let abs_end = std.u64.saturating_add(node.start, node.len)
+                        compact_cover_range(
+                            h, old_b, pin.array_backings, node.backing,
+                            node.start, abs_end, mut cov, mut work,
+                        )
+                    } else {
+                        new_b = 0
+                    }
+                    let new_idx = dst.array_nodes.len()
+                    dst.array_nodes.push(ArrayNode {
+                        backing: new_b, start: node.start, len: node.len,
+                    })
+                    maps.arr_map[rel] = new_idx
                 }
-                let new_idx = dst.array_nodes.len()
-                dst.array_nodes.push(ArrayNode {
-                    backing: new_b, start: node.start, len: node.len,
-                })
-                maps.arr_map[rel] = new_idx
             }
             _ => {}
         }
@@ -397,6 +431,8 @@ pub fn Heap.compact_ephemeral(mut h: Heap, move roots: Vec<Val>) -> Vec<Val> {
         })
         bi += 1
     }
+
+    inline_finalize(h, pin, maps, mut ic, mut dst, 0u64, 0u64)
 
     let rj: u64 = 0
     while rj < roots.len() {
