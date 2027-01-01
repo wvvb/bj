@@ -21,44 +21,55 @@ priv struct FastStrCont {
     next: u64,
 }
 
-priv const TOKEN_SLACK_MIN: u64 = 64u64 * 1024u64
-priv const TOKEN_SLACK_MAX: u64 = 4u64 * 1024u64 * 1024u64
-
-// Avoid the exact-fit + tiny-append capacity cliff on large token buffers.
+// Grow large token buffers geometrically. Small escaped pushes used to grow
+// by a capped fraction of the current length, so repeated 1-2 byte pushes
+// accumulated many near-full buffers and retained O(N * slack) RSS.
 @cold
 @overflow(wrap)
 priv fn token_make_room(mut p: Parser, extra: u64) {
     let len = p.token.len()
     let cap = p.token.cap()
     let need = len + extra
-    let doubled = cap * 2u64
-    if cap > len && need <= doubled {
+    if need <= cap {
         return
     }
-    let slack = need / 16u64
-    if slack < TOKEN_SLACK_MIN {
-        slack = TOKEN_SLACK_MIN
-    } else if slack > TOKEN_SLACK_MAX {
-        slack = TOKEN_SLACK_MAX
+    let doubled = std.u64.saturating_mul(cap, 2u64)
+    let target = if cap == 0 {
+        if need < 4096u64 { 4096u64 } else { need }
+    } else if doubled > need {
+        doubled
+    } else {
+        need
     }
-    let target = need + slack
-    if len == 0 {
-        p.token.reserve(target)
-        return
+    p.token.reserve(target - len)
+}
+
+// Estimates the raw string tail remaining in the current slice so the slow
+// escaped-string handoff can reserve it in one allocation instead of growing
+// the token through many large buffers. Stops at the closing quote, a control
+// byte, or slice end; skipping escape pairs matches the raw token contents.
+@cold
+@overflow(wrap)
+priv fn token_reserve_string_tail(mut p: Parser, data: [u8], from: u64, len: u64) {
+    let i = from
+    let scanning = true
+    while i < len && scanning {
+        let b = data[i]
+        if b == '"' || b < 0x20 {
+            scanning = false
+        } else if b == '\\' {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
     }
-    if cap == len && cap > TOKEN_SLACK_MIN && extra <= cap / 2048u64 {
-        let want = target + 1u64
-        let bigger = std.bytes.Bytes.with_capacity(want)
-        bigger.push_bytes(p.token.view_of())
-        p.token = bigger
-        return
+    if i > len {
+        i = len
     }
-    if cap == len && need <= doubled {
-        return
+    let rem = i - from
+    if rem > 0 && p.token.cap() < p.token.len() + rem {
+        p.token.reserve(rem)
     }
-    let bigger = std.bytes.Bytes.with_capacity(target)
-    bigger.push_bytes(p.token.view_of())
-    p.token = bigger
 }
 
 @inline
@@ -73,8 +84,8 @@ priv fn token_push_byte(mut p: Parser, b: u8) {
 @inline
 @overflow(wrap)
 priv fn token_push_bytes(mut p: Parser, bytes: [u8]) {
-    let len = p.token.len()
-    if bytes.len() > p.token.cap() - len && len + bytes.len() > 65536u64 {
+    let need = p.token.len() + bytes.len()
+    if need > p.token.cap() && need > 65536u64 {
         token_make_room(mut p, bytes.len())
     }
     p.token.push_bytes(bytes)
@@ -117,6 +128,7 @@ priv fn fast_str_stage_prefix(
     if hit > content_start {
         token_push_bytes(mut p, data[content_start..hit])
     }
+    token_reserve_string_tail(mut p, data, hit, data.len())
     p.fast_in_str = false
     p.fast_str_is_key = false
     p.fast_str_intern_key = false
@@ -178,6 +190,7 @@ priv fn fast_str_continue(
     let raw = bj.value.string_raw_view(h, off)
     p.token.clear()
     token_push_bytes(mut p, raw)
+    token_reserve_string_tail(mut p, data, hit, len)
     bj.value.string_raw_truncate(mut h, off)
     p.fast_in_str = false
     p.fast_str_is_key = false

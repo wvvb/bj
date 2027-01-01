@@ -314,3 +314,84 @@ test "parser slice handoff parses deep escaped huge string without input copy" {
         assert p.input.cap() < 4096u64
     }
 }
+
+test "escaped token growth is geometric rather than fractional slack" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let one_mib = 1024u64 * 1024u64
+        let p = Parser.new()
+        let block = std.bytes.Bytes.with_capacity(one_mib)
+        let i: u64 = 0
+        while i < one_mib {
+            block.push_byte('a')
+            i += 1
+        }
+        token_push_bytes(mut p, block.view_of())
+        assert p.token.len() == one_mib
+        token_push_byte(mut p, 'b')
+        assert p.token.cap() >= 2u64 * one_mib
+        let p2 = Parser.new()
+        token_push_bytes(mut p2, block.view_of())
+        token_push_bytes(mut p2, b"cd")
+        assert p2.token.cap() >= 2u64 * one_mib
+        assert p.token.len() == one_mib + 1u64
+        assert p2.token.len() == one_mib + 2u64
+    }
+}
+
+priv fn psm_stream_escaped(sizes: Vec<u64>) -> bool needs { bj.ffi.decnumber.DecNumber } {
+    let sizes_ok = true
+    let si: u64 = 0
+    while si < sizes.len() {
+        let raw = sizes[si] * 1024u64 * 1024u64
+        let trip = raw - raw % 3u64
+        let want_len = (trip / 3u64) * 2u64
+        let h = bj.value.Heap.new()
+        let p = Parser.new()
+        let chunk = std.bytes.Bytes.with_capacity(65535u64)
+        let k: u64 = 0
+        while k < 21845u64 {
+            chunk.push_bytes(b"a\\n")
+            k += 1
+        }
+        p.feed(b"\"")
+        let fed: u64 = 0
+        while fed < trip {
+            let take = if trip - fed < chunk.len() { trip - fed } else { chunk.len() }
+            p.feed(chunk.view_of()[0..take])
+            fed += take
+            match p.next(mut h) {
+                .NeedMore => {}
+                _ => return false,
+            }
+        }
+        p.feed(b"\"")
+        p.finish()
+        match p.next(mut h) {
+            .Value(v) => {
+                let n = bj.value.string_len(h, v) ?? 0u64
+                if n != want_len {
+                    sizes_ok = false
+                }
+                match bj.value.string_bytes(h, v) {
+                    .Some(bs) => {
+                        if bs.len() != want_len || bs[0] != 'a' || bs[1] != '\n' || bs[want_len - 1u64] != '\n' {
+                            sizes_ok = false
+                        }
+                    }
+                    .None => sizes_ok = false,
+                }
+            }
+            _ => sizes_ok = false,
+        }
+        bj.value.Heap.reset(mut h)
+        si += 1
+    }
+    sizes_ok
+}
+
+test "escaped strings from 2 to 50 MiB scale without quadratic growth" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let sizes: Vec<u64> = [2u64, 5u64, 10u64, 20u64, 50u64]
+        assert psm_stream_escaped(sizes)
+    }
+}
