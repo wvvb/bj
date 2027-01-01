@@ -1,0 +1,208 @@
+namespace bj.value
+
+// FIX 6: parsed +0 literals under fast_ints use unique sentinel Dec handles
+// with no DecMeta slot while keeping per-literal identity and exact output.
+
+priv fn dzt_fmt(h: Heap, v: Val) -> str needs { bj.ffi.decnumber.DecNumber } {
+    let out = std.bytes.Bytes.new()
+    match (try format_number(h, v, mut out)) {
+        .Ok(_) => {}
+        .Err(_) => return "ERR"
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn dzt_parse(mut h: Heap, src: [u8]) -> Val needs { bj.ffi.decnumber.DecNumber } {
+    match bj.json.parse_one_fast(mut h, src, true) {
+        .Value(v) => v,
+        _ => Val.null(),
+    }
+}
+
+priv fn dzt_big_str(unit: str, reps: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < reps {
+        s.push(unit)
+        i += 1
+    }
+    s
+}
+
+test "fast_ints parsed zero sentinels skip DecMeta and keep distinct identity" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        Heap.set_fast_ints(mut h, true)
+        let b = std.bytes.Bytes.with_capacity(2048u64)
+        b.push_byte('[')
+        let i: u64 = 0
+        while i < 400u64 {
+            if i > 0 {
+                b.push_byte(',')
+            }
+            b.push_byte('0')
+            i += 1
+        }
+        b.push_bytes(b",-0,9007199254740992]")
+        let arr = dzt_parse(mut h, b.view_of())
+        assert (array_len(h, arr) ?? 0u64) == 402u64
+        // Only -0 and the out-of-range integer allocate DecMeta slots.
+        assert h.dec_meta.len() == 2u64
+
+        let z0 = array_get(h, arr, 0) ?? Val.null()
+        let z1 = array_get(h, arr, 1) ?? Val.null()
+        let zlast = array_get(h, arr, 399) ?? Val.null()
+        let nz = array_get(h, arr, 400) ?? Val.null()
+        let big = array_get(h, arr, 401) ?? Val.null()
+        assert num_has_literal(z0)
+        assert num_has_literal(zlast)
+        assert num_has_literal(nz)
+        assert num_has_literal(big)
+        assert dzt_fmt(h, z0) == "0"
+        assert dzt_fmt(h, z1) == "0"
+        assert dzt_fmt(h, zlast) == "0"
+        assert dzt_fmt(h, nz) == "-0"
+        assert !identical(h, z0, z1)
+        assert !identical(h, z1, zlast)
+        assert !identical(h, z0, nz)
+        assert num_cmp(h, z0, nz)? == .Equal
+        assert num_cmp(h, z0, z1)? == .Equal
+        // Negating literal +0 canonicalizes to +0 but keeps a fresh handle.
+        let nz0 = num_neg(mut h, z0)?
+        assert dzt_fmt(h, nz0) == "0"
+        assert num_has_literal(nz0)
+        assert !identical(h, nz0, z0)
+        assert !identical(h, nz0, z1)
+        assert num_cmp(h, nz0, z0)? == .Equal
+        // Literal -0 negates/abs to +0 per existing literal semantics.
+        let neg_nz = num_neg(mut h, nz)?
+        let abs_nz = num_abs(mut h, nz)?
+        assert dzt_fmt(h, neg_nz) == "0"
+        assert dzt_fmt(h, abs_nz) == "0"
+        assert std.f64.to_bits(num_to_f64(h, z0)?) == 0x0u64
+        assert std.f64.to_bits(num_to_f64(h, nz)?) == 0x8000000000000000u64
+        // Every remaining zero also formats and compares correctly.
+        let j: u64 = 2
+        while j < 400u64 {
+            let zj = array_get(h, arr, j) ?? Val.null()
+            assert num_has_literal(zj)
+            assert dzt_fmt(h, zj) == "0"
+            assert !identical(h, zj, z0)
+            j += 1
+        }
+        // Sentinel ids stay monotonic across Heap.reset.
+        let old_id = match z0.view() {
+            .Dec(id) => id,
+            _ => 0u64,
+        }
+        Heap.reset(mut h)
+        assert h.dec_meta.len() == 0u64
+        let zr = num_literal(mut h, b"0")?
+        match zr.view() {
+            .Dec(id) => assert id != old_id,
+            _ => assert false,
+        }
+        assert dzt_fmt(h, zr) == "0"
+    }
+}
+
+test "fast_ints zero sentinels survive copy-prefix and keep-prefix GC" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        // Copy-prefix path: tiny pinned prefix compacts into a fresh heap.
+        let h = Heap.new()
+        Heap.set_fast_ints(mut h, true)
+        let arr = dzt_parse(mut h, b"[0,-0,0]")
+        let z0 = array_get(h, arr, 0) ?? Val.null()
+        let nz = array_get(h, arr, 1) ?? Val.null()
+        let z1 = array_get(h, arr, 2) ?? Val.null()
+        assert h.dec_meta.len() == 1u64
+        let roots = Vec.new<Val>()
+        roots.push(arr)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert !Heap.gc_last_skipped(h)
+        assert Heap.gc_compaction_count(h) == 1u64
+        let arr2 = out[0]
+        assert (array_len(h, arr2) ?? 0u64) == 3u64
+        let r0 = array_get(h, arr2, 0) ?? Val.null()
+        let rn = array_get(h, arr2, 1) ?? Val.null()
+        let r1 = array_get(h, arr2, 2) ?? Val.null()
+        assert dzt_fmt(h, r0) == "0"
+        assert dzt_fmt(h, rn) == "-0"
+        assert dzt_fmt(h, r1) == "0"
+        assert !identical(h, r0, r1)
+        assert !identical(h, r0, rn)
+        assert identical(h, r0, z0)
+        assert identical(h, r1, z1)
+        assert identical(h, rn, nz)
+        // Monotonic sentinel ids: new zeros after GC never collide with old.
+        let znew = num_literal(mut h, b"0")?
+        assert dzt_fmt(h, znew) == "0"
+        assert !identical(h, znew, r0)
+        assert !identical(h, znew, r1)
+        assert num_cmp(h, znew, r0)? == .Equal
+
+        // Keep-prefix path: pinned prefix >1 MiB stays in place.
+        let hk = Heap.new()
+        Heap.set_fast_ints(mut hk, true)
+        let big = string_from_str(mut hk, dzt_big_str("0123456789abcdef", 100000u64))
+        let pin = Heap.pin(mut hk)
+        assert (string_len(hk, big) ?? 0u64) == 1600000u64
+        let karr = dzt_parse(mut hk, b"[0,0]")
+        let kz0 = array_get(hk, karr, 0) ?? Val.null()
+        let kz1 = array_get(hk, karr, 1) ?? Val.null()
+        assert !identical(hk, kz0, kz1)
+        let kroots = Vec.new<Val>()
+        kroots.push(karr)
+        let kout = Heap.compact_ephemeral(mut hk, move kroots)
+        assert !Heap.gc_last_skipped(hk)
+        assert Heap.gc_compaction_count(hk) == 1u64
+        assert Heap.pin_mark(hk) == pin
+        assert (string_len(hk, big) ?? 0u64) == 1600000u64
+        let ka = kout[0]
+        let ka0 = array_get(hk, ka, 0) ?? Val.null()
+        let ka1 = array_get(hk, ka, 1) ?? Val.null()
+        assert dzt_fmt(hk, ka0) == "0"
+        assert dzt_fmt(hk, ka1) == "0"
+        assert !identical(hk, ka0, ka1)
+        assert identical(hk, ka0, kz0)
+        assert identical(hk, ka1, kz1)
+        let knew = num_literal(mut hk, b"0")?
+        assert !identical(hk, knew, ka0)
+        assert !identical(hk, knew, ka1)
+        assert dzt_fmt(hk, knew) == "0"
+    }
+}
+
+test "clone_into copies sentinel zeros as fresh literal handles" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let src = Heap.new()
+        Heap.set_fast_ints(mut src, true)
+        let arr = dzt_parse(mut src, b"[0,-0,0]")
+        let s0 = array_get(src, arr, 0) ?? Val.null()
+        let sn = array_get(src, arr, 1) ?? Val.null()
+        let s1 = array_get(src, arr, 2) ?? Val.null()
+        let dst = Heap.new()
+        let c0 = clone_into(src, s0, mut dst)
+        let cn = clone_into(src, sn, mut dst)
+        let c1 = clone_into(src, s1, mut dst)
+        assert dst.dec_meta.len() == 3u64
+        assert dzt_fmt(dst, c0) == "0"
+        assert dzt_fmt(dst, cn) == "-0"
+        assert dzt_fmt(dst, c1) == "0"
+        assert !identical(dst, c0, c1)
+        assert !identical(dst, c0, cn)
+        assert num_cmp(dst, c0, cn)? == .Equal
+        assert num_cmp(dst, c0, c1)? == .Equal
+        assert num_has_literal(c0)
+        let nc0 = num_neg(mut dst, c0)?
+        assert dzt_fmt(dst, nc0) == "0"
+        assert !identical(dst, nc0, c0)
+        // Original sentinels remain valid and unchanged on the source heap.
+        assert dzt_fmt(src, s0) == "0"
+        assert dzt_fmt(src, sn) == "-0"
+        assert !identical(src, s0, s1)
+    }
+}

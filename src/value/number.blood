@@ -25,6 +25,16 @@ priv const DECSNAN: u8 = 0x10
 priv const DECSPECIAL: u8 = DECINF | DECNAN | DECSNAN
 
 priv fn dec_meta_at(h: Heap, idx: u64) -> Option<DecMeta> {
+    if idx >= DEC_ZERO_HANDLE_BASE {
+        return .Some(DecMeta {
+            off: 0,
+            raw_off: 0,
+            val: 0,
+            lens: 0,
+            bits: 0,
+            flags: DF_FAST_INT,
+        })
+    }
     match h.dec_meta.get_view(idx) {
         .Some(m) => .Some(DecMeta {
             off: m.off,
@@ -115,12 +125,22 @@ pub fn num_fast_int(mut h: Heap, mag: u64, neg: bool) -> Val {
 /// literal zero negation to +0 while native negation would produce -0.
 @inline
 pub fn num_plain_int(mut h: Heap, mag: u64, neg: bool) -> Val {
-    if h.fast_ints && mag > 0 && mag <= MAX_SAFE_INT {
-        let f = mag.to_f64()
-        if neg {
-            return Val.num(-f)
+    if h.fast_ints {
+        if mag == 0 {
+            // Parsed +0 gets a unique sentinel handle with no DecMeta slot;
+            // distinct ids keep per-literal identity, and -0 stays a literal.
+            if !neg {
+                let id = DEC_ZERO_HANDLE_BASE + h.zero_lit_next
+                h.zero_lit_next += 1
+                return Val.dec(id)
+            }
+        } else if mag <= MAX_SAFE_INT {
+            let f = mag.to_f64()
+            if neg {
+                return Val.num(-f)
+            }
+            return Val.num(f)
         }
-        return Val.num(f)
     }
     num_fast_int(mut h, mag, neg)
 }
