@@ -5,6 +5,33 @@ namespace bj.value
 // in shape_recs/shape_keys arenas tracked by HeapMark.
 priv const SHAPE_MAX_RECS: u64 = 4096
 priv const SHAPE_MAX_KEYS: u64 = 65536
+// Tiny single-object/single-record documents get no key/shape reuse; enable
+// intern/shape mode only after enough object opens to amortize the tables.
+priv const SHAPE_ACTIVATE_OBJECTS: u32 = 4
+
+/// Activates intern/shape mode before the threshold object's keys are parsed.
+@inline(always)
+pub fn note_object_start(mut h: Heap) {
+    if !h.shape_active {
+        h.shape_seen += 1
+        if h.shape_seen >= SHAPE_ACTIVATE_OBJECTS {
+            h.shape_active = true
+        }
+    }
+}
+
+@inline(always)
+priv fn shape_maybe_activate(mut h: Heap) -> bool {
+    if h.shape_active {
+        return true
+    }
+    h.shape_seen += 1
+    if h.shape_seen < SHAPE_ACTIVATE_OBJECTS {
+        return false
+    }
+    h.shape_active = true
+    true
+}
 
 // ---------------------------------------------------------------------------
 // Shapes
@@ -139,8 +166,9 @@ priv fn shape_table_lookup(h: Heap, keys: [Val], sh: u64) -> Option<u64> {
     .None
 }
 
-priv const SHAPE_CACHE_SLOTS: u64 = 8
-priv const SHAPE_CACHE_MASK: u64 = 7
+// 2 sets x 4 ways of (tag, packed(sid,key_off)); avoids direct-map thrash.
+priv const SHAPE_CACHE_SET_MASK: u64 = 1
+priv const SHAPE_CACHE_WAYS: u64 = 4
 
 @overflow(wrap)
 priv fn shape_handle_tag_keys(keys: [Val], n: u64) -> u64 {
@@ -173,15 +201,47 @@ priv fn shape_handle_tag_pairs(pairs: [SmallPair], n: u64) -> u64 {
 }
 
 @overflow(wrap)
+@inline(always)
+priv fn shape_cache_lookup(h: Heap, tag: u64) -> u64 {
+    let base = (tag & SHAPE_CACHE_SET_MASK) * (SHAPE_CACHE_WAYS * 2u64)
+    let w: u64 = 0
+    while w < SHAPE_CACHE_WAYS {
+        let slot = base + w * 2u64
+        let packed = h.shape_cache.get_cloned(slot + 1u64) ?? OBJ_NO_SHAPE
+        if packed == OBJ_NO_SHAPE {
+            return OBJ_NO_SHAPE
+        }
+        if (h.shape_cache.get_cloned(slot) ?? 0u64) == tag {
+            return packed
+        }
+        w += 1
+    }
+    OBJ_NO_SHAPE
+}
+
+@overflow(wrap)
+@inline(always)
 priv fn shape_cache_put(mut h: Heap, tag: u64, sid: u64, key_off: u64) {
-    let slot = (tag & SHAPE_CACHE_MASK) * 2u64
+    let base = (tag & SHAPE_CACHE_SET_MASK) * (SHAPE_CACHE_WAYS * 2u64)
+    let packed = (sid << OBJ_SHAPE_KEY_BITS) | key_off
+    let w: u64 = 0
+    while w < SHAPE_CACHE_WAYS {
+        let slot = base + w * 2u64
+        if (h.shape_cache.get_cloned(slot + 1u64) ?? OBJ_NO_SHAPE) == OBJ_NO_SHAPE {
+            h.shape_cache[slot] = tag
+            h.shape_cache[slot + 1u64] = packed
+            return
+        }
+        w += 1
+    }
+    let slot = base + (sid & (SHAPE_CACHE_WAYS - 1u64)) * 2u64
     h.shape_cache[slot] = tag
-    h.shape_cache[slot + 1u64] = (sid << OBJ_SHAPE_KEY_BITS) | key_off
+    h.shape_cache[slot + 1u64] = packed
 }
 
 priv fn shape_cache_clear(mut h: Heap) {
     let i: u64 = 0
-    while i < SHAPE_CACHE_SLOTS {
+    while i < 8u64 {
         h.shape_cache[i * 2u64 + 1u64] = OBJ_NO_SHAPE
         i += 1
     }
@@ -190,6 +250,9 @@ priv fn shape_cache_clear(mut h: Heap) {
 /// Returns the shared shape id for an ordered key list, creating one when the
 /// shape/key caps allow. Returns None so callers can fall back to flat storage.
 priv fn shape_intern_keys(mut h: Heap, keys: [Val]) -> Option<u64> {
+    if !shape_maybe_activate(mut h) {
+        return .None
+    }
     let n = keys.len()
     let i: u64 = 0
     while i < n {
@@ -200,9 +263,8 @@ priv fn shape_intern_keys(mut h: Heap, keys: [Val]) -> Option<u64> {
         i += 1
     }
     let ctag = shape_handle_tag_keys(keys, n)
-    let cslot = (ctag & SHAPE_CACHE_MASK) * 2u64
-    let cpacked = h.shape_cache.get_cloned(cslot + 1u64) ?? OBJ_NO_SHAPE
-    if cpacked != OBJ_NO_SHAPE && (h.shape_cache.get_cloned(cslot) ?? 0u64) == ctag {
+    let cpacked = shape_cache_lookup(h, ctag)
+    if cpacked != OBJ_NO_SHAPE {
         let cid = cpacked >> OBJ_SHAPE_KEY_BITS
         let ckoff = cpacked & OBJ_SHAPE_KEY_MASK
         if cid < Slab.len(h.shape_recs) {
@@ -345,9 +407,8 @@ priv fn shape_table_lookup_pairs(h: Heap, pairs: [SmallPair], n: u64, sh: u64) -
 priv fn shape_intern_pairs(mut h: Heap, pairs: [SmallPair]) -> Option<(u64, u64)> {
     let n = pairs.len()
     let ctag = shape_handle_tag_pairs(pairs, n)
-    let cslot = (ctag & SHAPE_CACHE_MASK) * 2u64
-    let cpacked = h.shape_cache.get_cloned(cslot + 1u64) ?? OBJ_NO_SHAPE
-    if cpacked != OBJ_NO_SHAPE && (h.shape_cache.get_cloned(cslot) ?? 0u64) == ctag {
+    let cpacked = shape_cache_lookup(h, ctag)
+    if cpacked != OBJ_NO_SHAPE {
         let cid = cpacked >> OBJ_SHAPE_KEY_BITS
         let ckoff = cpacked & OBJ_SHAPE_KEY_MASK
         if cid < Slab.len(h.shape_recs) {

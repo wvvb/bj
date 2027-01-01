@@ -36,7 +36,17 @@ priv fn isp_obj_node(h: Heap, v: Val) -> ObjectNode {
     }
 }
 
+priv fn isp_activate(mut h: Heap) {
+    let i: u64 = 0
+    while !h.shape_active && i < 16u64 {
+        note_object_start(mut h)
+        i += 1
+    }
+    assert h.shape_active
+}
+
 priv fn isp_obj_pairs(mut h: Heap, keys: [Val]) -> Val fails { ValueError } {
+    isp_activate(mut h)
     let pairs: [SmallPair; 16] = [
         SmallPair { key: Val.Null, value: Val.Null };
         16
@@ -55,12 +65,12 @@ test "parser interns repeated object keys and shares shapes" {
         let h = Heap.new()
         let root = isp_parse(
             mut h,
-            b"[{\"a\":1,\"b\":2,\"c\":3},{\"a\":4,\"b\":5,\"c\":6},{\"a\":7,\"b\":8,\"c\":3}]",
+            b"[{},{},{},{\"a\":1,\"b\":2,\"c\":3},{\"a\":4,\"b\":5,\"c\":6},{\"a\":7,\"b\":8,\"c\":3}]",
         )
-        assert (array_len(h, root) ?? 0u64) == 3u64
-        let o0 = array_get(h, root, 0) ?? Val.Null
-        let o1 = array_get(h, root, 1) ?? Val.Null
-        let o2 = array_get(h, root, 2) ?? Val.Null
+        assert (array_len(h, root) ?? 0u64) == 6u64
+        let o0 = array_get(h, root, 3) ?? Val.Null
+        let o1 = array_get(h, root, 4) ?? Val.Null
+        let o2 = array_get(h, root, 5) ?? Val.Null
         assert isp_num(h, object_get_bytes(h, o0, b"a") ?? Val.Null) == 1.0
         assert isp_num(h, object_get_bytes(h, o1, b"b") ?? Val.Null) == 5.0
         assert isp_num(h, object_get_bytes(h, o2, b"c") ?? Val.Null) == 3.0
@@ -95,6 +105,7 @@ test "parser interns repeated object keys and shares shapes" {
 test "parser duplicate keys keep first position and last value with escaped keys" {
     provide { bj.ffi.decnumber.DecNumber } {
         let h = Heap.new()
+        isp_activate(mut h)
         let v = isp_parse(mut h, b"{\"outer\":[{\"x\":1,\"y\":2,\"x\":3},{\"y\":9,\"x\":4}]}")
         assert (object_len(h, v) ?? 0u64) == 1u64
         let arr = object_get_bytes(h, v, b"outer") ?? Val.Null
@@ -114,10 +125,11 @@ test "parser duplicate keys keep first position and last value with escaped keys
         assert n0.shape != n1.shape
 
         let h2 = Heap.new()
-        let v2 = isp_parse(mut h2, b"{\"top\":[{\"a\\u0062\":1},{\"ab\":2}]}")
+        isp_activate(mut h2)
+        let v2 = isp_parse(mut h2, b"{\"top\":[{},{},{},{\"a\\u0062\":1},{\"ab\":2}]}")
         let arr2 = object_get_bytes(h2, v2, b"top") ?? Val.Null
-        let e0 = array_get(h2, arr2, 0) ?? Val.Null
-        let e1 = array_get(h2, arr2, 1) ?? Val.Null
+        let e0 = array_get(h2, arr2, 3) ?? Val.Null
+        let e1 = array_get(h2, arr2, 4) ?? Val.Null
         assert isp_str(h2, object_key_at(h2, e0, 0) ?? Val.Null) == "ab"
         assert isp_str(h2, object_key_at(h2, e1, 0) ?? Val.Null) == "ab"
         assert identical(h2, object_key_at(h2, e0, 0) ?? Val.Null, object_key_at(h2, e1, 0) ?? Val.Null)
@@ -353,5 +365,105 @@ test "shape compaction keep-prefix path preserves shape storage and keys" {
         Heap.reset_to_pin(mut h)
         assert Heap.mark(h) == pin
         assert Heap.byte_len(h) == pin_len
+    }
+}
+
+test "lazy shape activation keeps small records flat and resets" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let small = isp_parse(mut h, b"{\"id\":1,\"meta\":{\"a\":2,\"nested\":{\"b\":3}}}")
+        assert !h.shape_active
+        assert h.shape_seen == 3u32
+        assert h.shape_recs.len() == 0u64
+        assert h.key_count == 0u64
+        assert isp_obj_node(h, small).shape == OBJ_NO_SHAPE
+        let meta = object_get_bytes(h, small, b"meta") ?? Val.Null
+        assert isp_obj_node(h, meta).shape == OBJ_NO_SHAPE
+
+        Heap.reset(mut h)
+        let small2 = isp_parse(mut h, b"{\"id\":1,\"meta\":{\"a\":2,\"nested\":{\"b\":3}}}")
+        assert !h.shape_active
+        assert h.shape_recs.len() == 0u64
+        assert isp_obj_node(h, small2).shape == OBJ_NO_SHAPE
+
+        // The fourth object opening activates before its keys are parsed.
+        let big = isp_parse(mut h, b"[{},{},{},{\"a\":1,\"b\":2},{\"a\":3,\"b\":4}]")
+        assert h.shape_active
+        assert h.shape_recs.len() == 1u64
+        let o0 = array_get(h, big, 3) ?? Val.Null
+        let o1 = array_get(h, big, 4) ?? Val.Null
+        let n0 = isp_obj_node(h, o0)
+        let n1 = isp_obj_node(h, o1)
+        assert n0.shape != OBJ_NO_SHAPE
+        assert n0.shape == n1.shape
+        assert h.key_count == 2u64
+        assert identical(h, object_key_at(h, o0, 0) ?? Val.Null, object_key_at(h, o1, 0) ?? Val.Null)
+
+        Heap.reset_to_pin(mut h)
+        assert !h.shape_active
+        assert h.shape_recs.len() == 0u64
+        assert h.key_count == 0u64
+        let flat_again = isp_parse(mut h, b"{\"x\":{\"y\":{\"z\":1}}}")
+        assert isp_obj_node(h, flat_again).shape == OBJ_NO_SHAPE
+    }
+}
+
+test "flat and shape objects interoperate across mutations compaction and clone" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let ka = string_from_str(mut h, "a")
+        let kb = string_from_str(mut h, "b")
+        let kc = string_from_str(mut h, "c")
+        let flat = object_from_small_pairs(mut h, [
+            SmallPair { key: ka, value: num(1.0) },
+            SmallPair { key: kb, value: num(2.0) },
+        ])?
+        assert isp_obj_node(h, flat).shape == OBJ_NO_SHAPE
+        isp_activate(mut h)
+        let shaped = object_from_small_pairs(mut h, [
+            SmallPair { key: ka, value: num(1.0) },
+            SmallPair { key: kb, value: num(2.0) },
+        ])?
+        assert isp_obj_node(h, shaped).shape != OBJ_NO_SHAPE
+        assert equal(h, flat, shaped)?
+        assert isp_num(h, object_get_bytes(h, flat, b"a") ?? Val.Null) == 1.0
+        assert isp_num(h, object_get_bytes(h, shaped, b"b") ?? Val.Null) == 2.0
+        assert isp_str(h, object_key_at(h, flat, 1) ?? Val.Null) == "b"
+        assert isp_str(h, object_key_at(h, shaped, 1) ?? Val.Null) == "b"
+
+        let f2 = object_set(mut h, flat, kb, num(20.0))?
+        let s2 = object_set(mut h, shaped, kc, num(30.0))?
+        assert (object_len(h, flat) ?? 0u64) == 2u64
+        assert isp_num(h, object_get_bytes(h, flat, b"b") ?? Val.Null) == 2.0
+        assert isp_num(h, object_get_bytes(h, f2, b"b") ?? Val.Null) == 20.0
+        assert (object_len(h, s2) ?? 0u64) == 3u64
+        assert isp_obj_node(h, s2).shape != OBJ_NO_SHAPE
+        assert isp_num(h, object_get_bytes(h, s2, b"c") ?? Val.Null) == 30.0
+        let del = object_delete(mut h, s2, ka)?
+        assert (object_len(h, del) ?? 0u64) == 2u64
+        assert isp_str(h, object_key_at(h, del, 0) ?? Val.Null) == "b"
+        assert isp_str(h, object_key_at(h, del, 1) ?? Val.Null) == "c"
+
+        let roots = Vec.new<Val>()
+        roots.push(flat)
+        roots.push(f2)
+        roots.push(shaped)
+        roots.push(s2)
+        roots.push(del)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert isp_obj_node(h, out[0]).shape == OBJ_NO_SHAPE
+        assert isp_obj_node(h, out[1]).shape == OBJ_NO_SHAPE
+        assert isp_obj_node(h, out[2]).shape != OBJ_NO_SHAPE
+        assert isp_obj_node(h, out[3]).shape != OBJ_NO_SHAPE
+        assert equal(h, out[0], out[2])?
+        assert isp_num(h, object_get_bytes(h, out[1], b"b") ?? Val.Null) == 20.0
+        assert isp_num(h, object_get_bytes(h, out[3], b"c") ?? Val.Null) == 30.0
+        assert isp_str(h, object_key_at(h, out[4], 1) ?? Val.Null) == "c"
+
+        let dst = Heap.new()
+        let cloned = clone_into(h, out[2], mut dst)
+        assert (object_len(dst, cloned) ?? 0u64) == 2u64
+        assert isp_str(dst, object_key_at(dst, cloned, 0) ?? Val.Null) == "a"
+        assert isp_num(dst, object_get_bytes(dst, cloned, b"b") ?? Val.Null) == 2.0
     }
 }

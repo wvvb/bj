@@ -59,6 +59,7 @@ priv fn object_node_at(h: Heap, idx: u64) -> Option<ObjectNode> {
     }
 }
 
+@inline(always)
 priv fn object_node_encode_cold(mut h: Heap, node: ObjectNode) -> u64 {
     if node.shape != OBJ_NO_SHAPE {
         return OBJ_SHAPE_TAG | (node.shape << OBJ_SHAPE_KEY_BITS) | node.shape_key_off
@@ -78,6 +79,14 @@ priv fn object_node_encode_cold(mut h: Heap, node: ObjectNode) -> u64 {
 @inline(always)
 priv fn object_node_push(mut h: Heap, node: ObjectNode) -> u64 {
     let idx = Slab.len(h.obj_nodes)
+    if node.shape == OBJ_NO_SHAPE && node.index_len == 0 && !node.chunked && node.dir_off == 0 {
+        Slab.push(mut h.obj_nodes, ObjectRec {
+            entry_off: node.entry_off,
+            len: node.len,
+            cold_off: OBJ_NO_COLD,
+        })
+        return idx
+    }
     let cold = object_node_encode_cold(mut h, node)
     Slab.push(mut h.obj_nodes, ObjectRec {
         entry_off: node.entry_off,

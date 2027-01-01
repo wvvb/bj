@@ -239,39 +239,52 @@ pub fn object_from_small_pairs(mut h: Heap, pairs: [SmallPair]) -> Val fails { V
     if n > HASH_THRESHOLD {
         fail ValueError.ArrayIndexTooLarge
     }
+    if h.shape_active {
+        let i: u64 = 0
+        while i < n {
+            match pairs[i].key {
+                .Str(_) => {}
+                _ => fail ValueError.NotString,
+            }
+            i += 1
+        }
+        match shape_intern_pairs(mut h, pairs) {
+            .Some(sk) => return shape_push_pairs(mut h, sk.0, sk.1, pairs),
+            .None => {}
+        }
+        let entry_off = h.obj_entries.len()
+        i = 0
+        while i < n {
+            Slab.push(mut h.obj_entries, FlatEntry { key: pairs[i].key, value: pairs[i].value })
+            i += 1
+        }
+        let node = object_node_push(mut h, ObjectNode {
+            entry_off, len: n, index_off: 0, index_len: 0, chunked: false,
+            dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
+        })
+        return Val.Obj(node)
+    }
+    // Inactive small/one-record documents take one validate+append flat pass;
+    // roll back appended entries if an invalid key is encountered.
+    let entry_off = h.obj_entries.len()
     let i: u64 = 0
     while i < n {
         match pairs[i].key {
             .Str(_) => {}
-            _ => fail ValueError.NotString,
+            _ => {
+                h.obj_entries.truncate(entry_off)
+                fail ValueError.NotString
+            }
         }
-        i += 1
-    }
-    match shape_intern_pairs(mut h, pairs) {
-        .Some(sk) => return shape_push_pairs(mut h, sk.0, sk.1, pairs),
-        .None => {}
-    }
-    // Shape cap fallback: flat hashless storage (no hash inline).
-    let entry_off = h.obj_entries.len()
-    h.obj_entries.reserve(n)
-    i = 0
-    while i < n {
-        h.obj_entries.push(FlatEntry { key: pairs[i].key, value: pairs[i].value })
+        Slab.push(mut h.obj_entries, FlatEntry { key: pairs[i].key, value: pairs[i].value })
         i += 1
     }
     let node = object_node_push(mut h, ObjectNode {
-        entry_off,
-        len: n,
-        index_off: 0,
-        index_len: 0,
-        chunked: false,
-        dir_off: 0,
-        shape: OBJ_NO_SHAPE,
-        shape_key_off: 0,
+        entry_off, len: n, index_off: 0, index_len: 0, chunked: false,
+        dir_off: 0, shape: OBJ_NO_SHAPE, shape_key_off: 0,
     })
     Val.Obj(node)
 }
-
 pub fn object_len(h: Heap, v: Val) -> Option<u64> {
     match v {
         .Obj(idx) => match object_node_at(h, idx) {
