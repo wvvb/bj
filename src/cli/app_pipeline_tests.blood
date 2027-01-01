@@ -264,6 +264,38 @@ test "app CLI sequential bulk projection, fallbacks and flags" {
     }
 }
 
+test "app CLI slurpfile preserves non-finite numbers" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Fs.write(
+            "/slurp_special.json",
+            std.bytes.of_str("NaN Infinity -Infinity 1\n"),
+        )?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc = run([
+            "-n",
+            "-c",
+            "--slurpfile",
+            "x",
+            "/slurp_special.json",
+            "$$x | map([isnan, isinfinite])",
+        ])
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()? ==
+            "[[true,false],[false,true],[false,true],[false,false]]\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
 test "app parallel stripe resume parity via injected config" {
     provide {
         bj.ffi.decnumber.DecNumber,

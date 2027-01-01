@@ -233,6 +233,67 @@ priv fn load_rawfile(path: str) -> Result<str, str> needs { std.sys.Fs } {
     }
 }
 
+// Compact JSON dump that preserves jq's non-finite numbers (`NaN`,
+// `Infinity`, `-Infinity`) instead of jq's output printer's null/max-double
+// rendering, so the compact text round-trips through the JSON parser.
+priv fn dump_slurp_value(
+    h: bj.value.Heap,
+    v: bj.value.Val,
+    mut out: std.bytes.Bytes,
+) needs { bj.ffi.decnumber.DecNumber } {
+    match bj.value.kind(v) {
+        .Number => {
+            if bj.value.num_is_nan(h, v) {
+                out.push_str("NaN")
+            } else if bj.value.num_is_infinite(h, v) {
+                let neg = match (try bj.value.num_to_f64(h, v)) {
+                    .Ok(x) => x < 0.0,
+                    .Err(_) => false,
+                }
+                if neg {
+                    out.push_str("-Infinity")
+                } else {
+                    out.push_str("Infinity")
+                }
+            } else {
+                out.push_str(bj.jq.ops.dump_compact(h, v))
+            }
+        }
+        .Array => {
+            out.push_byte('[')
+            let n = bj.value.array_len(h, v) ?? 0
+            let i: u64 = 0
+            while i < n {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                let item = bj.value.array_get(h, v, i) ?? bj.value.Val.null()
+                dump_slurp_value(h, item, mut out)
+                i += 1
+            }
+            out.push_byte(']')
+        }
+        .Object => {
+            out.push_byte('{')
+            let n = bj.value.object_len(h, v) ?? 0
+            let i: u64 = 0
+            while i < n {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                let k = bj.value.object_key_at(h, v, i) ?? bj.value.Val.null()
+                let item = bj.value.object_value_at(h, v, i) ?? bj.value.Val.null()
+                out.push_str(bj.jq.ops.dump_compact(h, k))
+                out.push_byte(':')
+                dump_slurp_value(h, item, mut out)
+                i += 1
+            }
+            out.push_byte('}')
+        }
+        _ => out.push_str(bj.jq.ops.dump_compact(h, v)),
+    }
+}
+
 // jv_load_file(path, 0): parse every JSON value, then keep that array as
 // compact JSON text for the integrator to parse into a jq value.
 priv fn load_slurpfile(path: str) -> Result<str, str> needs { bj.ffi.decnumber.DecNumber, std.sys.Fs } {
@@ -254,7 +315,9 @@ priv fn load_slurpfile(path: str) -> Result<str, str> needs { bj.ffi.decnumber.D
                 }
             }
             let arr = bj.value.array_finish(mut h, builder)
-            .Ok(bj.jq.ops.dump_compact(h, arr))
+            let out = std.bytes.Bytes.new()
+            dump_slurp_value(h, arr, mut out)
+            .Ok(std.text.from_utf8_lossy(out.view_of()))
         }
     }
 }
