@@ -3,6 +3,45 @@ namespace bj.value
 // ---------------------------------------------------------------------------
 // Array backing and inline-group copy stages for ephemeral GC
 // ---------------------------------------------------------------------------
+//
+// A backing group only needs slots in [min_start, max_end). Reclaiming the
+// dead prefix is worthwhile only when it is substantial, so small slices keep
+// their observable jq offset (array_offset) and the 16-bit offset boundary
+// quirk used by slice tests stays intact (groups straddling 65536 are left
+// unrebased). Large prefixes are rebased to zero in the copied backing and
+// every live node in the group has its start shifted by min_start.
+
+priv const COMPACT_REBASE_MIN_SLOTS: u64 = 4096u64
+priv const COMPACT_SLICE_OFFSET_LIMIT: u64 = 65536u64
+
+priv fn compact_group_min_start(g: CompactCoverGroup) -> u64 {
+    if g.min_start == COMPACT_NONE32 {
+        0u64
+    } else {
+        g.min_start.to_u64()
+    }
+}
+
+priv fn compact_group_rebase(g: CompactCoverGroup) -> bool {
+    let min_start = compact_group_min_start(g)
+    let max_end = g.max_end.to_u64()
+    // A range straddling the 16-bit offset limit is the sliced-handle quirk
+    // exercised by the public slice path; keep its observable offsets.
+    let crosses_limit = min_start < COMPACT_SLICE_OFFSET_LIMIT
+        && max_end > COMPACT_SLICE_OFFSET_LIMIT
+    min_start >= COMPACT_REBASE_MIN_SLOTS
+        && !crosses_limit
+        && min_start < max_end
+}
+
+priv fn compact_group_new_len(g: CompactCoverGroup) -> u64 {
+    let max_end = g.max_end.to_u64()
+    if compact_group_rebase(g) {
+        max_end - compact_group_min_start(g)
+    } else {
+        max_end
+    }
+}
 
 priv fn compact_copy_backings(
     h: Heap,
@@ -34,7 +73,9 @@ priv fn compact_copy_backings(
                 let gi = gi_u.to_u64()
                 let g = md.back_cov.groups[gi]
                 let old_b = backing_at(h, old_idx)
-                let new_len = g.max_end.to_u64()
+                let new_len = compact_group_new_len(g)
+                let rebase = compact_group_rebase(g)
+                let min_start = compact_group_min_start(g)
                 let local_off = dst.array_vals.len()
                 let z: u64 = 0
                 while z < new_len {
@@ -52,7 +93,8 @@ priv fn compact_copy_backings(
                     while pos < end {
                         let old_v = array_backing_get(h, old_b, pos) ?? Val.null()
                         let new_v = compact_remap_val(pin, md, old_v)
-                        dst.array_vals.set(local_off + pos, new_v)
+                        let dst_pos = if rebase { pos - min_start } else { pos }
+                        dst.array_vals.set(local_off + dst_pos, new_v)
                         pos += 1
                     }
                     cur = nd.next
@@ -118,7 +160,9 @@ priv fn compact_copy_inline_groups(
     while gi < ng {
         let g = md.inline_cov.groups[gi]
         let old_base = g.key
-        let new_len = g.max_end.to_u64()
+        let new_len = compact_group_new_len(g)
+        let rebase = compact_group_rebase(g)
+        let min_start = compact_group_min_start(g)
         let local_off = dst.array_vals.len()
         let z: u64 = 0
         while z < new_len {
@@ -136,7 +180,8 @@ priv fn compact_copy_inline_groups(
             while pos < end {
                 let old_v = h.array_vals.get_cloned(old_base + pos) ?? Val.null()
                 let new_v = compact_remap_val(pin, md, old_v)
-                dst.array_vals.set(local_off + pos, new_v)
+                let dst_pos = if rebase { pos - min_start } else { pos }
+                dst.array_vals.set(local_off + dst_pos, new_v)
                 pos += 1
             }
             cur = nd.next
@@ -202,9 +247,15 @@ priv fn compact_copy_arrays(
                             let gi_u = cover_lookup(md.inline_cov, base)
                             if gi_u != COMPACT_NONE32 {
                                 let gi = gi_u.to_u64()
+                                let g = md.inline_cov.groups[gi]
+                                let new_start = if compact_group_rebase(g) {
+                                    node.start - compact_group_min_start(g)
+                                } else {
+                                    node.start
+                                }
                                 new_node = ArrayNode {
-                                    backing: md.inline_cov.groups[gi].final_backing,
-                                    start: node.start,
+                                    backing: g.final_backing,
+                                    start: new_start,
                                     len: node.len,
                                 }
                             }
@@ -213,17 +264,26 @@ priv fn compact_copy_arrays(
                 } else {
                     let old_b = node.backing
                     let new_b: u64 = 0
+                    let new_start: u64 = node.start
                     if old_b < pin.array_backings {
                         new_b = old_b
                     } else if old_b < old_backings {
                         let brel = old_b - pin.array_backings
                         if compact_bits_has(md.back_bits, brel) {
                             new_b = pin.array_backings + compact_bits_rank(md.back_bits, brel)
+                            let gi_u = cover_lookup(md.back_cov, old_b)
+                            if gi_u != COMPACT_NONE32 {
+                                let gi = gi_u.to_u64()
+                                let g = md.back_cov.groups[gi]
+                                if compact_group_rebase(g) {
+                                    new_start = node.start - compact_group_min_start(g)
+                                }
+                            }
                         }
                     }
                     new_node = ArrayNode {
                         backing: new_b,
-                        start: node.start,
+                        start: new_start,
                         len: node.len,
                     }
                 }

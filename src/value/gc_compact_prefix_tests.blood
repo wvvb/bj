@@ -1,0 +1,104 @@
+namespace bj.value
+
+// FIX 4a: backing groups with a large dead slice prefix copy only the covered
+// span [min_start, max_end), shifting live node starts by -min_start. Small
+// prefixes and the 16-bit slice-offset quirk keep their observable offsets.
+
+test "compact_ephemeral rebases large dead slice prefix in inline groups" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = Heap.new()
+        let big = gc_arr_nums(mut h, 20000u64)
+        let s1 = array_slice(mut h, big, 15000, 15002)?
+        let s2 = array_slice(mut h, big, 15010, 15011)?
+        let roots = Vec.new<Val>()
+        roots.push(s1)
+        roots.push(s2)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert !Heap.gc_last_skipped(h)
+        assert Heap.gc_last_copied_bytes(h) < 4096u64
+        assert gc_arr_get_num(h, out[0], 0) == 15000.0
+        assert gc_arr_get_num(h, out[0], 1) == 15001.0
+        assert gc_arr_get_num(h, out[1], 0) == 15010.0
+        // Rebasing shifts starts by min_start (15000) and keeps holes Null.
+        assert array_offset(h, out[0]) == 0u64
+        assert array_offset(h, out[1]) == 10u64
+        assert h.array_vals.len() == 11u64
+        assert gc_is_null(h.array_vals.get_cloned(2) ?? Val.null())
+        assert gc_is_null(h.array_vals.get_cloned(9) ?? Val.null())
+        assert gc_arr_get_num(h, out[0], 0) == 15000.0
+        // Repeated slices keep identity against the rebased inline backing.
+        let s1_again = array_slice(mut h, out[0], 0, 2)?
+        assert identical(h, out[0], s1_again)
+    }
+}
+
+test "compact_ephemeral rebases large dead prefix in explicit grow and chunked backings" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        // Grow backing (array_push copies the 15000-element flat array once).
+        let h = Heap.new()
+        let base = gc_arr_nums(mut h, 15000u64)
+        let grow = array_push(mut h, base, num(15000.0))?
+        let gs = array_slice(mut h, grow, 14999, 15001)?
+        let g_roots = Vec.new<Val>()
+        g_roots.push(gs)
+        let g_out = Heap.compact_ephemeral(mut h, move g_roots)
+        assert Heap.gc_last_copied_bytes(h) < 4096u64
+        assert array_offset(h, g_out[0]) == 0u64
+        assert gc_arr_get_num(h, g_out[0], 0) == 14999.0
+        assert gc_arr_get_num(h, g_out[0], 1) == 15000.0
+        assert h.array_vals.len() == 2u64
+
+        // Chunked backing from array_set promotion.
+        let hc = Heap.new()
+        let cbase = gc_arr_nums(mut hc, 15000u64)
+        let chunked = array_set(mut hc, cbase, 14999, num(19999.0))?
+        let cs = array_slice(mut hc, chunked, 14998, 15000)?
+        let c_roots = Vec.new<Val>()
+        c_roots.push(cs)
+        let c_out = Heap.compact_ephemeral(mut hc, move c_roots)
+        assert Heap.gc_last_copied_bytes(hc) < 4096u64
+        assert array_offset(hc, c_out[0]) == 0u64
+        assert gc_arr_get_num(hc, c_out[0], 0) == 14998.0
+        assert gc_arr_get_num(hc, c_out[0], 1) == 19999.0
+        assert hc.array_vals.len() == 2u64
+    }
+}
+
+test "compact_ephemeral keeps small slice offsets and the 16-bit quirk" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        // Small dead prefix below the rebase threshold keeps array_offset.
+        let h = Heap.new()
+        let base = gc_arr_nums(mut h, 1000u64)
+        let s = array_slice(mut h, base, 100, 105)?
+        let roots = Vec.new<Val>()
+        roots.push(s)
+        let out = Heap.compact_ephemeral(mut h, move roots)
+        assert array_offset(h, out[0]) == 100u64
+        assert gc_arr_get_num(h, out[0], 0) == 100.0
+        assert gc_arr_get_num(h, out[0], 4) == 104.0
+
+        // Slices crossing the 16-bit handle boundary keep the quirk behavior.
+        let hq = Heap.new()
+        let qbase = gc_arr_nums(mut hq, 65540u64)
+        let qs = array_slice(mut hq, qbase, 65535, 65540)?
+        let q_roots = Vec.new<Val>()
+        q_roots.push(qs)
+        let q_out = Heap.compact_ephemeral(mut hq, move q_roots)
+        assert array_offset(hq, q_out[0]) == 65535u64
+        assert gc_arr_get_num(hq, q_out[0], 0) == 65535.0
+        assert gc_arr_get_num(hq, q_out[0], 4) == 65539.0
+
+        // A one-element slice ending at 65536 is rebased, reclaiming the full
+        // 65535-slot dead prefix without touching the crossing quirk above.
+        let hp = Heap.new()
+        let pbase = gc_arr_nums(mut hp, 65536u64)
+        let ps = array_slice(mut hp, pbase, 65535, 65536)?
+        let p_roots = Vec.new<Val>()
+        p_roots.push(ps)
+        let p_out = Heap.compact_ephemeral(mut hp, move p_roots)
+        assert Heap.gc_last_copied_bytes(hp) < 4096u64
+        assert array_offset(hp, p_out[0]) == 0u64
+        assert gc_arr_get_num(hp, p_out[0], 0) == 65535.0
+        assert hp.array_vals.len() == 1u64
+    }
+}
