@@ -178,12 +178,39 @@ priv fn parser_key_intern_ok(p: Parser, h: bj.value.Heap) -> bool {
     f.kind == FrameKind.Object && !f.has_key && !p.have_next
 }
 
+priv const GIANT_TOKEN_ADOPT_BYTES: u64 = bj.value.LARGE_STRING_SEGMENT_THRESHOLD
+
+// Giant canonical-parser strings can hand their token buffer straight to the
+// heap arena as side storage instead of allocating a second copy; the length
+// exceeds both key/value intern caps, so interning is a no-op for it.
+priv fn adopt_giant_token(mut p: Parser, mut h: bj.value.Heap) -> Option<bj.value.Val> {
+    if p.token.len() < GIANT_TOKEN_ADOPT_BYTES {
+        return .None
+    }
+    if !bj.value.utf8.is_valid(p.token.view_of()) {
+        return .None
+    }
+    let tok = std.mem.replace(mut p.token, std.bytes.Bytes.new())
+    let owned = std.bytes.Bytes.into_vec(move tok)
+    .Some(bj.value.string_from_owned_valid_utf8(mut h, move owned))
+}
+
 /// Processes the raw bytes collected between a closing quote, mirrors
 /// `found_string`, and stores the resulting string as `next`.
 priv fn found_string(mut p: Parser, mut h: bj.value.Heap) -> Option<ParseError> {
     let as_key = parser_key_intern_ok(p, h)
     // Raw strings without escapes or controls need no in-place decode pass.
     if !std.bytes.ByteSet.contains_any(STR_STOP_SET, p.token.view_of()) {
+        match adopt_giant_token(mut p, mut h) {
+            .Some(v) => {
+                match accept_value(mut p, v, false) {
+                    .Some(err) => return .Some(err),
+                    .None => {}
+                }
+                return .None
+            }
+            .None => {}
+        }
         let sv = if as_key {
             bj.value.intern_key_bytes(mut h, p.token.view_of())
         } else {
@@ -204,6 +231,16 @@ priv fn found_string(mut p: Parser, mut h: bj.value.Heap) -> Option<ParseError> 
         .BadSurrogate => return .Some(parse_error(p, "Invalid \\uXXXX\\uXXXX surrogate pair escape", false)),
         .BadEscape => return .Some(parse_error(p, "Invalid escape", false)),
         .Control => return .Some(parse_error(p, "Invalid string: control characters from U+0000 through U+001F must be escaped", false)),
+    }
+    match adopt_giant_token(mut p, mut h) {
+        .Some(v) => {
+            match accept_value(mut p, v, false) {
+                .Some(err) => return .Some(err),
+                .None => {}
+            }
+            return .None
+        }
+        .None => {}
     }
     let sv = if as_key {
         bj.value.intern_key_bytes(mut h, p.token.view_of())

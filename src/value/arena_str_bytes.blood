@@ -1,5 +1,11 @@
 namespace bj.value
 
+// Uncommitted raw strings grow normally until this threshold; larger clean
+// strings switch once to a single virtual-capacity segment so accumulation
+// never walks repeated doubling copies (only touched pages become resident).
+pub const LARGE_STRING_SEGMENT_THRESHOLD: u64 = 1024 * 1024
+pub const LARGE_STRING_SEGMENT_BYTES: u64 = 64 * 1024 * 1024
+
 // ---------------------------------------------------------------------------
 // String byte arena (packed small strings + exact-sized large string chunks)
 // ---------------------------------------------------------------------------
@@ -56,9 +62,6 @@ pub fn StrArena.clear(mut a: StrArena) {
     }
 }
 
-pub fn StrArena.reserve(mut a: StrArena, _more: u64) {
-}
-
 // Stores valid UTF-8 bytes, returning an encoded offset (packed position or
 // side-flagged chunk id). `owner` is the StrMeta index for side pruning.
 pub fn StrArena.append_valid(mut a: StrArena, bytes: [u8], owner: u64) -> u64 {
@@ -96,6 +99,21 @@ pub fn StrArena.adopt_side(mut a: StrArena, move chunk: Vec<u8>, owner: u64) -> 
     SIDE_FLAG | sid
 }
 
+// Adopts a reserved raw/token segment counting only its used bytes toward
+// side capacity: unused spare pages stay virtual and are not resident memory.
+pub fn StrArena.adopt_side_used(mut a: StrArena, move chunk: Vec<u8>, owner: u64) -> u64 {
+    let n = chunk.len()
+    let ccap = chunk.cap()
+    let sid = StrArena.adopt_side(mut a, move chunk, owner)
+    let unused = if ccap > n { ccap - n } else { 0 }
+    if a.side_cap >= unused {
+        a.side_cap -= unused
+    } else {
+        a.side_cap = 0
+    }
+    sid
+}
+
 pub fn StrArena.bytes(a: StrArena, off: u64, n: u64) -> Option<[u8]> {
     if n == 0 {
         return .Some(a.packed.empty_slice())
@@ -122,6 +140,21 @@ pub fn StrArena.raw_start(a: StrArena) -> u64 {
 }
 
 pub fn StrArena.raw_append(mut a: StrArena, bytes: [u8]) {
+    let n = bytes.len()
+    if n == 0 {
+        return
+    }
+    if a.raw.cap() < LARGE_STRING_SEGMENT_BYTES && a.raw.len() + n > LARGE_STRING_SEGMENT_THRESHOLD {
+        // Reserve one large contiguous segment so a giant clean string never
+        // incurs repeated doubling copies. Untouched spare pages stay virtual.
+        let need = a.raw.len() + n
+        let want = if need > LARGE_STRING_SEGMENT_BYTES { need } else { LARGE_STRING_SEGMENT_BYTES }
+        let old = std.mem.replace(mut a.raw, Vec.with_capacity<u8>(want))
+        if old.len() > 0 {
+            a.raw.push_bytes(old.view_of())
+        }
+        let _ = old
+    }
     a.raw.push_bytes(bytes)
 }
 
@@ -140,11 +173,17 @@ pub fn StrArena.raw_view(a: StrArena, off: u64) -> [u8] {
 pub fn StrArena.raw_truncate(mut a: StrArena, off: u64) {
     if off < a.total {
         a.raw.clear()
+        if a.raw.cap() > BYTE_HEAD_BYTES {
+            a.raw = Vec.new<u8>()
+        }
         return
     }
     let k = off - a.total
     if k < a.raw.len() {
         a.raw.truncate(k)
+        if k == 0 && a.raw.cap() > BYTE_HEAD_BYTES {
+            a.raw = Vec.new<u8>()
+        }
     }
 }
 

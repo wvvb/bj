@@ -100,6 +100,17 @@ pub fn string_from_valid_utf8(mut h: Heap, bytes: [u8]) -> Val {
     Val.str(Slab.len(h.str_meta) - 1)
 }
 
+/// Adopts an owned buffer of valid UTF-8 bytes as a side string without
+/// copying it. Callers use this for large scanner tokens so the token buffer
+/// becomes canonical string storage instead of being copied and freed.
+pub fn string_from_owned_valid_utf8(mut h: Heap, move bytes: Vec<u8>) -> Val {
+    let owner = Slab.len(h.str_meta)
+    let n = bytes.len()
+    let off = StrArena.adopt_side_used(mut h.str_bytes, move bytes, owner)
+    Slab.push(mut h.str_meta, StrMeta { off, len: n })
+    Val.str(Slab.len(h.str_meta) - 1)
+}
+
 /// Creates a string from a Blood `str` without re-validating UTF-8.
 @inline
 pub fn string_from_str(mut h: Heap, s: str) -> Val {
@@ -142,6 +153,14 @@ pub fn string_raw_finish_key(mut h: Heap, off: u64, ascii_only: bool) -> Val {
         bj.value.utf8.is_valid(tail)
     }
     let v: Val = if ok {
+        let n = tail.len()
+        if start == 0 && n >= BYTE_SIDE_THRESHOLD {
+            // Over the key-intern length cap: adopt the large contiguous raw
+            // buffer directly as a side string instead of copying it.
+            let newoff = StrArena.adopt_side_used(mut h.str_bytes, raw, Slab.len(h.str_meta))
+            Slab.push(mut h.str_meta, StrMeta { off: newoff, len: n })
+            return Val.str(Slab.len(h.str_meta) - 1)
+        }
         intern_key_valid_utf8(mut h, tail)
     } else {
         let bad = Vec.with_capacity<u8>(tail.len())
@@ -170,7 +189,7 @@ pub fn string_raw_finish(mut h: Heap, off: u64, ascii_only: bool) -> Val {
         let n = tail.len()
         let owner = Slab.len(h.str_meta)
         if start == 0 && n >= BYTE_SIDE_THRESHOLD {
-            let newoff = StrArena.adopt_side(mut h.str_bytes, raw, owner)
+            let newoff = StrArena.adopt_side_used(mut h.str_bytes, raw, owner)
             Slab.push(mut h.str_meta, StrMeta { off: newoff, len: n })
             return Val.str(Slab.len(h.str_meta) - 1)
         }
@@ -216,7 +235,7 @@ pub fn string_raw_finish_value_interned(mut h: Heap, off: u64, ascii_only: bool)
         }
         let owner = Slab.len(h.str_meta)
         if start == 0 && n >= BYTE_SIDE_THRESHOLD {
-            let newoff = StrArena.adopt_side(mut h.str_bytes, raw, owner)
+            let newoff = StrArena.adopt_side_used(mut h.str_bytes, raw, owner)
             Slab.push(mut h.str_meta, StrMeta { off: newoff, len: n })
             return Val.str(Slab.len(h.str_meta) - 1)
         }
