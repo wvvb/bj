@@ -1,0 +1,188 @@
+namespace bj.cli.readmap
+
+priv fn rm_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn rm_write_b(path: str, move b: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn rm_make_pattern(size: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(size)
+    let i: u64 = 0
+    while i < size {
+        if i % 17u64 == 16u64 {
+            b.push_byte('\n')
+        } else {
+            b.push_byte('a')
+        }
+        i += 1u64
+    }
+    b
+}
+
+priv fn rm_check_stats(rm: ReadMap, pos: u64) {
+    let count = pos / 17u64
+    assert rm.pos() == pos
+    assert rm.newlines() == count
+    if count == 0 {
+        assert rm.last_newline() == u64.MAX
+    } else {
+        assert rm.last_newline() == count * 17u64 - 1u64
+    }
+}
+
+test "readmap window consume exact newline stats across chunks and eof" {
+    provide { std.sys.MemFs } {
+        let size: u64 = 600000
+        rm_write_b("/rm_pattern", rm_make_pattern(size))?
+        let rm = ReadMap.open("/rm_pattern") ?? return assert false
+        assert rm.file_size() == size
+        assert rm.window_off() == 0u64
+        assert rm.newlines() == 0u64 && rm.last_newline() == u64.MAX
+        assert rm.ensure_window()
+        assert rm.window_start() == 0u64
+        assert rm.window().len() == 262144u64
+        assert rm.window_bytes().len() == 262144u64
+        assert rm.window_off() == 0u64
+        let w = rm.window()
+        assert w[16] == '\n' && w[17] == 'a'
+
+        rm.consume(1)
+        rm_check_stats(rm, 1u64)
+        rm.consume(100)
+        rm_check_stats(rm, 101u64)
+        rm.consume(262043) // exactly reach the end of the first window
+        rm_check_stats(rm, 262144u64)
+        assert rm.ensure_window()
+        assert rm.window_start() == 262144u64
+        assert rm.window_off() == 0u64
+        assert rm.window().len() == 262144u64
+        rm.consume(6)
+        assert rm.window_off() == 6u64
+        rm_check_stats(rm, 262150u64)
+        // Cross the next window boundary inside one consume call.
+        rm.consume(270000)
+        assert rm.window_start() == 524288u64
+        assert rm.window_off() == 7862u64
+        rm_check_stats(rm, 532150u64)
+        // consume_no_nl advances position without touching newline stats.
+        let nl_before = rm.newlines()
+        let last_before = rm.last_newline()
+        rm.consume_no_nl(1000)
+        assert rm.pos() == 533150u64
+        assert rm.newlines() == nl_before && rm.last_newline() == last_before
+        // Clamp at EOF and report close failure only after real EOF.
+        rm.consume(1000000)
+        assert rm.pos() == size
+        assert !rm.ensure_window()
+        match rm.peek() {
+            .None => {}
+            .Some(_) => assert false
+        }
+        rm.consume(10)
+        assert rm.pos() == size
+        rm.close()
+
+        // Pure exact consume to EOF in irregular chunks matches the pattern.
+        let rm2 = ReadMap.open("/rm_pattern") ?? return assert false
+        let steps = [1u64, 2u64, 262140u64, 3u64, 262144u64, 4u64, 100000u64]
+        let si: u64 = 0
+        let expect_pos: u64 = 0
+        while si < steps.len() {
+            rm2.consume(steps[si])
+            expect_pos += steps[si]
+            if expect_pos > size {
+                expect_pos = size
+            }
+            rm_check_stats(rm2, expect_pos)
+            si += 1u64
+        }
+        rm2.consume(u64.MAX)
+        rm_check_stats(rm2, size)
+        assert rm2.newlines() == size / 17u64
+        assert !rm2.ensure_window()
+        rm2.close()
+    }
+}
+
+test "readmap seek peek advance move_to and error paths" {
+    provide { std.sys.MemFs } {
+        let size: u64 = 600000
+        rm_write_b("/rm_seek", rm_make_pattern(size))?
+        let rm = ReadMap.open("/rm_seek") ?? return assert false
+        rm.seek(262139u64)
+        assert rm.pos() == 262139u64 && rm.window_off() == 0u64
+        match rm.peek() {
+            .Some(b) => assert b == '\n'
+            .None => assert false
+        }
+        rm.advance()
+        assert rm.pos() == 262140u64
+        assert rm.newlines() == 1u64 && rm.last_newline() == 262139u64
+        match rm.peek() {
+            .Some(b) => assert b == 'a'
+            .None => assert false
+        }
+        rm.advance()
+        assert rm.newlines() == 1u64 && rm.last_newline() == 262139u64
+        rm.seek(262143u64)
+        assert rm.ensure_window()
+        assert rm.window_start() == 262143u64
+        match rm.peek() {
+            .Some(b) => assert b == 'a'
+            .None => assert false
+        }
+        rm.advance()
+        assert rm.pos() == 262144u64
+        match rm.peek() {
+            .Some(b) => assert b == 'a'
+            .None => assert false
+        }
+        rm.advance()
+        assert rm.pos() == 262145u64
+        // move_to stays inside the current window and fallback seek reloads.
+        rm.seek(0u64)
+        assert rm.ensure_window()
+        rm.move_to(12345u64)
+        assert rm.pos() == 12345u64 && rm.window_start() == 0u64
+        rm.move_to(300000u64)
+        assert rm.pos() == 300000u64 && rm.window_start() == 300000u64
+        assert rm.ensure_window()
+        assert rm.window_start() == 300000u64
+        assert rm.window_off() == 0u64
+        rm.consume(10u64)
+        assert rm.pos() == 300010u64
+        rm.close()
+
+        // Empty file and open failures.
+        rm_write("/rm_empty", b"")?
+        let e = ReadMap.open("/rm_empty") ?? return assert false
+        assert e.file_size() == 0u64
+        assert !e.ensure_window()
+        match e.peek() {
+            .None => {}
+            .Some(_) => assert false
+        }
+        e.consume(5u64)
+        assert e.pos() == 0u64
+        assert e.newlines() == 0u64 && e.last_newline() == u64.MAX
+        e.close()
+        match ReadMap.open("/rm_missing") {
+            .None => {}
+            .Some(x) => { x.close(); assert false }
+        }
+        match ReadMap.open_detailed("/rm_missing") {
+            .Err(r) => assert r == "No such file or directory"
+            .Ok(x) => { x.close(); assert false }
+        }
+        std.sys.Fs.create_dir("/rm_dir")?
+        match ReadMap.open_detailed("/rm_dir") {
+            .Err(r) => assert r == "Not a regular file"
+            .Ok(x) => { x.close(); assert false }
+        }
+    }
+}

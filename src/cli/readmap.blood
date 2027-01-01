@@ -105,10 +105,12 @@ pub fn ReadMap.close(mut rm: ReadMap) needs { std.sys.Fs } {
     }
 }
 
+@inline(always)
 pub fn ReadMap.file_size(rm: ReadMap) -> u64 {
     rm.size
 }
 
+@inline(always)
 pub fn ReadMap.pos(rm: ReadMap) -> u64 {
     rm.pos
 }
@@ -139,6 +141,7 @@ pub fn ReadMap.seek(mut rm: ReadMap, pos: u64) {
 }
 
 /// Ensures the current position is backed by the reusable window buffer.
+@inline(always)
 pub fn ReadMap.ensure_window(mut rm: ReadMap) -> bool needs { std.sys.Fs } {
     if rm.pos >= rm.size {
         return false
@@ -150,18 +153,38 @@ pub fn ReadMap.ensure_window(mut rm: ReadMap) -> bool needs { std.sys.Fs } {
 }
 
 /// View of the currently buffered window bytes (length `buf_len`).
-pub fn ReadMap.window_bytes(rm: ReadMap) -> [u8] {
+@inline(always)
+pub fn ReadMap.window(rm: ReadMap) -> [u8] {
     rm.buf.view_of()[0..rm.buf_len]
 }
 
+/// Alias of `window` kept for existing callers.
+@inline(always)
+pub fn ReadMap.window_bytes(rm: ReadMap) -> [u8] {
+    rm.window()
+}
+
 /// Absolute file offset of the start of the buffered window.
+@inline(always)
 pub fn ReadMap.window_start(rm: ReadMap) -> u64 {
     rm.buf_start
+}
+
+/// Offset of the cursor inside the current window. The cursor is normally
+/// within `window()`; callers must ensure the window before indexing.
+@inline(always)
+pub fn ReadMap.window_off(rm: ReadMap) -> u64 {
+    if rm.pos >= rm.buf_start {
+        rm.pos - rm.buf_start
+    } else {
+        0
+    }
 }
 
 /// Moves the cursor within the current window when possible; otherwise seeks
 /// and invalidates the buffer. Unlike `advance`, newline stats are not tracked
 /// (stream callers compute diagnostics lazily).
+@inline(always)
 pub fn ReadMap.move_to(mut rm: ReadMap, pos: u64) {
     if pos >= rm.buf_start && pos <= rm.buf_start + rm.buf_len && pos <= rm.size {
         rm.pos = pos
@@ -216,7 +239,62 @@ priv fn fill(mut rm: ReadMap) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Consumes `n` bytes from the cursor, crossing buffered windows as needed,
+/// and updates exact newline statistics for the consumed bytes. Clamps at EOF
+/// or the first read error.
+pub fn ReadMap.consume(mut rm: ReadMap, n: u64) needs { std.sys.Fs } {
+    let rem = if rm.pos >= rm.size { 0u64 } else { rm.size - rm.pos }
+    let left = if n > rem { rem } else { n }
+    while left > 0 {
+        if !in_buffer(rm) {
+            if !fill(mut rm) {
+                return
+            }
+            if !in_buffer(rm) {
+                return
+            }
+        }
+        let off = rm.pos - rm.buf_start
+        let avail = rm.buf_len - off
+        let take = if left < avail { left } else { avail }
+        if take == 0 {
+            return
+        }
+        let scan = {
+            let seg = rm.buf.view_of()[off..off + take]
+            let c = std.bytes.count_byte(seg, '\n')
+            let ix: u64 = if c > 0 {
+                match std.bytes.rfind_byte(seg, '\n') {
+                    .Some(x) => x,
+                    .None => 0,
+                }
+            } else {
+                0
+            }
+            (c, ix)
+        }
+        let (c, ix) = scan
+        if c > 0 {
+            rm.nl_count += c
+            rm.last_nl = rm.pos + ix
+        }
+        rm.pos += take
+        left -= take
+    }
+}
+
+/// Consumes bytes known not to contain a newline (valid JSON token bytes), or
+/// callers that intentionally skip newline accounting. Keeps the cursor
+/// exact and clamps at EOF; no I/O is performed.
+@inline(always)
+pub fn ReadMap.consume_no_nl(mut rm: ReadMap, n: u64) {
+    let rem = if rm.pos >= rm.size { 0u64 } else { rm.size - rm.pos }
+    let k = if n > rem { rem } else { n }
+    rm.pos += k
+}
+
 /// Next unread byte without advancing, or None at EOF/error.
+@inline
 pub fn ReadMap.peek(mut rm: ReadMap) -> Option<u8> needs { std.sys.Fs } {
     if rm.pos >= rm.size {
         return .None
@@ -234,6 +312,7 @@ pub fn ReadMap.peek(mut rm: ReadMap) -> Option<u8> needs { std.sys.Fs } {
 }
 
 /// Consumes the current byte (after a successful peek). Tracks newline stats.
+@inline(always)
 pub fn ReadMap.advance(mut rm: ReadMap) {
     if rm.pos >= rm.size {
         return
