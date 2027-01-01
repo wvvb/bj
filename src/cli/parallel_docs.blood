@@ -273,6 +273,25 @@ priv fn line_cache_position(
     (seg.file_idx, line)
 }
 
+/// Lazily computes batch-relative (line, column) at a byte offset.
+priv fn line_col_at_offset(pv: [u8], off: u64) -> (u64, u64) {
+    if off == 0u64 {
+        return (1u64, 0u64)
+    }
+    let sl = pv[0..off]
+    let nls = std.bytes.count_byte(sl, '\n')
+    let line = 1u64 + nls
+    let col: u64 = if nls > 0u64 {
+        match std.bytes.rfind_byte(sl, '\n') {
+            .Some(idx) => off - idx - 1u64,
+            .None => off,
+        }
+    } else {
+        off
+    }
+    (line, col)
+}
+
 priv fn adjust_parse_error(
     move e: bj.json.ParseError,
     start_abs: u64,
@@ -358,6 +377,7 @@ priv fn exec_doc(
         io.input_line_number = pos_line
     }
     let raw = cfg.raw_output || cfg.join_output || cfg.raw_output0
+    let prev_pin = bj.value.Heap.push_pin(mut heap)
     bj.jq.vm.VmState.start(mut vmst, cp, v)
     let doc_ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
     let ev_running = true
@@ -451,5 +471,6 @@ priv fn exec_doc(
     if cancelled {
         acc.stop_now = true
     }
+    bj.value.Heap.restore_pin(mut heap, prev_pin)
 }
 

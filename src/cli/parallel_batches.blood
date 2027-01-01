@@ -23,9 +23,7 @@ priv fn process_raw_batch(
     needs_pos: bool,
     stop: std.sync.Atomic<bool>,
 ) -> WorkResult needs {
-    bj.ffi.decnumber.DecNumber,
-    bj.ffi.onig.Onig,
-    bj.ffi.time.Time,
+    bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
 } {
     let seq = batch.seq
     let is_final = batch.is_final
@@ -167,9 +165,7 @@ priv fn process_seq_batch(
     stop: std.sync.Atomic<bool>,
     mut parser: bj.json.Parser,
 ) -> WorkResult needs {
-    bj.ffi.decnumber.DecNumber,
-    bj.ffi.onig.Onig,
-    bj.ffi.time.Time,
+    bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
 } {
     let seq = batch.seq
     let start_abs = batch.start_abs
@@ -264,24 +260,78 @@ priv fn process_seq_batch(
     }
 }
 
+@derive(Copy)
+priv struct ProjFallbackOut {
+    off: u64, line_rel: u64, col_rel: u64, running: bool, clean: bool,
+}
+
+priv fn proj_fallback_doc(
+    cp: bj.jq.vm.CompiledProgram, mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap, mark: bj.value.HeapMark, mut parser: bj.json.Parser,
+    mut io: bj.jq.native.IoState, mut scratch: bj.json.DumpScratch,
+    cfg: bj.cli.output.OutputConfig, names: [str], needs_pos: bool,
+    stop: std.sync.Atomic<bool>, mut acc: ExecAcc, mut lc: LineCache,
+    start_abs: u64, base_line: u64, base_col: u64, pv: [u8],
+    segments: [FileSegment], mut batch_out: std.bytes.Bytes,
+    mut batch_err: std.bytes.Bytes, off: u64, line_rel: u64, col_rel: u64,
+    lc_ready: bool,
+) -> ProjFallbackOut needs {
+    bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
+} {
+    let lr = line_rel
+    let cr = col_rel
+    if !lc_ready {
+        let lp = line_col_at_offset(pv, off)
+        lr = lp.0
+        cr = lp.1
+    }
+    bj.value.Heap.reset_to(mut heap, mark)
+    match bj.json.Parser.parse_slice_step(
+        mut parser, mut heap, pv[off..pv.len()], true, lr, cr, off,
+    ) {
+        .Value { value, consumed } => {
+            let new_off = off + consumed
+            let p_abs = start_abs + new_off - 1u64
+            let (fi, lineval) = line_cache_position(mut lc, start_abs, pv, segments, p_abs)
+            let fi_safe = if fi < names.len() { fi } else { names.len() - 1u64 }
+            exec_doc(
+                cp, mut vmst, mut heap, mut io, mut scratch, cfg, value,
+                names[fi_safe], lineval, mut batch_out, mut batch_err,
+                needs_pos, stop, mut acc,
+            )
+            let cursor = advance_line_col(pv, off, new_off, lr, cr)
+            ProjFallbackOut {
+                off: new_off, line_rel: cursor.0, col_rel: cursor.1,
+                running: !acc.stop_now, clean: true,
+            }
+        }
+        .Error(e) => {
+            let adj = adjust_parse_error(move e, start_abs, base_line, base_col, 0)
+            batch_err.push_str("jq: parse error: ")
+            batch_err.push_str(adj.jq_message())
+            batch_err.push_byte('\n')
+            acc.set_ret = true
+            acc.ret = bj.cli.app.JQ_ERROR_UNKNOWN
+            acc.fatal = true
+            ProjFallbackOut {
+                off: off, line_rel: lr, col_rel: cr, running: false, clean: false,
+            }
+        }
+        .NeedMore | .Eof => ProjFallbackOut {
+            off: off, line_rel: lr, col_rel: cr, running: false, clean: false,
+        },
+    }
+}
+
 priv fn process_json_projected_batch(
-    cp: bj.jq.vm.CompiledProgram,
-    mut vmst: bj.jq.vm.VmState,
-    mut heap: bj.value.Heap,
-    mark: bj.value.HeapMark,
-    mut scratch: bj.json.DumpScratch,
-    mut io: bj.jq.native.IoState,
-    mut batch: WorkBatch,
-    cfg: bj.cli.output.OutputConfig,
-    names: [str],
-    needs_pos: bool,
-    stop: std.sync.Atomic<bool>,
-    plan: bj.json.project.ProjectionPlan,
-    mut parser: bj.json.Parser,
+    cp: bj.jq.vm.CompiledProgram, mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap, mark: bj.value.HeapMark,
+    mut scratch: bj.json.DumpScratch, mut io: bj.jq.native.IoState,
+    mut batch: WorkBatch, cfg: bj.cli.output.OutputConfig, names: [str],
+    needs_pos: bool, stop: std.sync.Atomic<bool>,
+    plan: bj.json.project.ProjectionPlan, mut parser: bj.json.Parser,
 ) -> WorkResult needs {
-    bj.ffi.decnumber.DecNumber,
-    bj.ffi.onig.Onig,
-    bj.ffi.time.Time,
+    bj.ffi.decnumber.DecNumber, bj.ffi.onig.Onig, bj.ffi.time.Time,
 } {
     let seq = batch.seq
     let start_abs = batch.start_abs
@@ -296,96 +346,102 @@ priv fn process_json_projected_batch(
     batch_err.clear()
     let pv = payload.view_of()
     let emit_opts = bj.json.project.EmitOptions {
-        raw_output: cfg.raw_output,
-        ascii_only: cfg.print.ascii_only,
-        join_output: cfg.join_output,
-        raw_output0: cfg.raw_output0,
-        color: cfg.color,
+        raw_output: cfg.raw_output, ascii_only: cfg.print.ascii_only,
+        join_output: cfg.join_output, raw_output0: cfg.raw_output0, color: cfg.color,
     }
-    let no_lf = cfg.join_output || cfg.raw_output0
     let lc = line_cache_new()
     let acc = exec_acc_new()
     let clean_end = true
     let off: u64 = 0
     let line_rel: u64 = 1u64
     let col_rel: u64 = 0u64
+    let lc_ready = false
     let n: u64 = pv.len()
     let running = true
     let docs_checked: u64 = 0
     while running {
-        docs_checked += 1
+        docs_checked += 1u64
         if (docs_checked & 63u64) == 0u64 && stop.load(std.sync.Ordering.Relaxed) {
             acc.stop_now = true
             clean_end = false
             running = false
         } else {
-            // Skip inter-document JSON whitespace; the slice ends at a batch
-            // boundary after trailing whitespace.
+            let field_tried = false
+            if plan.kind == bj.json.project.ProjRootKind.FieldChain {
+                field_tried = true
+                // Batch Tier 1A direct scalar emits: no heap/line work.
+                match bj.json.project.scan_field_chain_batch(
+                    plan, pv, off, mut batch_out, emit_opts, u64.MAX, 64u64, true,
+                ) {
+                    .Emitted { count: _, consumed, newlines, last_nl, last_falsy } => {
+                        acc.set_ret = true
+                        acc.ret = if last_falsy {
+                            bj.cli.app.JQ_OK_NULL_KIND
+                        } else {
+                            bj.cli.app.JQ_OK
+                        }
+                        acc.set_last = true
+                        acc.last_result = if acc.ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
+                        let new_off = off + consumed
+                        if lc_ready {
+                            line_rel += newlines
+                            col_rel = if newlines > 0u64 {
+                                new_off - last_nl - 1u64
+                            } else {
+                                col_rel + consumed
+                            }
+                        }
+                        off = new_off
+                        if stop.load(std.sync.Ordering.Relaxed) {
+                            acc.stop_now = true
+                            clean_end = false
+                            running = false
+                        }
+                        continue
+                    }
+                    .Fallback | .NeedMore => {}
+                }
+            }
             while off < n && pj_is_ws(pv[off]) {
-                if pv[off] == '\n' {
-                    line_rel += 1u64
-                    col_rel = 0u64
-                } else {
-                    col_rel += 1u64
+                if lc_ready {
+                    if pv[off] == '\n' {
+                        line_rel += 1u64
+                        col_rel = 0u64
+                    } else {
+                        col_rel += 1u64
+                    }
                 }
                 off += 1u64
             }
             if off >= n {
                 running = false
             } else {
-                bj.value.Heap.reset_to(mut heap, mark)
                 let doc_done = false
-                if plan.kind == bj.json.project.ProjRootKind.FieldChain {
-                    match bj.json.project.scan_field_chain(plan, pv, off, mut batch_out, emit_opts) {
-                        .Emitted { consumed, written, falsy } => {
-                            let _ = written
-                            if !no_lf {
-                                batch_out.push_byte('\n')
-                            }
-                            if cfg.raw_output0 {
-                                batch_out.push_byte(0)
-                            }
-                            let doc_ret: i32 = if falsy {
-                                bj.cli.app.JQ_OK_NULL_KIND
-                            } else {
-                                bj.cli.app.JQ_OK
-                            }
-                            acc.set_ret = true
-                            acc.ret = doc_ret
-                            if doc_ret <= 0 && doc_ret != bj.cli.app.JQ_OK_NO_OUTPUT {
-                                acc.set_last = true
-                                acc.last_result = if doc_ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
-                            }
-                            let old_off = off
-                            let new_off = old_off + consumed
-                            let cursor = advance_line_col(pv, old_off, new_off, line_rel, col_rel)
-                            line_rel = cursor.0
-                            col_rel = cursor.1
-                            off = new_off
-                            doc_done = true
-                        }
-                        .Fallback | .NeedMore | .Value { .. } => {
-                            doc_done = false
-                        }
-                    }
-                } else {
+                if !field_tried {
+                    bj.value.Heap.reset_to(mut heap, mark)
                     match bj.json.project.materialize_with_parser(
                         plan, pv, off, mut heap, mut parser,
                     ) {
                         .Value { consumed, value } => {
                             let old_off = off
                             let new_off = old_off + consumed
-                            let p_abs = start_abs + new_off - 1
-                            let (fi, lineval) = line_cache_position(mut lc, start_abs, pv, segments, p_abs)
-                            let fi_safe = if fi < names.len() { fi } else { names.len() - 1 }
+                            let p_abs = start_abs + new_off - 1u64
+                            let (fi, lineval) = line_cache_position(
+                                mut lc, start_abs, pv, segments, p_abs,
+                            )
+                            let fi_safe = if fi < names.len() { fi } else { names.len() - 1u64 }
                             exec_doc(
                                 cp, mut vmst, mut heap, mut io, mut scratch, cfg, value,
-                                names[fi_safe], lineval,
-                                mut batch_out, mut batch_err, needs_pos, stop, mut acc,
+                                names[fi_safe], lineval, mut batch_out, mut batch_err,
+                                needs_pos, stop, mut acc,
                             )
-                            let cursor = advance_line_col(pv, old_off, new_off, line_rel, col_rel)
-                            line_rel = cursor.0
-                            col_rel = cursor.1
+                            if lc_ready {
+                                let cursor = advance_line_col(
+                                    pv, old_off, new_off, line_rel, col_rel,
+                                )
+                                line_rel = cursor.0
+                                col_rel = cursor.1
+                            }
                             off = new_off
                             doc_done = true
                             if acc.stop_now {
@@ -398,59 +454,20 @@ priv fn process_json_projected_batch(
                     }
                 }
                 if !doc_done && running {
-                    // Projection rejected this document: restore the heap and
-                    // parse exactly this document from the borrowed tail slice
-                    // with the canonical parser, seeded at the batch-relative
-                    // cursor tracked incrementally above (no tail copy and no
-                    // prefix rescan per fallback document).
-                    bj.value.Heap.reset_to(mut heap, mark)
-                    match bj.json.Parser.parse_slice_step(
-                        mut parser,
-                        mut heap,
-                        pv[off..n],
-                        true,
-                        line_rel,
-                        col_rel,
-                        off,
-                    ) {
-                        .Value { value, consumed } => {
-                            let old_off = off
-                            let new_off = old_off + consumed
-                            let p_abs = start_abs + new_off - 1
-                            let (fi, lineval) = line_cache_position(mut lc, start_abs, pv, segments, p_abs)
-                            let fi_safe = if fi < names.len() { fi } else { names.len() - 1 }
-                            exec_doc(
-                                cp, mut vmst, mut heap, mut io, mut scratch, cfg, value,
-                                names[fi_safe], lineval,
-                                mut batch_out, mut batch_err, needs_pos, stop, mut acc,
-                            )
-                            let cursor = advance_line_col(pv, old_off, new_off, line_rel, col_rel)
-                            line_rel = cursor.0
-                            col_rel = cursor.1
-                            off = new_off
-                            if acc.stop_now {
-                                running = false
-                            }
-                        }
-                        .Error(e) => {
-                            let adj = adjust_parse_error(move e, start_abs, base_line, base_col, 0)
-                            batch_err.push_str("jq: parse error: ")
-                            batch_err.push_str(adj.jq_message())
-                            batch_err.push_byte('\n')
-                            acc.set_ret = true
-                            acc.ret = bj.cli.app.JQ_ERROR_UNKNOWN
-                            acc.fatal = true
-                            clean_end = false
-                            running = false
-                        }
-                        .NeedMore => {
-                            clean_end = false
-                            running = false
-                        }
-                        .Eof => {
-                            clean_end = false
-                            running = false
-                        }
+                    let fb = proj_fallback_doc(
+                        cp, mut vmst, mut heap, mark, mut parser, mut io, mut scratch,
+                        cfg, names, needs_pos, stop, mut acc, mut lc, start_abs,
+                        base_line, base_col, pv, segments, mut batch_out, mut batch_err,
+                        off, line_rel, col_rel, lc_ready,
+                    )
+                    off = fb.off
+                    line_rel = fb.line_rel
+                    col_rel = fb.col_rel
+                    lc_ready = true
+                    running = fb.running
+                    if !fb.clean {
+                        clean_end = false
+                        running = false
                     }
                 }
             }
@@ -478,4 +495,3 @@ priv fn process_json_projected_batch(
         },
     }
 }
-
