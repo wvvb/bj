@@ -1,0 +1,420 @@
+/// Streaming key+span aggregate activation, exact output, formatting,
+/// error/halt ordering, budget and fallback tests.
+namespace bj.cli.stream_exec
+
+priv fn sk_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn sk_compile(src: str) -> bj.jq.vm.CompiledProgram needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Env,
+} {
+    let args = bj.jq.compile.CompileArgs.new()
+    args.use_process_env(false)
+    let res = bj.jq.compile.jq_compile(bj.jq.parse.parse_str(src, "<top-level>"), args)
+    assert res.is_ok()
+    bj.jq.vm.CompiledProgram.new(move res.program)
+}
+
+priv fn sk_run_cfg(
+    path: str,
+    filt: str,
+    out_cfg: bj.cli.output.OutputConfig,
+    exit_flag: bool,
+) -> (StreamOutcome, Vec<u8>, Vec<u8>) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let opts = if exit_flag {
+        match bj.cli.options.parse_options(["-e", filt.clone(), path.clone()]) {
+            .Options(o) => o,
+            .Error(_) => return (.Fallback, Vec.new<u8>(), Vec.new<u8>()),
+        }
+    } else {
+        match bj.cli.options.parse_options(["-c", filt.clone(), path.clone()]) {
+            .Options(o) => o,
+            .Error(_) => return (.Fallback, Vec.new<u8>(), Vec.new<u8>()),
+        }
+    }
+    let cp = sk_compile(filt)
+    let in_cfg = bj.cli.input.InputConfig.new()
+    let io = bj.jq.native.IoState.none()
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let res = try_run_with_config(
+        cp, opts, out_cfg, in_cfg, io,
+        StreamConfig.new(0u64, 0u64, 1u64),
+    )
+    (res, std.sys.Stdio.Capture.stdout_bytes(), std.sys.Stdio.Capture.stderr_bytes())
+}
+
+priv fn sk_run(
+    path: str,
+    filt: str,
+    exit_flag: bool,
+) -> (StreamOutcome, Vec<u8>, Vec<u8>) needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let out_cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+    sk_run_cfg(path, filt, out_cfg, exit_flag)
+}
+
+priv fn sk_is_done(res: StreamOutcome, rc: u8) -> bool {
+    match res {
+        .Done(x) => x == rc,
+        .Fallback => false,
+    }
+}
+
+test "stream keyed aggregates activate with exact outputs" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sk_write("/sk_doc", std.bytes.of_str(
+            "{\"items\":[{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}},{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null},{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}}]}",
+        ))?
+        let filters: [str; 11] = [
+            r#".items | sort_by(.k)"#,
+            r#".items | group_by(.k)"#,
+            r#".items | unique_by(.k)"#,
+            r#".items | sort_by(.k, .id)"#,
+            r#".items | sort_by(.n)"#,
+            r#".items | group_by(.n)"#,
+            r#".items | sort_by(.a.b)"#,
+            r#".items | sort_by(.a | .b)"#,
+            r#".items | sort_by(1)"#,
+            r#".items | sort_by(.k, 1)"#,
+            r#".items | unique_by(.n)"#,
+        ]
+        let outs: [str; 11] = [
+            "[{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}},{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null},{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}}]\n",
+            "[[{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}}],[{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null}],[{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}}]]\n",
+            "[{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null},{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}}]\n",
+            "[{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}},{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null},{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}}]\n",
+            "[{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}},{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null},{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}}]\n",
+            "[[{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}}],[{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null}],[{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}}],[{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}}]]\n",
+            "[{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null},{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}},{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}}]\n",
+            "[{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null},{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}},{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}}]\n",
+            "[{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}},{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null},{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}}]\n",
+            "[{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}},{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null},{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}}]\n",
+            "[{\"id\":1,\"k\":3,\"n\":\"a\",\"a\":{\"b\":2}},{\"id\":3,\"k\":2,\"n\":\"b\",\"a\":null},{\"id\":2,\"k\":1,\"n\":\"c\",\"a\":{\"b\":1}},{\"id\":4,\"k\":1,\"n\":\"d\",\"a\":{\"b\":3}}]\n",
+        ]
+        let i: u64 = 0
+        while i < filters.len() {
+            let (res, out, err) = sk_run("/sk_doc", filters[i].clone(), false)
+            assert sk_is_done(res, 0u8)
+            assert out == std.bytes.of_str(outs[i].clone())
+            assert err.len() == 0u64
+            i += 1u64
+        }
+        // Root array (empty nav path) and scalar identity keys.
+        sk_write("/sk_root",
+            std.bytes.of_str("[{\"id\":1,\"k\":3},{\"id\":2,\"k\":1},{\"id\":3,\"k\":2}]"))?
+        let (r1, o1, e1) = sk_run("/sk_root", "sort_by(.k)", false)
+        assert sk_is_done(r1, 0u8)
+        assert o1 == std.bytes.of_str("[{\"id\":2,\"k\":1},{\"id\":3,\"k\":2},{\"id\":1,\"k\":3}]\n")
+        assert e1.len() == 0u64
+        sk_write("/sk_scalars", std.bytes.of_str("[3,1,2,1]"))?
+        let (s1, so1, _) = sk_run("/sk_scalars", "sort_by(.)", false)
+        assert sk_is_done(s1, 0u8) && so1 == std.bytes.of_str("[1,1,2,3]\n")
+        let (s2, so2, _) = sk_run("/sk_scalars", "group_by(.)", false)
+        assert sk_is_done(s2, 0u8) && so2 == std.bytes.of_str("[[1,1],[2],[3]]\n")
+        let (s3, so3, _) = sk_run("/sk_scalars", "unique_by(.)", false)
+        assert sk_is_done(s3, 0u8) && so3 == std.bytes.of_str("[1,2,3]\n")
+        // Unicode field name forces the canonical element-parse key path.
+        sk_write("/sk_uni",
+            std.bytes.of_str("{\"items\":[{\"é\":2,\"i\":0},{\"é\":1,\"i\":1}]}"))?
+        let (u1, uo1, _) = sk_run("/sk_uni", r#".items | sort_by(."é")"#, false)
+        assert sk_is_done(u1, 0u8)
+        assert uo1 == std.bytes.of_str("[{\"é\":1,\"i\":1},{\"é\":2,\"i\":0}]\n")
+    }
+}
+
+test "stream keyed exact numeric and mixed scalar ordering" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sk_write("/sk_special", std.bytes.of_str(
+            "{\"items\":[{\"k\":null},{\"k\":false},{\"k\":true},{\"k\":-0},{\"k\":0.0},{\"k\":9007199254740993},{\"k\":9007199254740992},{\"k\":0.10000000000000001},{\"k\":0.1},{\"k\":\"b\"},{\"k\":\"a\"},{\"k\":NaN}]}",
+        ))?
+        let (r, out, err) = sk_run("/sk_special", ".items | sort_by(.k)", false)
+        assert sk_is_done(r, 0u8)
+        assert out == std.bytes.of_str(
+            "[{\"k\":null},{\"k\":false},{\"k\":true},{\"k\":null},{\"k\":-0},{\"k\":0.0},{\"k\":0.1},{\"k\":0.10000000000000001},{\"k\":9007199254740992},{\"k\":9007199254740993},{\"k\":\"a\"},{\"k\":\"b\"}]\n",
+        )
+        assert err.len() == 0u64
+        let (g, gout, _) = sk_run("/sk_special", ".items | group_by(.k)", false)
+        assert sk_is_done(g, 0u8)
+        assert gout == std.bytes.of_str(
+            "[[{\"k\":null}],[{\"k\":false}],[{\"k\":true}],[{\"k\":null}],[{\"k\":-0},{\"k\":0.0}],[{\"k\":0.1}],[{\"k\":0.10000000000000001}],[{\"k\":9007199254740992}],[{\"k\":9007199254740993}],[{\"k\":\"a\"}],[{\"k\":\"b\"}]]\n",
+        )
+        let (u, uout, _) = sk_run("/sk_special", ".items | unique_by(.k)", false)
+        assert sk_is_done(u, 0u8)
+        assert uout == std.bytes.of_str(
+            "[{\"k\":null},{\"k\":false},{\"k\":true},{\"k\":null},{\"k\":-0},{\"k\":0.1},{\"k\":0.10000000000000001},{\"k\":9007199254740992},{\"k\":9007199254740993},{\"k\":\"a\"},{\"k\":\"b\"}]\n",
+        )
+        // Empty and single-element arrays stream with exact exit status.
+        sk_write("/sk_empty", std.bytes.of_str("{\"items\":[]}"))?
+        let (e1, eo1, _) = sk_run("/sk_empty", ".items | group_by(.k)", false)
+        assert sk_is_done(e1, 0u8) && eo1 == std.bytes.of_str("[]\n")
+        let (e2, eo2, _) = sk_run("/sk_empty", ".items | sort_by(.k)", true)
+        assert sk_is_done(e2, 0u8) && eo2 == std.bytes.of_str("[]\n")
+        sk_write("/sk_one", std.bytes.of_str("{\"items\":[{\"k\":7}]}"))?
+        let (e3, eo3, _) = sk_run("/sk_one", ".items | unique_by(.k)", false)
+        assert sk_is_done(e3, 0u8) && eo3 == std.bytes.of_str("[{\"k\":7}]\n")
+    }
+}
+
+test "stream keyed errors, halt spans and fallbacks stay byte-exact" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sk_write("/sk_err",
+            std.bytes.of_str("{\"items\":[{\"k\":2},{\"k\":1},5,{\"k\":3}]}"))?
+        let err_filters: [str; 3] = [
+            ".items | sort_by(.k)",
+            ".items | group_by(.k)",
+            ".items | unique_by(.k)",
+        ]
+        let i: u64 = 0
+        while i < err_filters.len() {
+            let (res, out, err) = sk_run("/sk_err", err_filters[i].clone(), false)
+            assert sk_is_done(res, 5u8)
+            assert out.len() == 0u64
+            assert err == std.bytes.of_str(
+                "jq: error (at /sk_err:0): Cannot index number with string (\"k\")\n",
+            )
+            i += 1u64
+        }
+        // Unsupported key expressions fall back before writing anything.
+        sk_write("/sk_fb", std.bytes.of_str("{\"items\":[{\"k\":2},{\"k\":1}]}"))?
+        let fb_filters: [str; 11] = [
+            ".items | sort_by(.k + 1)",
+            ".items | group_by([.k])",
+            ".items | unique_by(.k | tostring)",
+            ".items | sort_by(.k) | length",
+            ".items | map(.k) | sort_by(.)",
+            "[.items[] | .k] | sort_by(.)",
+            ".items | sort_by(.k?)",
+            ".items | sort_by(empty)",
+            ".items | sort_by(if .k == 2 then halt_error(7) else .k end)",
+            ".items | sort_by(.)",
+            ".items | sort_by(1) | .[0]",
+        ]
+        let j: u64 = 0
+        while j < fb_filters.len() {
+            let (res, out, _) = sk_run("/sk_fb", fb_filters[j].clone(), false)
+            match res {
+                .Fallback => assert out.len() == 0u64,
+                .Done(_) => assert false,
+            }
+            j += 1u64
+        }
+        // Runtime container keys fall back pre-output.
+        sk_write("/sk_cont",
+            std.bytes.of_str("{\"items\":[{\"k\":{\"x\":1}},{\"k\":{\"x\":2}}]}"))?
+        let (cr, co, ce) = sk_run("/sk_cont", ".items | sort_by(.k)", false)
+        match cr {
+            .Fallback => {
+                assert co.len() == 0u64
+                assert ce.len() == 0u64
+            }
+            .Done(_) => assert false,
+        }
+        // Key budget overflow falls back pre-output without emitting.
+        sk_write("/sk_budget",
+            std.bytes.of_str("{\"items\":[{\"k\":2},{\"k\":1}]}"))?
+        let cp = sk_compile(".items | sort_by(.k)")
+        let opts = match bj.cli.options.parse_options(["-c", ".items | sort_by(.k)", "/sk_budget"]) {
+            .Options(o) => o,
+            .Error(_) => return assert false,
+        }
+        let out_cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+        let scan = bj.json.docscan.scan_file(
+            "/sk_budget", ["items"], bj.json.docscan.ScanConfig.new(4096u64),
+        )
+        assert scan.status == .Ok && scan.target_is_array
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let br = agg_run_keyed_budget(
+            opts, out_cfg, cp.stream_plan(), "/sk_budget", scan, 80u64,
+        )
+        match br {
+            .Fallback => {}
+            .Done(_) => assert false,
+        }
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
+        assert std.sys.Stdio.Capture.stderr_bytes().len() == 0u64
+    }
+}
+
+test "stream keyed output formatting modes match jq framing" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        sk_write("/sk_fmt",
+            std.bytes.of_str("{\"items\":[{\"k\":2,\"x\":[1,2]},{\"k\":1,\"x\":{\"a\":1,\"b\":2}},{\"k\":2,\"x\":null}]}"))?
+        let pretty = bj.cli.output.OutputConfig.new()
+        let (r1, o1, _) = sk_run_cfg("/sk_fmt", ".items | group_by(.k)", pretty, false)
+        assert sk_is_done(r1, 0u8)
+        assert o1 == std.bytes.of_str(
+            "[\n  [\n    {\n      \"k\": 1,\n      \"x\": {\n        \"a\": 1,\n        \"b\": 2\n      }\n    }\n  ],\n  [\n    {\n      \"k\": 2,\n      \"x\": [\n        1,\n        2\n      ]\n    },\n    {\n      \"k\": 2,\n      \"x\": null\n    }\n  ]\n]\n",
+        )
+        let tab = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.tabbed())
+        let (r2, o2, _) = sk_run_cfg("/sk_fmt", ".items | sort_by(.k)", tab, false)
+        assert sk_is_done(r2, 0u8)
+        assert o2 == std.bytes.of_str(
+            "[\n\t{\n\t\t\"k\": 1,\n\t\t\"x\": {\n\t\t\t\"a\": 1,\n\t\t\t\"b\": 2\n\t\t}\n\t},\n\t{\n\t\t\"k\": 2,\n\t\t\"x\": [\n\t\t\t1,\n\t\t\t2\n\t\t]\n\t},\n\t{\n\t\t\"k\": 2,\n\t\t\"x\": null\n\t}\n]\n",
+        )
+        let i4 = bj.cli.output.OutputConfig.from_print(
+            bj.json.PrintOptions.from_indent(4i64),
+        )
+        let (r3, o3, _) = sk_run_cfg("/sk_fmt", ".items | unique_by(.k)", i4, false)
+        assert sk_is_done(r3, 0u8)
+        assert o3 == std.bytes.of_str(
+            "[\n    {\n        \"k\": 1,\n        \"x\": {\n            \"a\": 1,\n            \"b\": 2\n        }\n    },\n    {\n        \"k\": 2,\n        \"x\": [\n            1,\n            2\n        ]\n    }\n]\n",
+        )
+        let join_cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+        join_cfg.join_output = true
+        let (r4, o4, _) = sk_run_cfg("/sk_fmt", ".items | sort_by(.k)", join_cfg, false)
+        assert sk_is_done(r4, 0u8)
+        assert o4 == std.bytes.of_str(
+            "[{\"k\":1,\"x\":{\"a\":1,\"b\":2}},{\"k\":2,\"x\":[1,2]},{\"k\":2,\"x\":null}]",
+        )
+        let nul_cfg = bj.cli.output.OutputConfig.from_print(bj.json.PrintOptions.compact())
+        nul_cfg.raw_output0 = true
+        let (r5, o5, _) = sk_run_cfg("/sk_fmt", ".items | group_by(.k)", nul_cfg, false)
+        assert sk_is_done(r5, 0u8)
+        assert o5 == std.bytes.of_str(
+            "[[{\"k\":1,\"x\":{\"a\":1,\"b\":2}}],[{\"k\":2,\"x\":[1,2]},{\"k\":2,\"x\":null}]]\u{0}",
+        )
+    }
+}
+
+test "fast field extraction handles buffer refill and large elements" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Stdio.Capture,
+        std.sys.Poll.Test,
+        std.sys.Env.Snapshot,
+        std.sys.MemFs,
+        std.tasks.PoolTasks,
+    } {
+        let b = std.bytes.Bytes.with_capacity(450000)
+        b.push_str("{\"items\":[")
+        let i: u64 = 0
+        while i < 700 {
+            if i > 0 {
+                b.push_byte(',')
+            }
+            b.push_str("{\"k\":")
+            std.bytes.Bytes.push_u64(mut b, (i * 37u64) % 700u64)
+            b.push_str(",\"pad\":\"")
+            let j: u64 = 0
+            while j < 500 {
+                b.push_byte('x')
+                j += 1u64
+            }
+            b.push_str("\"}")
+            i += 1u64
+        }
+        b.push_str("]}")
+        sk_write("/sk_big", b.view_of())?
+        let path = "/sk_big"
+        let scan = bj.json.docscan.scan_file(
+            path, ["items"], bj.json.docscan.ScanConfig.new(4096u64),
+        )
+        assert scan.status == .Ok && scan.target_is_array && scan.element_count == 700
+        let cp = sk_compile(".items | sort_by(.k)")
+        let plan = cp.stream_plan()
+        assert plan.kind == .Keyed && plan.keyed.kind == 1u8
+        match keyed_extract_field_fast(plan, path, scan, KEY_BUDGET_BYTES) {
+            .Table(t) => {
+                assert t.starts.len() == 700 && t.comps.len() == 700
+                assert t.starts[0] == 10u64
+                let last = t.starts[699]
+                let last_len = t.lens[699].to_u64()
+                assert last + last_len <= scan.array_end + 1u64
+            }
+            .TooBig => assert false,
+            .Retry => assert false,
+        }
+        let (res, out, err) = sk_run("/sk_big", ".items | sort_by(.k)", false)
+        assert sk_is_done(res, 0u8)
+        assert out.len() > 350000u64
+        assert err.len() == 0u64
+
+        // Element larger than the 256 KiB scan chunk forces NeedMore growth.
+        let big = std.bytes.Bytes.with_capacity(620000)
+        big.push_str("{\"items\":[{\"k\":2,\"p\":\"")
+        let q: u64 = 0
+        while q < 300000 {
+            big.push_byte('y')
+            q += 1u64
+        }
+        big.push_str("\"},{\"k\":1,\"p\":\"")
+        q = 0
+        while q < 300000 {
+            big.push_byte('z')
+            q += 1u64
+        }
+        big.push_str("\"}]}")
+        sk_write("/sk_big2", big.view_of())?
+        let scan2 = bj.json.docscan.scan_file(
+            "/sk_big2", ["items"], bj.json.docscan.ScanConfig.new(4096u64),
+        )
+        assert scan2.status == .Ok && scan2.element_count == 2u64
+        match keyed_extract_field_fast(plan, "/sk_big2", scan2, KEY_BUDGET_BYTES) {
+            .Table(t2) => {
+                assert t2.starts.len() == 2 && t2.comps.len() == 2
+                assert t2.lens[0].to_u64() > 300000u64
+            }
+            .TooBig => assert false,
+            .Retry => assert false,
+        }
+    }
+}

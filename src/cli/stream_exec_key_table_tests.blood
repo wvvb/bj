@@ -1,0 +1,111 @@
+/// Direct unit tests for compact scalar key encoding/comparison.
+namespace bj.cli.stream_exec
+
+priv fn skt_parse(mut h: bj.value.Heap, src: str) -> bj.value.Val needs {
+    bj.ffi.decnumber.DecNumber,
+} {
+    let p = bj.json.Parser.new()
+    match bj.json.Parser.parse_slice_step(
+        mut p, mut h, std.bytes.of_str(src), true, 1u64, 0u64, 0u64,
+    ) {
+        .Value { value: v, consumed: _ } => v,
+        _ => assert false,
+    }
+}
+
+priv fn skt_key(
+    mut h: bj.value.Heap,
+    mut blob: std.bytes.Bytes,
+    mut ctx: KeyEncCtx,
+    src: str,
+) -> KeyComp needs { bj.ffi.decnumber.DecNumber } {
+    let v = skt_parse(mut h, src)
+    match kt_encode_scalar(h, v, mut blob, mut ctx) {
+        .Some(c) => c,
+        .None => assert false,
+    }
+}
+
+test "key table encodes and orders scalar literals" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let blob = std.bytes.Bytes.with_capacity(64)
+        let ctx = KeyEncCtx.new()
+        let c1 = skt_key(mut h, mut blob, mut ctx, "1")
+        let c2 = skt_key(mut h, mut blob, mut ctx, "2")
+        let c1b = skt_key(mut h, mut blob, mut ctx, "1.0")
+        assert c1.tag == 5u8 && c1.len == 9u32 && c1.off == 0u64
+        assert c2.off == 9u64
+        assert kt_cmp_comp(blob.view_of(), c1, c2) == .Less
+        assert kt_cmp_comp(blob.view_of(), c2, c1) == .Greater
+        assert kt_cmp_comp(blob.view_of(), c1, c1b) == .Equal
+    }
+}
+
+test "key table encodes special scalar literals" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let blob = std.bytes.Bytes.with_capacity(128)
+        let ctx = KeyEncCtx.new()
+        let c0 = skt_key(mut h, mut blob, mut ctx, "0E-12")
+        let c1 = skt_key(mut h, mut blob, mut ctx, "0")
+        let cnz = skt_key(mut h, mut blob, mut ctx, "-0")
+        let cnan = skt_key(mut h, mut blob, mut ctx, "NaN")
+        let cinf = skt_key(mut h, mut blob, mut ctx, "1e999")
+        let cbig = skt_key(mut h, mut blob, mut ctx, "1e1000")
+        assert c0.tag == 5u8 && c0.len == 8u32
+        assert kt_cmp_comp(blob.view_of(), c0, c1) == .Equal
+        assert kt_cmp_comp(blob.view_of(), c0, cnz) == .Equal
+        assert kt_cmp_comp(blob.view_of(), cnan, c0) == .Less
+        assert kt_cmp_comp(blob.view_of(), c0, cnan) == .Greater
+        assert kt_cmp_comp(blob.view_of(), cinf, cbig) == .Less
+    }
+}
+
+test "key table record size and exact scalar comparisons" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        assert std.mem.size_of<KeyComp>() == 24u64
+        let h = bj.value.Heap.new()
+        let blob = std.bytes.Bytes.with_capacity(256)
+        let ctx = KeyEncCtx.new()
+        let cnull = skt_key(mut h, mut blob, mut ctx, "null")
+        let cfalse = skt_key(mut h, mut blob, mut ctx, "false")
+        let ctrue = skt_key(mut h, mut blob, mut ctx, "true")
+        let czero = skt_key(mut h, mut blob, mut ctx, "0")
+        let cstr = skt_key(mut h, mut blob, mut ctx, "\"a\"")
+        let b = blob.view_of()
+        assert kt_cmp_comp(b, cnull, cfalse) == .Less
+        assert kt_cmp_comp(b, cfalse, ctrue) == .Less
+        assert kt_cmp_comp(b, ctrue, czero) == .Less
+        assert kt_cmp_comp(b, czero, cstr) == .Less
+        assert kt_cmp_comp(b, cstr, cnull) == .Greater
+
+        let big1 = skt_key(mut h, mut blob, mut ctx, "9007199254740992")
+        let big2 = skt_key(mut h, mut blob, mut ctx, "9007199254740993")
+        assert kt_cmp_comp(blob.view_of(), big1, big2) == .Less
+        let d1 = skt_key(mut h, mut blob, mut ctx, "0.1")
+        let d2 = skt_key(mut h, mut blob, mut ctx, "0.10000000000000001")
+        assert kt_cmp_comp(blob.view_of(), d1, d2) == .Less
+        let e1 = skt_key(mut h, mut blob, mut ctx, "2e99")
+        let e2 = skt_key(mut h, mut blob, mut ctx, "1e100")
+        assert kt_cmp_comp(blob.view_of(), e1, e2) == .Less
+        let inf = skt_key(mut h, mut blob, mut ctx, "Infinity")
+        let ninf = skt_key(mut h, mut blob, mut ctx, "-Infinity")
+        let huge = skt_key(mut h, mut blob, mut ctx, "1e999")
+        assert kt_cmp_comp(blob.view_of(), ninf, huge) == .Less
+        assert kt_cmp_comp(blob.view_of(), huge, inf) == .Less
+
+        let s1 = skt_key(mut h, mut blob, mut ctx, "\"a\"")
+        let s2 = skt_key(mut h, mut blob, mut ctx, "\"a\\u0000a\"")
+        let s3 = skt_key(mut h, mut blob, mut ctx, "\"a\\u0000b\"")
+        let s4 = skt_key(mut h, mut blob, mut ctx, "\"é\"")
+        assert kt_cmp_comp(blob.view_of(), s1, s2) == .Less
+        assert kt_cmp_comp(blob.view_of(), s2, s3) == .Less
+        assert kt_cmp_comp(blob.view_of(), s3, s4) == .Less
+
+        let nan1 = skt_key(mut h, mut blob, mut ctx, "NaN")
+        assert kt_cmp_comp(blob.view_of(), nan1, nan1) == .Less
+        assert kt_cmp_comp(blob.view_of(), nan1, czero) == .Less
+        assert kt_cmp_comp(blob.view_of(), czero, nan1) == .Greater
+    }
+}

@@ -1,0 +1,332 @@
+/// Output framing for streaming key+span aggregates, including nested array
+/// groups with indentation/color/seq/raw-output flags matching jq.
+namespace bj.cli.stream_exec
+
+/// Streaming key+span execution for single-document sort_by / group_by /
+/// unique_by over navigation-selected arrays. Extracts keys without building
+/// a DOM, sorts compact indices, then re-reads winning element spans.
+namespace bj.cli.stream_exec
+
+pub struct KeyGroupOut {
+    pub out: bj.cli.app.OutputBuffer,
+    pub cfg: bj.cli.output.OutputConfig,
+    pub indent: str,
+    pub started: bool,
+    pub in_group: bool,
+    pub elem_count: u64,
+    pub tmp: std.bytes.Bytes,
+    pub scratch: bj.json.DumpScratch,
+}
+
+pub fn KeyGroupOut.new(cfg: bj.cli.output.OutputConfig) -> KeyGroupOut {
+    let indent = ""
+    if cfg.print.tab {
+        indent.push("\t")
+    } else {
+        let n = cfg.print.indent.to_u64()
+        while n > indent.len() {
+            indent.push(" ")
+        }
+    }
+    KeyGroupOut {
+        out: bj.cli.app.OutputBuffer.new(),
+        cfg: cfg.clone(),
+        indent: indent,
+        started: false,
+        in_group: false,
+        elem_count: 0u64,
+        tmp: std.bytes.Bytes.with_capacity(256),
+        scratch: bj.json.DumpScratch.new(),
+    }
+}
+
+priv fn kg_token(mut s: KeyGroupOut, token: str) {
+    if s.cfg.color {
+        s.out.push_str("\u{1b}[")
+        s.out.push_str(s.cfg.palette.array_code)
+        s.out.push_str("m")
+        s.out.push_str(token)
+        s.out.push_str("\u{1b}[0m")
+    } else {
+        s.out.push_str(token)
+    }
+}
+
+priv fn kg_indent(mut s: KeyGroupOut, depth: u64) {
+    let d: u64 = 0u64
+    while d < depth {
+        s.out.push_str(s.indent.clone())
+        d += 1u64
+    }
+}
+
+priv fn kg_dump_value(
+    mut s: KeyGroupOut,
+    heap: bj.value.Heap,
+    v: bj.value.Val,
+    depth: u64,
+) needs { bj.ffi.decnumber.DecNumber } {
+    s.tmp.clear()
+    match (try bj.json.dump_colored_with_scratch(
+        heap, v, s.cfg.print, s.cfg.color, s.cfg.palette,
+        mut s.scratch, mut s.tmp,
+    )) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    if s.cfg.print.pretty {
+        let bytes = s.tmp.view_of()
+        let i: u64 = 0u64
+        while i < bytes.len() {
+            let b = bytes[i]
+            s.out.push_byte(b)
+            if b == '\n' {
+                kg_indent(mut s, depth)
+            }
+            i += 1u64
+        }
+    } else {
+        s.out.push_bytes(s.tmp.view_of())
+    }
+}
+
+pub fn kg_started(s: KeyGroupOut) -> bool {
+    s.started
+}
+
+pub fn kg_failed(s: KeyGroupOut) -> bool {
+    s.out.failed
+}
+
+pub fn kg_group_begin(mut s: KeyGroupOut) {
+    if !s.started {
+        if s.cfg.seq {
+            s.out.push_byte(0x1eu8)
+        }
+        kg_token(mut s, "[")
+        if s.cfg.print.pretty {
+            s.out.push_byte('\n')
+        }
+        s.started = true
+    } else {
+        kg_token(mut s, ",")
+        if s.cfg.print.pretty {
+            s.out.push_byte('\n')
+        }
+    }
+    if s.cfg.print.pretty {
+        kg_indent(mut s, 1u64)
+    }
+    kg_token(mut s, "[")
+    s.in_group = true
+    s.elem_count = 0u64
+}
+
+pub fn kg_group_push(
+    mut s: KeyGroupOut,
+    heap: bj.value.Heap,
+    v: bj.value.Val,
+) needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    if s.out.failed {
+        return
+    }
+    if s.elem_count > 0u64 {
+        kg_token(mut s, ",")
+    }
+    if s.cfg.print.pretty {
+        s.out.push_byte('\n')
+        kg_indent(mut s, 2u64)
+    }
+    kg_dump_value(mut s, heap, v, 2u64)
+    s.elem_count += 1u64
+    s.out.maybe_flush(false)
+}
+
+pub fn kg_group_end(mut s: KeyGroupOut) {
+    if !s.in_group {
+        return
+    }
+    if s.cfg.print.pretty {
+        s.out.push_byte('\n')
+        kg_indent(mut s, 1u64)
+    }
+    kg_token(mut s, "]")
+    s.in_group = false
+}
+
+pub fn kg_finish(mut s: KeyGroupOut) {
+    if !s.started {
+        if s.cfg.seq {
+            s.out.push_byte(0x1eu8)
+        }
+        if s.cfg.color {
+            s.out.push_str("\u{1b}[")
+            s.out.push_str(s.cfg.palette.array_code.clone())
+            s.out.push_str("m[]\u{1b}[0m")
+        } else {
+            s.out.push_str("[]")
+        }
+        s.started = true
+    } else {
+        if s.cfg.print.pretty {
+            s.out.push_byte('\n')
+        }
+        kg_token(mut s, "]")
+    }
+    if !(s.cfg.join_output || s.cfg.raw_output0) {
+        s.out.push_byte('\n')
+    }
+    if s.cfg.raw_output0 {
+        s.out.push_byte(0u8)
+    }
+}
+
+priv fn keyed_emit_flat(
+    table: KeyTable,
+    arity: u64,
+    order: Vec<u64>,
+    unique: bool,
+    mut cursor: SeElemCursor,
+    out_cfg: bj.cli.output.OutputConfig,
+    exit_status: bool,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let heap = bj.value.Heap.new()
+    let parser = bj.json.Parser.new()
+    let range_bytes = std.bytes.Bytes.with_capacity(1024)
+    let arr = AggArrOut.new(out_cfg)
+    let ok = true
+    let ret: i32 = bj.cli.app.JQ_OK
+    let prev: u64 = 0u64
+    let have_prev = false
+    let i: u64 = 0u64
+    while i < order.len() && ok && !agg_arr_failed(arr) {
+        let idx = order[i]
+        let emit = true
+        if unique && have_prev {
+            if kt_keys_equal(table, arity, prev, idx) {
+                emit = false
+            }
+        }
+        if emit {
+            let start = table.starts[idx]
+            let end = start + table.lens[idx].to_u64()
+            if !cursor.read_span(start, end, mut range_bytes) {
+                ok = false
+                ret = 2
+            } else {
+                bj.value.Heap.reset_to_pin(mut heap)
+                match agg_parse_elem(mut parser, mut heap, range_bytes.view_of()) {
+                    .Some(v) => {
+                        agg_arr_push(mut arr, heap, v)
+                        prev = idx
+                        have_prev = true
+                        if range_bytes.cap() > 16777216u64 {
+                            range_bytes = std.bytes.Bytes.with_capacity(65536)
+                        }
+                    }
+                    .None => {
+                        ok = false
+                        ret = 5
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !ok {
+        if !arr.started {
+            return .Fallback
+        }
+        if ret == 2 {
+            agg_write_err_text("jq: error: ")
+            agg_write_err_text(cursor.error_reason())
+            agg_write_err_text("\n")
+        } else {
+            agg_write_err_text("jq: parse error: Invalid JSON\n")
+            ret = 5
+        }
+    }
+    agg_arr_finish(mut arr)
+    let fr = if ok { bj.cli.app.JQ_OK } else { ret }
+    agg_finish_single_out(mut arr.out, fr, exit_status)
+}
+
+priv fn keyed_emit_groups(
+    table: KeyTable,
+    arity: u64,
+    order: Vec<u64>,
+    mut cursor: SeElemCursor,
+    out_cfg: bj.cli.output.OutputConfig,
+    exit_status: bool,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let heap = bj.value.Heap.new()
+    let parser = bj.json.Parser.new()
+    let range_bytes = std.bytes.Bytes.with_capacity(1024)
+    let grp = KeyGroupOut.new(out_cfg)
+    let ok = true
+    let ret: i32 = bj.cli.app.JQ_OK
+    let p: u64 = 0u64
+    while p < order.len() && ok && !kg_failed(grp) {
+        let idx = order[p]
+        let new_group = true
+        if p > 0u64 {
+            if kt_keys_equal(table, arity, order[p - 1u64], idx) {
+                new_group = false
+            }
+        }
+        let start = table.starts[idx]
+        let end = start + table.lens[idx].to_u64()
+        if !cursor.read_span(start, end, mut range_bytes) {
+            ok = false
+            ret = 2
+        } else {
+            bj.value.Heap.reset_to_pin(mut heap)
+            match agg_parse_elem(mut parser, mut heap, range_bytes.view_of()) {
+                .Some(v) => {
+                    if new_group {
+                        if p > 0u64 {
+                            kg_group_end(mut grp)
+                        }
+                        kg_group_begin(mut grp)
+                    }
+                    kg_group_push(mut grp, heap, v)
+                    if range_bytes.cap() > 16777216u64 {
+                        range_bytes = std.bytes.Bytes.with_capacity(65536)
+                    }
+                }
+                .None => {
+                    ok = false
+                    ret = 5
+                }
+            }
+        }
+        p += 1u64
+    }
+    if !ok {
+        if !kg_started(grp) {
+            return .Fallback
+        }
+        if ret == 2 {
+            agg_write_err_text("jq: error: ")
+            agg_write_err_text(cursor.error_reason())
+            agg_write_err_text("\n")
+        } else {
+            agg_write_err_text("jq: parse error: Invalid JSON\n")
+            ret = 5
+        }
+        kg_group_end(mut grp)
+    } else {
+        kg_group_end(mut grp)
+    }
+    kg_finish(mut grp)
+    let fr = if ok { bj.cli.app.JQ_OK } else { ret }
+    agg_finish_single_out(mut grp.out, fr, exit_status)
+}

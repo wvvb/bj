@@ -1,0 +1,269 @@
+/// Exact scalar key comparison and stable ordering for KeyTable entries.
+namespace bj.cli.stream_exec
+
+priv fn kt_tag_rank(tag: u8) -> u8 {
+    match tag {
+        KT_NULL => 1u8,
+        KT_FALSE => 2u8,
+        KT_TRUE => 3u8,
+        KT_NAN | KT_NATIVE | KT_LIT | KT_INF => 4u8,
+        KT_STR => 5u8,
+        _ => 6u8,
+    }
+}
+
+priv fn kt_cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn kt_cmp_canon(blob: [u8], a: KeyComp, b: KeyComp) -> std.Ordering {
+    if a.len < 8u32 || b.len < 8u32 {
+        return .Equal
+    }
+    let la = (a.len - 8u32).to_u64()
+    let lb = (b.len - 8u32).to_u64()
+    if la == 0u64 && lb == 0u64 {
+        return .Equal
+    }
+    if la == 0u64 {
+        if b.sig == 1u8 {
+            return .Greater
+        }
+        return .Less
+    }
+    if lb == 0u64 {
+        if a.sig == 1u8 {
+            return .Less
+        }
+        return .Greater
+    }
+    if a.sig != b.sig {
+        if a.sig == 1u8 {
+            return .Less
+        }
+        return .Greater
+    }
+    let pa = std.bytes.load_i64_le(blob, a.off)
+    let pb = std.bytes.load_i64_le(blob, b.off)
+    let mut_mag: std.Ordering = .Equal
+    if pa < pb {
+        mut_mag = .Less
+    } else if pa > pb {
+        mut_mag = .Greater
+    } else {
+        let maxl = if la > lb { la } else { lb }
+        let i: u64 = 0u64
+        let done = false
+        while i < maxl && !done {
+            let da: u8 = if i < la {
+                blob[a.off + 8u64 + i]
+            } else {
+                '0'
+            }
+            let db: u8 = if i < lb {
+                blob[b.off + 8u64 + i]
+            } else {
+                '0'
+            }
+            if da != db {
+                mut_mag = if da < db { .Less } else { .Greater }
+                done = true
+            }
+            i += 1u64
+        }
+    }
+    if mut_mag == .Equal {
+        return .Equal
+    }
+    if a.sig == 1u8 {
+        if mut_mag == .Less {
+            return .Greater
+        }
+        return .Less
+    }
+    mut_mag
+}
+
+pub fn kt_cmp_comp(blob: [u8], a: KeyComp, b: KeyComp) -> std.Ordering {
+    let ra = kt_tag_rank(a.tag)
+    let rb = kt_tag_rank(b.tag)
+    if ra != rb {
+        if ra < rb {
+            return .Less
+        }
+        return .Greater
+    }
+    if ra < 4u8 {
+        return .Equal
+    }
+    if ra == 4u8 {
+        if a.tag == KT_NAN {
+            return .Less
+        }
+        if b.tag == KT_NAN {
+            return .Greater
+        }
+        let a_lit = a.tag == KT_LIT || a.tag == KT_INF
+        let b_lit = b.tag == KT_LIT || b.tag == KT_INF
+        if a_lit && b_lit {
+            if a.tag == KT_INF || b.tag == KT_INF {
+                if a.tag == KT_INF && b.tag == KT_INF {
+                    if a.sig == b.sig {
+                        return .Equal
+                    }
+                    if a.sig == 1u8 {
+                        return .Less
+                    }
+                    return .Greater
+                }
+                if a.tag == KT_INF {
+                    if a.sig == 1u8 {
+                        return .Less
+                    }
+                    return .Greater
+                }
+                if b.sig == 1u8 {
+                    return .Greater
+                }
+                return .Less
+            }
+            let fa = std.f64.from_bits(a.bits)
+            let fb = std.f64.from_bits(b.bits)
+            if fa < fb {
+                return .Less
+            }
+            if fa > fb {
+                return .Greater
+            }
+            return kt_cmp_canon(blob, a, b)
+        }
+        let fa = std.f64.from_bits(a.bits)
+        let fb = std.f64.from_bits(b.bits)
+        return kt_cmp_f64(fa, fb)
+    }
+    if a.len > 4294967295u32 || b.len > 4294967295u32 {
+        return .Equal
+    }
+    let ab = blob[a.off..a.off + a.len.to_u64()]
+    let bb = blob[b.off..b.off + b.len.to_u64()]
+    std.bytes.cmp(ab, bb)
+}
+
+pub fn kt_cmp_key(
+    t: KeyTable,
+    arity: u64,
+    a_idx: u64,
+    b_idx: u64,
+) -> std.Ordering {
+    let blob = t.blob.view_of()
+    if arity == 1u64 {
+        return kt_cmp_comp(blob, t.comps[a_idx], t.comps[b_idx])
+    }
+    let base_a = a_idx * arity
+    let base_b = b_idx * arity
+    let j: u64 = 0u64
+    while j < arity {
+        let ord = kt_cmp_comp(
+            blob, t.comps[base_a + j], t.comps[base_b + j],
+        )
+        if ord != .Equal {
+            return ord
+        }
+        j += 1u64
+    }
+    .Equal
+}
+
+pub fn kt_keys_equal(
+    t: KeyTable,
+    arity: u64,
+    a_idx: u64,
+    b_idx: u64,
+) -> bool {
+    kt_cmp_key(t, arity, a_idx, b_idx) == .Equal
+}
+
+/// Stable bottom-up merge sort over input indices, matching sortlib's
+/// comparator/stability (including its scalar sorted-run fast check).
+pub fn kt_sorted_order(t: KeyTable, arity: u64) -> Vec<u64> {
+    let n = t.starts.len()
+    let order = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n <= 1u64 {
+        return order
+    }
+    if arity == 1u64 {
+        let sorted = true
+        let blob = t.blob.view_of()
+        let p: u64 = 0u64
+        while p + 1u64 < n && sorted {
+            let ord = kt_cmp_comp(blob, t.comps[p], t.comps[p + 1u64])
+            if ord == .Greater {
+                sorted = false
+            }
+            p += 1u64
+        }
+        if sorted {
+            return order
+        }
+    }
+    let tmp = Vec.with_capacity<u64>(n)
+    let q: u64 = 0u64
+    while q < n {
+        tmp.push(0u64)
+        q += 1u64
+    }
+    let cur = order
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid0 = left + width
+            let mid = if mid0 < n { mid0 } else { n }
+            let right0 = mid0 + width
+            let right = if right0 < n { right0 } else { n }
+            let li = left
+            let ri = mid
+            let k = left
+            while li < mid && ri < right {
+                let oi = cur[li]
+                let oj = cur[ri]
+                let ord = kt_cmp_key(t, arity, oi, oj)
+                if ord == .Greater {
+                    tmp[k] = oj
+                    ri += 1u64
+                } else {
+                    tmp[k] = oi
+                    li += 1u64
+                }
+                k += 1u64
+            }
+            while li < mid {
+                tmp[k] = cur[li]
+                li += 1u64
+                k += 1u64
+            }
+            while ri < right {
+                tmp[k] = cur[ri]
+                ri += 1u64
+                k += 1u64
+            }
+            left += 2u64 * width
+        }
+        let old = cur
+        cur = tmp
+        tmp = old
+        width = width * 2u64
+    }
+    cur
+}

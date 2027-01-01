@@ -1,0 +1,389 @@
+/// Batched single-field extraction: scans a sequential sliding window with the
+/// Tier 1A field-chain scanner, finding element spans and scalar keys in one
+/// pass without copying whole elements or running a separate cursor scan.
+namespace bj.cli.stream_exec
+
+priv const KS_CHUNK: u64 = 262144
+priv const KS_MAX_BUF: u64 = 16777216
+
+priv struct KeyScanSrc {
+    raw: i32,
+    start: u64,
+    buf: std.bytes.Bytes,
+}
+
+priv fn ks_open(path: str, start: u64) -> Option<KeyScanSrc> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let raw = std.os.into_raw(move fd)
+    .Some(KeyScanSrc {
+        raw: raw,
+        start: start,
+        buf: std.bytes.Bytes.with_capacity(KS_CHUNK),
+    })
+}
+
+priv fn ks_close(mut s: KeyScanSrc) needs { std.sys.Fs } {
+    if s.raw >= 0 {
+        let fd = std.os.from_raw(s.raw)
+        std.sys.Fs.close_quiet(move fd)
+        s.raw = -1
+    }
+}
+
+priv fn ks_read_more(mut s: KeyScanSrc, want: u64) -> bool needs { std.sys.Fs } {
+    let at = s.start + s.buf.len()
+    s.buf.reserve(want)
+    let fd = std.os.from_raw(s.raw)
+    let res = try std.sys.Fs.read_at(fd, at, want, mut s.buf)
+    s.raw = std.os.into_raw(move fd)
+    match res {
+        .Ok(n) => n > 0u64,
+        .Err(_) => false,
+    }
+}
+
+priv fn ks_compact(mut s: KeyScanSrc, rel: u64) {
+    if rel == 0u64 {
+        return
+    }
+    if rel >= s.buf.len() {
+        s.buf.clear()
+    } else {
+        s.buf.consume(rel)
+    }
+    s.start += rel
+}
+
+
+priv fn ks_fallback_elem(
+    mut src: KeyScanSrc,
+    mut rel: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> needs { std.sys.Fs } {
+    out.clear()
+    let mode: u8 = 0u8
+    let depth: u64 = 0u64
+    let instr = false
+    let esc = false
+    while true {
+        if rel >= src.buf.len() {
+            ks_compact(mut src, rel)
+            rel = 0u64
+            if src.buf.len() >= KS_MAX_BUF {
+                return .None
+            }
+            if !ks_read_more(mut src, KS_CHUNK) {
+                return .None
+            }
+        }
+        let b = src.buf.byte(rel)
+        if mode == 0u8 {
+            if b == '{' || b == '[' {
+                mode = 1u8
+                depth = 1u64
+                out.push_byte(b)
+                rel += 1u64
+                continue
+            }
+            if b == '"' {
+                mode = 2u8
+                instr = true
+                esc = false
+                out.push_byte(b)
+                rel += 1u64
+                continue
+            }
+            mode = 3u8
+        }
+        if mode == 3u8 {
+            if bj.json.docscan.is_ws(b) || b == ',' || b == ']' || b == '}' {
+                if out.len() == 0u64 {
+                    return .None
+                }
+                return .Some(rel)
+            }
+            out.push_byte(b)
+            rel += 1u64
+            if out.len() > KS_MAX_BUF {
+                return .None
+            }
+            continue
+        }
+        if mode == 2u8 {
+            out.push_byte(b)
+            rel += 1u64
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                return .Some(rel)
+            }
+            if out.len() > KS_MAX_BUF {
+                return .None
+            }
+            continue
+        }
+        out.push_byte(b)
+        rel += 1u64
+        if instr {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                instr = false
+            }
+        } else if b == '"' {
+            instr = true
+        } else if b == '{' || b == '[' {
+            depth += 1u64
+        } else if b == '}' || b == ']' {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            if depth == 0u64 {
+                return .Some(rel)
+            }
+        }
+        if out.len() > KS_MAX_BUF {
+            return .None
+        }
+    }
+    .None
+}
+
+
+priv fn ks_encode_emitted(
+    tok: [u8],
+    mut blob: std.bytes.Bytes,
+    mut ctx: KeyEncCtx,
+) -> Option<KeyComp> {
+    let n = tok.len()
+    if n == 0u64 {
+        return .None
+    }
+    let c = tok[0]
+    if c == 'n' {
+        if std.bytes.eq(tok, b"null") {
+            return .Some(KeyComp {
+                tag: KT_NULL, sig: 0u8, len: 0u32, bits: 0u64, off: 0u64,
+            })
+        }
+        return .None
+    }
+    if c == 't' {
+        if std.bytes.eq(tok, b"true") {
+            return .Some(KeyComp {
+                tag: KT_TRUE, sig: 0u8, len: 0u32, bits: 0u64, off: 0u64,
+            })
+        }
+        return .None
+    }
+    if c == 'f' {
+        if std.bytes.eq(tok, b"false") {
+            return .Some(KeyComp {
+                tag: KT_FALSE, sig: 0u8, len: 0u32, bits: 0u64, off: 0u64,
+            })
+        }
+        return .None
+    }
+    if c == '"' {
+        if n < 2u64 || tok[n - 1u64] != '"' {
+            return .None
+        }
+        let content = tok[1..n - 1u64]
+        if content.len() > 4294967295u64 {
+            return .None
+        }
+        let off = blob.len()
+        blob.push_bytes(content)
+        return .Some(KeyComp {
+            tag: KT_STR, sig: 0u8, len: content.len().to_u32(),
+            bits: 0u64, off: off,
+        })
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        if n > 20u64 {
+            return .None
+        }
+        let lit = match kt_encode_decimal_text(tok, mut blob, mut ctx.digits) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        let f = match (try std.num.parse_f64_bytes(tok)) {
+            .Ok(x) => x,
+            .Err(_) => return .None,
+        }
+        if !std.f64.is_finite(f) {
+            return .None
+        }
+        return .Some(KeyComp {
+            tag: KT_LIT, sig: lit.sig, len: lit.len,
+            bits: std.f64.to_bits(f), off: lit.off,
+        })
+    }
+    .None
+}
+
+pub enum KeyFastOut {
+    Table(KeyTable),
+    Retry,
+    TooBig,
+}
+
+pub fn keyed_extract_field_fast(
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+    budget: u64,
+) -> KeyFastOut needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+} {
+    let keyed = plan.keyed
+    let proj = agg_build_field_plan(keyed.fields)
+    if !proj.is_eligible() {
+        return KeyFastOut.Retry
+    }
+    let src = match ks_open(path, scan.array_start + 1u64) {
+        .Some(x) => x,
+        .None => return KeyFastOut.Retry,
+    }
+    if !ks_read_more(mut src, KS_CHUNK) {
+        ks_close(mut src)
+        return KeyFastOut.Retry
+    }
+    let table = KeyTable.new(scan.element_count, scan.element_count)
+    let ctx = KeyEncCtx.new()
+    let heap = bj.value.Heap.new()
+    let parser = bj.json.Parser.new()
+    let out = std.bytes.Bytes.with_capacity(256)
+    let elem_out = std.bytes.Bytes.with_capacity(512)
+    let emit_opts = bj.json.project.EmitOptions.new()
+    let n = scan.element_count
+    let i: u64 = 0u64
+    let ok = true
+    let too_big = false
+    let rel: u64 = 0u64
+    while i < n && ok {
+        let finding = true
+        while finding && ok {
+            if rel >= src.buf.len() {
+                ks_compact(mut src, rel)
+                rel = 0u64
+                if !ks_read_more(mut src, KS_CHUNK) {
+                    ok = false
+                }
+            } else {
+                let c = src.buf.byte(rel)
+                if c == ',' || bj.json.docscan.is_ws(c) {
+                    rel += 1u64
+                } else {
+                    finding = false
+                }
+            }
+        }
+        if !ok {
+            break
+        }
+        let got = false
+        while !got && ok {
+            out.clear()
+            let res = bj.json.project.scan_field_chain(
+                proj, src.buf.view_of(), rel, mut out, emit_opts,
+            )
+            match res {
+                .Emitted { consumed, .. } => {
+                    if consumed == 0u64 || rel + consumed > src.buf.len()
+                        || consumed > 4294967295u64 {
+                        ok = false
+                    } else {
+                        let start_abs = src.start + rel
+                        match ks_encode_emitted(
+                            out.view_of(), mut table.blob, mut ctx,
+                        ) {
+                            .Some(comp) => {
+                                table.starts.push(start_abs)
+                                table.lens.push(consumed.to_u32())
+                                table.comps.push(comp)
+                                rel += consumed
+                                i += 1u64
+                                got = true
+                            }
+                            .None => ok = false,
+                        }
+                    }
+                }
+                .NeedMore => {
+                    ks_compact(mut src, rel)
+                    rel = 0u64
+                    if src.buf.len() >= KS_MAX_BUF {
+                        too_big = true
+                        ok = false
+                    } else if !ks_read_more(mut src, KS_CHUNK) {
+                        ok = false
+                    }
+                }
+                _ => {
+                    let abs_start = src.start + rel
+                    match ks_fallback_elem(mut src, mut rel, mut elem_out) {
+                        .Some(new_rel) => {
+                            let consumed = elem_out.len()
+                            if consumed == 0u64 || consumed > 4294967295u64 {
+                                ok = false
+                            } else {
+                                table.starts.push(abs_start)
+                                table.lens.push(consumed.to_u32())
+                                bj.value.Heap.reset_to_pin(mut heap)
+                                match agg_parse_elem(
+                                    mut parser, mut heap, elem_out.view_of(),
+                                ) {
+                                    .Some(elem) => {
+                                        match key_get_path(
+                                            mut heap, elem, keyed.fields,
+                                            0u64, keyed.fields.len(),
+                                        ) {
+                                            .Ok(v) => {
+                                                match kt_encode_scalar(
+                                                    heap, v, mut table.blob,
+                                                    mut ctx,
+                                                ) {
+                                                    .Some(comp) => {
+                                                        table.comps.push(comp)
+                                                        rel = new_rel
+                                                        i += 1u64
+                                                        got = true
+                                                    }
+                                                    .None => ok = false,
+                                                }
+                                            }
+                                            .Err(_) => ok = false,
+                                        }
+                                    }
+                                    .None => ok = false,
+                                }
+                            }
+                        }
+                        .None => ok = false,
+                    }
+                }
+            }
+        }
+        if ok && table.used_bytes() > budget {
+            too_big = true
+            ok = false
+        }
+    }
+    ks_close(mut src)
+    if too_big {
+        return KeyFastOut.TooBig
+    }
+    if !ok || table.starts.len() != n || table.comps.len() != n {
+        return KeyFastOut.Retry
+    }
+    KeyFastOut.Table(table)
+}

@@ -1,0 +1,256 @@
+/// Compact scalar key table for streaming sort_by / group_by / unique_by.
+/// Keys are encoded as fixed 24-byte records plus a shared byte blob holding
+/// decoded string bytes and exact canonical decimal digits/exponents.
+namespace bj.cli.stream_exec
+
+pub const KEY_BUDGET_BYTES: u64 = 67108864
+
+priv const KT_NULL: u8 = 0
+priv const KT_FALSE: u8 = 1
+priv const KT_TRUE: u8 = 2
+priv const KT_NAN: u8 = 3
+priv const KT_NATIVE: u8 = 4
+priv const KT_LIT: u8 = 5
+priv const KT_INF: u8 = 6
+priv const KT_STR: u8 = 7
+
+@derive(Copy)
+pub struct KeyComp {
+    pub tag: u8,
+    pub sig: u8,
+    pub len: u32,
+    pub bits: u64,
+    pub off: u64,
+}
+
+pub struct KeyTable {
+    pub starts: Vec<u64>,
+    pub lens: Vec<u32>,
+    pub comps: Vec<KeyComp>,
+    pub blob: std.bytes.Bytes,
+}
+
+pub fn KeyTable.new(elem_cap: u64, comp_cap: u64) -> KeyTable {
+    KeyTable {
+        starts: Vec.with_capacity<u64>(elem_cap),
+        lens: Vec.with_capacity<u32>(elem_cap),
+        comps: Vec.with_capacity<KeyComp>(comp_cap),
+        blob: std.bytes.Bytes.with_capacity(1024),
+    }
+}
+
+pub fn KeyTable.used_bytes(t: KeyTable) -> u64 {
+    let n = t.starts.len() * 12u64 + t.comps.len() * 24u64 + t.blob.len()
+    n
+}
+
+pub struct KeyEncCtx {
+    pub text: std.bytes.Bytes,
+    pub digits: std.bytes.Bytes,
+}
+
+pub fn KeyEncCtx.new() -> KeyEncCtx {
+    KeyEncCtx {
+        text: std.bytes.Bytes.with_capacity(64),
+        digits: std.bytes.Bytes.with_capacity(64),
+    }
+}
+
+@derive(Copy)
+pub struct KeyLitEnc {
+    pub off: u64,
+    pub len: u32,
+    pub sig: u8,
+}
+
+priv fn kt_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Canonicalizes an exact decimal literal text into a blob entry:
+/// 8-byte signed decimal-point position p followed by significant digits
+/// (leading/trailing zeros stripped, no sign). Zero has empty digits.
+pub fn kt_encode_decimal_text(
+    text: [u8],
+    mut blob: std.bytes.Bytes,
+    mut digits: std.bytes.Bytes,
+) -> Option<KeyLitEnc> {
+    let n = text.len()
+    if n == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let neg = false
+    if text[0] == '-' {
+        neg = true
+        i = 1u64
+    }
+    digits.clear()
+    let seen_dot = false
+    let int_len: u64 = 0u64
+    let any = false
+    while i < n {
+        let c = text[i]
+        if kt_digit(c) {
+            digits.push_byte(c)
+            if !seen_dot {
+                int_len += 1u64
+            }
+            any = true
+            i += 1u64
+        } else if c == '.' && !seen_dot {
+            seen_dot = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if !any {
+        return .None
+    }
+    let exp: i64 = 0i64
+    if i < n && (text[i] == 'e' || text[i] == 'E') {
+        i += 1u64
+        let esign: i64 = 1i64
+        if i < n && (text[i] == '+' || text[i] == '-') {
+            if text[i] == '-' {
+                esign = -1i64
+            }
+            i += 1u64
+        }
+        let ed = 0u64
+        let ev: i64 = 0i64
+        while i < n && kt_digit(text[i]) {
+            let d = (text[i] - '0').to_i64()
+            if ev < 1000000000000000i64 {
+                ev = ev * 10i64 + d
+            }
+            ed += 1u64
+            i += 1u64
+        }
+        if ed == 0u64 {
+            return .None
+        }
+        exp = esign * ev
+    }
+    if i != n {
+        return .None
+    }
+    let dlen = digits.len()
+    let lead: u64 = 0u64
+    while lead < dlen && digits.byte(lead) == '0' {
+        lead += 1u64
+    }
+    let off = blob.len()
+    if lead >= dlen {
+        blob.push_u64_le(0u64)
+        return .Some(KeyLitEnc { off: off, len: 8u32, sig: 0u8 })
+    }
+    let mut_end = dlen
+    while mut_end > lead + 1u64 && digits.byte(mut_end - 1u64) == '0' {
+        mut_end -= 1u64
+    }
+    let p = int_len.to_i64() - lead.to_i64() + exp
+    let total = 8u64 + (mut_end - lead)
+    if total > 4294967295u64 {
+        return .None
+    }
+    blob.push_u64_le(p.to_u64())
+    blob.push_bytes(digits.view_range(lead, mut_end))
+    let sig: u8 = if neg { 1u8 } else { 0u8 }
+    .Some(KeyLitEnc { off: off, len: total.to_u32(), sig: sig })
+}
+
+/// Encodes one scalar jq value into a compact key component.
+pub fn kt_encode_scalar(
+    heap: bj.value.Heap,
+    v: bj.value.Val,
+    mut blob: std.bytes.Bytes,
+    mut ctx: KeyEncCtx,
+) -> Option<KeyComp> needs { bj.ffi.decnumber.DecNumber } {
+    match v.view() {
+        .Null => .Some(KeyComp {
+            tag: KT_NULL, sig: 0u8, len: 0u32, bits: 0u64, off: 0u64,
+        }),
+        .False => .Some(KeyComp {
+            tag: KT_FALSE, sig: 0u8, len: 0u32, bits: 0u64, off: 0u64,
+        }),
+        .True => .Some(KeyComp {
+            tag: KT_TRUE, sig: 0u8, len: 0u32, bits: 0u64, off: 0u64,
+        }),
+        .Str(_) => {
+            let bytes = match bj.value.string_bytes(heap, v) {
+                .Some(b) => b,
+                .None => return .None,
+            }
+            if bytes.len() > 4294967295u64 {
+                return .None
+            }
+            let off = blob.len()
+            blob.push_bytes(bytes)
+            .Some(KeyComp {
+                tag: KT_STR, sig: 0u8, len: bytes.len().to_u32(),
+                bits: 0u64, off: off,
+            })
+        }
+        .Num(x) => {
+            if std.f64.is_nan(x) {
+                return .Some(KeyComp {
+                    tag: KT_NAN, sig: 0u8, len: 0u32,
+                    bits: std.f64.to_bits(x), off: 0u64,
+                })
+            }
+            .Some(KeyComp {
+                tag: KT_NATIVE, sig: 0u8, len: 0u32,
+                bits: std.f64.to_bits(x), off: 0u64,
+            })
+        }
+        .Dec(_) => {
+            if bj.value.num_is_nan(heap, v) {
+                return .Some(KeyComp {
+                    tag: KT_NAN, sig: 0u8, len: 0u32, bits: 0u64, off: 0u64,
+                })
+            }
+            if bj.value.num_is_infinite(heap, v) {
+                let x = match (try bj.value.num_to_f64(heap, v)) {
+                    .Ok(f) => f,
+                    .Err(_) => return .None,
+                }
+                let neg = (std.f64.to_bits(x) >> 63) != 0u64
+                return .Some(KeyComp {
+                    tag: KT_INF,
+                    sig: if neg { 1u8 } else { 0u8 },
+                    len: 0u32,
+                    bits: std.f64.to_bits(x),
+                    off: 0u64,
+                })
+            }
+            ctx.text.clear()
+            match (try bj.value.format_number(heap, v, mut ctx.text)) {
+                .Ok(_) => {}
+                .Err(_) => return .None,
+            }
+            let lit = match kt_encode_decimal_text(
+                ctx.text.view_of(), mut blob, mut ctx.digits,
+            ) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            let f = match bj.value.fast_num_f64(heap, v) {
+                .Some(x) => x,
+                .None => match (try bj.value.num_to_f64(heap, v)) {
+                    .Ok(x) => x,
+                    .Err(_) => return .None,
+                },
+            }
+            .Some(KeyComp {
+                tag: KT_LIT,
+                sig: lit.sig,
+                len: lit.len,
+                bits: std.f64.to_bits(f),
+                off: lit.off,
+            })
+        }
+        .Arr(_) | .Obj(_) => .None,
+    }
+}

@@ -1,0 +1,317 @@
+/// Streaming key+span extraction and execution dispatch for sort_by /
+/// group_by / unique_by over navigation-selected arrays.
+namespace bj.cli.stream_exec
+
+priv fn key_get_path(
+    mut heap: bj.value.Heap,
+    input: bj.value.Val,
+    fields: Vec<str>,
+    start: u64,
+    count: u64,
+) -> Result<bj.value.Val, str> needs { bj.ffi.decnumber.DecNumber } {
+    let cur = input
+    let i: u64 = 0u64
+    while i < count {
+        let name = fields[start + i]
+        match cur.view() {
+            .Null => {
+                cur = bj.value.Val.null()
+            }
+            .Obj(_) => {
+                let kb: [u8] = name
+                cur = bj.value.object_get_bytes(heap, cur, kb)
+                    ?? bj.value.Val.null()
+            }
+            _ => {
+                let kb: [u8] = name
+                let kv = bj.value.string_from_bytes(mut heap, kb)
+                match bj.jq.vops.jv_get(mut heap, cur, kv) {
+                    .Ok(v) => cur = v,
+                    .Err(msg) => return .Err(msg),
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(cur)
+}
+
+priv enum KeyBranchOut {
+    Comp(KeyComp),
+    Msg(str),
+    Unsupported,
+}
+
+priv fn keyed_extract_comp(
+    plan: bj.jq.streamplan.StreamPlan,
+    j: u64,
+    projs: Vec<bj.json.project.ProjectionPlan>,
+    elem_bytes: [u8],
+    mut parser: bj.json.Parser,
+    mut heap: bj.value.Heap,
+    mut direct_buf: std.bytes.Bytes,
+    mut blob: std.bytes.Bytes,
+    mut ctx: KeyEncCtx,
+) -> KeyBranchOut needs { bj.ffi.decnumber.DecNumber } {
+    let mode = plan.keyed.modes[j]
+    if mode == 2u8 {
+        let v = match agg_parse_elem(mut parser, mut heap, elem_bytes) {
+            .Some(x) => x,
+            .None => return KeyBranchOut.Unsupported,
+        }
+        match kt_encode_scalar(heap, v, mut blob, mut ctx) {
+            .Some(c) => return KeyBranchOut.Comp(c),
+            .None => return KeyBranchOut.Unsupported,
+        }
+    }
+    let proj = projs[j]
+    if proj.is_eligible() {
+        match agg_raw_field_value(
+            proj, elem_bytes, mut direct_buf, mut parser, mut heap, false,
+        ) {
+            .Val(v) => {
+                match kt_encode_scalar(heap, v, mut blob, mut ctx) {
+                    .Some(c) => return KeyBranchOut.Comp(c),
+                    .None => return KeyBranchOut.Unsupported,
+                }
+            }
+            .Fallback => {}
+        }
+    }
+    bj.value.Heap.reset_to_pin(mut heap)
+    let elem = match agg_parse_elem(mut parser, mut heap, elem_bytes) {
+        .Some(x) => x,
+        .None => return KeyBranchOut.Unsupported,
+    }
+    let start = plan.keyed.starts[j]
+    let count = plan.keyed.lens[j]
+    match key_get_path(mut heap, elem, plan.keyed.fields, start, count) {
+        .Ok(v) => match kt_encode_scalar(heap, v, mut blob, mut ctx) {
+            .Some(c) => KeyBranchOut.Comp(c),
+            .None => KeyBranchOut.Unsupported,
+        },
+        .Err(msg) => KeyBranchOut.Msg(msg),
+    }
+}
+
+priv enum KeyExtractOut {
+    Table(KeyTable),
+    Fallback,
+    Error(i32),
+}
+
+priv fn keyed_build_projs(
+    plan: bj.jq.streamplan.StreamPlan,
+) -> Vec<bj.json.project.ProjectionPlan> {
+    let arity = plan.keyed.arity
+    let out = Vec.with_capacity<bj.json.project.ProjectionPlan>(arity)
+    let j: u64 = 0u64
+    while j < arity {
+        if plan.keyed.modes[j] == 0u8 {
+            let count = plan.keyed.lens[j]
+            let start = plan.keyed.starts[j]
+            let fields = Vec.with_capacity<str>(count)
+            let k: u64 = 0u64
+            while k < count {
+                fields.push(plan.keyed.fields[start + k].clone())
+                k += 1u64
+            }
+            out.push(agg_build_field_plan(fields))
+        } else {
+            out.push(bj.json.project.ProjectionPlan.none())
+        }
+        j += 1u64
+    }
+    out
+}
+
+priv fn keyed_extract(
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+    mut cursor: SeElemCursor,
+    budget: u64,
+) -> KeyExtractOut needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let keyed = plan.keyed
+    let arity = keyed.arity
+    if arity == 1u64 && keyed.modes[0] == 0u8 {
+        match keyed_extract_field_fast(plan, path, scan, budget) {
+            .Table(t) => return KeyExtractOut.Table(t),
+            .TooBig => return KeyExtractOut.Fallback,
+            .Retry => {}
+        }
+    }
+    let n = scan.element_count
+    let table = KeyTable.new(n, n * arity)
+    let ctx = KeyEncCtx.new()
+    let const_comps = Vec.with_capacity<KeyComp>(arity)
+    let has_const = bj.jq.streamplan.KeyedSpec.has_const(keyed)
+    if has_const {
+        let prog = match plan.aux_clone() {
+            .Some(p) => p,
+            .None => return KeyExtractOut.Fallback,
+        }
+        let j: u64 = 0u64
+        while j < arity {
+            if keyed.modes[j] == 1u8 {
+                let slot = keyed.const_slots[j]
+                let v = match prog.consts.const_val(slot) {
+                    .Some(x) => x,
+                    .None => return KeyExtractOut.Fallback,
+                }
+                match kt_encode_scalar(
+                    prog.consts.heap, v, mut table.blob, mut ctx,
+                ) {
+                    .Some(c) => const_comps.push(c),
+                    .None => return KeyExtractOut.Fallback,
+                }
+            } else {
+                const_comps.push(KeyComp {
+                    tag: 0u8, sig: 0u8, len: 0u32, bits: 0u64, off: 0u64,
+                })
+            }
+            j += 1u64
+        }
+    } else {
+        let j: u64 = 0u64
+        while j < arity {
+            const_comps.push(KeyComp {
+                tag: 0u8, sig: 0u8, len: 0u32, bits: 0u64, off: 0u64,
+            })
+            j += 1u64
+        }
+    }
+    let projs = keyed_build_projs(plan)
+    let heap = bj.value.Heap.new()
+    let parser = bj.json.Parser.new()
+    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+    let direct_buf = std.bytes.Bytes.with_capacity(256)
+    let pos = make_pos(path, scan.runtime_line)
+    let i: u64 = 0u64
+    let ok = true
+    while i < n && ok {
+        if !cursor.next(mut elem_bytes) {
+            ok = false
+        } else {
+            let start = cursor.last_start()
+            let elen = elem_bytes.len()
+            if elen > 4294967295u64 {
+                ok = false
+            } else {
+                table.starts.push(start)
+                table.lens.push(elen.to_u32())
+                let j: u64 = 0u64
+                while j < arity && ok {
+                    if keyed.modes[j] == 1u8 {
+                        table.comps.push(const_comps[j])
+                    } else {
+                        bj.value.Heap.reset_to_pin(mut heap)
+                        match keyed_extract_comp(
+                            plan, j, projs, elem_bytes.view_of(),
+                            mut parser, mut heap, mut direct_buf,
+                            mut table.blob, mut ctx,
+                        ) {
+                            .Comp(c) => table.comps.push(c),
+                            .Msg(msg) => {
+                                agg_write_msg_error(mut heap, pos, msg)
+                                return KeyExtractOut.Error(5)
+                            }
+                            .Unsupported => ok = false,
+                        }
+                    }
+                    j += 1u64
+                }
+                if ok && table.used_bytes() > budget {
+                    ok = false
+                }
+            }
+        }
+        agg_shrink_bytes(mut elem_bytes)
+        i += 1u64
+    }
+    if !ok || table.starts.len() != n || table.comps.len() != n * arity {
+        return KeyExtractOut.Fallback
+    }
+    KeyExtractOut.Table(table)
+}
+
+pub fn agg_run_keyed(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let _ = cp
+    agg_run_keyed_budget(
+        opts, out_cfg, plan, path, scan, KEY_BUDGET_BYTES,
+    )
+}
+
+pub fn agg_run_keyed_budget(
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+    budget: u64,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let keyed = plan.keyed
+    if keyed.kind == 0u8 || keyed.arity == 0u64 {
+        return .Fallback
+    }
+    if scan.element_count == 0u64 {
+        let arr = AggArrOut.new(out_cfg)
+        agg_arr_finish(mut arr)
+        return agg_finish_single_out(
+            mut arr.out, bj.cli.app.JQ_OK, opts.exit_status,
+        )
+    }
+    let per = 12u64 + 24u64 * keyed.arity
+    if per > 0u64 && scan.element_count > budget / per {
+        return .Fallback
+    }
+    let cursor = match SeElemCursor.new(path, scan.array_start) {
+        .Some(c) => c,
+        .None => return .Fallback,
+    }
+    match keyed_extract(plan, path, scan, mut cursor, budget) {
+        .Fallback => {
+            cursor.close()
+            .Fallback
+        }
+        .Error(rc) => {
+            cursor.close()
+            agg_done_ret(rc, opts.exit_status)
+        }
+        .Table(table) => {
+            let order = kt_sorted_order(table, keyed.arity)
+            let out = if keyed.kind == 2u8 {
+                keyed_emit_groups(
+                    table, keyed.arity, order, mut cursor,
+                    out_cfg, opts.exit_status,
+                )
+            } else {
+                keyed_emit_flat(
+                    table, keyed.arity, order, keyed.kind == 3u8,
+                    mut cursor, out_cfg, opts.exit_status,
+                )
+            }
+            cursor.close()
+            out
+        }
+    }
+}
