@@ -1,0 +1,440 @@
+/// Recognizers for streaming aggregate filters (collect/map, reduce/add,
+/// min/max/min_by/max_by, reverse).
+namespace bj.jq.streamplan
+
+priv const SP_OP_LOADK: u16 = 0
+priv const SP_OP_DUP: u16 = 1
+priv const SP_OP_DUPN: u16 = 2
+priv const SP_OP_PUSHK_UNDER: u16 = 4
+priv const SP_OP_LOADV: u16 = 6
+priv const SP_OP_LOADVN: u16 = 7
+priv const SP_OP_STOREV: u16 = 8
+priv const SP_OP_INDEX: u16 = 10
+priv const SP_OP_EACH: u16 = 12
+priv const SP_OP_EACH_OPT: u16 = 13
+priv const SP_OP_FORK: u16 = 14
+priv const SP_OP_TRY_BEGIN: u16 = 15
+priv const SP_OP_JUMP: u16 = 17
+priv const SP_OP_JUMP_F: u16 = 18
+priv const SP_OP_BACKTRACK: u16 = 19
+priv const SP_OP_APPEND: u16 = 20
+priv const SP_OP_SUBEXP_BEGIN: u16 = 23
+priv const SP_OP_SUBEXP_END: u16 = 24
+priv const SP_OP_CALL_BUILTIN: u16 = 27
+priv const SP_OP_CALL_JQ: u16 = 28
+priv const SP_OP_RET: u16 = 29
+priv const SP_OP_TOP: u16 = 35
+priv const SP_OP_DESTRUCTURE_ALT: u16 = 40
+
+priv struct SpNav {
+    path: Vec<str>,
+    pre_slots: Vec<u64>,
+    next: u64,
+    valid: bool,
+    clean: bool,
+}
+
+priv fn sp_plan_base(
+    kind: StreamKind,
+    path: Vec<str>,
+    parallel_ok: bool,
+) -> StreamPlan {
+    StreamPlan {
+        kind: kind,
+        each_opt: false,
+        path: path.clone(),
+        tail_start: 0,
+        tail_end: 0,
+        pre_slots: Vec.new<u64>(),
+        tail_fast: bj.jq.fastplan.FastPlan.none(),
+        tail_projection: bj.json.project.ProjectionPlan.none(),
+        parallel_ok: parallel_ok,
+        aux: .None,
+        init_slot: 0,
+        reduce_xvar: 0,
+        reduce_rvar: 0,
+        reduce_add: false,
+        reduce_map_add: false,
+        minmax_is_min: false,
+        minmax_has_key: false,
+        reverse_each: false,
+    }
+}
+
+@derive(Copy)
+priv enum SpTok {
+    Value,
+    Const(u64),
+}
+
+priv fn sp_parse_nav(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    start_pc: u64,
+) -> SpNav {
+    let path = Vec.new<str>()
+    let stack = Vec.new<SpTok>()
+    stack.push(SpTok.Value)
+    let clen = sp_code_len(program, fid)
+    let pc = start_pc
+    let running = true
+    while running && pc < clen {
+        let raw = sp_code_at(program, fid, pc)
+        if raw == SP_OP_PUSHK_UNDER {
+            if pc + 2 > clen || stack.len() == 0 {
+                return SpNav {
+                    path: path, pre_slots: Vec.new<u64>(),
+                    next: start_pc, valid: false, clean: false,
+                }
+            }
+            let imm = sp_code_at(program, fid, pc + 1).to_u64()
+            let slot = match sp_const_slot_at(program, fid, imm) {
+                .Some(s) => s,
+                .None => return SpNav {
+                    path: path, pre_slots: Vec.new<u64>(),
+                    next: start_pc, valid: false, clean: false,
+                },
+            }
+            let top = match stack.try_pop() {
+                .Some(t) => t,
+                .None => return SpNav {
+                    path: path, pre_slots: Vec.new<u64>(),
+                    next: start_pc, valid: false, clean: false,
+                },
+            }
+            stack.push(SpTok.Const(slot))
+            stack.push(top)
+            pc += 2
+        } else if raw == SP_OP_INDEX {
+            if stack.len() < 2 {
+                return SpNav {
+                    path: path, pre_slots: Vec.new<u64>(),
+                    next: start_pc, valid: false, clean: false,
+                }
+            }
+            let t = stack.try_pop() ?? SpTok.Const(0)
+            let k = stack.try_pop() ?? SpTok.Const(0)
+            match t {
+                SpTok.Value => {}
+                _ => return SpNav {
+                    path: path, pre_slots: Vec.new<u64>(),
+                    next: start_pc, valid: false, clean: false,
+                },
+            }
+            let slot = match k {
+                SpTok.Const(s) => s,
+                _ => return SpNav {
+                    path: path, pre_slots: Vec.new<u64>(),
+                    next: start_pc, valid: false, clean: false,
+                },
+            }
+            let bytes = match const_string_bytes(program, slot) {
+                .Some(b) => b,
+                .None => return SpNav {
+                    path: path, pre_slots: Vec.new<u64>(),
+                    next: start_pc, valid: false, clean: false,
+                },
+            }
+            path.push(std.text.from_utf8_lossy(bytes))
+            stack.push(SpTok.Value)
+            pc += 1
+        } else {
+            running = false
+        }
+    }
+    if stack.len() == 0 {
+        return SpNav {
+            path: path, pre_slots: Vec.new<u64>(),
+            next: start_pc, valid: false, clean: false,
+        }
+    }
+    let top = stack.get_cloned(stack.len() - 1) ?? SpTok.Const(0)
+    let top_ok = match top {
+        SpTok.Value => true,
+        _ => false,
+    }
+    let pre = Vec.new<u64>()
+    let si: u64 = 0
+    while si + 1 < stack.len() {
+        match stack.get_cloned(si) {
+            .Some(SpTok.Const(s)) => pre.push(s),
+            _ => return SpNav {
+                path: path, pre_slots: Vec.new<u64>(),
+                next: start_pc, valid: false, clean: false,
+            },
+        }
+        si += 1
+    }
+    SpNav {
+        path: path,
+        pre_slots: pre,
+        next: pc,
+        valid: top_ok,
+        clean: top_ok && pre.len() == 0,
+    }
+}
+
+priv fn sp_has_now(program: bj.jq.bytecode.Program) -> bool {
+    let nf = program.funcs.len()
+    let fid: u64 = 0
+    while fid < nf {
+        match program.funcs.get_view(fid) {
+            .Some(f) => {
+                let clen = f.code.len()
+                let pc: u64 = 0
+                while pc < clen {
+                    match bj.jq.bytecode.code_op(sp_code_at(program, fid, pc)) {
+                        .Some(.CallBuiltin) => {
+                            if pc + 2 < clen {
+                                let cidx = sp_code_at(program, fid, pc + 2).to_u64()
+                                match program.cfuncs.get_view(cidx) {
+                                    .Some(c) => match c.native {
+                                        .Some(.Now) => return true,
+                                        _ => {}
+                                    },
+                                    .None => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let step = bj.jq.bytecode.bytecode_operation_length(
+                        f.code.view_of(), pc,
+                    )
+                    if step == 0 {
+                        pc += 1
+                    } else {
+                        pc += step
+                    }
+                }
+            }
+            .None => {}
+        }
+        fid += 1
+    }
+    false
+}
+
+priv struct SpCall {
+    nargs: u64,
+    callee: SpTarget,
+    arg0: Option<SpTarget>,
+    arg0_raw: u16,
+    next: u64,
+}
+
+priv fn sp_decode_call(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    pc: u64,
+) -> Option<SpCall> {
+    let clen = sp_code_len(program, fid)
+    if pc + 4 > clen || sp_code_at(program, fid, pc) != SP_OP_CALL_JQ {
+        return .None
+    }
+    let nargs = sp_code_at(program, fid, pc + 1).to_u64()
+    let total = 2 + 2 * (1 + nargs)
+    if pc + total > clen {
+        return .None
+    }
+    let callee = sp_resolve_target(
+        program, fid,
+        sp_code_at(program, fid, pc + 2),
+        sp_code_at(program, fid, pc + 3),
+    ) ?? return .None
+    let arg0: Option<SpTarget> = .None
+    let arg0_raw: u16 = 0
+    let mut_arg0 = arg0
+    if nargs >= 1 {
+        let araw = sp_code_at(program, fid, pc + 5)
+        let at = sp_resolve_target(
+            program, fid, sp_code_at(program, fid, pc + 4), araw,
+        )
+        match at {
+            .Some(x) => {
+                mut_arg0 = .Some(x)
+                arg0_raw = araw
+            }
+            .None => return .None,
+        }
+    }
+    .Some(SpCall {
+        nargs: nargs,
+        callee: callee,
+        arg0: mut_arg0,
+        arg0_raw: arg0_raw,
+        next: pc + total,
+    })
+}
+
+priv fn sp_copy_subs(
+    f: bj.jq.bytecode.Bytecode,
+) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(f.subfunctions.len())
+    let i: u64 = 0
+    while i < f.subfunctions.len() {
+        out.push(f.subfunctions.get_cloned(i) ?? 0)
+        i += 1
+    }
+    out
+}
+
+priv fn sp_copy_consts(
+    f: bj.jq.bytecode.Bytecode,
+) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(f.constants.len())
+    let i: u64 = 0
+    while i < f.constants.len() {
+        out.push(f.constants.get_cloned(i) ?? 0)
+        i += 1
+    }
+    out
+}
+
+priv fn sp_push_wrapper(
+    move p: bj.jq.bytecode.Program,
+    code: Vec<u16>,
+    constants: Vec<u64>,
+    nlocals: u64,
+    subs: Vec<u64>,
+) -> bj.jq.bytecode.Program {
+    let ns = subs.len()
+    let idx = p.funcs.len()
+    let w = bj.jq.bytecode.Bytecode {
+        code: code.clone(),
+        constants: constants.clone(),
+        nlocals: nlocals,
+        nclosures: 0,
+        params: Vec.new<str>(),
+        locals: Vec.new<str>(),
+        name: "",
+        parent: -1,
+        nsubfunctions: ns,
+        subfunctions: subs.clone(),
+    }
+    p.funcs.push(w)
+    p.root = idx
+    p
+}
+
+/// Builds a root wrapper whose only job is invoking root subfunction `raw`
+/// with the input passed through, preserving the original root frame as the
+/// lambda's call parent for sibling/closure resolution.
+priv fn sp_build_key_wrapper(
+    program: bj.jq.bytecode.Program,
+    raw_arg: u16,
+) -> Option<bj.jq.bytecode.Program> {
+    let rf = match program.funcs.get_view(program.root) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let subs = sp_copy_subs(rf)
+    let root_nlocals = if rf.nlocals == 0 { 1u64 } else { rf.nlocals }
+    let code = Vec.with_capacity<u16>(6)
+    code.push(SP_OP_TOP)
+    code.push(SP_OP_CALL_JQ)
+    code.push(0u16)
+    code.push(0u16)
+    code.push(raw_arg)
+    code.push(SP_OP_RET)
+    let ap = sp_push_wrapper(
+        move program.clone(), code, Vec.new<u64>(), root_nlocals, subs,
+    )
+    .Some(ap)
+}
+
+priv fn sp_build_reduce_wrapper(
+    program: bj.jq.bytecode.Program,
+    xvar: u64,
+    rvar: u64,
+    update_start: u64,
+    update_end: u64,
+) -> Option<bj.jq.bytecode.Program> {
+    let rf = match program.funcs.get_view(program.root) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let root_const_len = rf.constants.len()
+    let subs = sp_copy_subs(rf)
+    let base_consts = sp_copy_consts(rf)
+    let root_nlocals = if rf.nlocals <= rvar || rf.nlocals <= xvar {
+        let m = if rvar > xvar { rvar } else { xvar }
+        m + 2u64
+    } else {
+        rf.nlocals
+    }
+    let ap = program.clone()
+    let slot0 = ap.consts.add_number(0.0)
+    let slot1 = ap.consts.add_number(1.0)
+    let consts = base_consts
+    consts.push(slot0)
+    consts.push(slot1)
+    let c0 = root_const_len
+    let c1 = root_const_len + 1u64
+    let code = Vec.with_capacity<u16>(update_end - update_start + 20u64)
+    code.push(SP_OP_TOP)
+    code.push(SP_OP_DUP)
+    code.push(SP_OP_PUSHK_UNDER)
+    code.push(c1.to_u16())
+    code.push(SP_OP_INDEX)
+    code.push(SP_OP_STOREV)
+    code.push(0u16)
+    code.push(xvar.to_u16())
+    code.push(SP_OP_PUSHK_UNDER)
+    code.push(c0.to_u16())
+    code.push(SP_OP_INDEX)
+    let pc = update_start
+    while pc < update_end {
+        code.push(sp_code_at(program, program.root, pc))
+        pc += 1u64
+    }
+    code.push(7u16) // LOADVN
+    code.push(0u16)
+    code.push(rvar.to_u16())
+    code.push(SP_OP_RET)
+    let wrapped = sp_push_wrapper(move ap, code, consts, root_nlocals, subs)
+    .Some(wrapped)
+}
+
+priv fn sp_reduce_slice_ok(
+    program: bj.jq.bytecode.Program,
+    fid: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    if end <= start {
+        return false
+    }
+    let f = match program.funcs.get_view(fid) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let code = f.code.view_of()
+    let pc = start
+    while pc < end {
+        let step = bj.jq.bytecode.bytecode_operation_length(code, pc)
+        if step == 0 || pc + step > end {
+            return false
+        }
+        let raw = sp_code_at(program, fid, pc)
+        let is_branch = raw == SP_OP_FORK || raw == SP_OP_TRY_BEGIN
+            || raw == SP_OP_JUMP || raw == SP_OP_JUMP_F
+            || raw == SP_OP_DESTRUCTURE_ALT
+        if is_branch {
+            let target = pc + 2u64 + sp_code_at(program, fid, pc + 1).to_u64()
+            if target < start || target >= end {
+                return false
+            }
+        }
+        pc += step
+    }
+    true
+}
+
+
+pub fn StreamPlan.aux_clone(p: StreamPlan) -> Option<bj.jq.bytecode.Program> {
+    match p.aux {
+        .Some(x) => .Some(x.clone()),
+        .None => .None,
+    }
+}

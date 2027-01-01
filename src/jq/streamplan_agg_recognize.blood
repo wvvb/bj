@@ -1,0 +1,390 @@
+namespace bj.jq.streamplan
+
+/// Main aggregate recognizer entry.
+pub fn recognize_aggregate(
+    program: bj.jq.bytecode.Program,
+    parallel_ok: bool,
+) -> StreamPlan {
+    if !program.is_valid() {
+        return StreamPlan.none()
+    }
+    let root = program.root
+    let clen = sp_code_len(program, root)
+    if clen < 2 || sp_code_at(program, root, 0) != SP_OP_TOP {
+        return StreamPlan.none()
+    }
+    let ret = clen - 1u64
+    if sp_code_at(program, root, ret) != SP_OP_RET {
+        return StreamPlan.none()
+    }
+    // Collect `[path[] | tail]` (also map's expansion shape is call-based).
+    let col = sp_try_collect(program, root, clen, parallel_ok)
+    if col.is_valid() {
+        return col
+    }
+    // Root may start with navigation before a helper call or reduce.
+    let nav = sp_parse_nav(program, root, 1u64)
+    if !nav.clean {
+        return StreamPlan.none()
+    }
+    let pc = nav.next
+    if pc >= ret {
+        return StreamPlan.none()
+    }
+    let op = sp_code_at(program, root, pc)
+    if op == SP_OP_CALL_JQ {
+        let call = match sp_decode_call(program, root, pc) {
+            .Some(c) => c,
+            .None => return StreamPlan.none(),
+        }
+        if call.next != ret {
+            // reverse[] has EACH immediately after the reverse call.
+            if call.next + 1u64 == ret
+                && sp_code_at(program, root, call.next) == SP_OP_EACH {
+                return sp_try_reverse(program, root, nav.path, call, true, parallel_ok)
+            }
+            // map(f) | add fold.
+            if call.nargs == 1u64 && !sp_has_now(program)
+                && sp_code_at(program, root, call.next) == SP_OP_CALL_JQ {
+                let c2 = match sp_decode_call(program, root, call.next) {
+                    .Some(c) => c,
+                    .None => return StreamPlan.none(),
+                }
+                if c2.next == ret && c2.nargs == 0u64 {
+                    let map_ok = match call.callee {
+                        SpTarget.Func(mf) => sp_validate_map_func(program, mf),
+                        _ => false,
+                    }
+                    let add_init: Option<u64> = match c2.callee {
+                        SpTarget.Func(af) => sp_validate_add_wrapper(program, af),
+                        _ => Option.None,
+                    }
+                    let arg_ok = match call.arg0 {
+                        .Some(SpTarget.Func(_)) => (call.arg0_raw & 0x1000) != 0,
+                        _ => false,
+                    }
+                    let init_null = match add_init {
+                        .Some(slot) => match program.consts.const_val(slot) {
+                            .Some(v) => bj.value.kind(v) == .Null,
+                            .None => false,
+                        },
+                        .None => false,
+                    }
+                    if map_ok && arg_ok && init_null {
+                        match sp_build_key_wrapper(program, call.arg0_raw) {
+                            .Some(ap) => {
+                                let plan = sp_plan_base(
+                                    .Reduce, nav.path, parallel_ok,
+                                )
+                                plan.reduce_map_add = true
+                                plan.aux = .Some(ap)
+                                return plan
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            return StreamPlan.none()
+        }
+        // map(f)
+        if call.nargs == 1 && !sp_has_now(program) {
+            match call.callee {
+                SpTarget.Func(mf) => if sp_validate_map_func(program, mf) {
+                    let ok_arg = match call.arg0 {
+                        .Some(SpTarget.Func(_)) => (call.arg0_raw & 0x1000) != 0,
+                        _ => false,
+                    }
+                    if ok_arg {
+                        return sp_plan_base(.Collect, nav.path, parallel_ok)
+                    }
+                },
+                SpTarget.Param { owner: _, idx: _ } => {}
+            }
+        }
+        // reverse
+        let is_rev = match call.callee {
+            SpTarget.Func(rf) => call.nargs == 0 && sp_validate_reverse_func(program, rf),
+            _ => false,
+        }
+        if is_rev {
+            return sp_try_reverse(program, root, nav.path, call, false, parallel_ok)
+        }
+        // add (arity-0 wrapper)
+        if call.nargs == 0 {
+            let init_slot: Option<u64> = match call.callee {
+                SpTarget.Func(af) => sp_validate_add_wrapper(program, af),
+                _ => Option.None,
+            }
+            let init_null = match init_slot {
+                .Some(slot) => match program.consts.const_val(slot) {
+                    .Some(v) => bj.value.kind(v) == .Null,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if init_null {
+                let plan = sp_plan_base(.Reduce, nav.path, parallel_ok)
+                plan.reduce_add = true
+                return plan
+            }
+        }
+        // min_by / max_by
+        if call.nargs == 1 {
+            let kind: Option<u64> = match call.callee {
+                SpTarget.Func(kf) => sp_validate_keyed_func(program, kf),
+                _ => Option.None,
+            }
+            match kind {
+                .Some(k) => if k == 4u64 || k == 5u64 {
+                    let raw_ok = (call.arg0_raw & 0x1000) != 0
+                    match call.arg0 {
+                        .Some(SpTarget.Func(_)) => if raw_ok {
+                            match sp_build_key_wrapper(program, call.arg0_raw) {
+                                .Some(ap) => {
+                                    let plan = sp_plan_base(
+                                        .MinMax, nav.path, parallel_ok,
+                                    )
+                                    plan.minmax_is_min = k == 4u64
+                                    plan.minmax_has_key = true
+                                    plan.aux = .Some(ap)
+                                    return plan
+                                }
+                                .None => {}
+                            }
+                        },
+                        _ => {}
+                    }
+                },
+                _ => {}
+            }
+        }
+        return StreamPlan.none()
+    }
+    if op == SP_OP_CALL_BUILTIN && pc + 3u64 == ret {
+        let info = match sp_call_builtin_info(program, root, pc) {
+            .Some(x) => x,
+            .None => return StreamPlan.none(),
+        }
+        if info.0 == 1 && (info.1 == .Min || info.1 == .Max) {
+            let plan = sp_plan_base(.MinMax, nav.path, parallel_ok)
+            plan.minmax_is_min = info.1 == .Min
+            plan.minmax_has_key = false
+            return plan
+        }
+        return StreamPlan.none()
+    }
+    if op == SP_OP_DUP {
+        return sp_try_reduce(program, root, clen, nav, pc, parallel_ok)
+    }
+    StreamPlan.none()
+}
+
+priv fn sp_try_collect(
+    program: bj.jq.bytecode.Program,
+    root: u64,
+    clen: u64,
+    parallel_ok: bool,
+) -> StreamPlan {
+    if clen < 16u64 {
+        return StreamPlan.none()
+    }
+    let outer = sp_parse_nav(program, root, 1u64)
+    if !outer.valid || outer.pre_slots.len() != 0 {
+        return StreamPlan.none()
+    }
+    let dup_pc = outer.next
+    if dup_pc + 8u64 > clen {
+        return StreamPlan.none()
+    }
+    if sp_code_at(program, root, dup_pc) != SP_OP_DUP
+        || sp_code_at(program, root, dup_pc + 1u64) != SP_OP_LOADK
+        || !sp_const_is_empty_array(
+            program, root, sp_code_at(program, root, dup_pc + 2u64).to_u64(),
+        )
+        || sp_code_at(program, root, dup_pc + 3u64) != SP_OP_STOREV
+        || sp_code_at(program, root, dup_pc + 4u64) != 0 {
+        return StreamPlan.none()
+    }
+    let cvar = sp_code_at(program, root, dup_pc + 5u64).to_u64()
+    let fork_pc = dup_pc + 6u64
+    if sp_code_at(program, root, fork_pc) != SP_OP_FORK {
+        return StreamPlan.none()
+    }
+    let exit = fork_pc + 2u64
+        + sp_code_at(program, root, fork_pc + 1u64).to_u64()
+    if exit < dup_pc + 10u64 || exit + 4u64 != clen {
+        return StreamPlan.none()
+    }
+    if sp_code_at(program, root, exit) != SP_OP_LOADVN
+        || sp_code_at(program, root, exit + 1u64) != 0
+        || sp_code_at(program, root, exit + 2u64).to_u64() != cvar
+        || sp_code_at(program, root, exit + 3u64) != SP_OP_RET
+        || sp_code_at(program, root, exit - 1u64) != SP_OP_BACKTRACK
+        || sp_code_at(program, root, exit - 4u64) != SP_OP_APPEND
+        || sp_code_at(program, root, exit - 3u64) != 0
+        || sp_code_at(program, root, exit - 2u64).to_u64() != cvar {
+        return StreamPlan.none()
+    }
+    let inner = sp_parse_nav(program, root, fork_pc + 2u64)
+    if !inner.valid {
+        return StreamPlan.none()
+    }
+    let each_pc = inner.next
+    let each_op = sp_code_at(program, root, each_pc)
+    if each_op != SP_OP_EACH && each_op != SP_OP_EACH_OPT {
+        return StreamPlan.none()
+    }
+    if each_pc + 1u64 > exit - 4u64 {
+        return StreamPlan.none()
+    }
+    if sp_has_now(program) {
+        return StreamPlan.none()
+    }
+    let path = Vec.with_capacity<str>(outer.path.len() + inner.path.len())
+    let oi: u64 = 0
+    while oi < outer.path.len() {
+        path.push(outer.path[oi].clone())
+        oi += 1u64
+    }
+    let ii: u64 = 0
+    while ii < inner.path.len() {
+        path.push(inner.path[ii].clone())
+        ii += 1u64
+    }
+    let plan = sp_plan_base(.Collect, path, parallel_ok)
+    plan.each_opt = each_op == SP_OP_EACH_OPT
+    plan
+}
+
+priv fn sp_try_reverse(
+    program: bj.jq.bytecode.Program,
+    root: u64,
+    path: Vec<str>,
+    call: SpCall,
+    each: bool,
+    parallel_ok: bool,
+) -> StreamPlan {
+    let _ = root
+    let is_rev = match call.callee {
+        SpTarget.Func(rf) => call.nargs == 0 && sp_validate_reverse_func(program, rf),
+        _ => false,
+    }
+    if !is_rev {
+        return StreamPlan.none()
+    }
+    let plan = sp_plan_base(.Reverse, path, parallel_ok)
+    plan.reverse_each = each
+    plan
+}
+
+priv fn sp_try_reduce(
+    program: bj.jq.bytecode.Program,
+    root: u64,
+    clen: u64,
+    nav_outer: SpNav,
+    dup_pc: u64,
+    parallel_ok: bool,
+) -> StreamPlan {
+    if !nav_outer.valid || nav_outer.pre_slots.len() != 0 {
+        return StreamPlan.none()
+    }
+    let pc = dup_pc
+    if sp_code_at(program, root, pc) != SP_OP_DUP {
+        return StreamPlan.none()
+    }
+    pc += 1u64
+    if pc + 2u64 > clen || sp_code_at(program, root, pc) != SP_OP_LOADK {
+        return StreamPlan.none()
+    }
+    let init_slot = match sp_const_slot_at(
+        program, root, sp_code_at(program, root, pc + 1).to_u64(),
+    ) {
+        .Some(s) => s,
+        .None => return StreamPlan.none(),
+    }
+    pc += 2u64
+    if pc + 3u64 > clen || sp_code_at(program, root, pc) != SP_OP_STOREV
+        || sp_code_at(program, root, pc + 1) != 0 {
+        return StreamPlan.none()
+    }
+    let rvar = sp_code_at(program, root, pc + 2).to_u64()
+    pc += 3u64
+    if pc + 2u64 > clen || sp_code_at(program, root, pc) != SP_OP_FORK {
+        return StreamPlan.none()
+    }
+    let exit = pc + 2u64 + sp_code_at(program, root, pc + 1).to_u64()
+    pc += 2u64
+    if pc >= clen || sp_code_at(program, root, pc) != SP_OP_DUPN {
+        return StreamPlan.none()
+    }
+    pc += 1u64
+    let nav_inner = sp_parse_nav(program, root, pc)
+    if !nav_inner.valid || nav_inner.pre_slots.len() != 0 {
+        return StreamPlan.none()
+    }
+    pc = nav_inner.next
+    let each_op = sp_code_at(program, root, pc)
+    if each_op != SP_OP_EACH && each_op != SP_OP_EACH_OPT {
+        return StreamPlan.none()
+    }
+    pc += 1u64
+    if pc + 3u64 > clen || sp_code_at(program, root, pc) != SP_OP_STOREV
+        || sp_code_at(program, root, pc + 1) != 0 {
+        return StreamPlan.none()
+    }
+    let xvar = sp_code_at(program, root, pc + 2).to_u64()
+    pc += 3u64
+    if pc + 3u64 > clen || sp_code_at(program, root, pc) != 7u16
+        || sp_code_at(program, root, pc + 1) != 0
+        || sp_code_at(program, root, pc + 2).to_u64() != rvar {
+        return StreamPlan.none()
+    }
+    pc += 3u64
+    let update_start = pc
+    if exit < 8u64 || exit + 4u64 != clen {
+        return StreamPlan.none()
+    }
+    if sp_code_at(program, root, exit) != SP_OP_LOADVN
+        || sp_code_at(program, root, exit + 1) != 0
+        || sp_code_at(program, root, exit + 2).to_u64() != rvar
+        || sp_code_at(program, root, exit + 3) != SP_OP_RET
+        || sp_code_at(program, root, exit - 1u64) != SP_OP_BACKTRACK
+        || sp_code_at(program, root, exit - 4u64) != SP_OP_STOREV
+        || sp_code_at(program, root, exit - 3u64) != 0
+        || sp_code_at(program, root, exit - 2u64).to_u64() != rvar {
+        return StreamPlan.none()
+    }
+    let update_end = exit - 1u64
+    if xvar == rvar || update_start >= update_end
+        || !sp_reduce_slice_ok(program, root, update_start, update_end) {
+        return StreamPlan.none()
+    }
+    let path = Vec.with_capacity<str>(
+        nav_outer.path.len() + nav_inner.path.len(),
+    )
+    let oi: u64 = 0
+    while oi < nav_outer.path.len() {
+        path.push(nav_outer.path[oi].clone())
+        oi += 1u64
+    }
+    let ii: u64 = 0
+    while ii < nav_inner.path.len() {
+        path.push(nav_inner.path[ii].clone())
+        ii += 1u64
+    }
+    let ap = match sp_build_reduce_wrapper(
+        program, xvar, rvar, update_start, update_end,
+    ) {
+        .Some(x) => x,
+        .None => return StreamPlan.none(),
+    }
+    let plan = sp_plan_base(.Reduce, path, parallel_ok)
+    plan.init_slot = init_slot
+    plan.reduce_xvar = xvar
+    plan.reduce_rvar = rvar
+    plan.reduce_add = false
+    plan.aux = .Some(ap)
+    plan.each_opt = each_op == SP_OP_EACH_OPT
+    plan
+}

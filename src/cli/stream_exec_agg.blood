@@ -1,0 +1,500 @@
+/// Shared helpers for streaming aggregate execution (collect/map, reduce,
+/// min/max, reverse): cursor parsing, bounded heap rewind, VM wrappers and
+/// array framing serialization.
+namespace bj.cli.stream_exec
+
+pub enum AggParse {
+    Val(bj.value.Val),
+    End,
+    ParseError(bj.json.ParseError),
+    Invalid,
+}
+
+@derive(Copy)
+pub struct AggHalt {
+    pub ret: i32,
+    pub has_msg: bool,
+    pub msg: bj.value.Val,
+}
+
+@derive(Copy)
+pub enum AggValRes {
+    Val(bj.value.Val),
+    Err(bj.value.Val),
+    Halt(AggHalt),
+}
+
+@derive(Copy)
+pub enum AggRootRes {
+    One(bj.value.Val),
+    Invalid,
+    Err(bj.value.Val),
+    Halt(AggHalt),
+}
+
+@derive(Copy)
+pub enum AggCmp {
+    Ord(std.Ordering),
+    TooDeep,
+}
+
+pub fn agg_write_err_bytes(bytes: [u8]) needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_err_bytes(bytes)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+pub fn agg_write_err_text(text: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(text)
+    agg_write_err_bytes(b.view_of())
+}
+
+pub fn agg_write_runtime_error(
+    heap: bj.value.Heap,
+    pos: str,
+    payload: bj.value.Val,
+) needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    let line = bj.cli.app.format_runtime_error(heap, pos, payload)
+    agg_write_err_bytes(line.view_of())
+}
+
+pub fn agg_write_halt(
+    heap: bj.value.Heap,
+    h: AggHalt,
+) needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    if h.has_msg {
+        let eb = std.bytes.Bytes.new()
+        bj.cli.output.append_halt_error(mut eb, heap, h.msg)
+        if eb.len() > 0u64 {
+            agg_write_err_bytes(eb.view_of())
+        }
+    }
+}
+
+pub fn agg_halt_from(
+    vmst: bj.jq.vm.VmState,
+    heap: bj.value.Heap,
+) -> AggHalt needs { bj.ffi.decnumber.DecNumber } {
+    let ret: i32 = 0
+    match bj.jq.vm.VmState.exit_code(vmst) {
+        .None => {}
+        .Some(code) => {
+            if bj.value.kind(code) == .Number {
+                ret = bj.cli.app.halt_number_to_i32(heap, code)
+            } else {
+                ret = 5
+            }
+        }
+    }
+    match bj.jq.vm.VmState.error_message(vmst) {
+        .Some(msg) => AggHalt { ret: ret, has_msg: true, msg: msg },
+        .None => AggHalt { ret: ret, has_msg: false, msg: bj.value.Val.null() },
+    }
+}
+
+pub fn agg_next_elem(
+    mut cursor: SeElemCursor,
+    mut parser: bj.json.Parser,
+    mut heap: bj.value.Heap,
+    mut bytes: std.bytes.Bytes,
+) -> AggParse needs { bj.ffi.decnumber.DecNumber, std.sys.Fs } {
+    if !cursor.next(mut bytes) {
+        let _ = parser
+        return .End
+    }
+    match bj.json.Parser.parse_slice_step(
+        mut parser, mut heap, bytes.view_of(), true, 1u64, 0u64, 0u64,
+    ) {
+        .Value { value, consumed } => {
+            if consumed == bytes.len() {
+                return .Val(value)
+            }
+            .Invalid
+        }
+        .Error(e) => .ParseError(e),
+        _ => .Invalid,
+    }
+}
+
+pub fn agg_shrink_bytes(mut bytes: std.bytes.Bytes) {
+    if bytes.cap() > 1048576u64 {
+        bytes = std.bytes.Bytes.with_capacity(65536)
+    }
+}
+
+pub fn agg_wrap_doc(
+    mut heap: bj.value.Heap,
+    path: Vec<str>,
+    elem: bj.value.Val,
+) -> bj.value.Val {
+    let ab = bj.value.ArrayBuilder.new()
+    bj.value.ArrayBuilder.push(mut ab, elem)
+    let cur = bj.value.array_finish(mut heap, ab)
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let ob = bj.value.ObjectBuilder.new()
+        let key = bj.value.string_from_str(mut heap, path[i].clone())
+        match (try bj.value.object_builder_set(mut ob, heap, key, cur)) {
+            .Ok(_) => {}
+            .Err(_) => return bj.value.Val.null(),
+        }
+        cur = bj.value.object_finish(mut heap, ob)
+    }
+    cur
+}
+
+pub fn agg_below_mark(
+    v: bj.value.Val,
+    m: bj.value.HeapMark,
+) -> bool {
+    match v.view() {
+        .Null | .False | .True | .Num(_) => true,
+        .Dec(i) => i < m.dec_meta,
+        .Str(i) => i < m.str_meta,
+        .Arr(i) => i < m.array_nodes,
+        .Obj(i) => i < m.obj_nodes,
+    }
+}
+
+pub fn agg_rewind_one(
+    mut heap: bj.value.Heap,
+    v: bj.value.Val,
+) -> bj.value.Val {
+    let pin = bj.value.Heap.pin_mark(heap)
+    if agg_below_mark(v, pin) {
+        bj.value.Heap.reset_to_pin(mut heap)
+        return v
+    }
+    let roots = Vec.with_capacity<bj.value.Val>(1)
+    roots.push(v)
+    let remapped = bj.value.Heap.compact_ephemeral(mut heap, move roots)
+    remapped.get_cloned(0) ?? v
+}
+
+pub fn agg_rewind_two(
+    mut heap: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> (bj.value.Val, bj.value.Val) {
+    let pin = bj.value.Heap.pin_mark(heap)
+    if agg_below_mark(a, pin) && agg_below_mark(b, pin) {
+        bj.value.Heap.reset_to_pin(mut heap)
+        return (a, b)
+    }
+    let roots = Vec.with_capacity<bj.value.Val>(2)
+    roots.push(a)
+    roots.push(b)
+    let remapped = bj.value.Heap.compact_ephemeral(mut heap, move roots)
+    (
+        remapped.get_cloned(0) ?? a,
+        remapped.get_cloned(1) ?? b,
+    )
+}
+
+pub fn agg_materialize_const(
+    src_prog: bj.jq.bytecode.Program,
+    slot: u64,
+    mut heap: bj.value.Heap,
+) -> Option<bj.value.Val> {
+    let raw = match src_prog.consts.const_val(slot) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match raw.view() {
+        .Null | .False | .True | .Num(_) => .Some(raw),
+        _ => .Some(bj.value.clone_into(src_prog.consts.heap, raw, mut heap)),
+    }
+}
+
+pub fn agg_cmp(
+    heap: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> AggCmp needs { bj.ffi.decnumber.DecNumber } {
+    match (try bj.value.cmp(heap, a, b)) {
+        .Ok(o) => .Ord(o),
+        .Err(_) => .TooDeep,
+    }
+}
+
+priv fn agg_is_scalar(v: bj.value.Val) -> bool {
+    match v.view() {
+        .Null | .False | .True | .Num(_) | .Dec(_) | .Str(_) => true,
+        .Arr(_) | .Obj(_) => false,
+    }
+}
+
+pub fn agg_key_cmp(
+    heap: bj.value.Heap,
+    a: bj.value.Val,
+    b: bj.value.Val,
+) -> AggCmp needs { bj.ffi.decnumber.DecNumber } {
+    let na = bj.value.array_len(heap, a) ?? 0u64
+    let nb = bj.value.array_len(heap, b) ?? 0u64
+    if na == 1u64 && nb == 1u64 {
+        let ia = bj.value.array_get(heap, a, 0u64) ?? bj.value.Val.null()
+        let ib = bj.value.array_get(heap, b, 0u64) ?? bj.value.Val.null()
+        if agg_is_scalar(ia) && agg_is_scalar(ib) {
+            return agg_cmp(heap, ia, ib)
+        }
+    }
+    agg_cmp(heap, a, b)
+}
+
+pub fn agg_eval_root(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    input: bj.value.Val,
+    mut io: bj.jq.native.IoState,
+) -> AggRootRes needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let no_slots = Vec.new<u64>()
+    bj.jq.vm.VmState.start_at_with(
+        mut vmst, cp, mut heap, input, 0u64, no_slots.view_of(),
+    )
+    let count: u64 = 0
+    let val = bj.value.Val.null()
+    let running = true
+    while running {
+        match bj.jq.vm.exec_next(cp, mut vmst, mut heap, mut io) {
+            .Value(v) => {
+                count += 1u64
+                val = v
+                if count > 1u64 {
+                    return .Invalid
+                }
+            }
+            .Done => running = false,
+            .Error(e) => return .Err(e.payload),
+            .Halted => return .Halt(agg_halt_from(vmst, heap)),
+        }
+    }
+    if count != 1u64 {
+        return .Invalid
+    }
+    .One(val)
+}
+
+pub fn agg_eval_val(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    input: bj.value.Val,
+    mut io: bj.jq.native.IoState,
+) -> AggValRes needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let no_slots = Vec.new<u64>()
+    bj.jq.vm.VmState.start_at_with(
+        mut vmst, cp, mut heap, input, 0u64, no_slots.view_of(),
+    )
+    let last = bj.value.Val.null()
+    let running = true
+    while running {
+        match bj.jq.vm.exec_next(cp, mut vmst, mut heap, mut io) {
+            .Value(v) => last = v,
+            .Done => running = false,
+            .Error(e) => return .Err(e.payload),
+            .Halted => return .Halt(agg_halt_from(vmst, heap)),
+        }
+    }
+    .Val(last)
+}
+
+pub fn agg_eval_key_array(
+    cp: bj.jq.vm.CompiledProgram,
+    mut vmst: bj.jq.vm.VmState,
+    mut heap: bj.value.Heap,
+    input: bj.value.Val,
+    mut io: bj.jq.native.IoState,
+) -> AggValRes needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+} {
+    let no_slots = Vec.new<u64>()
+    bj.jq.vm.VmState.start_at_with(
+        mut vmst, cp, mut heap, input, 0u64, no_slots.view_of(),
+    )
+    let ab = bj.value.ArrayBuilder.new()
+    let running = true
+    while running {
+        match bj.jq.vm.exec_next(cp, mut vmst, mut heap, mut io) {
+            .Value(v) => bj.value.ArrayBuilder.push(mut ab, v),
+            .Done => running = false,
+            .Error(e) => return .Err(e.payload),
+            .Halted => return .Halt(agg_halt_from(vmst, heap)),
+        }
+    }
+    .Val(bj.value.array_finish(mut heap, ab))
+}
+
+pub struct AggArrOut {
+    pub out: bj.cli.app.OutputBuffer,
+    pub cfg: bj.cli.output.OutputConfig,
+    pub indent: str,
+    pub started: bool,
+    pub tmp: std.bytes.Bytes,
+    pub scratch: bj.json.DumpScratch,
+}
+
+pub fn AggArrOut.new(cfg: bj.cli.output.OutputConfig) -> AggArrOut {
+    let indent = ""
+    if cfg.print.tab {
+        indent.push("\t")
+    } else {
+        let n = cfg.print.indent.to_u64()
+        while n > indent.len() {
+            indent.push(" ")
+        }
+    }
+    AggArrOut {
+        out: bj.cli.app.OutputBuffer.new(),
+        cfg: cfg.clone(),
+        indent: indent,
+        started: false,
+        tmp: std.bytes.Bytes.with_capacity(256),
+        scratch: bj.json.DumpScratch.new(),
+    }
+}
+
+pub fn agg_arr_failed(s: AggArrOut) -> bool {
+    s.out.failed
+}
+
+priv fn agg_arr_color_token(
+    mut s: AggArrOut,
+    token: str,
+) {
+    if s.cfg.color {
+        s.out.push_str("\u{1b}[")
+        s.out.push_str(s.cfg.palette.array_code)
+        s.out.push_str("m")
+        s.out.push_str(token)
+        s.out.push_str("\u{1b}[0m")
+    } else {
+        s.out.push_str(token)
+    }
+}
+
+pub fn agg_arr_push(
+    mut s: AggArrOut,
+    heap: bj.value.Heap,
+    v: bj.value.Val,
+) needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    if s.out.failed {
+        return
+    }
+    if !s.started {
+        if s.cfg.seq {
+            s.out.push_byte(0x1eu8)
+        }
+        agg_arr_color_token(mut s, "[")
+        if s.cfg.print.pretty {
+            s.out.push_byte('\n')
+        }
+        s.started = true
+    } else {
+        agg_arr_color_token(mut s, ",")
+        if s.cfg.print.pretty {
+            s.out.push_byte('\n')
+        }
+    }
+    if s.cfg.print.pretty {
+        s.out.push_str(s.indent.clone())
+    }
+    s.tmp.clear()
+    match (try bj.json.dump_colored_with_scratch(
+        heap, v, s.cfg.print, s.cfg.color, s.cfg.palette,
+        mut s.scratch, mut s.tmp,
+    )) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    if s.cfg.print.pretty {
+        let bytes = s.tmp.view_of()
+        let i: u64 = 0
+        while i < bytes.len() {
+            let b = bytes[i]
+            s.out.push_byte(b)
+            if b == '\n' {
+                s.out.push_str(s.indent.clone())
+            }
+            i += 1u64
+        }
+    } else {
+        s.out.push_bytes(s.tmp.view_of())
+    }
+    s.out.maybe_flush(false)
+}
+
+pub fn agg_arr_finish(mut s: AggArrOut) {
+    if !s.started {
+        if s.cfg.seq {
+            s.out.push_byte(0x1eu8)
+        }
+        if s.cfg.color {
+            s.out.push_str("\u{1b}[")
+            s.out.push_str(s.cfg.palette.array_code.clone())
+            s.out.push_str("m[]\u{1b}[0m")
+        } else {
+            s.out.push_str("[]")
+        }
+        s.started = true
+    } else {
+        if s.cfg.print.pretty {
+            s.out.push_byte('\n')
+        }
+        agg_arr_color_token(mut s, "]")
+    }
+    if !(s.cfg.join_output || s.cfg.raw_output0) {
+        s.out.push_byte('\n')
+    }
+    if s.cfg.raw_output0 {
+        s.out.push_byte(0u8)
+    }
+}
+
+pub fn agg_finish_single_out(
+    mut out: bj.cli.app.OutputBuffer,
+    ret_in: i32,
+    exit_status: bool,
+) -> StreamOutcome needs { std.sys.Stdio } {
+    out.flush()
+    let ret = ret_in
+    if out.failed {
+        agg_write_err_text("jq: error: writing output failed: ")
+        agg_write_err_text(out.error)
+        agg_write_err_text("\n")
+        ret = bj.cli.app.JQ_ERROR_SYSTEM
+    }
+    let last_result: i32 = -1
+    if ret <= 0 && ret != bj.cli.app.JQ_OK_NO_OUTPUT {
+        last_result = if ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
+    }
+    .Done(bj.cli.app.final_exit_code(ret, exit_status, last_result))
+}
+
+pub fn agg_emit_single(
+    mut heap: bj.value.Heap,
+    v: bj.value.Val,
+    out_cfg: bj.cli.output.OutputConfig,
+    pos: str,
+    exit_status: bool,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Stdio,
+} {
+    let out = bj.cli.app.OutputBuffer.new()
+    let raw = out_cfg.raw_output || out_cfg.join_output || out_cfg.raw_output0
+    let ret = emit_result(mut out, mut heap, v, out_cfg, raw, pos)
+    agg_finish_single_out(mut out, ret, exit_status)
+}

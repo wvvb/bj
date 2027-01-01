@@ -1,0 +1,290 @@
+/// Streaming reduce/add fold execution with one accumulator across all
+/// elements and bounded heap (rewind keeps only the accumulator live).
+namespace bj.cli.stream_exec
+
+pub fn agg_run_reduce(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+    io: bj.jq.native.IoState,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let reduce_add = plan.reduce_add
+    let reduce_map_add = plan.reduce_map_add
+    let init_slot = plan.init_slot
+    if reduce_map_add {
+        return agg_run_reduce_map_add(cp, opts, out_cfg, plan, path, scan, io)
+    }
+    if reduce_add {
+        return agg_run_reduce_add(cp, opts, out_cfg, path, scan)
+    }
+    let aux_prog = match bj.jq.streamplan.StreamPlan.aux_clone(plan) {
+        .Some(p) => p,
+        .None => return .Fallback,
+    }
+    let aux_cp = bj.jq.vm.CompiledProgram.new(move aux_prog.clone())
+    let cur_opt = SeElemCursor.new(path, scan.array_start)
+    let cursor = match cur_opt {
+        .Some(c) => c,
+        .None => return .Fallback,
+    }
+    let heap = bj.value.Heap.new()
+    if aux_cp.identity_safe() {
+        bj.value.Heap.set_value_intern(mut heap, true)
+    }
+    if aux_cp.fast_ints_safe() {
+        bj.value.Heap.set_fast_ints(mut heap, true)
+    }
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    let _mark = bj.jq.vm.VmState.pin_constants(mut vmst, aux_cp, mut heap)
+    bj.jq.vm.VmState.set_gc_enabled(mut vmst, false)
+    let acc_opt = agg_materialize_const(aux_prog, init_slot, mut heap)
+    let acc = match acc_opt {
+        .Some(v) => v,
+        .None => {
+            cursor.close()
+            return .Fallback
+        }
+    }
+    let io_run = clone_io_for_stream(io, path, scan.runtime_line)
+    let pos = make_pos(path, scan.runtime_line)
+    let parser = bj.json.Parser.new()
+    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+    let i: u64 = 0
+    let ok = true
+    while i < scan.element_count && ok {
+        match agg_next_elem(mut cursor, mut parser, mut heap, mut elem_bytes) {
+            .Val(elem) => {
+                let ab = bj.value.ArrayBuilder.new()
+                bj.value.ArrayBuilder.push(mut ab, acc)
+                bj.value.ArrayBuilder.push(mut ab, elem)
+                let pair = bj.value.array_finish(mut heap, ab)
+                match agg_eval_val(aux_cp, mut vmst, mut heap, pair, mut io_run) {
+                    .Val(v) => acc = v,
+                    .Err(payload) => {
+                        agg_write_runtime_error(heap, pos, payload)
+                        cursor.close()
+                        return agg_done_ret(5, opts.exit_status)
+                    }
+                    .Halt(h) => {
+                        agg_write_halt(heap, h)
+                        cursor.close()
+                        return agg_done_ret(h.ret, opts.exit_status)
+                    }
+                }
+                acc = agg_rewind_one(mut heap, acc)
+            }
+            _ => ok = false,
+        }
+        agg_shrink_bytes(mut elem_bytes)
+        i += 1u64
+    }
+    cursor.close()
+    if !ok {
+        return .Fallback
+    }
+    agg_emit_single(mut heap, acc, out_cfg, pos, opts.exit_status)
+}
+
+priv fn agg_run_reduce_add(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let cur_opt = SeElemCursor.new(path, scan.array_start)
+    let cursor = match cur_opt {
+        .Some(c) => c,
+        .None => return .Fallback,
+    }
+    let heap = bj.value.Heap.new()
+    if cp.identity_safe() {
+        bj.value.Heap.set_value_intern(mut heap, true)
+    }
+    if cp.fast_ints_safe() {
+        bj.value.Heap.set_fast_ints(mut heap, true)
+    }
+    let pos = make_pos(path, scan.runtime_line)
+    let parser = bj.json.Parser.new()
+    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+    let acc = bj.value.Val.null()
+    let i: u64 = 0
+    let ok = true
+    while i < scan.element_count && ok {
+        match agg_next_elem(mut cursor, mut parser, mut heap, mut elem_bytes) {
+            .Val(elem) => {
+                match bj.jq.ops.apply_binop(
+                    mut heap, bj.jq.ops.BinOp.Plus, acc, elem,
+                ) {
+                    .Ok(v) => acc = v,
+                    .Err(msg) => {
+                        let payload = bj.value.string_from_str(mut heap, msg)
+                        agg_write_runtime_error(heap, pos, payload)
+                        cursor.close()
+                        return agg_done_ret(5, opts.exit_status)
+                    }
+                }
+                acc = agg_rewind_one(mut heap, acc)
+            }
+            _ => ok = false,
+        }
+        agg_shrink_bytes(mut elem_bytes)
+        i += 1u64
+    }
+    cursor.close()
+    if !ok {
+        return .Fallback
+    }
+    agg_emit_single(mut heap, acc, out_cfg, pos, opts.exit_status)
+}
+
+
+priv fn agg_run_reduce_map_add(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+    io: bj.jq.native.IoState,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let _ = cp
+    let aux_prog = match bj.jq.streamplan.StreamPlan.aux_clone(plan) {
+        .Some(p) => p,
+        .None => return .Fallback,
+    }
+    let aux_cp = bj.jq.vm.CompiledProgram.new(move aux_prog.clone())
+    let cur_opt = SeElemCursor.new(path, scan.array_start)
+    let cursor = match cur_opt {
+        .Some(c) => c,
+        .None => return .Fallback,
+    }
+    let heap = bj.value.Heap.new()
+    if aux_cp.identity_safe() {
+        bj.value.Heap.set_value_intern(mut heap, true)
+    }
+    if aux_cp.fast_ints_safe() {
+        bj.value.Heap.set_fast_ints(mut heap, true)
+    }
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    let _mark = bj.jq.vm.VmState.pin_constants(mut vmst, aux_cp, mut heap)
+    bj.jq.vm.VmState.set_gc_enabled(mut vmst, false)
+    let io_run = clone_io_for_stream(io, path, scan.runtime_line)
+    let pos = make_pos(path, scan.runtime_line)
+    let parser = bj.json.Parser.new()
+    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+
+    // Pass 2a: evaluate all mapped outputs first so map errors beat fold errors.
+    let i: u64 = 0
+    let ok = true
+    while i < scan.element_count && ok {
+        bj.value.Heap.reset_to_pin(mut heap)
+        match agg_next_elem(mut cursor, mut parser, mut heap, mut elem_bytes) {
+            .Val(elem) => {
+                match agg_eval_key_array(
+                    aux_cp, mut vmst, mut heap, elem, mut io_run,
+                ) {
+                    .Val(_) => {}
+                    .Err(payload) => {
+                        agg_write_runtime_error(heap, pos, payload)
+                        cursor.close()
+                        return agg_done_ret(5, opts.exit_status)
+                    }
+                    .Halt(h) => {
+                        agg_write_halt(heap, h)
+                        cursor.close()
+                        return agg_done_ret(h.ret, opts.exit_status)
+                    }
+                }
+            }
+            _ => ok = false,
+        }
+        agg_shrink_bytes(mut elem_bytes)
+        i += 1u64
+    }
+    if !ok {
+        cursor.close()
+        return .Fallback
+    }
+
+    // Pass 2b: stream-fold f(element) outputs left-to-right with `+`.
+    cursor.seek_start(scan.array_start + 1u64)
+    bj.value.Heap.reset_to_pin(mut heap)
+    let parser2 = bj.json.Parser.new()
+    let acc = bj.value.Val.null()
+    let j: u64 = 0
+    let ok2 = true
+    while j < scan.element_count && ok2 {
+        match agg_next_elem(mut cursor, mut parser2, mut heap, mut elem_bytes) {
+            .Val(elem) => {
+                match agg_eval_key_array(
+                    aux_cp, mut vmst, mut heap, elem, mut io_run,
+                ) {
+                    .Val(key_arr) => {
+                        let n = bj.value.array_len(heap, key_arr) ?? 0u64
+                        let k: u64 = 0
+                        let fold_ok = true
+                        while k < n && fold_ok {
+                            let mv = bj.value.array_get(heap, key_arr, k)
+                                ?? bj.value.Val.null()
+                            match bj.jq.ops.apply_binop(
+                                mut heap, bj.jq.ops.BinOp.Plus, acc, mv,
+                            ) {
+                                .Ok(v) => acc = v,
+                                .Err(msg) => {
+                                    let payload = bj.value.string_from_str(
+                                        mut heap, msg,
+                                    )
+                                    agg_write_runtime_error(heap, pos, payload)
+                                    cursor.close()
+                                    return agg_done_ret(5, opts.exit_status)
+                                }
+                            }
+                            k += 1u64
+                        }
+                        acc = agg_rewind_one(mut heap, acc)
+                    }
+                    .Err(payload) => {
+                        agg_write_runtime_error(heap, pos, payload)
+                        cursor.close()
+                        return agg_done_ret(5, opts.exit_status)
+                    }
+                    .Halt(h) => {
+                        agg_write_halt(heap, h)
+                        cursor.close()
+                        return agg_done_ret(h.ret, opts.exit_status)
+                    }
+                }
+            }
+            _ => ok2 = false,
+        }
+        agg_shrink_bytes(mut elem_bytes)
+        j += 1u64
+    }
+    cursor.close()
+    if !ok2 {
+        return .Fallback
+    }
+    agg_emit_single(mut heap, acc, out_cfg, pos, opts.exit_status)
+}

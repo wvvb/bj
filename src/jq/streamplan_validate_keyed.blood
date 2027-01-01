@@ -1,0 +1,113 @@
+namespace bj.jq.streamplan
+
+priv fn sp_validate_key_collector(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    owner_param_owner: u64,
+) -> bool {
+    if sp_func_params_len(p, fid) != 0 || sp_func_nclosures(p, fid) != 0 {
+        return false
+    }
+    if sp_code_len(p, fid) != 20 {
+        return false
+    }
+    if sp_code_at(p, fid, 0) != SP_OP_DUP || sp_code_at(p, fid, 1) != SP_OP_LOADK {
+        return false
+    }
+    if !sp_const_is_empty_array(p, fid, sp_code_at(p, fid, 2).to_u64()) {
+        return false
+    }
+    if sp_code_at(p, fid, 3) != SP_OP_STOREV || sp_code_at(p, fid, 4) != 0 {
+        return false
+    }
+    let cvar = sp_code_at(p, fid, 5).to_u64()
+    if sp_code_at(p, fid, 6) != SP_OP_FORK {
+        return false
+    }
+    if 6 + 2 + sp_code_at(p, fid, 7).to_u64() != 16 {
+        return false
+    }
+    if sp_code_at(p, fid, 8) != SP_OP_CALL_JQ || sp_code_at(p, fid, 9) != 0 {
+        return false
+    }
+    match sp_resolve_target(
+        p, fid, sp_code_at(p, fid, 10), sp_code_at(p, fid, 11),
+    ) {
+        .Some(.Param { owner, idx }) => if owner != owner_param_owner || idx != 0 {
+            return false
+        },
+        _ => return false,
+    }
+    if sp_code_at(p, fid, 12) != SP_OP_APPEND || sp_code_at(p, fid, 13) != 0
+        || sp_code_at(p, fid, 14).to_u64() != cvar {
+        return false
+    }
+    if sp_code_at(p, fid, 15) != SP_OP_BACKTRACK {
+        return false
+    }
+    if sp_code_at(p, fid, 16) != SP_OP_LOADVN || sp_code_at(p, fid, 17) != 0
+        || sp_code_at(p, fid, 18).to_u64() != cvar {
+        return false
+    }
+    sp_code_at(p, fid, 19) == SP_OP_RET
+}
+
+/// Returns 1 sort, 2 group, 3 unique, 4 min_by, 5 max_by.
+priv fn sp_validate_keyed_func(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+) -> Option<u64> {
+    if sp_func_params_len(p, fid) != 1 || sp_func_nclosures(p, fid) != 1 {
+        return .None
+    }
+    if sp_code_len(p, fid) != 12 {
+        return .None
+    }
+    if sp_code_at(p, fid, 0) != SP_OP_SUBEXP_BEGIN
+        || sp_code_at(p, fid, 1) != SP_OP_CALL_JQ
+        || sp_code_at(p, fid, 2) != 1 {
+        return .None
+    }
+    let map_func = match sp_resolve_target(
+        p, fid, sp_code_at(p, fid, 3), sp_code_at(p, fid, 4),
+    ) {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    if !sp_validate_map_func(p, map_func) {
+        return .None
+    }
+    let collector = match sp_resolve_target(
+        p, fid, sp_code_at(p, fid, 5), sp_code_at(p, fid, 6),
+    ) {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    if !sp_validate_key_collector(p, collector, fid) {
+        return .None
+    }
+    if sp_code_at(p, fid, 7) != SP_OP_SUBEXP_END
+        || sp_code_at(p, fid, 8) != SP_OP_CALL_BUILTIN {
+        return .None
+    }
+    let info = match sp_call_builtin_info(p, fid, 8) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if info.0 != 2 {
+        return .None
+    }
+    let kind = match info.1 {
+        .SortByImpl => 1u64,
+        .GroupByImpl => 2u64,
+        .UniqueByImpl => 3u64,
+        .MinByImpl => 4u64,
+        .MaxByImpl => 5u64,
+        _ => return .None,
+    }
+    if sp_code_at(p, fid, 11) != SP_OP_RET {
+        return .None
+    }
+    .Some(kind)
+}
+

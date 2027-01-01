@@ -1,0 +1,200 @@
+namespace bj.jq.streamplan
+
+/// Validates the arity-0 `add` wrapper; returns its null init const slot.
+priv fn sp_validate_add_wrapper(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+) -> Option<u64> {
+    if sp_func_params_len(p, fid) != 0 || sp_func_nclosures(p, fid) != 0 {
+        return .None
+    }
+    if sp_code_len(p, fid) != 7 {
+        return .None
+    }
+    if sp_code_at(p, fid, 0) != SP_OP_CALL_JQ || sp_code_at(p, fid, 1) != 1 {
+        return .None
+    }
+    let helper = match sp_resolve_target(
+        p, fid, sp_code_at(p, fid, 2), sp_code_at(p, fid, 3),
+    ) {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    let lam = match sp_resolve_target(
+        p, fid, sp_code_at(p, fid, 4), sp_code_at(p, fid, 5),
+    ) {
+        .Some(.Func(x)) => x,
+        _ => return .None,
+    }
+    if sp_code_at(p, fid, 6) != SP_OP_RET {
+        return .None
+    }
+    if sp_func_params_len(p, lam) != 0 || sp_func_nclosures(p, lam) != 0 {
+        return .None
+    }
+    if sp_code_len(p, lam) != 2 || sp_code_at(p, lam, 0) != SP_OP_EACH
+        || sp_code_at(p, lam, 1) != SP_OP_RET {
+        return .None
+    }
+    if sp_func_params_len(p, helper) != 1 || sp_func_nclosures(p, helper) != 1 {
+        return .None
+    }
+    if sp_code_len(p, helper) != 36 {
+        return .None
+    }
+    if sp_code_at(p, helper, 0) != SP_OP_DUP
+        || sp_code_at(p, helper, 1) != SP_OP_LOADK {
+        return .None
+    }
+    let init_slot = match sp_const_slot_at(
+        p, helper, sp_code_at(p, helper, 2).to_u64(),
+    ) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if sp_code_at(p, helper, 3) != SP_OP_STOREV || sp_code_at(p, helper, 4) != 0 {
+        return .None
+    }
+    let rvar = sp_code_at(p, helper, 5).to_u64()
+    if sp_code_at(p, helper, 6) != SP_OP_FORK {
+        return .None
+    }
+    if 6 + 2 + sp_code_at(p, helper, 7).to_u64() != 32 {
+        return .None
+    }
+    if sp_code_at(p, helper, 8) != SP_OP_DUPN
+        || sp_code_at(p, helper, 9) != SP_OP_CALL_JQ
+        || sp_code_at(p, helper, 10) != 0 {
+        return .None
+    }
+    match sp_resolve_target(
+        p, helper, sp_code_at(p, helper, 11), sp_code_at(p, helper, 12),
+    ) {
+        .Some(.Param { owner, idx }) => if owner != helper || idx != 0 {
+            return .None
+        },
+        _ => return .None,
+    }
+    if sp_code_at(p, helper, 13) != SP_OP_STOREV || sp_code_at(p, helper, 14) != 0 {
+        return .None
+    }
+    let xvar = sp_code_at(p, helper, 15).to_u64()
+    if xvar == rvar {
+        return .None
+    }
+    if sp_code_at(p, helper, 16) != SP_OP_LOADVN || sp_code_at(p, helper, 17) != 0
+        || sp_code_at(p, helper, 18).to_u64() != rvar {
+        return .None
+    }
+    if sp_code_at(p, helper, 19) != SP_OP_SUBEXP_BEGIN
+        || sp_code_at(p, helper, 20) != SP_OP_LOADV || sp_code_at(p, helper, 21) != 0
+        || sp_code_at(p, helper, 22).to_u64() != xvar
+        || sp_code_at(p, helper, 23) != SP_OP_SUBEXP_END
+        || sp_code_at(p, helper, 24) != SP_OP_DUP
+        || sp_code_at(p, helper, 25) != SP_OP_CALL_BUILTIN {
+        return .None
+    }
+    let info = match sp_call_builtin_info(p, helper, 25) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if info.0 != 3 || info.1 != .Plus {
+        return .None
+    }
+    if sp_code_at(p, helper, 28) != SP_OP_STOREV || sp_code_at(p, helper, 29) != 0
+        || sp_code_at(p, helper, 30).to_u64() != rvar
+        || sp_code_at(p, helper, 31) != SP_OP_BACKTRACK
+        || sp_code_at(p, helper, 32) != SP_OP_LOADVN || sp_code_at(p, helper, 33) != 0
+        || sp_code_at(p, helper, 34).to_u64() != rvar
+        || sp_code_at(p, helper, 35) != SP_OP_RET {
+        return .None
+    }
+    .Some(init_slot)
+}
+
+priv fn sp_validate_reverse_func(p: bj.jq.bytecode.Program, fid: u64) -> bool {
+    if sp_func_params_len(p, fid) != 0 || sp_func_nclosures(p, fid) != 0 {
+        return false
+    }
+    if sp_code_len(p, fid) != 44 {
+        return false
+    }
+    // Builtin `reverse` collects `.[length - 1 - range(0; length)]`.
+    if sp_code_at(p, fid, 0) != SP_OP_DUP
+        || sp_code_at(p, fid, 1) != SP_OP_LOADK
+        || !sp_const_is_empty_array(p, fid, sp_code_at(p, fid, 2).to_u64())
+        || sp_code_at(p, fid, 3) != SP_OP_STOREV
+        || sp_code_at(p, fid, 4) != 0 {
+        return false
+    }
+    let cvar = sp_code_at(p, fid, 5).to_u64()
+    if sp_code_at(p, fid, 6) != SP_OP_FORK {
+        return false
+    }
+    if 6 + 2 + sp_code_at(p, fid, 7).to_u64() != 40 {
+        return false
+    }
+    if sp_code_at(p, fid, 8) != SP_OP_SUBEXP_BEGIN
+        || sp_code_at(p, fid, 9) != SP_OP_SUBEXP_BEGIN
+        || sp_code_at(p, fid, 10) != SP_OP_CALL_JQ {
+        return false
+    }
+    let range_call = sp_code_at(p, fid, 11).to_u64()
+    if range_call != 2 {
+        return false
+    }
+    let range_f = match sp_resolve_target(
+        p, fid, sp_code_at(p, fid, 12), sp_code_at(p, fid, 13),
+    ) {
+        .Some(.Func(x)) => x,
+        _ => return false,
+    }
+    if sp_func_params_len(p, range_f) != 2 {
+        return false
+    }
+    if sp_code_at(p, fid, 14) != 0 || sp_code_at(p, fid, 15) != 4096 {
+        return false
+    }
+    if sp_code_at(p, fid, 16) != 0 || sp_code_at(p, fid, 17) != 4097 {
+        return false
+    }
+    if sp_code_at(p, fid, 18) != SP_OP_SUBEXP_END
+        || sp_code_at(p, fid, 19) != SP_OP_SUBEXP_BEGIN
+        || sp_code_at(p, fid, 20) != SP_OP_PUSHK_UNDER
+        || sp_code_at(p, fid, 22) != SP_OP_SUBEXP_BEGIN
+        || sp_code_at(p, fid, 23) != SP_OP_CALL_BUILTIN {
+        return false
+    }
+    let len_info = match sp_call_builtin_info(p, fid, 23) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if len_info.0 != 1 || len_info.1 != .Length {
+        return false
+    }
+    if sp_code_at(p, fid, 26) != SP_OP_SUBEXP_END
+        || sp_code_at(p, fid, 27) != SP_OP_CALL_BUILTIN
+        || sp_code_at(p, fid, 30) != SP_OP_SUBEXP_END
+        || sp_code_at(p, fid, 31) != SP_OP_CALL_BUILTIN
+        || sp_code_at(p, fid, 34) != SP_OP_SUBEXP_END
+        || sp_code_at(p, fid, 35) != SP_OP_INDEX
+        || sp_code_at(p, fid, 36) != SP_OP_APPEND
+        || sp_code_at(p, fid, 37) != 0
+        || sp_code_at(p, fid, 38).to_u64() != cvar
+        || sp_code_at(p, fid, 39) != SP_OP_BACKTRACK
+        || sp_code_at(p, fid, 40) != SP_OP_LOADVN
+        || sp_code_at(p, fid, 41) != 0
+        || sp_code_at(p, fid, 42).to_u64() != cvar
+        || sp_code_at(p, fid, 43) != SP_OP_RET {
+        return false
+    }
+    let m1 = match sp_call_builtin_info(p, fid, 27) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let m2 = match sp_call_builtin_info(p, fid, 31) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    m1.0 == 3 && m1.1 == .Minus && m2.0 == 3 && m2.1 == .Minus
+}

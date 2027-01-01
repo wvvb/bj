@@ -1,0 +1,188 @@
+/// Streaming reverse / reverse[]: read validated element spans from the last
+/// checkpoint range backward, re-parse each span in reverse order and emit.
+namespace bj.cli.stream_exec
+
+pub fn agg_run_reverse(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+    io: bj.jq.native.IoState,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let _ = cp
+    let _ = io
+    let reverse_each = plan.reverse_each
+    if scan.element_count == 0u64 {
+        if reverse_each {
+            return agg_done_ret(bj.cli.app.JQ_OK_NO_OUTPUT, opts.exit_status)
+        }
+        let arr = AggArrOut.new(out_cfg)
+        agg_arr_finish(mut arr)
+        return agg_finish_single_out(mut arr.out, bj.cli.app.JQ_OK, opts.exit_status)
+    }
+    let cp_len = scan.checkpoints.len()
+    if cp_len == 0u64 {
+        return .Fallback
+    }
+    let cur_opt = SeElemCursor.new(path, scan.array_start)
+    let cursor = match cur_opt {
+        .Some(c) => c,
+        .None => return .Fallback,
+    }
+    let heap = bj.value.Heap.new()
+    let parser = bj.json.Parser.new()
+    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+    let pos = make_pos(path, scan.runtime_line)
+    let raw_out = out_cfg.raw_output || out_cfg.join_output || out_cfg.raw_output0
+    let out = bj.cli.app.OutputBuffer.new()
+    let arr = AggArrOut.new(out_cfg)
+    let spans = Vec.new<u64>()
+    let range_bytes = std.bytes.Bytes.with_capacity(65536)
+    let ret: i32 = bj.cli.app.JQ_OK_NO_OUTPUT
+    let emitted_any = false
+    let stop = false
+    let k = cp_len
+    while k > 0u64 && !stop && !out.failed && !agg_arr_failed(arr) {
+        k -= 1u64
+        let first_idx = scan.checkpoints[k].index
+        let next_idx = if k + 1u64 < cp_len {
+            scan.checkpoints[k + 1u64].index
+        } else {
+            scan.element_count
+        }
+        if next_idx < first_idx {
+            stop = true
+            ret = 2
+        } else {
+            let count = next_idx - first_idx
+            cursor.seek_start(scan.checkpoints[k].start)
+            spans.clear()
+            let e: u64 = 0
+            let range_ok = true
+            while e < count && range_ok {
+                if !cursor.next(mut elem_bytes) {
+                    range_ok = false
+                } else {
+                    let st = cursor.last_start()
+                    spans.push(st)
+                    spans.push(st + elem_bytes.len())
+                    e += 1u64
+                }
+            }
+            if !range_ok {
+                stop = true
+                if !emitted_any {
+                    cursor.close()
+                    return .Fallback
+                }
+                agg_write_err_text("jq: error: ")
+                agg_write_err_text(cursor.error_reason())
+                agg_write_err_text("\n")
+                ret = 2
+            } else {
+                let range_start = spans[0]
+                let range_end = spans[spans.len() - 1u64]
+                if !cursor.read_span(range_start, range_end, mut range_bytes) {
+                    stop = true
+                    if !emitted_any {
+                        cursor.close()
+                        return .Fallback
+                    }
+                    agg_write_err_text("jq: error: ")
+                    agg_write_err_text(cursor.error_reason())
+                    agg_write_err_text("\n")
+                    ret = 2
+                } else {
+                    let data = range_bytes.view_of()
+                    let si = count
+                    while si > 0u64 && !stop && !out.failed && !agg_arr_failed(arr) {
+                        si -= 1u64
+                        let start = spans[si * 2u64]
+                        let end = spans[si * 2u64 + 1u64]
+                        let rel = start - range_start
+                        let len = end - start
+                        let ok_span = rel <= data.len() && len <= data.len() - rel
+                        if !ok_span {
+                            stop = true
+                            if !emitted_any {
+                                cursor.close()
+                                return .Fallback
+                            }
+                            agg_write_err_text("jq: parse error: Invalid JSON\n")
+                            ret = 5
+                        } else {
+                            let slice = data[rel..rel + len]
+                            bj.value.Heap.reset_to_pin(mut heap)
+                            match bj.json.Parser.parse_slice_step(
+                                mut parser, mut heap, slice,
+                                true, 1u64, 0u64, 0u64,
+                            ) {
+                                .Value { value, consumed } => if consumed != len {
+                                    stop = true
+                                    if !emitted_any {
+                                        cursor.close()
+                                        return .Fallback
+                                    }
+                                    agg_write_err_text("jq: parse error: Invalid JSON\n")
+                                    ret = 5
+                                } else {
+                                    emitted_any = true
+                                    if reverse_each {
+                                        let nr = emit_result(
+                                            mut out, mut heap, value,
+                                            out_cfg, raw_out, pos,
+                                        )
+                                        ret = nr
+                                        if nr == 5 {
+                                            stop = true
+                                        }
+                                        out.maybe_flush(false)
+                                    } else {
+                                        agg_arr_push(mut arr, heap, value)
+                                        ret = 0
+                                    }
+                                },
+                                .Error(_) => {
+                                    stop = true
+                                    if !emitted_any {
+                                        cursor.close()
+                                        return .Fallback
+                                    }
+                                    agg_write_err_text("jq: parse error: Invalid JSON\n")
+                                    ret = 5
+                                }
+                                _ => {
+                                    stop = true
+                                    if !emitted_any {
+                                        cursor.close()
+                                        return .Fallback
+                                    }
+                                    agg_write_err_text("jq: parse error: Invalid JSON\n")
+                                    ret = 5
+                                }
+                            }
+                        }
+                    }
+                }
+                if range_bytes.cap() > 16777216u64 {
+                    range_bytes = std.bytes.Bytes.with_capacity(65536)
+                }
+            }
+            agg_shrink_bytes(mut elem_bytes)
+        }
+    }
+    cursor.close()
+    if reverse_each {
+        agg_finish_single_out(mut out, ret, opts.exit_status)
+    } else {
+        agg_arr_finish(mut arr)
+        let final_ret = if stop { ret } else { bj.cli.app.JQ_OK }
+        agg_finish_single_out(mut arr.out, final_ret, opts.exit_status)
+    }
+}

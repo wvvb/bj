@@ -1,0 +1,58 @@
+/// Aggregate stream runner dispatch and shared exit-status helpers.
+namespace bj.cli.stream_exec
+
+pub fn agg_done_ret(ret: i32, exit_status: bool) -> StreamOutcome {
+    let last_result: i32 = -1
+    if ret <= 0 && ret != bj.cli.app.JQ_OK_NO_OUTPUT {
+        last_result = if ret != bj.cli.app.JQ_OK_NULL_KIND { 1 } else { 0 }
+    }
+    .Done(bj.cli.app.final_exit_code(ret, exit_status, last_result))
+}
+
+pub fn agg_run_sequential(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    move setup: StreamSetup,
+    io: bj.jq.native.IoState,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let StreamSetup { plan, path, scan } = move setup
+    match plan.kind {
+        .Collect => agg_run_collect(cp, opts, out_cfg, plan, path, scan, io),
+        .Reduce => agg_run_reduce(cp, opts, out_cfg, plan, path, scan, io),
+        .MinMax => agg_run_minmax(cp, opts, out_cfg, plan, path, scan, io),
+        .Reverse => agg_run_reverse(cp, opts, out_cfg, plan, path, scan, io),
+        .Each | .Length | .None => .Fallback,
+    }
+}
+
+pub fn agg_write_elem_failure(
+    mut cursor: SeElemCursor,
+    p: AggParse,
+) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    match p {
+        .Val(_) => 0,
+        .End => {
+            se_write_stderr_text("jq: error: ")
+            se_write_stderr_text(cursor.error_reason())
+            se_write_stderr_text("\n")
+            2
+        }
+        .ParseError(e) => {
+            let text = se_write_parse_error(mut cursor, e)
+            se_write_stderr_text(text)
+            5
+        }
+        .Invalid => {
+            se_write_stderr_text("jq: parse error: Invalid JSON\n")
+            5
+        }
+    }
+}

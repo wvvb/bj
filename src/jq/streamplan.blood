@@ -12,6 +12,10 @@ pub enum StreamKind {
     None,
     Each,
     Length,
+    Collect,
+    Reduce,
+    MinMax,
+    Reverse,
 }
 
 pub struct StreamPlan {
@@ -29,6 +33,19 @@ pub struct StreamPlan {
     /// host side effects, nondeterministic clock reads, or per-position
     /// context values that differ across workers.
     pub parallel_ok: bool,
+    /// Auxiliary rerooted program for aggregate tails that are not in the
+    /// original root bytecode (reduce updates, keyed lambda calls).
+    pub aux: Option<bj.jq.bytecode.Program>,
+    /// Constant-pool slot of a reduce init value.
+    pub init_slot: u64,
+    pub reduce_xvar: u64,
+    pub reduce_rvar: u64,
+    /// `add` fold with the builtin `+` operator instead of a bytecode slice.
+    pub reduce_add: bool,
+    pub reduce_map_add: bool,
+    pub minmax_is_min: bool,
+    pub minmax_has_key: bool,
+    pub reverse_each: bool,
 }
 
 pub fn StreamPlan.none() -> StreamPlan {
@@ -42,6 +59,15 @@ pub fn StreamPlan.none() -> StreamPlan {
         tail_fast: bj.jq.fastplan.FastPlan.none(),
         tail_projection: bj.json.project.ProjectionPlan.none(),
         parallel_ok: false,
+        aux: .None,
+        init_slot: 0,
+        reduce_xvar: 0,
+        reduce_rvar: 0,
+        reduce_add: false,
+        reduce_map_add: false,
+        minmax_is_min: false,
+        minmax_has_key: false,
+        reverse_each: false,
     }
 }
 
@@ -187,6 +213,10 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> StreamPlan {
         return StreamPlan.none()
     }
     let parallel_ok = parallel_builtins_ok(program)
+    let agg = recognize_aggregate(program, parallel_ok)
+    if agg.is_valid() {
+        return agg
+    }
     let root = program.root
     let f = match program.funcs.get_view(root) {
         .Some(x) => x,
@@ -366,6 +396,15 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> StreamPlan {
                     tail_fast: tail_fast,
                     tail_projection: tail_projection,
                     parallel_ok: parallel_ok,
+                    aux: .None,
+                    init_slot: 0,
+                    reduce_xvar: 0,
+                    reduce_rvar: 0,
+                    reduce_add: false,
+        reduce_map_add: false,
+                    minmax_is_min: false,
+                    minmax_has_key: false,
+                    reverse_each: false,
                 }
             }
             .CallBuiltin => {
@@ -400,6 +439,15 @@ pub fn recognize(program: bj.jq.bytecode.Program) -> StreamPlan {
                     tail_fast: bj.jq.fastplan.FastPlan.none(),
                     tail_projection: bj.json.project.ProjectionPlan.none(),
                     parallel_ok: parallel_ok,
+                    aux: .None,
+                    init_slot: 0,
+                    reduce_xvar: 0,
+                    reduce_rvar: 0,
+                    reduce_add: false,
+        reduce_map_add: false,
+                    minmax_is_min: false,
+                    minmax_has_key: false,
+                    reverse_each: false,
                 }
             }
             _ => return StreamPlan.none(),

@@ -1,0 +1,237 @@
+/// Structural bytecode validators for aggregate stream plans.
+namespace bj.jq.streamplan
+
+priv fn sp_code_len(p: bj.jq.bytecode.Program, fid: u64) -> u64 {
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.code.len(),
+        .None => 0,
+    }
+}
+
+priv fn sp_code_at(p: bj.jq.bytecode.Program, fid: u64, pc: u64) -> u16 {
+    if pc >= sp_code_len(p, fid) {
+        return 0
+    }
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.code.get_cloned(pc) ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn sp_const_slot_at(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    imm: u64,
+) -> Option<u64> {
+    let slot = match p.funcs.get_view(fid) {
+        .Some(f) => {
+            if imm >= f.constants.len() {
+                return .None
+            }
+            f.constants.get_cloned(imm) ?? return .None
+        }
+        .None => return .None,
+    }
+    if slot == bj.jq.ir.NONE || slot >= p.consts.len() {
+        return .None
+    }
+    if p.consts.const_val(slot).is_none() {
+        return .None
+    }
+    .Some(slot)
+}
+
+priv fn sp_func_params_len(p: bj.jq.bytecode.Program, fid: u64) -> u64 {
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.params.len(),
+        .None => 0,
+    }
+}
+
+priv fn sp_func_nclosures(p: bj.jq.bytecode.Program, fid: u64) -> u64 {
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.nclosures,
+        .None => 0,
+    }
+}
+
+priv fn sp_func_sub_len(p: bj.jq.bytecode.Program, fid: u64) -> u64 {
+    match p.funcs.get_view(fid) {
+        .Some(f) => f.subfunctions.len(),
+        .None => 0,
+    }
+}
+
+priv fn sp_func_parent(p: bj.jq.bytecode.Program, fid: u64) -> Option<i64> {
+    match p.funcs.get_view(fid) {
+        .Some(f) => .Some(f.parent),
+        .None => .None,
+    }
+}
+
+priv fn sp_getlevel_func(
+    p: bj.jq.bytecode.Program,
+    func_id: u64,
+    level: u64,
+) -> Option<u64> {
+    let cur = func_id
+    let remaining = level
+    let steps: u64 = 0
+    while remaining > 0 && steps <= p.funcs.len() {
+        match p.funcs.get_view(cur) {
+            .Some(f) => {
+                if f.parent < 0 {
+                    return .Some(cur)
+                }
+                cur = f.parent.to_u64()
+            }
+            .None => return .None,
+        }
+        remaining -= 1
+        steps += 1
+    }
+    if cur >= p.funcs.len() {
+        return .None
+    }
+    .Some(cur)
+}
+
+@derive(Copy, Eq)
+priv enum SpTarget {
+    Func(u64),
+    Param { owner: u64, idx: u64 },
+}
+
+priv fn sp_resolve_target(
+    p: bj.jq.bytecode.Program,
+    cur_func: u64,
+    level: u16,
+    raw: u16,
+) -> Option<SpTarget> {
+    let lf = match sp_getlevel_func(p, cur_func, level.to_u64()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if (raw & 0x1000) != 0 {
+        let idx = (raw & 0xEFFF).to_u64()
+        match p.funcs.get_view(lf) {
+            .Some(f) => {
+                if idx >= f.subfunctions.len() {
+                    return .None
+                }
+                let child = f.subfunctions.get_cloned(idx) ?? return .None
+                if child >= p.funcs.len() {
+                    return .None
+                }
+                .Some(.Func(child))
+            }
+            .None => .None,
+        }
+    } else {
+        let idx = raw.to_u64()
+        match p.funcs.get_view(lf) {
+            .Some(f) => {
+                if idx >= f.params.len() {
+                    return .None
+                }
+                .Some(.Param { owner: lf, idx })
+            }
+            .None => .None,
+        }
+    }
+}
+
+priv fn sp_call_builtin_info(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    pc: u64,
+) -> Option<(u64, bj.jq.builtins.NativeBuiltin)> {
+    let nargs = sp_code_at(p, fid, pc + 1).to_u64()
+    let cidx = sp_code_at(p, fid, pc + 2).to_u64()
+    let id = match p.cfuncs.get_view(cidx) {
+        .Some(c) => match c.native {
+            .Some(n) => n,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    .Some((nargs, id))
+}
+
+priv fn sp_const_is_empty_array(
+    p: bj.jq.bytecode.Program,
+    fid: u64,
+    imm: u64,
+) -> bool {
+    let slot = match sp_const_slot_at(p, fid, imm) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    match p.consts.const_val(slot) {
+        .Some(v) => bj.value.kind(v) == .Array &&
+            (bj.value.array_len(p.consts.heap, v) ?? 1) == 0,
+        .None => false,
+    }
+}
+
+priv fn sp_validate_empty_func(p: bj.jq.bytecode.Program, fid: u64) -> bool {
+    if sp_func_params_len(p, fid) != 0 {
+        return false
+    }
+    sp_code_len(p, fid) == 2 &&
+        sp_code_at(p, fid, 0) == SP_OP_BACKTRACK &&
+        sp_code_at(p, fid, 1) == SP_OP_RET
+}
+
+priv fn sp_validate_map_func(p: bj.jq.bytecode.Program, fid: u64) -> bool {
+    if sp_func_params_len(p, fid) != 1 || sp_func_nclosures(p, fid) != 1 {
+        return false
+    }
+    if sp_code_len(p, fid) != 21 {
+        return false
+    }
+    if sp_code_at(p, fid, 0) != SP_OP_DUP || sp_code_at(p, fid, 1) != SP_OP_LOADK {
+        return false
+    }
+    if !sp_const_is_empty_array(p, fid, sp_code_at(p, fid, 2).to_u64()) {
+        return false
+    }
+    if sp_code_at(p, fid, 3) != SP_OP_STOREV || sp_code_at(p, fid, 4) != 0 {
+        return false
+    }
+    let cvar = sp_code_at(p, fid, 5).to_u64()
+    if sp_code_at(p, fid, 6) != SP_OP_FORK {
+        return false
+    }
+    if 6 + 2 + sp_code_at(p, fid, 7).to_u64() != 17 {
+        return false
+    }
+    if sp_code_at(p, fid, 8) != SP_OP_EACH || sp_code_at(p, fid, 9) != SP_OP_CALL_JQ {
+        return false
+    }
+    if sp_code_at(p, fid, 10) != 0 {
+        return false
+    }
+    match sp_resolve_target(
+        p, fid, sp_code_at(p, fid, 11), sp_code_at(p, fid, 12),
+    ) {
+        .Some(.Param { owner, idx }) => if owner != fid || idx != 0 {
+            return false
+        },
+        _ => return false,
+    }
+    if sp_code_at(p, fid, 13) != SP_OP_APPEND || sp_code_at(p, fid, 14) != 0
+        || sp_code_at(p, fid, 15).to_u64() != cvar {
+        return false
+    }
+    if sp_code_at(p, fid, 16) != SP_OP_BACKTRACK {
+        return false
+    }
+    if sp_code_at(p, fid, 17) != SP_OP_LOADVN || sp_code_at(p, fid, 18) != 0
+        || sp_code_at(p, fid, 19).to_u64() != cvar {
+        return false
+    }
+    sp_code_at(p, fid, 20) == SP_OP_RET
+}
+
+// Keyed helper validators live in streamplan_validate_keyed.blood.

@@ -1,0 +1,134 @@
+/// Streaming collect/map execution: two-pass evaluate every element (Pass
+/// 2a checks all errors/halts with zero stdout), then stream the result array
+/// framing over element outputs (Pass 2b).
+namespace bj.cli.stream_exec
+
+pub fn agg_run_collect(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+    io: bj.jq.native.IoState,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let cur_opt = SeElemCursor.new(path, scan.array_start)
+    let cursor = match cur_opt {
+        .Some(c) => c,
+        .None => return .Fallback,
+    }
+    let heap = bj.value.Heap.new()
+    if cp.identity_safe() {
+        bj.value.Heap.set_value_intern(mut heap, true)
+    }
+    if cp.fast_ints_safe() {
+        bj.value.Heap.set_fast_ints(mut heap, true)
+    }
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    let _mark = bj.jq.vm.VmState.pin_constants(mut vmst, cp, mut heap)
+    bj.jq.vm.VmState.set_gc_enabled(mut vmst, false)
+    let io_run = clone_io_for_stream(io, path, scan.runtime_line)
+    let pos = make_pos(path, scan.runtime_line)
+    let parser = bj.json.Parser.new()
+    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+
+    // Pass 2a: evaluate everything, discard output, abort on any error/halt.
+    let i: u64 = 0
+    let run_ok = true
+    while i < scan.element_count && run_ok {
+        bj.value.Heap.reset_to_pin(mut heap)
+        match agg_next_elem(mut cursor, mut parser, mut heap, mut elem_bytes) {
+            .Val(elem) => {
+                let doc = agg_wrap_doc(mut heap, plan.path, elem)
+                match agg_eval_root(cp, mut vmst, mut heap, doc, mut io_run) {
+                    .One(v) => {
+                        if bj.value.kind(v) != .Array {
+                            run_ok = false
+                        }
+                    }
+                    .Invalid => run_ok = false,
+                    .Err(payload) => {
+                        agg_write_runtime_error(heap, pos, payload)
+                        cursor.close()
+                        return agg_done_ret(5, opts.exit_status)
+                    }
+                    .Halt(h) => {
+                        agg_write_halt(heap, h)
+                        cursor.close()
+                        return agg_done_ret(h.ret, opts.exit_status)
+                    }
+                }
+            }
+            _ => run_ok = false,
+        }
+        agg_shrink_bytes(mut elem_bytes)
+        i += 1u64
+    }
+    if !run_ok {
+        cursor.close()
+        return .Fallback
+    }
+
+    // Pass 2b: re-evaluate and stream the outer array.
+    cursor.seek_start(scan.array_start + 1u64)
+    bj.value.Heap.reset_to_pin(mut heap)
+    let parser2 = bj.json.Parser.new()
+    let arr = AggArrOut.new(out_cfg)
+    let j: u64 = 0
+    let stop = false
+    while j < scan.element_count && !stop && !agg_arr_failed(arr) {
+        bj.value.Heap.reset_to_pin(mut heap)
+        match agg_next_elem(mut cursor, mut parser2, mut heap, mut elem_bytes) {
+            .Val(elem) => {
+                let doc = agg_wrap_doc(mut heap, plan.path, elem)
+                match agg_eval_root(cp, mut vmst, mut heap, doc, mut io_run) {
+                    .One(v) => {
+                        if bj.value.kind(v) != .Array {
+                            stop = true
+                        } else {
+                            let n = bj.value.array_len(heap, v) ?? 0u64
+                            let k: u64 = 0
+                            while k < n && !agg_arr_failed(arr) {
+                                let ev = bj.value.array_get(heap, v, k)
+                                    ?? bj.value.Val.null()
+                                agg_arr_push(mut arr, heap, ev)
+                                k += 1u64
+                            }
+                        }
+                    }
+                    .Invalid => stop = true,
+                    .Err(payload) => {
+                        agg_write_runtime_error(heap, pos, payload)
+                        cursor.close()
+                        return agg_done_ret(5, opts.exit_status)
+                    }
+                    .Halt(h) => {
+                        agg_write_halt(heap, h)
+                        cursor.close()
+                        return agg_done_ret(h.ret, opts.exit_status)
+                    }
+                }
+            }
+            p => {
+                let rc = agg_write_elem_failure(mut cursor, p)
+                cursor.close()
+                return agg_done_ret(rc, opts.exit_status)
+            }
+        }
+        agg_shrink_bytes(mut elem_bytes)
+        j += 1u64
+    }
+    cursor.close()
+    agg_arr_finish(mut arr)
+    if stop {
+        return agg_done_ret(5, opts.exit_status)
+    }
+    agg_finish_single_out(mut arr.out, bj.cli.app.JQ_OK, opts.exit_status)
+}

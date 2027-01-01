@@ -1,0 +1,144 @@
+/// Streaming min/max and min_by/max_by: keep one best key+element, rewind
+/// ephemeral allocations after each element, emit the winner after EOF.
+namespace bj.cli.stream_exec
+
+pub fn agg_run_minmax(
+    cp: bj.jq.vm.CompiledProgram,
+    opts: bj.cli.options.CliOptions,
+    out_cfg: bj.cli.output.OutputConfig,
+    plan: bj.jq.streamplan.StreamPlan,
+    path: str,
+    scan: bj.json.docscan.ScanResult,
+    io: bj.jq.native.IoState,
+) -> StreamOutcome needs {
+    bj.ffi.decnumber.DecNumber,
+    bj.ffi.onig.Onig,
+    bj.ffi.time.Time,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let has_key = plan.minmax_has_key
+    let is_min = plan.minmax_is_min
+    let cur_opt = SeElemCursor.new(path, scan.array_start)
+    let cursor = match cur_opt {
+        .Some(c) => c,
+        .None => return .Fallback,
+    }
+    let heap = bj.value.Heap.new()
+    if cp.identity_safe() {
+        bj.value.Heap.set_value_intern(mut heap, true)
+    }
+    if cp.fast_ints_safe() {
+        bj.value.Heap.set_fast_ints(mut heap, true)
+    }
+    let vmst = bj.jq.vm.VmState.new_for_worker()
+    let aux_cp: Option<bj.jq.vm.CompiledProgram> = if has_key {
+        match bj.jq.streamplan.StreamPlan.aux_clone(plan) {
+            .Some(p) => .Some(bj.jq.vm.CompiledProgram.new(move p)),
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    let io_run = clone_io_for_stream(io, path, scan.runtime_line)
+    let pos = make_pos(path, scan.runtime_line)
+    let parser = bj.json.Parser.new()
+    let elem_bytes = std.bytes.Bytes.with_capacity(65536)
+    if has_key {
+        match aux_cp {
+            .Some(acp) => {
+                let _mark = bj.jq.vm.VmState.pin_constants(mut vmst, acp, mut heap)
+                bj.jq.vm.VmState.set_gc_enabled(mut vmst, false)
+            }
+            .None => {
+                cursor.close()
+                return .Fallback
+            }
+        }
+    }
+    let best_key = bj.value.Val.null()
+    let best_elem = bj.value.Val.null()
+    let have_best = false
+    let i: u64 = 0
+    let ok = true
+    while i < scan.element_count && ok {
+        match agg_next_elem(mut cursor, mut parser, mut heap, mut elem_bytes) {
+            .Val(elem) => {
+                if !has_key {
+                    let replace = !have_best || match agg_cmp(heap, elem, best_elem) {
+                        .Ord(o) => if is_min { o == .Less } else { o != .Less },
+                        .TooDeep => {
+                            let payload = bj.value.string_from_str(
+                                mut heap, "Comparison too deep",
+                            )
+                            agg_write_runtime_error(heap, pos, payload)
+                            cursor.close()
+                            return agg_done_ret(5, opts.exit_status)
+                        }
+                    }
+                    if replace {
+                        best_elem = elem
+                        have_best = true
+                    }
+                    best_elem = agg_rewind_one(mut heap, best_elem)
+                } else {
+                    let acp = match aux_cp {
+                        .Some(x) => x,
+                        .None => {
+                            cursor.close()
+                            return .Fallback
+                        }
+                    }
+                    let key_res = agg_eval_key_array(
+                        acp, mut vmst, mut heap, elem, mut io_run,
+                    )
+                    match key_res {
+                        .Err(payload) => {
+                            agg_write_runtime_error(heap, pos, payload)
+                            cursor.close()
+                            return agg_done_ret(5, opts.exit_status)
+                        }
+                        .Halt(h) => {
+                            agg_write_halt(heap, h)
+                            cursor.close()
+                            return agg_done_ret(h.ret, opts.exit_status)
+                        }
+                        .Val(cand_key) => {
+                            let replace = !have_best || match agg_key_cmp(
+                                heap, cand_key, best_key,
+                            ) {
+                                .Ord(o) => if is_min { o == .Less } else { o != .Less },
+                                .TooDeep => {
+                                    let payload = bj.value.string_from_str(
+                                        mut heap, "Comparison too deep",
+                                    )
+                                    agg_write_runtime_error(heap, pos, payload)
+                                    cursor.close()
+                                    return agg_done_ret(5, opts.exit_status)
+                                }
+                            }
+                            if replace {
+                                best_key = cand_key
+                                best_elem = elem
+                                have_best = true
+                            }
+                            let rw = agg_rewind_two(mut heap, best_key, best_elem)
+                            best_key = rw.0
+                            best_elem = rw.1
+                        }
+                    }
+                }
+            }
+            _ => ok = false,
+        }
+        agg_shrink_bytes(mut elem_bytes)
+        i += 1u64
+    }
+    cursor.close()
+    if !ok {
+        return .Fallback
+    }
+    let result = if have_best { best_elem } else { bj.value.Val.null() }
+    agg_emit_single(mut heap, result, out_cfg, pos, opts.exit_status)
+}
