@@ -1,0 +1,127 @@
+namespace bj.jq.vm
+
+// FIX 1: default GC threshold triggers within short allocation bursts and
+// keeps adaptive dense-skip triggers above the effective floor.
+
+priv fn gct_burst_src() -> str {
+    r#"reduce range(20) as $i (0; (("x" * 1048576) + ($i | tostring)) | length)"#
+}
+
+test "gc default threshold collects a sub-256-boundary allocation burst" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let src = gct_burst_src()
+        let off = gcv_run_doc(src, "null", false, GC_DEFAULT_THRESHOLD_BYTES, true, false)
+        let on = gcv_run_doc(src, "null", true, GC_DEFAULT_THRESHOLD_BYTES, true, false)
+        assert off.out == "1048578"
+        assert on.out == off.out
+        assert off.collections == 0u64
+        // 20 loop steps are far below the old 256-boundary check interval;
+        // the effective default floor must collect well before the old 64 MiB
+        // floor and keep the ephemeral footprint bounded.
+        assert on.collections > 0u64
+        assert on.final_ep < off.final_ep
+        assert on.max_ep < 32u64 * 1024u64 * 1024u64
+    }
+}
+
+test "gc explicit thresholds override the effective default floor" {
+    provide {
+        bj.ffi.decnumber.DecNumber,
+        bj.ffi.onig.Onig,
+        bj.ffi.time.Time,
+        std.sys.Env.Snapshot,
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Null,
+    } {
+        let src = gct_burst_src()
+        let high = gcv_run_doc(
+            src, "null", true, 1000000000u64, true, false,
+        )
+        assert high.out == "1048578"
+        assert high.collections == 0u64
+
+        let low = gcv_run_doc(
+            src, "null", true, 1048576u64, true, false,
+        )
+        assert low.out == "1048578"
+        assert low.collections > 0u64
+
+        let tiny = gcv_run_doc(
+            r#"reduce range(30000) as $i (0; {v: .} | .v)"#,
+            "null", true, 8192u64, true, false,
+        )
+        assert tiny.out == "0"
+        assert tiny.collections > 5u64
+        assert tiny.final_ep < 65536u64
+    }
+}
+
+priv fn gct_dense_payload(unit: str, reps: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < reps {
+        s.push(unit)
+        i += 1
+    }
+    s
+}
+
+priv fn gct_dense_array(mut h: bj.value.Heap, n: u64, payload: str) -> bj.value.Val {
+    let ab = bj.value.ArrayBuilder.new()
+    let i: u64 = 0
+    while i < n {
+        bj.value.ArrayBuilder.push(mut ab, bj.value.string_from_str(mut h, payload))
+        i += 1
+    }
+    bj.value.array_finish(mut h, ab)
+}
+
+test "gc default floor keeps adaptive dense-skip trigger above live bytes" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let payload = gct_dense_payload("abcdefghijklmnopqrstuvwxyz0123456789ABCDEF", 12u64)
+        assert payload.len() == 504u64
+
+        // Small dense heap: skipped relocation, next trigger is the effective
+        // default floor, still above the current ephemeral footprint.
+        let h1 = bj.value.Heap.new()
+        let dense1 = gct_dense_array(mut h1, 4000u64, payload)
+        let ep1 = bj.value.Heap.ephemeral_bytes(h1)
+        assert ep1 > 2u64 * 1024u64 * 1024u64
+        let st1 = VmState.new()
+        st1.fast_input = dense1
+        gc_collect_state(mut st1, mut h1)
+        assert bj.value.Heap.gc_last_skipped(h1)
+        assert bj.value.Heap.gc_last_live_bytes(h1) * 100u64 >= ep1 * 65u64
+        assert st1.gc_trigger_bytes > bj.value.Heap.ephemeral_bytes(h1)
+        assert st1.gc_trigger_bytes >= GC_DEFAULT_EFFECTIVE_FLOOR
+        let c1 = VmState.gc_collection_count(st1)
+        let t1 = gc_safepoint_boundary(mut st1, mut h1, 0u32)
+        assert t1 == 0u32
+        assert VmState.gc_collection_count(st1) == c1
+
+        // Larger dense heap raises the adaptive trigger from live_bytes * 2,
+        // above the effective floor; a safepoint must respect that stored
+        // trigger instead of re-collecting at the next boundary.
+        let h2 = bj.value.Heap.new()
+        let dense2 = gct_dense_array(mut h2, 20000u64, payload)
+        let ep2 = bj.value.Heap.ephemeral_bytes(h2)
+        assert ep2 > 10u64 * 1024u64 * 1024u64
+        let st2 = VmState.new()
+        st2.fast_input = dense2
+        gc_collect_state(mut st2, mut h2)
+        assert bj.value.Heap.gc_last_skipped(h2)
+        assert st2.gc_trigger_bytes > GC_DEFAULT_EFFECTIVE_FLOOR
+        assert st2.gc_trigger_bytes > bj.value.Heap.ephemeral_bytes(h2)
+        let c2 = VmState.gc_collection_count(st2)
+        let t2 = gc_safepoint_boundary(mut st2, mut h2, 0u32)
+        assert t2 == 0u32
+        assert VmState.gc_collection_count(st2) == c2
+    }
+}

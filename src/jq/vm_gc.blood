@@ -5,6 +5,15 @@ namespace bj.jq.vm
 // Lazy compacting GC (M4-GC-B)
 // ---------------------------------------------------------------------------
 //
+// Allocation pressure is checked at every safepoint boundary instead of only
+// every 256 loops: a single jq step can allocate a multi-megabyte string or
+// array, and deferring the threshold check would let the ephemeral heap
+// overshoot the trigger by hundreds of megabytes. The configured default floor
+// (64 MiB) is kept for explicit thresholds and stored adaptive math, while the
+// built-in default behaves as a lower 16 MiB effective floor until dense live
+// data raises the adaptive trigger; this bounds small-allocation loops without
+// changing VmState.set_gc_threshold semantics.
+//
 // Safepoints run only at natural backedge/call boundaries in the canonical
 // dispatch loop, when every live Val is rooted in VmState: generator resumes
 // (stack_restore), successful OP_BACKTRACK restores, OP_CALL_JQ /
@@ -20,6 +29,21 @@ namespace bj.jq.vm
 // state does not need to expose them; the CLI disables GC for the one corner
 // (-n -s) where a caught slurp parse error can leave values in the slurp
 // builder across VM iterations.
+
+priv const GC_DEFAULT_EFFECTIVE_FLOOR: u64 = 16 * 1024 * 1024
+
+/// Effective threshold for safepoint checks. Until an adaptive collection has
+/// raised gc_trigger_bytes above the configured default floor, the built-in
+/// default threshold uses the lower effective floor. Explicit thresholds and
+/// any raised adaptive trigger are honored verbatim.
+priv fn gc_effective_trigger(st: VmState) -> u64 {
+    if st.gc_threshold_bytes == GC_DEFAULT_THRESHOLD_BYTES
+        && st.gc_trigger_bytes == GC_DEFAULT_THRESHOLD_BYTES {
+        GC_DEFAULT_EFFECTIVE_FLOOR
+    } else {
+        st.gc_trigger_bytes
+    }
+}
 
 priv fn gc_mark_data_chain(
     st: VmState,
@@ -253,17 +277,30 @@ priv fn gc_collect_state(mut st: VmState, mut heap: bj.value.Heap) {
     } else {
         ep_now
     }
-    let doubled = std.u64.saturating_mul(live, 2)
-    let trigger = if doubled > st.gc_threshold_bytes {
-        doubled
+    let default_floor = st.gc_threshold_bytes == GC_DEFAULT_THRESHOLD_BYTES
+    let floor = if default_floor {
+        GC_DEFAULT_EFFECTIVE_FLOOR
     } else {
         st.gc_threshold_bytes
+    }
+    let doubled = std.u64.saturating_mul(live, 2)
+    let trigger = if doubled > floor {
+        doubled
+    } else {
+        floor
     }
     if skipped && trigger <= ep_now {
         trigger = std.u64.saturating_add(ep_now, ep_now / 2u64)
         if trigger <= ep_now {
             trigger = std.u64.saturating_add(ep_now, 1u64)
         }
+    }
+    // Keep the stored adaptive value distinguishable from the untouched
+    // default sentinel used by gc_effective_trigger: if adaptive math lands
+    // exactly on the 64 MiB default, one byte above preserves that value
+    // without falling back to the lower effective floor.
+    if default_floor && trigger == GC_DEFAULT_THRESHOLD_BYTES {
+        trigger = std.u64.saturating_add(trigger, 1u64)
     }
     st.gc_trigger_bytes = trigger
     st.gc_collections = std.u64.saturating_add(st.gc_collections, 1)
@@ -277,13 +314,9 @@ priv fn gc_safepoint_boundary(
     mut heap: bj.value.Heap,
     ticks: u32,
 ) -> u32 {
-    let t = ticks + 1
-    if t >= GC_BACKEDGE_INTERVAL {
-        if bj.value.Heap.ephemeral_bytes(heap) >= st.gc_trigger_bytes {
-            gc_collect_state(mut st, mut heap)
-        }
-        0
-    } else {
-        t
+    let _ = ticks
+    if bj.value.Heap.ephemeral_bytes(heap) >= gc_effective_trigger(st) {
+        gc_collect_state(mut st, mut heap)
     }
+    0
 }
