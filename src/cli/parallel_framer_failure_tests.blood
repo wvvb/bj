@@ -30,6 +30,7 @@ test "parallel framer poll failure sends fallback or fatal io result" {
             assert res.replay_eof == false
         }
     }
+    framer_state_release(move st0)
     std.sync.Channel.release(move result_ch0)
     std.sync.Channel.release(move credit_ch0)
 
@@ -71,6 +72,61 @@ test "parallel framer poll failure sends fallback or fatal io result" {
             assert res.token.err.view_of() == b"jq: error: Input/output error\n"
         }
     }
+    framer_state_release(move st1)
     std.sync.Channel.release(move result_ch1)
     std.sync.Channel.release(move credit_ch1)
+}
+
+test "parallel framer input budget bounds queued payload bytes" {
+    assert parallel_input_budget(2u64) == 33554432u64
+    assert parallel_input_budget(4u64) == 33554432u64
+    assert parallel_input_budget(8u64) == 33554432u64
+    assert parallel_input_budget(64u64) == 268435456u64
+
+    let held = std.sync.Shared.new_atomic(0u64)
+    let budget = InputBudget {
+        used: held.share(),
+        limit: 100u64,
+        notify: .None,
+    }
+    // One oversized document is always admitted.
+    assert budget_try_acquire(budget, 150u64)
+    assert !budget_try_acquire(budget, 1u64)
+    std.sync.Shared.with(held) { used => budget_release_atomic(used, 150u64) }
+    assert budget_try_acquire(budget, 60u64)
+    assert !budget_try_acquire(budget, 41u64)
+    assert budget_try_acquire(budget, 40u64)
+    std.sync.Shared.with(held) { used => budget_release_atomic(used, 100u64) }
+    assert budget_try_acquire(budget, 100u64)
+    input_budget_release(move budget)
+    std.sync.Shared.release(move held)
+}
+
+test "parallel framer fallback releases pending buffers" {
+    let files = ParallelFiles {
+        names: Vec.new<str>(),
+        kinds: Vec.new<u8>(),
+        sizes: Vec.new<u64>(),
+        total_size: 0,
+        batch_target: 1024,
+    }
+    let st = framer_state_new(move files, MODE_JSON, STDIN_NONE)
+    st.pending = std.bytes.Bytes.with_capacity(4096)
+    st.pending.push_bytes(b"0123456789")
+    let result_ch = std.sync.Channel.new<WorkResult>(4u64)
+    result_ch.with_receiver { rx =>
+        let rs = result_ch.sink()
+        framer_send_fallback(mut st, rs)
+        std.sync.Sink.release(move rs)
+        let res = match rx.try_recv() {
+            .Ok(r) => r,
+            .Err(_) => empty_result(0),
+        }
+        assert res.kind == RESULT_FALLBACK
+        assert res.token.payload.len() == 0u64
+    }
+    assert st.pending.len() == 0u64
+    assert st.pending.cap() == 0u64
+    framer_state_release(move st)
+    std.sync.Channel.release(move result_ch)
 }

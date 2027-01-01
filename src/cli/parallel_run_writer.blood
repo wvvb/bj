@@ -1,0 +1,68 @@
+namespace bj.cli.parallel
+
+/// Writer emission variant that normalizes recycled buffers and releases the
+/// batch's in-flight input-byte budget before making the token available to
+/// the framer again.
+priv fn writer_emit_budgeted(
+    mut ws: WriterState,
+    move r: WorkResult,
+    prefix: [u8],
+    credit_sink: std.sync.Sink<BufferToken>,
+    budget_used: std.sync.Shared<std.sync.Atomic<u64>>,
+    budget_sink: std.sync.Sink<u8>,
+    target: u64,
+) needs { bj.ffi.decnumber.DecNumber, std.sys.Stdio } {
+    let WorkResult {
+        kind,
+        seq,
+        set_ret,
+        ret,
+        set_last,
+        last_result,
+        fatal,
+        clean_end,
+        nl_count,
+        replay_eof,
+        replay_err,
+        flush_out,
+        token,
+    } = r
+    let _ = seq
+    let _ = clean_end
+    let _ = replay_eof
+    let _ = replay_err
+    if !ws.wrote_prefix {
+        ws.out.push_bytes(prefix)
+        ws.wrote_prefix = true
+    }
+    if token.err.len() > 0 {
+        write_stderr_bytes(token.err.view_of())
+    }
+    if token.out.len() >= WRITE_BUF_BYTES {
+        ws.out.write_direct(token.out.view_of())
+    } else if token.out.len() > 0 {
+        ws.out.push_bytes(token.out.view_of())
+        ws.out.maybe_flush(false)
+    }
+    if set_ret {
+        ws.ret = ret
+    }
+    if set_last {
+        ws.last_result = last_result
+    }
+    if flush_out && !ws.fatal {
+        ws.out.flush()
+    }
+    if fatal || ws.out.failed {
+        ws.fatal = true
+    }
+    normalize_token(mut token, target)
+    budget_release_batch(budget_used, budget_sink, nl_count)
+    if kind == RESULT_BATCH && !ws.fatal {
+        match credit_sink.try_send(token) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+

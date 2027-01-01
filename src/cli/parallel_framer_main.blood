@@ -24,6 +24,9 @@ priv fn framer_main(
     move work_sink: std.sync.Sink<WorkBatch>,
     move result_sink: std.sync.Sink<WorkResult>,
     move credit_rx: std.sync.Receiver<BufferToken>,
+    move budget_used: std.sync.Shared<std.sync.Atomic<u64>>,
+    budget_limit: u64,
+    move budget_rx: std.sync.Receiver<u8>,
     move wake_sink: std.sync.Sink<std.sys.Waker>,
     stop: std.sync.Atomic<bool>,
     options: ParallelOptions,
@@ -33,7 +36,16 @@ priv fn framer_main(
     let names = clone_strs(files.names.view_of())
     let target = files.batch_target
     let read_chunk = read_chunk_for(target)
-    let st = framer_state_new(move files, options.mode, options.stdin_mode)
+    let st = framer_state_new_with_budget(
+        move files,
+        options.mode,
+        options.stdin_mode,
+        InputBudget {
+            used: budget_used,
+            limit: budget_limit,
+            notify: .Some(budget_rx),
+        },
+    )
     let spans = Vec.new<bj.cli.framer.FrameSpan>()
     let lspans = Vec.new<bj.cli.framer.LineSpan>()
     let sspans = Vec.new<bj.cli.framer.SeqSpan>()
@@ -392,7 +404,9 @@ priv fn framer_main(
             }
         }
     }
-    close_framer_poll(move st.poll)
+    let poll_opt = std.mem.replace(mut st.poll, .None)
+    close_framer_poll(move poll_opt)
+    framer_state_release(move st)
     std.sync.Sink.close(work_sink)
     std.sync.Sink.release(move work_sink)
     std.sync.Sink.release(move result_sink)

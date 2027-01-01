@@ -1,0 +1,151 @@
+namespace bj.cli.parallel
+
+priv struct InputBudget {
+    used: std.sync.Shared<std.sync.Atomic<u64>>,
+    limit: u64,
+    notify: Option<std.sync.Receiver<u8>>,
+}
+
+priv fn budget_try_acquire_atomic(
+    used: std.sync.Atomic<u64>,
+    limit: u64,
+    n: u64,
+) -> bool {
+    let acquired = false
+    let running = true
+    while running {
+        let cur = used.load(std.sync.Ordering.Acquire)
+        if cur != 0u64 && (cur > limit || n > limit - cur) {
+            running = false
+        } else {
+            let (_, ok) = used.compare_exchange(
+                cur,
+                cur + n,
+                std.sync.Ordering.Acquire,
+                std.sync.Ordering.Relaxed,
+            )
+            if ok {
+                acquired = true
+                running = false
+            }
+        }
+    }
+    acquired
+}
+
+/// Acquires `n` bytes of in-flight input budget. Disabled when `limit == 0`.
+/// Always allows a single document when nothing else is in flight, even when
+/// that document exceeds the limit.
+priv fn budget_try_acquire(b: InputBudget, n: u64) -> bool {
+    if b.limit == 0u64 {
+        return true
+    }
+    std.sync.Shared.with(b.used) { used =>
+        budget_try_acquire_atomic(used, b.limit, n)
+    }
+}
+
+priv fn budget_wait_notify(
+    move rx_opt: Option<std.sync.Receiver<u8>>,
+) -> (Option<std.sync.Receiver<u8>>, bool) {
+    match move rx_opt {
+        .None => (.None, false),
+        .Some(rx) => {
+            match (try rx.recv()) {
+                .Ok(_) => (.Some(rx), true),
+                .Err(_) => (.Some(rx), false),
+            }
+        }
+    }
+}
+
+priv fn budget_acquire(
+    mut st: FramerState,
+    n: u64,
+    stop: std.sync.Atomic<bool>,
+) -> bool {
+    if st.budget.limit == 0u64 {
+        return true
+    }
+    let running = true
+    while running {
+        if stop.load(std.sync.Ordering.Relaxed) {
+            return false
+        }
+        if budget_try_acquire(st.budget, n) {
+            return true
+        }
+        let w = budget_wait_notify(move st.budget.notify)
+        st.budget.notify = w.0
+        if !w.1 {
+            return false
+        }
+    }
+    false
+}
+
+priv fn budget_release_atomic(used: std.sync.Atomic<u64>, n: u64) {
+    let running = true
+    while running {
+        let cur = used.load(std.sync.Ordering.Acquire)
+        if cur == 0u64 {
+            running = false
+        } else {
+            let next = if cur > n { cur - n } else { 0u64 }
+            let (_, ok) = used.compare_exchange(
+                cur,
+                next,
+                std.sync.Ordering.Release,
+                std.sync.Ordering.Relaxed,
+            )
+            if ok {
+                running = false
+            }
+        }
+    }
+}
+
+/// Releases budget bytes and wakes a waiting framer. The writer calls this
+/// only after dropping the batch's large buffers, so queued memory is bounded.
+priv fn budget_release_batch(
+    used_sh: std.sync.Shared<std.sync.Atomic<u64>>,
+    sink: std.sync.Sink<u8>,
+    n: u64,
+) {
+    if n == 0u64 {
+        return
+    }
+    std.sync.Shared.with(used_sh) { used =>
+        budget_release_atomic(used, n)
+    }
+    match sink.try_send(1u8) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn input_budget_release(move b: InputBudget) {
+    match move b.notify {
+        .Some(rx) => std.sync.Receiver.release(move rx),
+        .None => {}
+    }
+    std.sync.Shared.release(move b.used)
+}
+
+/// Releases all linear handles owned by a framer state.
+priv fn framer_state_release(move st: FramerState) {
+    let FramerState { budget, .. } = move st
+    input_budget_release(move budget)
+}
+
+const IN_FLIGHT_BUDGET_FLOOR: u64 = 33554432
+const IN_FLIGHT_BUDGET_PER_WORKER: u64 = 4194304
+
+priv fn parallel_input_budget(workers: u64) -> u64 {
+    let per = workers * IN_FLIGHT_BUDGET_PER_WORKER
+    if per > IN_FLIGHT_BUDGET_FLOOR {
+        per
+    } else {
+        IN_FLIGHT_BUDGET_FLOOR
+    }
+}

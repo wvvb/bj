@@ -17,6 +17,8 @@ priv fn run_core(
     wake_ch: std.sync.Channel<std.sys.Waker>,
     work_rx: std.sync.Receiver<WorkBatch>,
     credit_rx: std.sync.Receiver<BufferToken>,
+    budget_ch: std.sync.Channel<u8>,
+    budget_rx: std.sync.Receiver<u8>,
     wake_rx: std.sync.Receiver<std.sys.Waker>,
     io_sh: std.sync.Shared<bj.jq.native.IoState>,
     needs_pos: bool,
@@ -39,11 +41,16 @@ priv fn run_core(
     let work_sink = work_ch.sink()
     let result_sink = result_ch.sink()
     let credit_sink = credit_ch.sink()
+    let budget_sink = budget_ch.sink()
     let wake_sink = wake_ch.sink()
+    let budget_used = std.sync.Shared.new_atomic(0u64)
+    let budget_limit = parallel_input_budget(workers)
     let window = workers * 2 + 4
     let ci: u64 = 0
     while ci < window {
-        let tok = make_token(target)
+        // Tokens are allocated lazily; a single-document fallback never
+        // touches the pooled payload/output buffers.
+        let tok = empty_token()
         match credit_sink.try_send(tok) {
             .Ok(_) => {}
             .Err(_) => {}
@@ -58,6 +65,9 @@ priv fn run_core(
                 move work_sink.share(),
                 move result_sink.share(),
                 move credit_rx.share(),
+                budget_used.share(),
+                budget_limit,
+                move budget_rx.share(),
                 move wake_sink.share(),
                 stop,
                 options,
@@ -73,6 +83,7 @@ priv fn run_core(
                     move result_sink.share(),
                     cfg,
                     options.mode,
+                    target,
                     names_sh.share(),
                     io_sh.share(),
                     proj_sh.share(),
@@ -116,7 +127,7 @@ priv fn run_core(
                             writer_running = false
                         }
                     } else if msg.seq == next_seq {
-                        writer_emit(mut ws, move msg, prefix.view_of(), credit_sink)
+                        writer_emit_budgeted(mut ws, move msg, prefix.view_of(), credit_sink, budget_used, budget_sink, target)
                         next_seq += 1
                         if ws.fatal {
                             writer_running = false
@@ -126,7 +137,7 @@ priv fn run_core(
                                 let idx = next_seq % window
                                 match ring_take(mut slots, idx) {
                                     .Some(r) => {
-                                        writer_emit(mut ws, move r, prefix.view_of(), credit_sink)
+                                        writer_emit_budgeted(mut ws, move r, prefix.view_of(), credit_sink, budget_used, budget_sink, target)
                                         next_seq += 1
                                     }
                                     .None => draining = false,
@@ -151,7 +162,7 @@ priv fn run_core(
                 let idx = next_seq % window
                 match ring_take(mut slots, idx) {
                     .Some(r) => {
-                        writer_emit(mut ws, move r, prefix.view_of(), credit_sink)
+                        writer_emit_budgeted(mut ws, move r, prefix.view_of(), credit_sink, budget_used, budget_sink, target)
                         next_seq += 1
                     }
                     .None => draining = false,
@@ -163,6 +174,7 @@ priv fn run_core(
             std.sync.Channel.close(work_ch)
             std.sync.Channel.close(result_ch)
             std.sync.Sink.close(credit_sink)
+            std.sync.Sink.close(budget_sink)
             outcome.exit_code = 0
         } else {
             if ws.fatal {
@@ -173,6 +185,7 @@ priv fn run_core(
             std.sync.Channel.close(work_ch)
             std.sync.Channel.close(result_ch)
             std.sync.Sink.close(credit_sink)
+            std.sync.Sink.close(budget_sink)
             let final_ret = finalize_writer(mut ws.out, ws.ret)
             outcome.exit_code = bj.cli.app.final_exit_code(final_ret, options.exit_status, ws.last_result)
         }
@@ -182,7 +195,9 @@ priv fn run_core(
     std.sync.Sink.release(move work_sink)
     std.sync.Sink.release(move result_sink)
     std.sync.Sink.release(move credit_sink)
+    std.sync.Sink.release(move budget_sink)
     std.sync.Sink.release(move wake_sink)
+    std.sync.Shared.release(move budget_used)
     let _ = scope_res
     outcome
 }
@@ -363,31 +378,36 @@ priv fn run_framer_projected(
     let work_ch = std.sync.Channel.new<WorkBatch>(window)
     let result_ch = std.sync.Channel.new<WorkResult>(window)
     let credit_ch = std.sync.Channel.new<BufferToken>(window)
+    let budget_ch = std.sync.Channel.new<u8>(1u64)
     let wake_ch = std.sync.Channel.new<std.sys.Waker>(1u64)
-    let outcome: WriterOutcome = credit_ch.with_receiver { credit_rx =>
-        work_ch.with_receiver { work_rx =>
-            wake_ch.with_receiver { wake_rx =>
-                run_core(
-                    sh,
-                    files_sh,
-                    names_sh,
-                    proj_sh,
-                    target,
-                    workers,
-                    cfg,
-                    options,
-                    prefix,
-                    stop,
-                    work_ch,
-                    result_ch,
-                    credit_ch,
-                    wake_ch,
-                    work_rx,
-                    credit_rx,
-                    wake_rx,
-                    io_sh,
-                    needs_pos,
-                )
+    let outcome: WriterOutcome = budget_ch.with_receiver { budget_rx =>
+        credit_ch.with_receiver { credit_rx =>
+            work_ch.with_receiver { work_rx =>
+                wake_ch.with_receiver { wake_rx =>
+                    run_core(
+                        sh,
+                        files_sh,
+                        names_sh,
+                        proj_sh,
+                        target,
+                        workers,
+                        cfg,
+                        options,
+                        prefix,
+                        stop,
+                        work_ch,
+                        result_ch,
+                        credit_ch,
+                        wake_ch,
+                        work_rx,
+                        credit_rx,
+                        budget_ch,
+                        budget_rx,
+                        wake_rx,
+                        io_sh,
+                        needs_pos,
+                    )
+                }
             }
         }
     }
@@ -395,6 +415,7 @@ priv fn run_framer_projected(
     std.sync.Channel.release(move work_ch)
     std.sync.Channel.release(move result_ch)
     std.sync.Channel.release(move credit_ch)
+    std.sync.Channel.release(move budget_ch)
     std.sync.Shared.release(move files_sh)
     std.sync.Shared.release(move names_sh)
     std.sync.Shared.release(move proj_sh)

@@ -300,6 +300,7 @@ priv fn worker_main(
     move result_sink: std.sync.Sink<WorkResult>,
     cfg: bj.cli.output.OutputConfig,
     mode: u8,
+    target: u64,
     move names_sh: std.sync.Shared<Vec<str>>,
     move io_sh: std.sync.Shared<bj.jq.native.IoState>,
     move proj_sh: std.sync.Shared<bj.json.project.ProjectionPlan>,
@@ -339,6 +340,7 @@ priv fn worker_main(
         } else {
             match (try rx.recv()) {
                 .Ok(batch) => {
+                    let weight = batch.payload.len()
                     let res = std.sync.Shared.with(cp_sh) { cp =>
                         process_batch(
                             cp,
@@ -356,6 +358,17 @@ priv fn worker_main(
                             plan,
                             mut parser,
                         )
+                    }
+                    res.nl_count = weight
+                    // Input bytes are no longer needed; release a huge input
+                    // buffer before the result queues so the writer's byte
+                    // budget bounds retained memory, not just queued work.
+                    if res.token.payload.cap() > payload_cap_limit(target) {
+                        res.token.payload = std.bytes.Bytes.with_capacity(
+                            payload_prealloc(target)
+                        )
+                    } else {
+                        res.token.payload.clear()
                     }
                     let sent = match result_sink.send(res) {
                         .Ok(_) => true,
