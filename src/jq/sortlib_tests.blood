@@ -339,3 +339,42 @@ test "sortlib validation errors" {
             == "ERR:array ([]) and array ([1]) cannot be sorted, as they are not both arrays"
     }
 }
+
+test "sortlib wrapped numeric fast path parity" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        let h = bj.value.Heap.new()
+        let wrapped_key = st_parse(mut h, "[25.9356]")
+        let wrapped_slots = Vec.with_capacity<KeySlot>(2)
+        wrapped_slots.push(key_slot(h, wrapped_key))
+        wrapped_slots.push(key_slot(h, wrapped_key))
+        assert collect_num_slots(h, wrapped_slots).is_some()
+        match try_numeric_sorted(h, wrapped_slots) {
+            .Ok(.Some(order)) => {
+                assert order.len() == 2
+                assert order[0] == 0
+                assert order[1] == 1
+            }
+            _ => assert false,
+        }
+        assert st_sort_by(
+            "[{\"k\":2,\"i\":0},{\"k\":1,\"i\":1},{\"k\":2,\"i\":2}]",
+            "[[2],[1],[2]]",
+        ) == "[{\"k\":1,\"i\":1},{\"k\":2,\"i\":0},{\"k\":2,\"i\":2}]"
+        assert st_sort_by("[\"a\",\"b\",\"c\"]", "[[9007199254740993],[9007199254740992],[9007199254740993]]")
+            == "[\"b\",\"a\",\"c\"]"
+        assert st_unique_by("[\"a\",\"b\",\"c\"]", "[[9007199254740993],[9007199254740992],[9007199254740993]]")
+            == "[\"b\",\"a\"]"
+        assert st_group_by("[\"a\",\"b\",\"c\"]", "[[9007199254740993],[9007199254740992],[9007199254740993]]")
+            == "[[\"b\"],[\"a\",\"c\"]]"
+        assert st_sort_by("[\"a\",\"b\",\"c\",\"d\"]", "[[0.10000000000000001],[0.1],[0.1],[0.10000000000000001]]")
+            == "[\"b\",\"c\",\"a\",\"d\"]"
+        assert st_sort_by("[1,2,3]", "[[1.0],[2.0],[3.0]]") == "[1,2,3]"
+        assert st_sort_by("[\"a\",\"b\",\"c\",\"d\"]", "[[1],[0],[-0],[0.0]]")
+            == "[\"b\",\"c\",\"d\",\"a\"]"
+        assert st_unique_by("[\"a\",\"b\",\"c\"]", "[[0],[-0],[0.0]]") == "[\"a\"]"
+        assert st_group_by("[\"a\",\"b\",\"c\",\"d\"]", "[[1],[0],[-0],[0.0]]")
+            == "[[\"b\",\"c\",\"d\"],[\"a\"]]"
+        // Mixed Scalar/Wrapped shapes keep raw container rank semantics.
+        assert st_sort_by("[\"a\",\"b\"]", "[2,[1]]") == "[\"a\",\"b\"]"
+    }
+}

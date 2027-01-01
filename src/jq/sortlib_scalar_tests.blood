@@ -117,3 +117,229 @@ test "sortlib scalar-key APIs match wrapped jq semantics" {
         }
     }
 }
+
+
+/// Independent insertion sort using the general `cmp_slots` comparator as a
+/// parity reference for the numeric fast path in tests.
+priv fn st_general_order(
+    h: bj.value.Heap,
+    slots: Vec<KeySlot>,
+) -> Result<Vec<u64>, str> needs { bj.ffi.decnumber.DecNumber } {
+    let n = slots.len()
+    let order = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    while i < n {
+        order.push(i)
+        i += 1
+    }
+    let scratch = new_cmp_scratch()
+    let k: u64 = 1
+    while k < n {
+        let cur = order[k]
+        let j = k
+        let moving = true
+        while j > 0 && moving {
+            let prev = order[j - 1]
+            let ord = match cmp_slots(h, slots[prev], slots[cur], mut scratch) {
+                .Ok(o) => o,
+                .Err(_) => return .Err("Comparison too deep"),
+            }
+            match ord {
+                .Greater => {
+                    order[j] = prev
+                    j -= 1
+                }
+                _ => moving = false,
+            }
+        }
+        order[j] = cur
+        k += 1
+    }
+    .Ok(order)
+}
+
+test "sortlib scalar numeric fast path exactness and stability" {
+    provide { bj.ffi.decnumber.DecNumber } {
+        // Dense 4-decimal score literals must take the numeric fast path.
+        let h = bj.value.Heap.new()
+        let score = st_parse(mut h, "25.9356")
+        assert match score.view() {
+            .Dec(_) => true,
+            _ => false,
+        }
+        assert match bj.value.fast_num_f64(h, score) {
+            .Some(x) => x == 25.9356,
+            .None => false,
+        }
+        let keys_arr = st_parse(mut h, "[25.9356,10.0001,25.9356,0.0,-1.25]")
+        let ks = st_scalar_list(h, keys_arr)
+        let slots = scalar_slots(ks.view_of())
+        assert collect_num_slots(h, slots).is_some()
+        match try_numeric_sorted(h, slots) {
+            .Ok(.Some(order)) => {
+                assert order.len() == 5
+                assert order[0] == 4
+                assert order[1] == 3
+                assert order[2] == 1
+                assert order[3] == 0
+                assert order[4] == 2
+            }
+            _ => assert false,
+        }
+        assert st_sort_by_scalar("[10,11,12,13,14]", "[25.9356,10.0001,25.9356,0.0,-1.25]")
+            == "[14,13,11,10,12]"
+        assert st_unique_by_scalar("[10,11,12,13,14]", "[25.9356,10.0001,25.9356,0.0,-1.25]")
+            == "[14,13,11,10]"
+        assert st_group_by_scalar("[10,11,12,13,14]", "[25.9356,10.0001,25.9356,0.0,-1.25]")
+            == "[[14],[13],[11],[10,12]]"
+        assert st_sort_by_scalar("[1,2,3]", "[1.0,2.0,3.0]") == "[1,2,3]"
+        assert st_sort_by_scalar("[1]", "[1.5]") == "[1]"
+
+        // Fast order matches the general comparator on mixed collisions.
+        let parity_arr = st_parse(mut h, "[9007199254740993,0.1,9007199254740992,0.10000000000000001,0.1,-0,0.0]")
+        let parity_ks = st_scalar_list(h, parity_arr)
+        let parity_slots = scalar_slots(parity_ks.view_of())
+        let parity_general = match st_general_order(h, parity_slots) {
+            .Ok(o) => o,
+            .Err(_) => Vec.new<u64>(),
+        }
+        match try_numeric_sorted(h, parity_slots) {
+            .Ok(.Some(fast)) => {
+                assert fast.len() == parity_general.len()
+                let pi: u64 = 0
+                while pi < fast.len() {
+                    assert fast[pi] == parity_general[pi]
+                    pi += 1
+                }
+            }
+            _ => assert false,
+        }
+
+        // Distinct decimals that round to the same f64 use exact tie-breaks.
+        assert st_sort_by_scalar("[0,1]", "[9007199254740993,9007199254740992]") == "[1,0]"
+        assert st_sort_by_scalar("[0,1]", "[0.10000000000000001,0.1]") == "[1,0]"
+        assert st_sort("[0.10000000000000001,0.1]") == "[0.1,0.10000000000000001]"
+        assert st_sort("[9007199254740993,9007199254740992]") == "[9007199254740992,9007199254740993]"
+        assert st_sort_by_scalar("[0,1,2]", "[9007199254740993,9007199254740992,9007199254740993]")
+            == "[1,0,2]"
+        assert st_unique_by_scalar("[0,1,2]", "[9007199254740993,9007199254740992,9007199254740993]")
+            == "[1,0]"
+        assert st_group_by_scalar("[0,1,2]", "[9007199254740993,9007199254740992,9007199254740993]")
+            == "[[1],[0,2]]"
+        assert st_sort_by_scalar("[0,1,2,3]", "[0.1,0.10000000000000001,0.1,0.10000000000000001]")
+            == "[0,2,1,3]"
+        assert st_unique_by_scalar("[0,1]", "[0.10000000000000001,0.1]") == "[1,0]"
+        assert st_group_by_scalar("[0,1]", "[0.10000000000000001,0.1]") == "[[1],[0]]"
+        // Exact duplicates keep original order.
+        assert st_sort_by_scalar("[0,1,2]", "[2.5,1.5,2.5]") == "[1,0,2]"
+
+        // -0 and 0 are equal for ordering, grouping, and uniqueness.
+        assert st_sort_by_scalar("[10,11,12,13]", "[1,0,-0,0.0]") == "[11,12,13,10]"
+        assert st_group_by_scalar("[10,11,12,13]", "[1,0,-0,0.0]") == "[[11,12,13],[10]]"
+        assert st_unique_by_scalar("[10,11,12,13]", "[1,0,-0,0.0]") == "[11,10]"
+        let native_in = st_parse(mut h, "[10,11,12]")
+        let native_keys = Vec.with_capacity<bj.value.Val>(3)
+        native_keys.push(bj.value.Val.num(-0.0))
+        native_keys.push(bj.value.Val.num(0.0))
+        native_keys.push(st_parse(mut h, "0"))
+        match sort_by_scalar_keys(mut h, native_in, native_keys.view_of()) {
+            .Ok(v) => assert st_dump(h, v) == "[10,11,12]",
+            .Err(_) => assert false,
+        }
+        match unique_by_scalar_keys(mut h, native_in, native_keys.view_of()) {
+            .Ok(v) => assert st_dump(h, v) == "[10]",
+            .Err(_) => assert false,
+        }
+        match group_by_scalar_keys(mut h, native_in, native_keys.view_of()) {
+            .Ok(v) => assert st_dump(h, v) == "[[10,11,12]]",
+            .Err(_) => assert false,
+        }
+
+        // Long/uncached decimals and mixed types fall back unchanged.
+        let huge_arr = st_parse(mut h, "[123456789012345678901234567890,123456789012345678901234567891,1]")
+        let huge_ks = st_scalar_list(h, huge_arr)
+        let huge_slots = scalar_slots(huge_ks.view_of())
+        assert collect_num_slots(h, huge_slots).is_none()
+        match try_numeric_sorted(h, huge_slots) {
+            .Ok(.None) => {}
+            _ => assert false,
+        }
+        assert st_sort_by_scalar("[0,1,2]", "[123456789012345678901234567890,123456789012345678901234567891,1]")
+            == "[2,0,1]"
+        assert st_unique_by_scalar("[0,1]", "[123456789012345678901234567890,123456789012345678901234567891]")
+            == "[0,1]"
+        assert st_sort_by_scalar("[0,1]", "[1e100,2e99]") == "[1,0]"
+        let mixed_arr = st_parse(mut h, "[2,\"a\",1]")
+        let mixed_ks = st_scalar_list(h, mixed_arr)
+        let mixed_slots = scalar_slots(mixed_ks.view_of())
+        assert collect_num_slots(h, mixed_slots).is_none()
+        assert st_sort_by_scalar("[1,2,3]", "[2,\"a\",1]") == "[3,1,2]"
+
+        // Malformed Dec (no metadata) cannot take the numeric path.
+        let one_val = st_parse(mut h, "1")
+        let bad = bj.value.Val.dec(999999999)
+        let bad_slots = Vec.with_capacity<KeySlot>(2)
+        bad_slots.push(KeySlot.Scalar(bad))
+        bad_slots.push(KeySlot.Scalar(one_val))
+        assert collect_num_slots(h, bad_slots).is_none()
+        match try_numeric_sorted(h, bad_slots) {
+            .Ok(.None) => {}
+            _ => assert false,
+        }
+
+        // NaN/infinity fall back to the general comparator quirks.
+        let nan = bj.value.Val.num(std.f64.NAN)
+        let inf = bj.value.Val.num(std.f64.INFINITY)
+        let ninf = bj.value.Val.num(-std.f64.INFINITY)
+        let nan_slots = Vec.with_capacity<KeySlot>(2)
+        nan_slots.push(KeySlot.Scalar(nan))
+        nan_slots.push(KeySlot.Scalar(one_val))
+        assert collect_num_slots(h, nan_slots).is_none()
+        match try_numeric_sorted(h, nan_slots) {
+            .Ok(.None) => {}
+            _ => assert false,
+        }
+        let inf_slots = Vec.with_capacity<KeySlot>(2)
+        inf_slots.push(KeySlot.Scalar(inf))
+        inf_slots.push(KeySlot.Scalar(ninf))
+        assert collect_num_slots(h, inf_slots).is_none()
+        match try_numeric_sorted(h, inf_slots) {
+            .Ok(.None) => {}
+            _ => assert false,
+        }
+        let inf_in = st_parse(mut h, "[10,11,12]")
+        let inf_keys = Vec.with_capacity<bj.value.Val>(3)
+        inf_keys.push(inf)
+        inf_keys.push(ninf)
+        inf_keys.push(one_val)
+        match sort_by_scalar_keys(mut h, inf_in, inf_keys.view_of()) {
+            .Ok(v) => assert st_dump(h, v) == "[11,12,10]",
+            .Err(_) => assert false,
+        }
+        match unique_by_scalar_keys(mut h, inf_in, inf_keys.view_of()) {
+            .Ok(v) => assert st_dump(h, v) == "[11,12,10]",
+            .Err(_) => assert false,
+        }
+        match group_by_scalar_keys(mut h, inf_in, inf_keys.view_of()) {
+            .Ok(v) => assert st_dump(h, v) == "[[11],[12],[10]]",
+            .Err(_) => assert false,
+        }
+        let nan_in = st_parse(mut h, "[10,11,12]")
+        let nan_keys = Vec.with_capacity<bj.value.Val>(3)
+        nan_keys.push(nan)
+        nan_keys.push(nan)
+        nan_keys.push(one_val)
+        match sort_by_scalar_keys(mut h, nan_in, nan_keys.view_of()) {
+            .Ok(v) => assert st_dump(h, v) == "[10,11,12]",
+            .Err(_) => assert false,
+        }
+        match unique_by_scalar_keys(mut h, nan_in, nan_keys.view_of()) {
+            .Ok(v) => assert st_dump(h, v) == "[10,11,12]",
+            .Err(_) => assert false,
+        }
+        match group_by_scalar_keys(mut h, nan_in, nan_keys.view_of()) {
+            .Ok(v) => assert st_dump(h, v) == "[[10],[11],[12]]",
+            .Err(_) => assert false,
+        }
+    }
+}
